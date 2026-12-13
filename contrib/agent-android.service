@@ -1,0 +1,33 @@
+# User systemd service template for agent-android persistent daemon.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/agent-android.service ~/.config/systemd/user/agent-android.service
+#   # Edit Environment= lines below if pinning a specific USB/Wi-Fi serial
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-android.service
+#
+# Check status / logs:
+#   systemctl --user status agent-android.service
+#   journalctl --user -u agent-android.service -f
+
+[Unit]
+Description=agent-android persistent ADB & control daemon
+After=network.target
+
+[Service]
+Type=simple
+# Optional: pin a specific Android serial or wireless host:port
+# Environment=AGENT_ANDROID_SERIAL=192.0.2.20:5555
+# Optional: opt-in comma-separated package prefixes to block from mutating actions
+# Environment=AGENT_ANDROID_BLOCKED_PACKAGES=com.example.bank,com.example.wallet
+# Optional: disallow --confirm-risky override for packages in AGENT_ANDROID_BLOCKED_PACKAGES
+# Environment=AGENT_ANDROID_STRICT_BLOCK=1
+ExecStart=%h/.local/bin/agent-android --allow-control daemon start
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

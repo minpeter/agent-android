@@ -1,0 +1,54 @@
+name: Rust CI (Linux / macOS / Windows)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.name }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (Tesseract + QuickJS)
+            platform: linux
+          - name: macOS arm64 (Apple Vision OCR + QuickJS)
+            platform: macos
+          - name: Windows x86_64 (Named Pipe IPC + QuickJS)
+            platform: windows
+    runs-on: ${{ (matrix.platform == 'linux' && (vars.RUNNER_LINUX || 'ubuntu-latest')) || (matrix.platform == 'macos' && (vars.RUNNER_MACOS || 'macos-latest')) || (vars.RUNNER_WINDOWS || 'windows-latest') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check layer DAG, unsafe policy & supply-chain rules
+        if: matrix.platform == 'linux'
+        run: python3 scripts/check-layers.py
+
+      - name: Check workspace (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy (strict -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Unit and schema compatibility tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release -p agent-android

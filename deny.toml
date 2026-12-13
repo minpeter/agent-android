@@ -1,0 +1,45 @@
+# cargo-deny v2 configuration for agent-android (AGPL-3.0-only)
+# Third-party supply-chain & license policy: permissive OSS dependencies only, zero C-FFI sys crates.
+# Keeping third-party dependencies strictly permissive preserves commercial / dual-licensing eligibility.
+
+[advisories]
+yanked = "warn"
+ignore = []
+
+[licenses]
+# Allow ONLY permissive OSS licenses for third-party dependencies.
+# Strictly forbids third-party GPL, LGPL, AGPL, SSPL, BSL, and proprietary crates.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { crate = "libusb1-sys" },
+    { crate = "rusb" },
+    { crate = "libsqlite3-sys" },
+    { crate = "ring" },
+    { crate = "aws-lc-sys" },
+    { crate = "openssl-sys" },
+    { crate = "ffmpeg-sys-next" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

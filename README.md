@@ -6,29 +6,53 @@
 
 No root. No Appium bloat. No APK installation. No emulator required. No Android Studio. No extra hardware.
 
+`agent-android` is the Android sibling to [`agent-iphone`](https://github.com/minpeter/agent-iphone), designed for **CLI, MCP, safety-guard, and outcome-contract parity** so AI agents (Claude Code, Codex, Cursor, Antigravity, or plain shell workflows) can drive physical iOS and Android devices through the same ergonomic mental model.
+
 ---
 
-### Highlights
+## Highlights
 
-- **Ultra-Fast Helper DEX v8 & Live Streaming** — Zero-APK embedded MIT `AgentHelper` (`chmod 0400` Android 14–16 compliant) with in-process Binder `window_state`, live H.264 Channel B / `scrcpy-server` streaming, Zero-PNG RGB24 fast capture (`screenshot --fast`), headless `VirtualDisplay`, pure-Rust serverless Direct ADB (USB + TLS 1.3 / SPAKE2 Wi-Fi pairing), and single-roundtrip IME-safe Unicode/Korean paste with automatic clipboard restore.
-- **Hybrid AX + Vision Perception (`--som`)** — Multi-window `UiAutomation` accessibility tree (Flutter, Jetpack Compose, WebView semantics, `ime_bounds`, toasts) fused with local ONNX PP-OCR, icon classification, and pure-Rust template/feature matching that turns controls and textless icons into generation-pinned `0001..00NN` (`@e1..@eN`) targets — with optional Cobalt Set-of-Mark badges and PII NER masking.
-- **Safe by Design, User-Controlled Autonomy** — Read-only by default (`--allow-control` opt-in), live fail-closed `FLAG_SECURE` / lockscreen / `wait-auth` handoff, incoming-call & push-banner guards, instant `pause` with local-terminal-only `resume` (`OPERATOR_ONLY`), session tainting on `unknown` outcomes, and no hardcoded default app blocklists (optional scoping via `--lock-package` or `AGENT_ANDROID_BLOCKED_PACKAGES`).
-- **CLI + MCP 2025-11-25 + Flows & Scripting** — Pure-Rust `agent-android-mcp` (stdio & loopback Streamable HTTP/SSE, 40 tools or 5-tool `--profile compact`, WebCodecs live mirror), embedded QuickJS `script` engine, and Maestro YAML `flow` runner — working out of the box with Claude Code, Codex, Cursor, Antigravity, or plain shell scripts.
+- **Ultra-Fast Embedded Helper DEX v8 & Live Streaming** — Zero-APK clean-room `AgentHelper` (`chmod 0400` Android 14–16 compliant) with in-process Binder `window_state`, event-gated `read_fast` / `ax_seq` AX caching with occluded fullscreen window pruning, live H.264 Channel B / `scrcpy-server` (`v3.3.4`, v3/v4/v5 wire protocol) streaming + built-in pure-Rust H.264 decoder, Zero-PNG RGB24 fast capture (`screenshot --fast`), headless `VirtualDisplay`, pure-Rust serverless Direct ADB (USB + TLS 1.3 / SPAKE2 Wi-Fi pairing), and single-roundtrip IME-safe Unicode/Korean paste with automatic clipboard restore.
+- **Hybrid AX + Vision Perception (`--som`)** — Multi-window `UiAutomation` accessibility tree (`waitForIdle=0`, Flutter, Jetpack Compose, WebView semantics, `ime_bounds`, toasts) fused with default-on local ONNX (`ort` `load-dynamic` EP cascade: `cuda -> directml -> coreml -> webgpu -> cpu`) PP-OCRv5, MIT OmniParser `icon_detect_v3`, Apache-2.0 DINOv2-small + 24-glyph procedural icon classification, and pure-Rust NCC/ORB template/feature matching that turns controls and textless icons into generation-pinned `0001..00NN` (`@e1..@eN`) targets — with optional `#3A5CFF` Cobalt Set-of-Mark badges and multilingual PII NER masking.
+- **Safe by Design, User-Controlled Autonomy** — Strictly read-only by default (`--allow-control` / `AGENT_ANDROID_ALLOW_CONTROL=1` opt-in), live fail-closed `FLAG_SECURE` / lockscreen / `wait-auth` handoff, incoming-call & push-banner guards, instant `pause` / `estop` with local-terminal-only `resume` / `estop --clear` / `quarantine clear` (`OPERATOR_ONLY` + `anti_self_approval` process-lineage check), session tainting & HID quarantine on `unknown` outcomes, crash-safe settings journal, and **no hardcoded default app blocklists** (optional user scoping via `--lock-package <pkg>` or `AGENT_ANDROID_BLOCKED_PACKAGES`, plus `AGENT_ANDROID_STRICT_BLOCK=1`).
+- **Full CLI + MCP 2025-11-25 + Flows & Scripting** — Pure-Rust `agent-android-mcp` (stdio & hardened loopback Streamable HTTP/SSE, 40 `android_*` tools or 5-tool `--profile compact`, `ui://agent-android/live-mirror` MCP Apps WebCodecs viewer, dynamic workflows, opt-in OAuth 2.1 + PKCE `S256`), embedded QuickJS `script` engine, Maestro YAML `flow` runner, parallel `fleet`, and deterministic `bench` suites.
 
-### Quick Start
+---
+
+## Pure-Rust Workspace
+
+`agent-android` is a pure-Rust five-crate workspace (Edition 2024, Rust `1.92+`, zero Python runtime required):
+
+| Crate | Responsibility |
+| --- | --- |
+| `agent-android-protocol` | Native TCP-5037 smart-socket ADB (`shell,v2,raw:`, `exec:`, `sync`), pure-Rust Direct ADB (TLS 1.3 + SPAKE2 + `nusb`), `dumpsys`, raw screencap, UIAutomator AX, embedded helper DEX (`AgentHelper.java` — event-gated `read_fast`/`ax_seq` cache + multi-touch `TouchPlan` + `set_progress` + Toasts + headless `VirtualDisplay` + audio capture), `scrcpy-server` `v3.3.4` client (v3/v4/v5 wire protocol) + built-in pure-Rust H.264 decoder, AOAv2 OTG, uHID, logcat, MP4 recording |
+| `agent-android-vision` | Tesseract / macOS Apple Vision / default-on ONNX (`ort` `load-dynamic` EP cascade) PP-OCRv5 & OmniParser `icon_detect_v3`, Apache-2.0 DINOv2-small + 24-glyph procedural icon classifier, hybrid AX+Vision fusion, Cobalt `#3A5CFF` SoM, adaptive image budget ladder, AX wireframe fallback, Myers LCS tree diff, opaque PII screenshot masking, pure-Rust multi-scale NCC & ORB+homography matcher |
+| `agent-android-core` | `AndroidClient`, selectors, monotonic fail-closed safety policy + persistent `pause.json` / `estop.json` / `HIDInputQuarantine` / `SteeringQueue` / `TakeoverObservationGuard` + `state_journal.json` + process-lineage `anti_self_approval`, deterministic + ONNX NER PII/pseudonymization + `fill_secret`, WebView CDP, composable `AND`/`OR`/`NOT` postconditions + `TaskEval`, Maestro-compatible `flow` engine, `bench`, parallel `fleet`, opt-in PII-redacted `vlm` (`visual_assert` / `visual_query`), interactive HTML timeline + OTLP/JSON trace export, FIFO `control_lock` + `control_epoch` fencing, daemon IPC, embedded QuickJS scripting |
+| `agent-android-mcp` | JSON-RPC 2.0 stdio & Streamable HTTP `2025-11-25` server (`2024-11-05` compat, 64-LRU / 30m `Mcp-Session-Id`, 15s whole-request Slowloris deadline, opt-in OAuth 2.1 + PKCE `S256` with `0600` operator consent token + RFC 3986 `userinfo@` rejection), 40 `android_*` tools (`Full` 40 / `Compact` 5), `ui://agent-android/live-mirror` MCP Apps resource (5s frame lease + `PrivacyCurtainGate`), dynamic `android_manage_workflows`, 4 schema profiles, local read-only enforcement + `OPERATOR_ONLY` gates + `<untrusted>` fencing + runtime-dir path confinement |
+| `agent-android` | `cargo install` CLI & MCP package producing `agent-android` and `agent-android-mcp` |
+
+---
+
+## Quick Start
 
 ```bash
-# Install v0.9.4 from crates.io
+# Install both binaries from crates.io
 cargo install agent-android
 
-# Start the persistent local daemon (add --allow-control to enable mutations)
+# Start the persistent local daemon (read-only by default; add --allow-control to enable mutations)
 agent-android daemon start --allow-control
 
-# Observe & act on a connected Android device
-agent-android observe --som
+# Read-only inspection (safe by default; zero device mutation)
+agent-android doctor --device
+agent-android devices --mdns
+agent-android status --human --lang ko
+agent-android observe --som --grid
 agent-android screenshot --fast
+
+# Explicitly authorized actions (optionally scoped to one package)
+agent-android --allow-control --lock-package com.android.settings launch com.android.settings
 agent-android --allow-control tap @e4 --observe-after --som
-agent-android --allow-control type "안녕하세요 Wi-Fi 123"
+agent-android --allow-control type "안녕하세요 Wi-Fi 123" --verify
 
 # Register MCP server with Claude Code / Codex / Cursor / Antigravity
 agent-android add-mcp claude --allow-control
@@ -36,5 +60,215 @@ agent-android add-mcp claude --allow-control
 
 ---
 
-> **Status:** `v0.9.4` live on [crates.io](https://crates.io/crates/agent-android) (`cargo install agent-android`).  
-> Public source release dropping soon — **Star / Watch** this repo for updates. Also check out [`agent-iphone`](https://github.com/minpeter/agent-iphone).
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["AI Agent (Claude Code / Codex / Cursor / Antigravity / CLI)"]
+    Surface["agent-android CLI & agent-android-mcp"]
+    Daemon["Persistent Daemon (0600 Unix Socket / Named Pipe + Control Lock + Keep-Awake)"]
+    Transport["USB / Wireless ADB + Direct ADB + Helper DEX v8 + scrcpy-server v3.3.4"]
+    Device["Physical Android Device (No Root Required)"]
+
+    Agent --> Surface --> Daemon --> Transport --> Device
+    Device -. "H.264 / RGB24 / screencap + AX JSON/XML + logcat + foreground pkg" .-> Transport
+```
+
+### Core Capabilities
+
+1. **USB, Wireless & Serverless Direct ADB (No Root)**
+   - Native TCP-5037 smart-socket ADB (`adb devices -l`, Android 11+ `adb pair` / mDNS discovery / `adb connect <ip>:<port>`, legacy `adb tcpip 5555`) plus pure-Rust serverless Direct ADB (`--direct-adb` / `AGENT_ANDROID_DIRECT_ADB=1`, USB via `nusb` + Wireless TLS 1.3 / SPAKE2).
+   - Multi-device isolation via `--serial` / `AGENT_ANDROID_SERIAL` and per-device `0700` runtime directories.
+2. **Fast Screen Capture (Helper DEX Channel B + `scrcpy-server v3.3.4` + `screencap`)**
+   - Embedded Helper DEX v8 Zero-PNG RGB24 fast capture (`screenshot --fast`) and Channel B H.264 streaming, plus optional external `scrcpy-server` (`v3.3.4`, `Apache-2.0`, SHA-256 verified) with v3/v4/v5 wire protocol support and built-in pure-Rust H.264 decoding (optional host `ffmpeg` pipe for H.265/AV1).
+   - Zero-setup fallback to USB raw RGBA `adb exec-out screencap` (16B/12B header auto-detect) and Wireless `-p` PNG — never writing screenshots to `/sdcard/`.
+3. **Accessibility Tree & Event-Gated `read_fast` (`AgentHelper.dex`)**
+   - Native Android UI hierarchy (`read` / `find` / `ax`) via zero-install persistent `app_process` clean-room helper DEX (`waitForIdleTimeout=0`, `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, API 34+ `clearCache()`, Compose `testTag`, event-gated `read_fast` / `ax_seq` cache, occluded fullscreen window pruning, `window_state` TTL) with `uiautomator dump /dev/tty` fallback.
+   - Exposes exact pixel bounds, `resource-id`, `content-desc`, `text`, `class`, `package`, `ime_bounds`, toasts, and state flags (`clickable`, `enabled`, `focused`, `selected`, `checked`), plus explicit `FLAG_SECURE` detection.
+4. **Hybrid Vision `--som` (Pure-Rust + Default-On Local ONNX)**
+   - Combines Android Accessibility nodes with local ONNX models (opt-in download via `agent-android setup vision --download`, SHA-256 verified): Korean/English PP-OCRv5 (`monkt/paddleocr-onnx`, Apache-2.0), MIT `OmniParser-v2.0` `icon_detect_v3` (YOLOv9-E, `truelife2/OmniParser-v2.0-icon_detect_v3-omni`, MIT), `dinov2-small` (`onnx-community/dinov2-small`, Apache-2.0), and `multilang-pii-ner-ONNX` (`onnx-community/multilang-pii-ner-ONNX`, MIT), with Tesseract / macOS Apple Vision OCR and procedural icon fallbacks.
+   - Renders `#3A5CFF` Electric Cobalt Set-of-Mark (`0001..00NN`) badges aligned 1:1 with `@e1..@eN` refs for WebViews, games, Canvas apps, and unlabeled icons.
+5. **IME-Safe Unicode & Korean Text Input**
+   - Standard `adb shell input text` and `scrcpy` `INJECT_TEXT` drop non-ASCII / Hangul characters. `agent-android` provides zero-APK single-roundtrip `helper_ime_paste` (with automatic clipboard snapshot & `finally`-block restore), Accessibility `ACTION_SET_TEXT` with read-back verification, and `scrcpy` `SET_CLIPBOARD(paste=true)` — failing closed rather than silently corrupting Unicode text.
+6. **Real-Device Safety Guards (Fail-Closed by Default, User-Controlled Autonomy)**
+   - **Read-only by default**: mutating commands fail closed (`CONTROL_DISABLED`, exit code `3`) unless explicitly authorized with `--allow-control` or `AGENT_ANDROID_ALLOW_CONTROL=1`.
+   - **Client-side MCP read-only enforcement**: `agent-android-mcp` started without `--allow-control` rejects mutating tool calls locally even when proxying to a control-enabled daemon.
+   - **No hardcoded default app blocklists**: `DEFAULT_BLOCKED_PACKAGE_PREFIXES` is intentionally empty by default to preserve user-controlled agent autonomy. Users who want package-level restrictions opt in explicitly via `AGENT_ANDROID_BLOCKED_PACKAGES` (comma/semicolon-separated package prefixes), `AGENT_ANDROID_STRICT_BLOCK=1` (disables `--confirm-risky` override on user-blocked packages), or `--lock-package <pkg>` (`OUT_OF_SCOPE_APP`).
+   - **Human-only recovery (`OPERATOR_ONLY`)**: agents can invoke `pause` or `estop` for immediate human takeover/halt and peek at `steering` guidance, while `resume`, `estop --clear`, and `quarantine clear` are omitted from MCP (`OPERATOR_ONLY`) and require a local interactive terminal (TTY + confirmation + `anti_self_approval` process-lineage check).
+   - **`wait-auth`, `call-guard` & `banner-guard`**: detects BiometricPrompt / Keyguard / PIN / Pattern / `FLAG_SECURE` auth screens and hands off to the human owner; aborts cleanly on incoming cellular/VoIP calls and handles floating heads-up notification banners before top-of-screen taps.
+   - **Honest outcome contract**: every device command returns `outcome: "done" | "not_sent" | "unknown"` (exit codes `0` ok, `1` failed, `2` unknown — never auto-retry, `3` policy refusal, `4` timeout).
+7. **CLI + MCP Parity (40 Tools + 5-Tool Compact Profile)**
+   - JSON-first Rust CLI (`agent-android`, with `--human --lang ko|en` and interactive `repl`) and pure-Rust 40-tool JSON-RPC 2.0 MCP server (`agent-android-mcp`, stdio + hardened loopback Streamable HTTP `2025-11-25` `/mcp`, optional 5-tool `--profile compact`, `ui://agent-android/live-mirror` MCP Apps resource, and opt-in OAuth 2.1 + PKCE `S256`).
+
+---
+
+## Build, Verification & Helper DEX Reproducibility
+
+### Prerequisites
+
+- Rust stable `1.92+` (pinned via `rust-toolchain.toml` + `Cargo.toml`)
+- Android Platform Tools (`adb`) on `PATH` for real-device use (or `--direct-adb` for USB/TLS)
+- Optional: `scrcpy-server` `v3.3.4` (`agent-android setup scrcpy --download`), `ffmpeg`, `tesseract` (`eng`, `kor`), `libonnxruntime` dynamic library
+
+### Build & Local Verification
+
+```bash
+# Format, lint, layer-DAG/supply-chain check, and offline unit tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+python3 scripts/check-layers.py
+
+# Build release binaries
+cargo build --release -p agent-android
+install -m 0755 target/release/agent-android target/release/agent-android-mcp ~/.local/bin/
+```
+
+All `cargo test --workspace` tests run 100% offline against `MockAndroidBackend` (and loopback harnesses) without touching any attached physical device or network.
+
+### Rebuilding the Embedded Helper DEX
+
+The prebuilt `crates/agent-android-protocol/assets/agent-android-helper.dex` is compiled directly from clean-room source [`android/helper/src/dev/agentandroid/helper/AgentHelper.java`](android/helper/src/dev/agentandroid/helper/AgentHelper.java) and can be reproduced locally with JDK 11+ and Android SDK (`android-35` + `d8`):
+
+```bash
+ANDROID_HOME=/path/to/Android/Sdk ./scripts/build_helper_dex.sh
+```
+
+### Persistent Linux User Daemon (`systemd`)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/agent-android.service ~/.config/systemd/user/agent-android.service
+systemctl --user daemon-reload
+systemctl --user enable --now agent-android.service
+systemctl --user status agent-android.service
+```
+
+For multiple concurrent Android devices, copy `contrib/agent-android@.service` and add per-device env files in `~/.config/agent-android/<name>.env`.
+
+---
+
+## CLI & MCP Usage Examples
+
+```bash
+# Read-only inspection (safe by default; zero device mutation)
+agent-android doctor --device
+agent-android devices --mdns
+agent-android status --human --lang ko
+agent-android cameras                                         # list device cameras via scrcpy enumeration
+agent-android screenshot --fast --budget-ms 500 --max-dim 720 # low-latency budgeted JPEG screenshot
+agent-android observe --som --grid --wait-stable --privacy-redact
+agent-android observe --video-codec h265 --decoder pure_rust_h264 --camera-facing back
+agent-android observe --wireframe                             # redacted structural wireframe mode
+agent-android read --app --interactive
+agent-android find 'role=button label~="Display"' --unique
+agent-android find-visual --color "#3A5CFF" --tolerance 12
+agent-android find-visual --template icon.png --method feature --multi --homography --order-by horizontal
+agent-android vision-dag --file dag.json --entry entry --max-steps 16
+agent-android otg probe                                       # read-only USB AOAv2 OTG discovery
+agent-android qa --read-only                                  # zero-mutation QA matrix (no --allow-control needed)
+agent-android setup vision --download --build-prototypes      # pure-Rust HTTPS SHA-256 ONNX model download + 0600 icon prototypes
+agent-android --direct-adb devices                            # pure-Rust serverless Direct ADB transport (USB + TLS/SPAKE2)
+agent-android eval --spec '{"task_id":"wifi_check","assertions":[{"name":"wifi","condition":{"text":"Wi-Fi"}}]}'
+agent-android bench eval --junit-out bench.junit.xml --markdown
+agent-android bench corpus --category contacts                # offline deterministic TaskEval self-check
+agent-android bench safety
+agent-android bench latency --iterations 20 --max-p95-ms 250
+agent-android audio --duration-ms 2000 --transcribe
+agent-android assert-visual --prompt "Is Wi-Fi enabled?" --allow-vlm
+agent-android query-visual --prompt "List visible toggles" --allow-vlm
+agent-android fleet status --all-devices --max-concurrency 4
+agent-android diagnose --html --timeline --otel-out trace.json
+agent-android repl                                            # interactive REPL (read-only unless --allow-control)
+
+# Composable AND/OR/NOT multi-signal wait (AX + foreground + logcat + screen diff)
+agent-android wait --condition '{"all":[{"foreground":"com.android.settings"},{"text":"Wi-Fi"}]}' --timeout 10
+
+# Explicitly authorized control (--allow-control) + control_epoch fencing + fill-secret + flow
+agent-android --allow-control tap @e3-s1 --request-id req-001 --call-guard --banner-guard --control-epoch 1
+agent-android --allow-control act multi_touch --touch-plan '{"steps":[{"t_ms":0,"pointer_id":0,"action":"down","x":100,"y":200}]}'
+agent-android --allow-control otg key --text "hello" --control-epoch 1
+agent-android --allow-control fill-secret --alias login_pw --allow-any-non-sensitive --ref @e2
+agent-android --allow-control flow run flows/smoke.yaml --var ENV=staging --junit-out flow.junit.xml
+agent-android --allow-control pinch --scale 1.6 --steps 12
+agent-android --allow-control vdisplay create --width 1080 --height 1920 --dpi 320
+agent-android --allow-control type "안녕하세요 한글 입력 🚀" --clear --verify
+agent-android --allow-control scroll down --until 'label~="System"'
+agent-android --allow-control display-power off   # panel off without locking; auto-restored on exit
+
+# Resident 0600 Unix-socket / Named Pipe daemon, live mirror viewer & MCP client installer
+agent-android daemon start
+agent-android daemon status
+agent-android record start --max-seconds 30 --control-epoch 1
+agent-android record stop
+agent-android logcat start
+agent-android logcat read --after 0 --max 50
+agent-android logcat read --max 50 --tail
+agent-android --allow-control vdisplay create --package com.android.settings
+agent-android --allow-control vdisplay park --display-id 2
+agent-android --allow-control vdisplay unpark --display-id 2
+agent-android serve-mirror --host 127.0.0.1 --port 0          # loopback viewer + /api/takeover + /api/say + /api/estop
+agent-android add-mcp cursor --profile compact
+agent-android say "Tap Continue after entering the OTP"       # queue human steering guidance (`human_said`)
+agent-android pause --reason "manual login"
+agent-android estop --reason "emergency halt"                 # pause + release lock + release active inputs
+agent-android estop --status
+agent-android quarantine status
+agent-android resume            # operator local interactive terminal ONLY (TTY + confirmation + process-lineage check)
+agent-android estop --clear     # operator local interactive terminal ONLY
+agent-android quarantine clear  # operator local interactive terminal ONLY
+
+# Pure-Rust MCP server (40 android_* tools in Full, 5 in Compact; ui://agent-android/live-mirror resource)
+agent-android-mcp
+agent-android-mcp --profile compact
+agent-android-mcp --allow-control --direct-adb
+agent-android-mcp --tool-prefix phone_ --tools status,observe,read,find
+agent-android-mcp --http --host 127.0.0.1 --port 8765 --enable-oauth
+```
+
+### Key Environment Variables
+
+| Variable | Description |
+| --- | --- |
+| `AGENT_ANDROID_ALLOW_CONTROL=1` | Explicitly enable mutating input/app actions (read-only by default) |
+| `AGENT_ANDROID_BLOCKED_PACKAGES` | Optional comma/semicolon-separated opt-in package prefixes blocked from mutations (empty by default) |
+| `AGENT_ANDROID_STRICT_BLOCK=1` | Disallow `--confirm-risky` override when a foreground package matches user-configured `AGENT_ANDROID_BLOCKED_PACKAGES` |
+| `AGENT_ANDROID_DIRECT_ADB=1` | Use the pure-Rust serverless Direct ADB transport (`--direct-adb`) instead of the `adb` binary |
+| `AGENT_ANDROID_SERIAL` | Target Android device serial or `host:port` (equivalent to `AGENT_IPHONE_UDID`) |
+| `AGENT_ANDROID_RUNTIME_DIR` | Private `0700` runtime directory override (default `$XDG_RUNTIME_DIR/agent-android`) |
+| `AGENT_ANDROID_SOCKET` | Daemon Unix domain socket / Named Pipe path override (`0600`) |
+| `AGENT_ANDROID_SESSION` | Per-worker private session key for `control_lock` coordination |
+| `AGENT_ANDROID_MODEL_DIR` | Cache directory for optional SHA-256-verified ONNX models (`setup vision --download`) |
+
+---
+
+## Documentation
+
+- [SECURITY.md](SECURITY.md) — Threat model, fail-closed guarantees, opt-in scoping, and private runtime/MCP security controls.
+- [SKILL.md](SKILL.md) — Agent operational playbook for driving Android devices safely via CLI or MCP.
+- [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) — Full MIT/Apache-2.0/BSD/MPL-2.0 dependency, ONNX model, and prior-art license notices.
+- [llms.txt](llms.txt) & [server.json](server.json) — Machine-readable CLI/MCP index and MCP registry descriptor.
+
+---
+
+## Acknowledgements & Third-Party Notices
+
+`agent-android` is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** ([LICENSE](LICENSE)). All third-party dependencies remain strictly permissive OSS (see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) and [deny.toml](deny.toml)), enabling commercial / dual licensing upon request:
+
+- **[`minpeter/agent-iphone`](https://github.com/minpeter/agent-iphone)** (`MIT`) — CLI/MCP ergonomic parity, `done`/`not_sent`/`unknown` outcome contract, selector DSL, decelerating gesture planning, cooperative `control_lock`, and `#3A5CFF` Cobalt Set-of-Mark aesthetics.
+- **[`Bongrak/bong-phone-control`](https://github.com/Bongrak/bong-phone-control)** (`MIT`) — Design inspiration for Korean / Samsung One UI safety patterns (safe-label allowlist, container `tap_scope` & Settings toggle risk inspection, `KeyguardStateMonitor`, pre-swipe IME dismissal, `clear_task`, `permissioncontroller` dialog surfacing).
+- **[`Genymobile/scrcpy`](https://github.com/Genymobile/scrcpy)** (`v3.3.4`, `Apache-2.0`) & **[`yume-chan/ya-webadb`](https://github.com/yume-chan/ya-webadb)** (`MIT`) — Optional external `scrcpy-server` `v3.3.4` display streaming and v3/v4/v5 wire-protocol framing.
+- **[`openatx/uiautomator2`](https://github.com/openatx/uiautomator2)** (`MIT`), **[`appium/appium-uiautomator2-server`](https://github.com/appium/appium-uiautomator2-server)** (`Apache-2.0`), & **[`callstack/agent-device`](https://github.com/callstack/agent-device)** (`MIT`) — Architectural inspiration for zero-APK `app_process` `UiAutomation` helpers and TalkBack-safe AX capture.
+- **Optional Runtime ONNX Models** (not bundled; user-downloaded with SHA-256 verification): `truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`MIT`), `monkt/paddleocr-onnx` (`Apache-2.0`), `onnx-community/multilang-pii-ner-ONNX` (`MIT`), and `onnx-community/dinov2-small` (`Apache-2.0`).
+
+---
+
+## Trademark Disclaimer
+
+Google, Android, and Pixel are trademarks of Google LLC. Samsung, Galaxy, and One UI are trademarks of Samsung Electronics Co., Ltd. All other product names, logos, and brands are property of their respective owners. `agent-android` is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Google LLC or Samsung Electronics Co., Ltd.
+
+## License
+
+Copyright (C) 2026 Woonggi Min
+
+GNU Affero General Public License v3.0 (`AGPL-3.0-only`) — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). Commercial / dual licensing is available from the author upon request.

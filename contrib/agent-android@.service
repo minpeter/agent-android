@@ -1,0 +1,38 @@
+# Templated user systemd service for running multiple agent-android daemons
+# concurrently (e.g., multiple physical Android phones on the same Linux host).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/agent-android
+#   cp contrib/agent-android@.service ~/.config/systemd/user/agent-android@.service
+#
+# Create one env file per device, e.g. ~/.config/agent-android/pixel.env:
+#   AGENT_ANDROID_SERIAL=192.0.2.20:5555
+#   # Optional opt-in package blocklist + strict enforcement:
+#   # AGENT_ANDROID_BLOCKED_PACKAGES=com.example.bank,com.example.wallet
+#   # AGENT_ANDROID_STRICT_BLOCK=1
+#
+# Enable & start:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-android@pixel.service
+#
+# Target an instance from CLI:
+#   AGENT_ANDROID_SOCKET="$XDG_RUNTIME_DIR/agent-android-pixel/daemon.sock" agent-android daemon status
+#   AGENT_ANDROID_SOCKET="$XDG_RUNTIME_DIR/agent-android-pixel/daemon.sock" agent-android daemon sleep
+
+[Unit]
+Description=agent-android persistent ADB & control daemon (%i)
+After=network.target
+
+[Service]
+Type=simple
+Environment=AGENT_ANDROID_RUNTIME_DIR=%t/agent-android-%i
+Environment=AGENT_ANDROID_SOCKET=%t/agent-android-%i/daemon.sock
+EnvironmentFile=-%h/.config/agent-android/%i.env
+ExecStart=%h/.local/bin/agent-android --allow-control daemon start
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
