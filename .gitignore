@@ -1,0 +1,51 @@
+# Rust build artifacts
+/target/
+
+# Python bytecode, caches & native extensions
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & packaging
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+wheelhouse/
+
+# Runtime screenshots, recordings, logs, sockets, tokens & audit trails
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.log
+*.jsonl
+*.sock
+*.pid
+http.token
+*.token
+
+# Android temporary artifacts & dumps (never commit device data)
+*.apk
+*.dex
+!crates/agent-android-protocol/assets/agent-android-helper.dex
+*.jar
+*.ab
+*.hprof
+window_dump*.xml
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Changesets / JS tooling (if added in M4)
+/node_modules/

@@ -1,0 +1,50 @@
+# Third-Party Notices & Prior Art Attributions (`agent-android`)
+
+`agent-android` is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** (see `LICENSE`; `Copyright (C) 2026 Woonggi Min`). Commercial / dual licensing is available from the author upon request.
+
+All **third-party Rust dependencies and optional runtime components** are strictly permissive OSS (zero third-party GPL, AGPL, LGPL, SSPL, BSL, CC-BY-4.0, or unlicensed code/binaries/weights are bundled), enforced in CI via `deny.toml` and `scripts/check-layers.py`. It ships a pure-Rust five-crate workspace (`crates/agent-android-{protocol,vision,core,mcp,cli}`) plus a clean-room `app_process` helper DEX compiled from `android/helper/src/dev/agentandroid/helper/AgentHelper.java`.
+
+---
+
+## 1. Key Rust Dependencies & External Protocol / Tooling Notices
+
+- **`Genymobile/scrcpy` (`v3.3.4`, Apache License 2.0)** — <https://github.com/Genymobile/scrcpy>
+  - External optional runtime server JAR (`scrcpy-server-v3.3.4`, SHA-256 `8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e`) downloaded on demand by the user (`agent-android setup scrcpy --download`) and invoked over ADB. Not bundled in the repository or crates.
+  - `crates/agent-android-protocol/src/scrcpy.rs` and `crates/agent-android-protocol/src/scrcpy_cache.rs` implement a clean-room client pinned to `scrcpy-server` `v3.3.4` supporting `scrcpy` v3/v4/v5 wire-protocol framing.
+- **`rusty_h264-decoder`, `rusty_h264-common`, `rusty_h264-encoder` (BSD-2-Clause License)** — Pure-Rust H.264 decoding/encoding used by `crates/agent-android-protocol` so `scrcpy` and Helper DEX Channel B video streams decode without GPL/LGPL libraries.
+- **`rquickjs` (MIT License)** — Embedded QuickJS JavaScript engine used by `crates/agent-android-core/src/scripting.rs` for `agent-android script`.
+- **`option-ext` (MPL-2.0 License)** — Unmodified transitive crates.io dependency (via `dirs` / `dirs-sys`), weak file-level copyleft (compatible with AGPL-3.0).
+- **External Optional Host CLI Tools (Invoked as Separate Processes When Installed)**
+  - Android Platform-Tools `adb` (Apache License 2.0)
+  - `ffmpeg` (external host binary piped over stdin/stdout for optional H.265/AV1 decoding; no GPL/LGPL Rust bindings are linked)
+  - `tesseract` (Apache License 2.0)
+
+---
+
+## 2. Optional Runtime ONNX Models (Not Bundled; User-Downloaded & SHA-256 Verified)
+
+`crates/agent-android-vision/src/onnx_vision.rs` and `crates/agent-android-core/src/ner.rs` support optional local ONNX inference via `ort` (`load-dynamic`). No weights are bundled in the repository or crates; users download pinned, SHA-256-verified models locally via `agent-android setup vision --download`:
+
+1. **`truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`icon_detect_v3.model.onnx`, YOLOv9-E — MIT License)**
+   - Clean-room MIT icon detector weights derived from `microsoft/OmniParser` v2.0 `icon_detect_v3`, explicitly avoiding AGPL-3.0 YOLOv8 weights.
+2. **`monkt/paddleocr-onnx` (`det.onnx`, `rec.onnx`, `dict.txt` — Apache License 2.0)**
+   - Korean & English PP-OCRv5 ONNX text detection/recognition models.
+3. **`onnx-community/multilang-pii-ner-ONNX` (`model_int8.onnx`, `tokenizer.json` — MIT License)**
+   - Multilingual PII Named Entity Recognition model for local `--privacy-redact` masking.
+4. **`onnx-community/dinov2-small` (`model.onnx` — Apache License 2.0)**
+   - Transformers.js ONNX export of upstream `facebook/dinov2-small` (Apache License 2.0) used for local visual icon classification (`crates/agent-android-vision/src/icon_cls.rs`).
+
+---
+
+## 3. Prior Art & Design Acknowledgements
+
+- **`minpeter/agent-iphone` (MIT License)** — <https://github.com/minpeter/agent-iphone>
+  - CLI/MCP ergonomic parity, `done`/`not_sent`/`unknown` outcome contract, selector DSL, decelerating gesture planning, cooperative `control_lock` lease design, `#3A5CFF` Cobalt Set-of-Mark aesthetics, and real-device fail-closed safety guard architecture.
+- **`Bongrak/bong-phone-control` (MIT License)** — <https://github.com/Bongrak/bong-phone-control>
+  - Design inspiration for Korean / Samsung One UI safety patterns (safe-label allowlist, container/child `tap_scope` & Settings toggle risk inspection, `KeyguardStateMonitor` lock detection, pre-swipe IME dismissal, `clear_task`, and `permissioncontroller` dialog surfacing).
+- **`openatx/uiautomator2` (MIT License) & `appium/appium-uiautomator2-server` (Apache License 2.0)**
+  - Architectural inspiration for zero-APK `app_process` `UiAutomation` invocation (`waitForIdleTimeout=0`, API 34+ `clearCache()`, Compose `testTag`, clipboard save/restore) implemented clean-room in `android/helper/src/dev/agentandroid/helper/AgentHelper.java`.
+- **`callstack/agent-device` (MIT License)**
+  - Inspiration for `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` TalkBack-safe AX capture and human-takeover pause semantics.
+- **`yume-chan/ya-webadb` (MIT License)**
+  - Wire-protocol framing reference for `scrcpy` v3/v4/v5 streams.
