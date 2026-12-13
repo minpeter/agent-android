@@ -3,7 +3,7 @@ name: agent-android
 description: Control and observe physical Android devices over USB, Wireless ADB, or Direct ADB via pure-Rust CLI or 40-tool MCP — read-only by default, Helper DEX v8 read_fast/ax_seq AX caching, IME-safe Korean typing, ONNX Vision --som, and fail-closed safety guards.
 ---
 
-# `agent-android` Agent Usage Guide (`v0.9.6`)
+# `agent-android` Agent Usage Guide (`v0.10.0`)
 
 ## Core Safety Rules
 - **Default is read-only**: Start with `observe`, `read`, `find`, `status`, `apps`, `doctor`, `screenshot --fast`. Only pass `--allow-control` (or `AGENT_ANDROID_ALLOW_CONTROL=1`) when the user explicitly authorizes device mutation.

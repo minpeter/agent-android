@@ -49,4 +49,6 @@ Optional runtime ONNX model notices (`truelife2/OmniParser-v2.0-icon_detect_v3-o
 
 ## License
 
-`AGPL-3.0-only` (GNU Affero General Public License v3.0) — see `LICENSE`, `THIRD_PARTY_NOTICES`, and <https://github.com/minpeter/agent-android>. All third-party dependencies are strictly permissive; commercial / dual licensing is available from the author upon request.
+Copyright (C) 2026 Woonggi Min
+
+`AGPL-3.0-only` (GNU Affero General Public License v3.0) — see `LICENSE`, `THIRD_PARTY_NOTICES`, and <https://github.com/minpeter/agent-android>. Corresponding source for the embedded `agent-android-helper.dex` (`android/helper/src/dev/agentandroid/helper/AgentHelper.java` and `scripts/build_helper_dex.sh`) is published at <https://github.com/minpeter/agent-android/releases/tag/v0.10.0>. All third-party dependencies are strictly permissive; commercial / dual licensing is available from the author upon request.

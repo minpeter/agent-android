@@ -1,4 +1,4 @@
-# agent-android (v0.9.6)
+# agent-android (v0.10.0)
 
 > Zero-Python pure-Rust Linux, macOS & Windows CLI and JSON-RPC 2.0 MCP server (`2025-11-25`) for observing and controlling physical Android devices over USB, Wireless ADB, or pure-Rust Direct ADB — no root required, read-only by default.
 
