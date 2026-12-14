@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CoreError, CoreResult,
-    FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock, JunitFailure,
-    JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions, RegionCrop, ScriptRunOptions,
-    TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, ensure_private_dir, escape_html, find_script,
-    format_latency_gate_json, is_daemon_unreachable, list_scripts, parse_flow_str_with_env,
-    render_junit_xml, run_script, validate_mcp_output_path, write_private_bytes,
+    AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CanvasActRequest,
+    CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
+    CoreError, CoreResult, FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock,
+    JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions, RegionCrop,
+    ScriptRunOptions, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions,
+    WaitReadyOptions, call_ipc, check_latency_regression, compute_latency_stats,
+    ensure_private_dir, escape_html, find_script, format_latency_gate_json, is_daemon_unreachable,
+    list_scripts, parse_canvas_device_specs, parse_flow_str_with_env, render_junit_xml, run_script,
+    validate_mcp_output_path, write_private_bytes,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -39,7 +41,7 @@ use crate::resources::{
 };
 use crate::schema_compat::{SchemaProfile, validate_catalog};
 use crate::schemas::{
-    ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams,
+    ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams, CanvasParams,
     ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams,
     DndParams, DoctorParams, ElicitationError, ElicitationOutcome, ElicitationSchema,
     EmptySessionParams, EstopParams, EvalParams, FillSecretParams, FindParams, FlowParams,
@@ -135,6 +137,7 @@ struct InFlightRequest {
 /// `notifications/cancelled` abort support.
 pub struct McpServer {
     client: Arc<AndroidClient>,
+    canvas: Arc<CanvasOrchestrator>,
     prefix: String,
     tools: Vec<McpToolDefinition>,
     schema_profile: SchemaProfile,
@@ -182,8 +185,10 @@ impl McpServer {
         }
         let (notifications_tx, _) = broadcast::channel(64);
         let (sse_tx, _) = broadcast::channel(SSE_REPLAY_CAPACITY);
+        let canvas = Arc::new(CanvasOrchestrator::new(Arc::clone(&client)));
         Self {
             client,
+            canvas,
             prefix: prefix_str,
             tools: defs,
             schema_profile,
@@ -1476,6 +1481,11 @@ impl McpServer {
                 .get("auto_acquire")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            "canvas" => args
+                .get("op")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .is_some_and(|op| op == "act"),
             _ => false,
         };
         if denied {
@@ -1658,7 +1668,10 @@ impl McpServer {
         // Script execution, workflow management, flows, and benchmarks stay in-process so read-only
         // MCP clients never escalate to a control-enabled daemon, workflows stay server-scoped,
         // and JUnit / flow files honor local MCP confinement.
-        if matches!(base, "script" | "manage_workflows" | "flow" | "bench") {
+        if matches!(
+            base,
+            "script" | "manage_workflows" | "flow" | "bench" | "canvas"
+        ) {
             return None;
         }
         if base == "vdisplay"
@@ -3202,6 +3215,94 @@ impl McpServer {
                     other => Err(CoreError::coded(
                         "INVALID_PARAMS",
                         format!("Unsupported steering action '{other}' (expected peek)."),
+                    )),
+                }
+            }
+            "canvas" => {
+                let p: CanvasParams = serde_json::from_value(args)?;
+                let op =
+                    p.op.as_deref()
+                        .unwrap_or("observe")
+                        .trim()
+                        .to_ascii_lowercase();
+                let mut raw_devices = p.devices.unwrap_or_default();
+                if raw_devices.is_empty()
+                    && let Some(s) = p.serial.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    raw_devices.push(s.to_string());
+                }
+                let devices = parse_canvas_device_specs(&raw_devices, CanvasPlatform::Android)?;
+                let sk = self.resolve_session_key(p.session_key);
+                let orch = &self.canvas;
+                match op.as_str() {
+                    "observe" => {
+                        let layout = match p.layout.as_deref() {
+                            Some(raw) => CanvasLayoutMode::parse(raw).ok_or_else(|| {
+                                CoreError::coded(
+                                    "INVALID_PARAMS",
+                                    format!(
+                                        "Unsupported canvas layout {raw:?}; expected auto, horizontal, vertical, or grid."
+                                    ),
+                                )
+                            })?,
+                            None => CanvasLayoutMode::Auto,
+                        };
+                        let mut obs = orch
+                            .observe(&CanvasObserveOptions {
+                                devices,
+                                layout,
+                                columns: p.columns,
+                                tile_max_dim: p.tile_max_dim,
+                                per_device_timeout_ms: p.per_device_timeout_ms,
+                                max_concurrency: p.max_concurrency,
+                                output_path: p.output_path,
+                                restrict_output_to_runtime: true,
+                                include_image: p.include_image.unwrap_or(true),
+                                elements_mode: p.elements_mode,
+                                som: p.som.unwrap_or(false),
+                                grid: p.grid.unwrap_or(false),
+                                session_key: sk,
+                                include_lucy_vd_events: p.include_lucy_vd_events.unwrap_or(false),
+                            })
+                            .await?;
+                        let img = obs.inline_image.take();
+                        Ok((serde_json::to_value(obs)?, img))
+                    }
+                    "act" => {
+                        let mut actions = Vec::with_capacity(p.actions.len());
+                        for map in p.actions {
+                            let item: CanvasActionItem =
+                                serde_json::from_value(Value::Object(map))?;
+                            actions.push(item);
+                        }
+                        let report = orch
+                            .act(&CanvasActRequest {
+                                devices,
+                                actions,
+                                per_device_timeout_ms: p.per_device_timeout_ms,
+                                max_concurrency: p.max_concurrency,
+                                observe_after: p.observe_after.unwrap_or(false),
+                                session_key: sk,
+                                include_lucy_vd_events: p.include_lucy_vd_events.unwrap_or(false),
+                            })
+                            .await?;
+                        Ok((serde_json::to_value(report)?, None))
+                    }
+                    "status" => {
+                        let report = orch
+                            .status(
+                                &devices,
+                                p.per_device_timeout_ms,
+                                p.include_lucy_vd_events.unwrap_or(false),
+                            )
+                            .await?;
+                        Ok((serde_json::to_value(report)?, None))
+                    }
+                    other => Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!(
+                            "Unsupported canvas op {other:?}; expected observe, act, or status."
+                        ),
                     )),
                 }
             }
@@ -5329,7 +5430,7 @@ mod tests {
             Some(tmp.path()),
         ));
         let srv = McpServer::new(client, "android_", None, SchemaProfile::Gemini);
-        assert_eq!(srv.tools().len(), 40);
+        assert_eq!(srv.tools().len(), 41);
 
         let act_res = srv
             .call_tool("android_act", json!({ "action": "home" }))
@@ -5457,7 +5558,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(validate_catalog(&defs, profile).is_empty(), "{profile:?}");
         }
     }
@@ -5487,7 +5588,7 @@ mod tests {
             .await
             .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 40);
+        assert_eq!(tools.len(), 41);
         let mut read_only = Vec::new();
         for t in tools {
             let name = t["name"].as_str().unwrap();
@@ -6147,7 +6248,7 @@ mod tests {
             SchemaProfile::OpenApi,
         ] {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(defs.iter().all(|t| !t.name.ends_with("resume")));
             assert!(defs.iter().all(|t| !t.name.ends_with("estop_clear")));
             assert!(defs.iter().all(|t| !t.name.ends_with("quarantine_clear")));
@@ -6182,7 +6283,7 @@ mod tests {
     async fn tools_list_full_has_40_and_compact_has_5_and_validate_on_all_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         for schema in ALL_PROFILES {
-            for (profile, expected) in [(ToolProfile::Full, 40), (ToolProfile::Compact, 5)] {
+            for (profile, expected) in [(ToolProfile::Full, 41), (ToolProfile::Compact, 5)] {
                 let client = Arc::new(AndroidClient::mock(
                     false,
                     false,
@@ -6230,7 +6331,7 @@ mod tests {
             }
             // Full-catalog builder: 40 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
             let defs = build_tool_definitions_for_profile("android_", true, schema);
-            assert_eq!(defs.len(), 40);
+            assert_eq!(defs.len(), 41);
             assert!(!defs.iter().any(|t| t.name.ends_with("resume")));
             assert!(!defs.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!defs.iter().any(|t| t.name.ends_with("quarantine_clear")));
@@ -9450,5 +9551,103 @@ mod tests {
             )
             .await;
         assert_eq!(flow_res["isError"], false, "{flow_res}");
+    }
+
+    #[tokio::test]
+    async fn android_canvas_mcp_observes_acts_and_enforces_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_dir = tmp.path().join("ro");
+        let ro_client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(&ro_dir),
+        ));
+        let ro_srv = McpServer::new(ro_client, "android_", None, SchemaProfile::default());
+
+        let obs_res = ro_srv
+            .call_tool(
+                "android_canvas",
+                json!({
+                    "op": "observe",
+                    "devices": ["pixel=android:emulator-5554", "galaxy=android:R58M12345"],
+                    "layout": "horizontal",
+                    "include_lucy_vd_events": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            obs_res["isError"], false,
+            "canvas observe failed: {obs_res}"
+        );
+        assert_eq!(obs_res["content"].as_array().unwrap().len(), 2);
+        let obs_body: Value =
+            serde_json::from_str(obs_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(obs_body["schema"], "agent-canvas/v1");
+        assert_eq!(obs_body["ok"], true);
+        assert_eq!(obs_body["succeeded_count"], 2);
+        assert_eq!(
+            obs_body["lucy_vd_events"][0]["schema"],
+            "lucy-vd/canvas-event/v1"
+        );
+
+        let denied = ro_srv
+            .call_tool(
+                "android_canvas",
+                json!({
+                    "op": "act",
+                    "devices": ["pixel=android:emulator-5554"],
+                    "actions": [{ "action": "home", "target": "pixel" }]
+                }),
+            )
+            .await;
+        assert_eq!(denied["isError"], true);
+        assert!(
+            denied["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("CONTROL_DISABLED")
+        );
+
+        let rw_dir = tmp.path().join("rw");
+        let rw_client = Arc::new(AndroidClient::mock(true, false, false, None, Some(&rw_dir)));
+        let rw_srv = McpServer::new(rw_client, "android_", None, SchemaProfile::default());
+        let obs2 = rw_srv
+            .call_tool(
+                "android_canvas",
+                json!({
+                    "op": "observe",
+                    "devices": ["pixel=android:emulator-5554", "galaxy=android:R58M12345"],
+                    "include_image": false
+                }),
+            )
+            .await;
+        let obs2_body: Value =
+            serde_json::from_str(obs2["content"][0]["text"].as_str().unwrap()).unwrap();
+        let first_ref = obs2_body["elements"][0]["alias_ref"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let act_res = rw_srv
+            .call_tool(
+                "android_canvas",
+                json!({
+                    "op": "act",
+                    "devices": ["pixel=android:emulator-5554", "galaxy=android:R58M12345"],
+                    "actions": [
+                        { "action": "tap", "ref": first_ref },
+                        { "action": "home", "target": "galaxy" }
+                    ]
+                }),
+            )
+            .await;
+        assert_eq!(act_res["isError"], false, "canvas act failed: {act_res}");
+        let act_body: Value =
+            serde_json::from_str(act_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(act_body["ok"], true);
+        assert_eq!(act_body["outcome"], "done");
+        assert_eq!(act_body["succeeded"], 2);
     }
 }

@@ -185,6 +185,10 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
             A::mutating(false, true, false),
         ),
         "steering" => ("Inspect human steering queue", A::read_only(false)),
+        "canvas" => (
+            "Multi-device canvas orchestrator",
+            A::mutating(true, false, true),
+        ),
         _ => ("Android tool", A::mutating(true, false, true)),
     }
 }
@@ -889,6 +893,44 @@ pub struct SteeringParams {
     pub session_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CanvasParams {
+    /// Operation: `observe` (default), `act`, or `status`.
+    pub op: Option<String>,
+    /// Target devices (`[alias=][platform:]device_id`, e.g. `pixel=android:emulator-5554`, `iphone=ios:00008140-AAAA`).
+    pub devices: Option<Vec<String>>,
+    /// Auto-tiling layout mode (`auto`, `horizontal`, `vertical`, `grid`).
+    pub layout: Option<String>,
+    /// Explicit column count when `layout="grid"`.
+    pub columns: Option<u32>,
+    /// Maximum pixel edge per tile (default: 720).
+    pub tile_max_dim: Option<u32>,
+    /// Per-device timeout in milliseconds for failure isolation (default: 10000).
+    pub per_device_timeout_ms: Option<u64>,
+    /// Maximum concurrent device tasks (default: 4).
+    pub max_concurrency: Option<usize>,
+    /// Optional output PNG filename confined inside `<runtime_dir>/canvas/`.
+    pub output_path: Option<String>,
+    /// Include inline composite image block (default: `true` for observe).
+    pub include_image: Option<bool>,
+    /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
+    pub elements_mode: Option<String>,
+    /// Overlay Set-of-Mark badges on per-tile observations.
+    pub som: Option<bool>,
+    /// Overlay coordinate grid on per-tile observations.
+    pub grid: Option<bool>,
+    /// Targeted multi-device actions when `op="act"` (each accepts `action`, `target`, namespaced `ref` like `android:e1`, `x`, `y`, `text`, `key`, `direction`, `request_id`).
+    #[serde(default)]
+    pub actions: Vec<Map<String, Value>>,
+    /// Capture a fresh multi-device canvas observation after `op="act"`.
+    pub observe_after: Option<bool>,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events in the response.
+    pub include_lucy_vd_events: Option<bool>,
+    /// Optional single-device serial shorthand when `devices` is omitted.
+    pub serial: Option<String>,
+    pub session_key: Option<String>,
+}
+
 fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
         .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
@@ -962,6 +1004,7 @@ pub fn build_tool_definitions_for_profile(
         t("bench", "Run offline deterministic benchmark suites (`eval`, `corpus`, `safety`, `latency`, `all`; read-only).".into(), schema_of::<BenchParams>(profile)),
         t("estop", "Trigger Emergency Stop (`trigger`, pauses AI, releases control_lock & active inputs) or inspect status (`status`); `clear` is OPERATOR_ONLY and refused.".into(), schema_of::<EstopParams>(profile)),
         t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
+        t("canvas", format!("Multi-device `--canvas` orchestrator (`agent-canvas/v1`): `op=\"observe\"` captures N devices concurrently into one auto-tiled composite PNG + unified namespaced element tree (`android:<serial>:e1`, `android:e1`, `ios:<udid>:e2`) with per-device timeout isolation; `op=\"act\"` dispatches concurrent multi-device actions ({ctrl_note}); `op=\"status\"` inspects fleet locks/taint/quarantine/estop."), schema_of::<CanvasParams>(profile)),
     ]
 }
 

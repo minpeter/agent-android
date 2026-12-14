@@ -13,19 +13,21 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode, BenchCategory, CoreError,
-    CoreResult, DeviceDriver, DriverRegistry, EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN,
-    EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions, FleetConfig, FlowParseOptions,
-    FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
-    Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SteeringQueue, TaskEvalSpec,
-    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, call_ipc,
-    check_latency_regression, compute_latency_stats, daemon_is_alive, default_ipc_endpoint,
-    find_script, fleet_report_to_junit_xml, flow_report_to_junit, format_bench_summary_markdown,
-    format_human, format_latency_gate_json, format_latency_gate_markdown, list_scripts,
-    parse_flow_file, register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir,
-    resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
-    unregister_active_agent_pids_in_dir, write_private_bytes,
+    AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode, BenchCategory,
+    CanvasActRequest, CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator,
+    CanvasPlatform, CoreError, CoreResult, DeviceDriver, DriverRegistry, EXIT_FAILED, EXIT_OK,
+    EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions,
+    FleetConfig, FlowParseOptions, FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase,
+    LogcatFilter, ObserveOptions, Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions,
+    SteeringQueue, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions,
+    call_ipc, check_latency_regression, compute_latency_stats, daemon_is_alive,
+    default_ipc_endpoint, find_script, fleet_report_to_junit_xml, flow_report_to_junit,
+    format_bench_summary_markdown, format_human, format_latency_gate_json,
+    format_latency_gate_markdown, list_scripts, parse_canvas_device_specs, parse_flow_file,
+    register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir, resolve_session_key,
+    run_116_task_corpus_offline, run_builtin_eval_corpus, run_fleet_with_registry,
+    run_safety_bench, run_script, serve_ipc, unregister_active_agent_pids_in_dir,
+    write_private_bytes,
 };
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
@@ -168,6 +170,79 @@ struct ObserveArgs {
     /// Include a low-resolution base64 JPEG thumbnail in the observe payload.
     #[arg(long)]
     include_thumbnail: bool,
+    /// Enable multi-device `--canvas` auto-tiled observation (`agent-canvas/v1`).
+    #[arg(long)]
+    canvas: bool,
+    /// Comma-separated canvas device specs (`[alias=][platform:]device_id`) used with `--canvas`.
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// Canvas auto-tiling layout (`auto`, `horizontal`, `vertical`, `grid`) used with `--canvas`.
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Explicit grid column count when `--canvas --layout grid`.
+    #[arg(long)]
+    columns: Option<u32>,
+    /// Per-device timeout in milliseconds when `--canvas` is enabled (default: 10000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events when `--canvas` is enabled.
+    #[arg(long)]
+    emit_events: bool,
+}
+
+#[derive(Debug, Args)]
+struct CanvasArgs {
+    /// Canvas operation: `observe` (default), `act`, or `status`.
+    #[arg(default_value = "observe")]
+    op: String,
+    /// Target devices (`[alias=][platform:]device_id`, comma-separated or repeatable).
+    #[arg(long, value_delimiter = ',')]
+    devices: Vec<String>,
+    /// Auto-tiling layout mode (`auto`, `horizontal`, `vertical`, `grid`).
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Explicit column count when `--layout grid`.
+    #[arg(long)]
+    columns: Option<u32>,
+    /// Maximum pixel edge per tile (default: 720).
+    #[arg(long)]
+    tile_max_dim: Option<u32>,
+    /// Per-device timeout in milliseconds for failure isolation (default: 10000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Maximum concurrent device tasks (default: 4).
+    #[arg(long)]
+    max_concurrency: Option<usize>,
+    /// Output PNG path for `canvas observe`.
+    #[arg(short, long)]
+    output: Option<String>,
+    /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
+    #[arg(long)]
+    elements_mode: Option<String>,
+    /// Overlay Set-of-Mark badges on per-tile captures.
+    #[arg(long)]
+    som: bool,
+    /// Overlay coordinate grid on per-tile captures.
+    #[arg(long)]
+    grid: bool,
+    /// JSON array of targeted actions for `canvas act` (e.g. `[{"action":"tap","ref":"android:e1"}]`).
+    #[arg(long)]
+    actions: Option<String>,
+    /// Single-action shorthand verb for `canvas act` when `--actions` is omitted.
+    #[arg(long)]
+    action: Option<String>,
+    /// Target device alias or `platform:device_id` for single-action shorthand.
+    #[arg(long)]
+    target: Option<String>,
+    /// Namespaced element ref (e.g. `android:e1` or `android:<serial>:e1`) for single-action shorthand.
+    #[arg(long = "ref")]
+    element_ref: Option<String>,
+    /// Capture a fresh multi-device canvas observation after `canvas act`.
+    #[arg(long)]
+    observe_after: bool,
+    /// Include `lucy-vd/canvas-event/v1` spatial canvas events in the JSON output.
+    #[arg(long)]
+    emit_events: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -1060,6 +1135,8 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
+    /// Multi-device `--canvas` orchestrator (`observe` | `act` | `status`) with auto-tiling and failure isolation.
+    Canvas(Box<CanvasArgs>),
     /// Launch an interactive pure-Rust REPL (`status`, `observe`, `act`, `flow`, `qa`, `bench`, ...).
     Repl,
     /// Register agent-android-mcp in an MCP client config (claude, claude-desktop, cursor, codex, antigravity).
@@ -2037,6 +2114,9 @@ fn cli_to_daemon_rpc(
         ))),
         Commands::Icons => Some(Ok(("icons", json!({ "serial": cli.serial })))),
         Commands::Observe(a) | Commands::Snapshot(a) => {
+            if a.canvas {
+                return None;
+            }
             let region = match a.region.as_deref() {
                 Some(r) => match parse_region(r) {
                     Ok(reg) => Some(reg),
@@ -3130,6 +3210,7 @@ fn cli_to_daemon_rpc(
         Commands::Bench { .. }
         | Commands::Flow { .. }
         | Commands::Fleet { .. }
+        | Commands::Canvas(_)
         | Commands::Repl
         | Commands::Script { .. }
         | Commands::Schema { .. }
@@ -3377,6 +3458,44 @@ async fn dispatch_command(
         } => client.apps(serial, query.as_deref(), *include_system).await,
         Commands::Icons => client.icons(serial).await,
         Commands::Observe(a) | Commands::Snapshot(a) => {
+            if a.canvas {
+                let mut raw_devices = a.devices.clone();
+                if raw_devices.is_empty()
+                    && let Some(ref s) = cli.serial
+                {
+                    raw_devices.push(s.clone());
+                }
+                let devices = parse_canvas_device_specs(&raw_devices, CanvasPlatform::Android)?;
+                let layout = CanvasLayoutMode::parse(&a.layout).ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!(
+                            "Unsupported --layout {:?} (expected auto|horizontal|vertical|grid).",
+                            a.layout
+                        ),
+                    )
+                })?;
+                let mut obs = CanvasOrchestrator::new(Arc::clone(&client))
+                    .observe(&CanvasObserveOptions {
+                        devices,
+                        layout,
+                        columns: a.columns,
+                        tile_max_dim: a.max_dim,
+                        per_device_timeout_ms: a.timeout_ms,
+                        output_path: a.output.clone(),
+                        restrict_output_to_runtime: false,
+                        include_image: false,
+                        elements_mode: Some(a.elements.clone()),
+                        som: a.som,
+                        grid: a.grid,
+                        session_key: session_key.map(ToString::to_string),
+                        include_lucy_vd_events: a.emit_events,
+                        ..Default::default()
+                    })
+                    .await?;
+                obs.inline_image = None;
+                return Ok(serde_json::to_value(obs)?);
+            }
             let region = match a.region.as_deref() {
                 Some(r) => Some(parse_region(r)?),
                 None => None,
@@ -4702,6 +4821,88 @@ async fn dispatch_command(
                 *control_epoch,
             )
             .await
+        }
+        Commands::Canvas(canvas_args) => {
+            let op = canvas_args.op.trim().to_ascii_lowercase();
+            let mut raw_devices = canvas_args.devices.clone();
+            if raw_devices.is_empty()
+                && let Some(ref s) = cli.serial
+            {
+                raw_devices.push(s.clone());
+            }
+            let devices = parse_canvas_device_specs(&raw_devices, CanvasPlatform::Android)?;
+            let orch = CanvasOrchestrator::new(Arc::clone(&client));
+            match op.as_str() {
+                "observe" => {
+                    let layout = CanvasLayoutMode::parse(&canvas_args.layout).ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("Unsupported --layout {:?}.", canvas_args.layout),
+                        )
+                    })?;
+                    let mut obs = orch
+                        .observe(&CanvasObserveOptions {
+                            devices,
+                            layout,
+                            columns: canvas_args.columns,
+                            tile_max_dim: canvas_args.tile_max_dim,
+                            per_device_timeout_ms: canvas_args.timeout_ms,
+                            max_concurrency: canvas_args.max_concurrency,
+                            output_path: canvas_args.output.clone(),
+                            restrict_output_to_runtime: false,
+                            include_image: false,
+                            elements_mode: canvas_args.elements_mode.clone(),
+                            som: canvas_args.som,
+                            grid: canvas_args.grid,
+                            session_key: session_key.map(ToString::to_string),
+                            include_lucy_vd_events: canvas_args.emit_events,
+                        })
+                        .await?;
+                    obs.inline_image = None;
+                    Ok(serde_json::to_value(obs)?)
+                }
+                "act" => {
+                    let actions: Vec<CanvasActionItem> = if let Some(ref json_str) =
+                        canvas_args.actions
+                    {
+                        serde_json::from_str(json_str)?
+                    } else if let Some(ref verb) = canvas_args.action {
+                        vec![CanvasActionItem {
+                            target: canvas_args.target.clone(),
+                            action: verb.clone(),
+                            element_ref: canvas_args.element_ref.clone(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "`agent-android canvas act` requires --actions '<JSON>' or --action <verb>.",
+                        ));
+                    };
+                    let report = orch
+                        .act(&CanvasActRequest {
+                            devices,
+                            actions,
+                            per_device_timeout_ms: canvas_args.timeout_ms,
+                            max_concurrency: canvas_args.max_concurrency,
+                            observe_after: canvas_args.observe_after,
+                            session_key: session_key.map(ToString::to_string),
+                            include_lucy_vd_events: canvas_args.emit_events,
+                        })
+                        .await?;
+                    Ok(serde_json::to_value(report)?)
+                }
+                "status" => {
+                    let report = orch
+                        .status(&devices, canvas_args.timeout_ms, canvas_args.emit_events)
+                        .await?;
+                    Ok(serde_json::to_value(report)?)
+                }
+                other => Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!("Unsupported canvas op {other:?}; expected observe, act, or status."),
+                )),
+            }
         }
         Commands::Repl
         | Commands::Schema { .. }
@@ -6939,5 +7140,55 @@ mod tests {
                 "expected receipt validation via run_cli_act for {argv:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn canvas_subcommand_and_observe_canvas_flag_execute_in_mock_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().to_str().unwrap();
+
+        let obs_cli = parse_cli(vec![
+            "agent-android",
+            "--mock",
+            "--runtime-dir",
+            rt,
+            "observe",
+            "--canvas",
+            "--devices",
+            "pixel=android:emulator-5554,galaxy=android:R58M12345",
+            "--layout",
+            "horizontal",
+            "--emit-events",
+        ])
+        .unwrap();
+        let client = build_client(&obs_cli, tmp.path());
+        let obs_out = dispatch_command(client, &obs_cli, None).await.unwrap();
+        assert_eq!(obs_out["schema"], "agent-canvas/v1");
+        assert_eq!(obs_out["ok"], true);
+        assert_eq!(obs_out["succeeded_count"], 2);
+        assert_eq!(
+            obs_out["lucy_vd_events"][0]["schema"],
+            "lucy-vd/canvas-event/v1"
+        );
+
+        let act_cli = parse_cli(vec![
+            "agent-android",
+            "--mock",
+            "--allow-control",
+            "--runtime-dir",
+            rt,
+            "canvas",
+            "act",
+            "--devices",
+            "pixel=android:emulator-5554,galaxy=android:R58M12345",
+            "--actions",
+            r#"[{"action":"home","target":"pixel"},{"action":"home","target":"galaxy"}]"#,
+        ])
+        .unwrap();
+        let rw_client = build_client(&act_cli, tmp.path());
+        let act_out = dispatch_command(rw_client, &act_cli, None).await.unwrap();
+        assert_eq!(act_out["schema"], "agent-canvas/v1");
+        assert_eq!(act_out["ok"], true);
+        assert_eq!(act_out["succeeded"], 2);
     }
 }

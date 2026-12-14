@@ -1061,6 +1061,37 @@ impl ControlPolicy {
         }
     }
 
+    /// Fork a per-device policy handle that shares this policy's flags, opt-in
+    /// blocklists, audit log, pause file, and persisted `request_ids.json`, while
+    /// maintaining an independent per-device action rate-limiter (`last_action_at`)
+    /// so concurrent multi-device `--canvas` actions on distinct devices never
+    /// collide with spurious `RATE_LIMITED` errors.
+    #[must_use]
+    pub fn fork_for_device(&self) -> Self {
+        let (paused, pause_reason, request_ids) = {
+            let st = self.state.lock().unwrap();
+            (st.paused, st.pause_reason.clone(), st.request_ids.clone())
+        };
+        Self {
+            allow_control: self.allow_control,
+            strict_block: self.strict_block,
+            dry_run: self.dry_run,
+            approval_mode: self.approval_mode,
+            lock_package: self.lock_package.clone(),
+            min_action_interval_ms: self.min_action_interval_ms,
+            blocked_prefixes: self.blocked_prefixes.clone(),
+            runtime_dir: self.runtime_dir.clone(),
+            audit_path: self.audit_path.clone(),
+            state: Arc::new(Mutex::new(PolicyMutableState {
+                paused,
+                pause_reason,
+                last_action_at: None,
+                request_ids,
+                policy_refusals: 0,
+            })),
+        }
+    }
+
     /// Override [`Self::approval_mode`] explicitly (e.g., for strict broker-required enforcement).
     pub fn with_approval_mode(mut self, mode: ApprovalPolicyMode) -> Self {
         self.approval_mode = mode;
@@ -1274,8 +1305,15 @@ impl ControlPolicy {
         self.sync_request_ids_from_disk(&mut st);
         match outcome {
             Outcome::NotSent => {
-                st.request_ids.entries.remove(raw);
-                st.request_ids.order.retain(|id| id != raw);
+                // Only release an active `InFlight` reservation; NEVER erase terminal
+                // `Done` or `UnknownRecorded` idempotency tombstones.
+                if matches!(
+                    st.request_ids.entries.get(raw).map(|e| &e.state),
+                    Some(RequestIdState::InFlight)
+                ) {
+                    st.request_ids.entries.remove(raw);
+                    st.request_ids.order.retain(|id| id != raw);
+                }
             }
             Outcome::Done => {
                 if let Some(e) = st.request_ids.entries.get_mut(raw) {
@@ -2656,6 +2694,23 @@ mod tests {
         let p2 = ControlPolicy::from_flags(true, true, false, None, Some(tmp.path()));
         assert_eq!(
             p2.reserve_request_id(Some("req-1"), "sha-a")
+                .unwrap_err()
+                .code(),
+            "DUPLICATE_REQUEST_ID"
+        );
+        // Calling finalize(NotSent) on a terminal UnknownRecorded or Done entry MUST NOT erase it!
+        p2.finalize_request_id(Some("req-1"), Outcome::NotSent);
+        assert_eq!(
+            p2.reserve_request_id(Some("req-1"), "sha-a")
+                .unwrap_err()
+                .code(),
+            "DUPLICATE_REQUEST_ID"
+        );
+        assert!(p2.reserve_request_id(Some("req-done"), "sha-b").unwrap());
+        p2.finalize_request_id(Some("req-done"), Outcome::Done);
+        p2.finalize_request_id(Some("req-done"), Outcome::NotSent);
+        assert_eq!(
+            p2.reserve_request_id(Some("req-done"), "sha-b")
                 .unwrap_err()
                 .code(),
             "DUPLICATE_REQUEST_ID"
