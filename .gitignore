@@ -47,5 +47,6 @@ Thumbs.db
 *.swp
 *.swo
 
-# Changesets / JS tooling (if added in M4)
-/node_modules/
+# Changesets & Tear test dependencies / failure dumps
+node_modules/
+.tear-failures/

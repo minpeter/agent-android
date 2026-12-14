@@ -98,6 +98,7 @@ impl WorkflowGroup {
                 "connect",
                 "cameras",
                 "vdisplay",
+                "canvas",
                 "manage_workflows",
             ],
             Self::Input => &["act", "batch", "push", "dnd", "record", "script", "otg"],

@@ -715,6 +715,73 @@ impl AndroidClient {
         }
     }
 
+    /// Create a per-device client handle for multi-device `--canvas` execution.
+    ///
+    /// Shares the underlying backend and global safety primitives (`estop`,
+    /// `quarantine`, `approval_broker`, `control_lock`, `pause.json`) while
+    /// isolating per-device `serial`, `last_obs`, `ref_stabilizer`, `ocr_cache`,
+    /// `taint`, and the `ControlPolicy` action rate-limiter so concurrent
+    /// actions across distinct devices never collide on `RATE_LIMITED` or
+    /// overwrite each other's cached element refs.
+    #[must_use]
+    pub fn for_canvas_device(&self, serial: &str) -> Self {
+        let is_mock = self.backend.is_mock();
+        let safe_serial: String = serial
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let device_taint = Arc::new(TaintTracker::with_path(
+            self.runtime_dir
+                .join(format!("canvas-taint-{safe_serial}.json")),
+        ));
+        Self {
+            backend: Arc::clone(&self.backend),
+            policy: self.policy.fork_for_device(),
+            runtime_dir: self.runtime_dir.clone(),
+            serial: Some(serial.to_string()),
+            control_lock: ControlLock::new(&self.runtime_dir, is_mock),
+            keep_awake: KeepAwakeManager::default(),
+            settings_journal: SettingsJournal::new(&self.runtime_dir),
+            logcat: LogcatCapture::new(is_mock),
+            recorder: ScreenRecorder::new(self.runtime_dir.clone(), is_mock),
+            obs_seq: AtomicU64::new(0),
+            last_obs: Mutex::new(None),
+            ref_stabilizer: Mutex::new(RefStabilizer::default()),
+            prior_zen: Mutex::new(HashMap::new()),
+            tree_busy_until: Mutex::new(None),
+            pseudonyms: Mutex::new(PseudonymStore::default()),
+            ocr_cache: Mutex::new(FrameOcrCache::default()),
+            journal: Arc::new(ExecutionJournal::new()),
+            taint: device_taint,
+            secret_provider: Arc::clone(&self.secret_provider),
+            require_control_epoch: self.require_control_epoch,
+            last_seen_epoch: AtomicU64::new(0),
+            last_seen_session_epochs: Mutex::new(HashMap::new()),
+            quarantine: Arc::clone(&self.quarantine),
+            estop: Arc::clone(&self.estop),
+            steering: Arc::clone(&self.steering),
+            takeover_guard: Arc::clone(&self.takeover_guard),
+            approval_broker: Arc::clone(&self.approval_broker),
+            aoa_pool: Arc::clone(&self.aoa_pool),
+            #[cfg(test)]
+            skip_lineage_check_for_test: self.skip_lineage_check_for_test,
+        }
+    }
+
+    /// Override the minimum inter-action interval (in milliseconds) for deterministic harnesses
+    /// and benchmarks (production default remains `DEFAULT_MIN_ACTION_INTERVAL_MS = 50.0`).
+    #[must_use]
+    pub fn with_min_action_interval_ms(mut self, ms: f64) -> Self {
+        self.policy.min_action_interval_ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+        self
+    }
+
     /// Require explicit `control_epoch` on all mutating calls (`EPOCH_MISMATCH` if omitted).
     #[must_use]
     pub fn with_require_control_epoch(mut self, require: bool) -> Self {

@@ -1,0 +1,103 @@
+name: Headless Canvas, Tear DST & Cuttlefish Clean-Room CI Smoke
+
+on:
+  push:
+    branches: ["feat/**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_cuttlefish_e2e:
+        description: "Run Tier 1 Linux KVM Android Cuttlefish multi-device E2E (requires /dev/kvm)"
+        type: boolean
+        default: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tier0-linux-headless-smoke:
+    name: Tier 0 — Linux x86_64 Clean-Room Headless Canvas & Tear DST
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Enforce 5-crate DAG, unsafe & permissive-license supply-chain gate
+        run: python3 scripts/check-layers.py
+
+      - name: Build CLI, MCP & Tear Rust state-machine harness
+        run: |
+          cargo build -p agent-android --bins
+          cargo build -p agent-android-core --example tear_state_harness
+
+      - name: Run headless multi-device --canvas, MCP & Tear DST smoke
+        env:
+          TEAR_RUNS: "40"
+        run: bash scripts/ci-headless-smoke.sh --skip-build
+
+  tier1-linux-kvm-cuttlefish-e2e:
+    name: Tier 1 — Linux KVM Android Cuttlefish Multi-Instance Canvas E2E (Apache-2.0)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_cuttlefish_e2e == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify /dev/kvm availability on runner
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "ERROR: /dev/kvm is required for Cuttlefish KVM E2E" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm || true
+
+      - name: Build agent-android binary
+        run: cargo build -p agent-android --bin agent-android
+
+      - name: Launch 2-instance headless Cuttlefish & verify agent-android --canvas E2E
+        env:
+          CUTTLEFISH_IMAGE_DIR: ${{ vars.CUTTLEFISH_IMAGE_DIR || '/opt/cuttlefish-images' }}
+        run: |
+          set -euo pipefail
+          if ! command -v launch_cvd >/dev/null 2>&1; then
+            echo "SKIP: cuttlefish-base/launch_cvd not pre-installed on this runner; see docs/headless-macless-ci.md"
+            exit 0
+          fi
+          if [ ! -d "$CUTTLEFISH_IMAGE_DIR" ]; then
+            echo "SKIP: CUTTLEFISH_IMAGE_DIR ($CUTTLEFISH_IMAGE_DIR) not provisioned on runner"
+            exit 0
+          fi
+          HOME="$CUTTLEFISH_IMAGE_DIR" launch_cvd \
+            --daemon \
+            --num_instances=2 \
+            --gpu_mode=guest_swiftshader \
+            --start_webrtc=false \
+            --report_anonymous_usage_stats=n
+          trap 'HOME="$CUTTLEFISH_IMAGE_DIR" stop_cvd || true' EXIT
+          adb connect 127.0.0.1:6520
+          adb connect 127.0.0.1:6521
+          adb -s 127.0.0.1:6520 wait-for-device
+          adb -s 127.0.0.1:6521 wait-for-device
+          ./target/debug/agent-android --no-daemon canvas observe \
+            --devices "cvd1=android:127.0.0.1:6520,cvd2=android:127.0.0.1:6521" \
+            --layout horizontal \
+            --emit-events > /tmp/cuttlefish-canvas.json
+          python3 -c '
+          import json
+          d = json.load(open("/tmp/cuttlefish-canvas.json"))
+          assert d["schema"] == "agent-canvas/v1"
+          assert d["ok"] is True
+          assert d["succeeded_count"] == 2
+          '
