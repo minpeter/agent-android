@@ -2366,6 +2366,28 @@ impl McpServer {
                     })?),
                     None => None,
                 };
+                let points = match p.points {
+                    Some(vals) => Some(
+                        serde_json::from_value::<Vec<agent_android_core::StrokePoint>>(
+                            Value::Array(vals),
+                        )
+                        .map_err(|err| {
+                            CoreError::coded("INVALID_PARAMS", format!("Invalid points: {err}"))
+                        })?,
+                    ),
+                    None => None,
+                };
+                let strokes = match p.strokes {
+                    Some(vals) => Some(
+                        serde_json::from_value::<Vec<agent_android_core::StrokeSpec>>(
+                            Value::Array(vals),
+                        )
+                        .map_err(|err| {
+                            CoreError::coded("INVALID_PARAMS", format!("Invalid strokes: {err}"))
+                        })?,
+                    ),
+                    None => None,
+                };
                 let approval_receipt = match p.approval_receipt {
                     Some(v) => Some(
                         serde_json::from_value::<agent_android_core::approval::ApprovalReceipt>(v)
@@ -2441,6 +2463,10 @@ impl McpServer {
                     value: p.value,
                     percent: p.percent,
                     touch_plan,
+                    points,
+                    strokes,
+                    svg_path: p.svg_path,
+                    gap_ms: p.gap_ms,
                     dx: p.dx,
                     dy: p.dy,
                     wheel: p.wheel,

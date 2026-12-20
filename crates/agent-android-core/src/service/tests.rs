@@ -5638,3 +5638,71 @@ async fn rpc_script_runs_on_shared_backend_enforces_read_only_and_rejects_async(
         .unwrap_err();
     assert_eq!(async_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
 }
+
+#[tokio::test]
+async fn stroke_strokes_and_svg_path_execute_via_touch_plan_and_quickjs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+
+    let single = client
+        .act(&AndroidAction {
+            action: "stroke".into(),
+            points: Some(vec![
+                StrokePoint::Tuple(100.0, 200.0),
+                StrokePoint::Tuple(300.0, 200.0),
+                StrokePoint::Obj { x: 300.0, y: 400.0 },
+            ]),
+            duration: Some(0.12),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(single["ok"], true);
+    assert_eq!(single["transport"], "mock_touch_plan");
+    assert_eq!(single["point_count"], 3);
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let svg = client
+        .act(&AndroidAction {
+            action: "svg_path".into(),
+            svg_path: Some("M0 0 L100 0 L50 100 Z M0 50 C30 20 70 80 100 50".into()),
+            x: Some(150.0),
+            y: Some(250.0),
+            width: Some(300),
+            height: Some(300),
+            gap_ms: Some(15),
+            duration: Some(0.1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(svg["ok"], true);
+    assert_eq!(svg["stroke_count"], 2);
+    assert_eq!(svg["batch_count"], 1);
+    assert_eq!(svg["gap_ms"], 15);
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+    let js = client
+        .dispatch(
+            "script",
+            json!({
+                "code": r#"
+                    const r1 = android.strokes([
+                        { points: [[100, 100], [200, 100]], duration: 0.08 },
+                        { points: [[100, 150], [200, 150]], duration: 0.08 }
+                    ], { gap_ms: 10 });
+                    android.sleep(60);
+                    const r2 = android.svgPath("M0 0 L10 10", { x: 200, y: 200, width: 100, height: 100 });
+                    ({ s1: r1.stroke_count, s2: r2.stroke_count })
+                "#,
+                "read_only": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js["ok"], true);
+    assert_eq!(js["value"]["s1"], 2);
+    assert_eq!(js["value"]["s2"], 1);
+}
