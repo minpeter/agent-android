@@ -8112,14 +8112,14 @@ mod tests {
 
         // Secret mode refuses clipboard/argv transports
         let err = mock
-            .type_text_with_options("s3cr3t", false, "pasteboard", Some(2), true, None)
+            .type_text_with_options("sample-input", false, "pasteboard", Some(2), true, None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SECRET_TRANSPORT_UNSAFE");
 
         // Secret mode with auto uses ACTION_SET_TEXT and preserves display_id
         let ok = mock
-            .type_text_with_options("s3cr3t", true, "auto", Some(2), true, None)
+            .type_text_with_options("sample-input", true, "auto", Some(2), true, None)
             .await
             .unwrap();
         assert_eq!(ok["method"], "mock_action_set_text");

@@ -2912,12 +2912,12 @@ mod tests {
         );
         assert!(drv.log.is_empty());
 
-        let secret = "hunter2-p@ssw0rd";
+        let sample_input = "example-text-016";
         let mut dag = VisionDag::new();
         dag.insert(
             VisionNode::new("type", RecognitionSpec::DirectHit)
                 .with_action(DagAction::TypeText {
-                    text: secret.into(),
+                    text: sample_input.into(),
                 })
                 .with_next(vec!["wait".into()]),
         );
@@ -2930,7 +2930,7 @@ mod tests {
         assert_eq!(res.outcome, DagLoopOutcome::Completed);
         let dumped = format!("{:?} {:?}", res, dag);
         let json = serde_json::to_string(&res).unwrap();
-        assert!(!dumped.contains(secret) && !json.contains(secret));
+        assert!(!dumped.contains(sample_input) && !json.contains(sample_input));
         assert_eq!(res.trace[0].action.as_deref(), Some("type_text(len=16)"));
         assert_eq!(drv.log, vec!["type_text(len=16)"]);
         assert_eq!(res.trace[1].action.as_deref(), Some("wait(40ms)"));
