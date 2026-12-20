@@ -1290,6 +1290,21 @@ fn run_script_blocking(
             CoreError::coded("SCRIPT_ERROR", detail)
         })?;
 
+        // Reject accidental `async` / Promise / thenable scripts instead of silently
+        // serializing `{}` with `ok: true` while pending microtasks never ran.
+        let is_thenable = val.is_promise()
+            || val
+                .as_object()
+                .and_then(|obj| obj.get::<_, rquickjs::Value<'_>>("then").ok())
+                .is_some_and(|t| t.is_function());
+        if is_thenable {
+            return Err(CoreError::with_hint(
+                "SCRIPT_ASYNC_UNSUPPORTED",
+                "QuickJS Code Mode scripts are synchronous; returning a Promise/thenable or leaving pending async microtasks is not supported.",
+                "Remove `async`/`await` and Promise callbacks — all `android.*` APIs execute synchronously and return plain values directly.",
+            ));
+        }
+
         let _ = Object::new(ctx.clone());
         let json_str = ctx
             .json_stringify(val)
@@ -1301,6 +1316,13 @@ fn run_script_blocking(
     });
 
     let value = eval_result?;
+    if rt.is_job_pending() {
+        return Err(CoreError::with_hint(
+            "SCRIPT_ASYNC_UNSUPPORTED",
+            "QuickJS Code Mode scripts are synchronous; pending async microtasks were left unexecuted.",
+            "Remove `async`/`await` and Promise callbacks — all `android.*` APIs execute synchronously and return plain values directly.",
+        ));
+    }
     let collected_logs = logs.lock().unwrap().clone();
     Ok(ScriptRunResult {
         ok: true,
@@ -1868,5 +1890,44 @@ mod tests {
         );
         assert_eq!(estop_err.code(), "ESTOP_ACTIVE");
         assert_eq!(estop_err.exit_code(), crate::error::EXIT_POLICY);
+    }
+
+    #[tokio::test]
+    async fn script_rejects_async_promises_thenables_and_pending_microtasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+
+        for src in [
+            "async function f() { return 1; } f();",
+            "(async () => android.status())()",
+            "Promise.resolve(42)",
+            "({ then(resolve) { resolve(42); } })",
+            "Promise.resolve(1).then(() => android.log('never')); ({ ok: true })",
+        ] {
+            let err = run_script(
+                Arc::clone(&client),
+                src.to_string(),
+                ScriptRunOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.code(),
+                "SCRIPT_ASYNC_UNSUPPORTED",
+                "expected SCRIPT_ASYNC_UNSUPPORTED for {src:?}, got {err:?}"
+            );
+            assert!(
+                err.to_json_envelope()["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("async") && h.contains("android.*")),
+                "missing sync hint for {src:?}"
+            );
+        }
     }
 }

@@ -1112,8 +1112,9 @@ pub fn transcribe_wav_file(
 // ---------------------------------------------------------------------------------------------
 
 /// Rewrite PNG-pipe `ffmpeg` decode args (`... -f image2pipe -vcodec png pipe:1`) into zero-PNG
-/// `-f rawvideo -pix_fmt rgb24` output args pinned to `width x height` (a `scale` filter keeps the
-/// frame size stable across mid-stream resolution changes so fixed-size framing stays valid).
+/// `-f rawvideo -pix_fmt rgb24` output args pinned to `width x height` (callers respawn the
+/// `ffmpeg` rawvideo pipe with updated dimensions on `ScrcpyFrameHeader::Session` resize so
+/// rotated frames are never aspect-ratio stretched while fixed-size framing stays valid).
 ///
 /// Returns `None` when `png_args` does not end with the expected PNG output tail or the geometry
 /// is zero, so callers can fall back to the PNG path cleanly.

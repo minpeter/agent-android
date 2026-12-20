@@ -1,19 +1,21 @@
 //! Multi-OEM (Samsung One UI 1/6/7/8.5, Pixel Android 14-16, Xiaomi MIUI/HyperOS,
-//! OPPO ColorOS, Vivo OriginOS) & Android 9-16 Foldables / VirtualDisplay / scrcpy-server v3.3.4
+//! OPPO ColorOS, Vivo OriginOS) & Android 9-17 Foldables / VirtualDisplay / scrcpy-server v5.1
 //! regression fixture suite for `agent-android-protocol` (100% offline).
 
 use agent_android_protocol::{
-    A_CNXN, A_OPEN, A_VERSION, AdbKeyPair, AdbMessage, AdbPacketHeader, AxParseOptions, InputAtom,
-    InputAtomOptions, PAIRING_TYPE_PEER_INFO, PairingPacketHeader, PeerInfo, PointersState,
-    SCRCPY_CODEC_ID_H264, SCRCPY_SERVER_VERSION, ScrcpyFrameHeader, ScrcpyStreamOptions,
-    ScreenGeometry, build_scrcpy_server_shell_cmd, chunk_utf16_surrogate_safe, classify_transport,
-    decode_android_rsa_public_key, directional_swipe_coords, encode_android_rsa_public_key,
-    encode_inject_touch, encode_pinch_packets, encode_set_display_power, parse_auth_state,
-    parse_banner_state, parse_credential_type, parse_display_state, parse_display_state_for,
-    parse_flag_secure, parse_foreground_state, parse_helper_ax_dump, parse_ime_shown,
-    parse_notifications, parse_scrcpy_frame_header, parse_scrcpy_video_handshake,
-    parse_surfaceflinger_display_ids, parse_uiautomator_dump_with_options, parse_wakefulness_awake,
-    plan_input_atoms, resolve_key_spec, resolve_sf_display_id,
+    A_CNXN, A_OKAY, A_OPEN, A_VERSION, A_WRTE, AdbKeyPair, AdbMessage, AdbPacketHeader,
+    AxParseOptions, BuiltInVideoDecoder, DIRECT_ADB_RX_CHANNEL_CAPACITY, DirectAdbConnection,
+    InputAtom, InputAtomOptions, NalUnitKind, PAIRING_TYPE_PEER_INFO, PairingPacketHeader,
+    PeerInfo, PointersState, SCRCPY_CODEC_ID_H264, SCRCPY_SERVER_VERSION, ScrcpyFrameHeader,
+    ScrcpyStreamOptions, ScreenGeometry, build_scrcpy_server_shell_cmd, chunk_utf16_surrogate_safe,
+    classify_transport, decode_android_rsa_public_key, directional_swipe_coords,
+    encode_android_rsa_public_key, encode_inject_touch, encode_pinch_packets,
+    encode_set_display_power, parse_auth_state, parse_banner_state, parse_credential_type,
+    parse_display_state, parse_display_state_for, parse_flag_secure, parse_foreground_state,
+    parse_helper_ax_dump, parse_ime_shown, parse_notifications, parse_scrcpy_frame_header,
+    parse_scrcpy_video_handshake, parse_surfaceflinger_display_ids,
+    parse_uiautomator_dump_with_options, parse_wakefulness_awake, plan_input_atoms,
+    resolve_key_spec, resolve_sf_display_id, split_annex_b_nals,
 };
 
 #[test]
@@ -244,7 +246,7 @@ fn vivo_originos_viewport_and_helper_ax_zorder_ime_bounds() {
 
 #[test]
 fn scrcpy_v5_direct_adb_and_gestures_cross_oem_matrix() {
-    // scrcpy-server v3.3.4 shell cmd & 77B handshake & frame header & multi-touch pinch
+    // scrcpy-server v5.1 shell cmd & 77B handshake & frame header & multi-touch pinch
     let opts = ScrcpyStreamOptions {
         display_id: Some(2),
         power_on: false,
@@ -333,4 +335,140 @@ fn scrcpy_v5_direct_adb_and_gestures_cross_oem_matrix() {
     assert!(!chunks.is_empty());
     let atoms = plan_input_atoms("Hi 안녕 café", InputAtomOptions::default());
     assert!(atoms.iter().any(|a| matches!(a, InputAtom::Unicode(_))));
+}
+
+#[test]
+fn samsung_one_ui_bare_hex_flag_secure_and_hidden_window_matrix() {
+    // Hidden Samsung One UI biometric / Knox / secure overlay window MUST NOT false-positive.
+    let one_ui_hidden_secure = "\
+        Window #0 Window{abcd1234 u0 com.samsung.android.biometrics.app.setting/.Prompt}:\n\
+          mAttrs={(0,0)(fillxfill) fl=81812100 pfl=12000000}\n\
+          mSurfaceShown=false mDrawState=NO_SURFACE\n\
+        Window #1 Window{ef567890 u0 com.kakao.talk/.activity.chatroom.ChatRoomActivity}:\n\
+          mAttrs={(0,0)(fillxfill) fl=81810100 pfl=2000 samsungFlags=2000}\n\
+          mHasSurface=true mSurfaceShown=true mDrawState=HAS_DRAWN\n";
+    let res = parse_flag_secure(one_ui_hidden_secure, "");
+    assert!(!res.flag_secure);
+    assert!(!res.capture_blocked);
+
+    // Visible Samsung One UI banking window with bare-hex `fl=81812100` MUST be detected.
+    let one_ui_visible_secure = "\
+        Window #1 Window{11223344 u0 com.shinhan.sbanking/.PinActivity}:\n\
+          mAttrs={(0,0)(fillxfill) fl=81812100 pfl=12000000}\n\
+          mHasSurface=true mSurfaceShown=true mDrawState=HAS_DRAWN\n";
+    let res2 = parse_flag_secure(one_ui_visible_secure, "");
+    assert!(res2.flag_secure);
+    assert!(res2.capture_blocked);
+}
+
+#[test]
+fn builtin_h264_resolution_discontinuity_resets_cleanly_with_split_sps_pps() {
+    use rusty_h264_common::YuvFrame;
+    use rusty_h264_encoder::{Encoder, EncoderConfig};
+
+    fn split_nals(bs: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let mut idr = Vec::new();
+        for nal in split_annex_b_nals(bs) {
+            let dst = match nal.kind {
+                NalUnitKind::Sps => &mut sps,
+                NalUnitKind::Pps => &mut pps,
+                _ => &mut idr,
+            };
+            dst.extend_from_slice(&[0, 0, 0, 1]);
+            dst.extend_from_slice(nal.payload);
+        }
+        (sps, pps, idr)
+    }
+
+    let mut enc_portrait = Encoder::new(EncoderConfig::baseline(32, 48)).unwrap();
+    let (sps1, pps1, idr1) = split_nals(&enc_portrait.encode(&YuvFrame::black(32, 48)));
+
+    let mut enc_landscape = Encoder::new(EncoderConfig::baseline(48, 32)).unwrap();
+    let (sps2, pps2, idr2) = split_nals(&enc_landscape.encode(&YuvFrame::black(48, 32)));
+
+    let mut dec = BuiltInVideoDecoder::new("h264").unwrap();
+    assert!(dec.push_packet_raw(&sps1).unwrap().is_empty());
+    assert!(dec.push_packet_raw(&pps1).unwrap().is_empty());
+    let f1 = dec.push_packet_raw(&idr1).unwrap();
+    assert_eq!(f1.len(), 1);
+    assert_eq!((f1[0].width, f1[0].height), (32, 48));
+
+    // Mid-stream rotation: new SPS arrives separately -> triggers decoder reset & awaits IDR.
+    assert!(dec.push_packet_raw(&sps2).unwrap().is_empty());
+    assert!(dec.awaiting_idr());
+    assert!(dec.resets() >= 1);
+
+    // Non-IDR slice arriving between SPS change and new IDR is dropped & counted.
+    let stale_p = [0u8, 0, 0, 1, 0x41, 0x9A, 0x00, 0x10];
+    assert!(dec.push_packet_raw(&stale_p).unwrap().is_empty());
+    assert_eq!(dec.dropped_waiting_idr(), 1);
+
+    // Separate PPS + IDR at new 48x32 geometry decodes cleanly without corruption.
+    assert!(dec.push_packet_raw(&pps2).unwrap().is_empty());
+    let f2 = dec.push_packet_raw(&idr2).unwrap();
+    assert_eq!(f2.len(), 1);
+    assert_eq!((f2[0].width, f2[0].height), (48, 32));
+    assert!(!dec.awaiting_idr());
+}
+
+#[tokio::test]
+async fn direct_adb_bounded_rx_backpressure_integration() {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    const { assert!(DIRECT_ADB_RX_CHANNEL_CAPACITY >= 16) };
+    let kp = AdbKeyPair::generate().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = AdbMessage::read_from(&mut sock, 1024 * 1024).await.unwrap();
+        AdbMessage::new(
+            A_CNXN,
+            A_VERSION,
+            1024 * 1024,
+            b"device::features=shell_v2\0",
+        )
+        .write_to(&mut sock)
+        .await
+        .unwrap();
+        let open = AdbMessage::read_from(&mut sock, 1024 * 1024).await.unwrap();
+        let lid = open.arg0;
+        AdbMessage::new(A_OKAY, 77, lid, [])
+            .write_to(&mut sock)
+            .await
+            .unwrap();
+        AdbMessage::new(A_WRTE, 77, lid, b"matrix-payload".to_vec())
+            .write_to(&mut sock)
+            .await
+            .unwrap();
+        // A_OKAY must wait until client reads.
+        let ack = tokio::time::timeout(
+            Duration::from_secs(2),
+            AdbMessage::read_from(&mut sock, 1024 * 1024),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ack.command, A_OKAY);
+        assert_eq!(ack.arg0, lid);
+        assert_eq!(ack.arg1, 77);
+    });
+
+    let conn = DirectAdbConnection::connect_tcp(addr, kp, Duration::from_secs(3))
+        .await
+        .unwrap();
+    let mut s = conn
+        .open_service("exec:cat", Duration::from_secs(3))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 32];
+    let n = s.read(&mut buf).await.unwrap();
+    assert_eq!(&buf[..n], b"matrix-payload");
+    srv.await.unwrap();
+    drop(s);
+    conn.close().await;
 }

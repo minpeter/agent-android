@@ -1,4 +1,4 @@
-//! Compile-time MCP tool catalog & parameter schemas for all 40 `android_*` tools
+//! Compile-time MCP tool catalog & parameter schemas for all 41 `android_*` tools
 //! (plus the 5-tool `compact` profile).
 //!
 //! `resume`, `estop_clear`, and `quarantine_clear` are intentionally omitted
@@ -44,7 +44,7 @@ pub struct McpToolExecution {
 /// Which subset of the catalog `tools/list` exposes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolProfile {
-    /// All 40 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
+    /// All 41 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
     Full,
     /// 5 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`) for small tool budgets.
@@ -286,6 +286,8 @@ pub struct ObserveParams {
     pub camera_facing: Option<String>,
     /// Optional scrcpy camera ID (`0`, `1`, ...).
     pub camera_id: Option<String>,
+    /// Compact JSON payload (default false): strip default boolean flags and repeated package/source strings on `elements` to save 30-50% tokens.
+    pub compact: Option<bool>,
     pub session_key: Option<String>,
 }
 
@@ -937,7 +939,7 @@ fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
     normalize_schema_for_profile(&raw, profile)
 }
 
-/// Build all 40 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
+/// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
 pub fn build_tool_definitions_for_profile(
     prefix: &str,
     control_enabled: bool,
@@ -976,7 +978,7 @@ pub fn build_tool_definitions_for_profile(
         t("observe", "Capture Android screen PNG + @e1..@eN elements (Helper DEX AX / Vision / OCR fallback) with optional Cobalt #3A5CFF SoM badges and inline JPEG.".into(), schema_of::<ObserveParams>(profile)),
         t("act", format!("Perform an Android input or app action (tap, swipe, scroll, IME-safe Korean type_text, fill, press_key, display_power, launch_app, terminate_app). ({ctrl_note})"), schema_of::<ActParams>(profile)),
         t("batch", format!("Execute a sequence of Android actions/sleeps/observes with {{{{arg}}}} expansion (halts immediately on outcome=unknown). ({ctrl_note})"), schema_of::<BatchParams>(profile)),
-        t("pause", "Pause AI mutations for human takeover (reads remain live; resume is local operator terminal ONLY).".into(), schema_of::<PauseParams>(profile)),
+        t("pause", "Release active injected inputs for human interaction without latching a persistent manual stop (run `agent-android stop` locally to halt AI mutations and `agent-android resume` to restore).".into(), schema_of::<PauseParams>(profile)),
         t("wait", "Poll until text/selector/screen-change postcondition matches or timeout expires.".into(), schema_of::<WaitParams>(profile)),
         t("wait_auth", "Hand off Keyguard, BiometricPrompt, or FLAG_SECURE screen to human owner and wait for completion.".into(), schema_of::<WaitAuthParams>(profile)),
         t("wait_ready", "Zero-screenshot readiness wait: waits until control_lock is free, unlocked, unpaused, and outside user-blocked/auth screens.".into(), schema_of::<WaitReadyParams>(profile)),
@@ -1002,7 +1004,7 @@ pub fn build_tool_definitions_for_profile(
         t("cameras", "List device cameras via scrcpy enumeration (`id`, `facing`, `sizes`, `fps_ranges`; read-only).".into(), schema_of::<EmptySessionParams>(profile)),
         t("flow", format!("Parse and execute a declarative Maestro-compatible YAML/JSON flow against live device state. ({ctrl_note})"), schema_of::<FlowParams>(profile)),
         t("bench", "Run offline deterministic benchmark suites (`eval`, `corpus`, `safety`, `latency`, `all`; read-only).".into(), schema_of::<BenchParams>(profile)),
-        t("estop", "Trigger Emergency Stop (`trigger`, pauses AI, releases control_lock & active inputs) or inspect status (`status`); `clear` is OPERATOR_ONLY and refused.".into(), schema_of::<EstopParams>(profile)),
+        t("estop", "Inspect Emergency Stop status (`status`); triggering or clearing a manual stop is OPERATOR_ONLY (use local CLI `agent-android stop` / `agent-android resume`).".into(), schema_of::<EstopParams>(profile)),
         t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
         t("canvas", format!("Multi-device `--canvas` orchestrator (`agent-canvas/v1`): `op=\"observe\"` captures N devices concurrently into one auto-tiled composite PNG + unified namespaced element tree (`android:<serial>:e1`, `android:e1`, `ios:<udid>:e2`) with per-device timeout isolation; `op=\"act\"` dispatches concurrent multi-device actions ({ctrl_note}); `op=\"status\"` inspects fleet locks/taint/quarantine/estop."), schema_of::<CanvasParams>(profile)),
     ]

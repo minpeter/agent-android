@@ -1,6 +1,7 @@
-//! Optional MIT `OmniParser-v2.0` `icon_detect_v3` ONNX runtime support (SHA-256 verified),
-//! plus always-compiled pure-Rust YOLOv8 / YOLOv9-E letterboxing, tensor decoding, and
-//! class-agnostic IoU NMS.
+//! Optional Apache-2.0 `minpeter/aether` (`AetherUI-v3.1`) dual-slot UI detector and MIT
+//! `OmniParser-v2.0` `icon_detect_v3` ONNX runtime support (SHA-256 verified), plus
+//! always-compiled pure-Rust YOLOv8/v9 & D-FINE letterboxing, tensor decoding, concentric
+//! Micro/Macro dedup, and class-agnostic IoU NMS.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,122 @@ use crate::ocr::{BBox, UiElement};
 
 pub const MODEL_DIR_ENV: &str = "AGENT_ANDROID_MODEL_DIR";
 pub const DEFAULT_ONNX_MODEL_FILENAME: &str = "icon_detect_v3.onnx";
+/// Alternate HuggingFace upstream filename for legacy OmniParser users who cached the raw asset.
+pub const LEGACY_OMNIPARSER_ALT_FILENAME: &str = "icon_detect_v3.model.onnx";
+/// Primary fast 1-class `AetherUI` detector slot (`aether-nano-v1.onnx`, Apache-2.0, 12.3 MB).
+pub const AETHER_UI_DETECT_FILENAME: &str = "aether_ui_detect.onnx";
+/// Secondary 10-role semantic `AetherUI` detector slot (`aether-omega-s-v2.onnx`, Apache-2.0, 31.5 MB).
+pub const AETHER_UI_OMEGA_FILENAME: &str = "aether_ui_omega_detect.onnx";
+
+/// Commit-pinned `minpeter/aether` HuggingFace revision (Apache-2.0).
+pub const PINNED_AETHER_COMMIT: &str = "5af4a28e674303cd26e97a0d55dfd34fd2d18740";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-nano-v1.onnx";
+pub const PINNED_AETHER_NANO_SHA256: &str =
+    "74e713034f211ac3ac1f5c57cf57e149169237c1b944c9e6dd6eba6e309aa8d2";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-s-v1.onnx";
+pub const PINNED_AETHER_S_SHA256: &str =
+    "7e98b625eaadb09096294d953d7da434d8f9b7b66dad066f62d1b2443087b323";
+pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-pro-v2.onnx";
+pub const PINNED_AETHER_PRO_SHA256: &str =
+    "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-s-v2.onnx";
+pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
+    "502a02377023a8429731950b81577ea6533d351341fa4b45741437a1ffa589df";
+pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-pro-v1.onnx";
+pub const PINNED_AETHER_OMEGA_PRO_SHA256: &str =
+    "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967";
+
+/// Environment override for AetherUI minimum detection confidence (`0.05..=0.95`).
+pub const AETHER_UI_CONF_ENV: &str = "AGENT_ANDROID_AETHER_CONF";
+/// Default confidence threshold for 1-class `AetherUI` models (`aether-nano-v1`).
+pub const DEFAULT_AETHER_UI_CONF: f32 = 0.60;
+/// Default confidence threshold for 10-role `AetherUI-Omega` models (`aether-omega-s-v2`).
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.48;
+/// Default IoU dedup threshold for `AetherUI` detections.
+pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50;
+/// Default concentric nested containment dedup threshold for `AetherUI` Micro/Macro pools.
+pub const DEFAULT_AETHER_DEDUP_NESTED: f64 = 0.82;
+
+/// 10 semantic UI roles trained in `AetherUI-Omega` (`aether-omega-s-v2.onnx`).
+pub const UI_SEMANTIC_ROLES_10: [&str; 10] = [
+    "button",
+    "icon_button",
+    "nav_back_close",
+    "search_field",
+    "switch",
+    "tab",
+    "list_row",
+    "keyboard_key",
+    "media_map_control",
+    "chip_or_link",
+];
+
+/// Pinned `minpeter/aether` Apache-2.0 UI detector variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AetherModelVariant {
+    NanoV1,
+    SV1,
+    ProV2,
+    OmegaSV2,
+    OmegaProV1,
+}
+
+impl AetherModelVariant {
+    pub const fn hf_filename(self) -> &'static str {
+        match self {
+            Self::NanoV1 => "aether-nano-v1.onnx",
+            Self::SV1 => "aether-s-v1.onnx",
+            Self::ProV2 => "aether-pro-v2.onnx",
+            Self::OmegaSV2 => "aether-omega-s-v2.onnx",
+            Self::OmegaProV1 => "aether-omega-pro-v1.onnx",
+        }
+    }
+
+    pub const fn slot_filename(self) -> &'static str {
+        match self {
+            Self::NanoV1 | Self::SV1 | Self::ProV2 => AETHER_UI_DETECT_FILENAME,
+            Self::OmegaSV2 | Self::OmegaProV1 => AETHER_UI_OMEGA_FILENAME,
+        }
+    }
+
+    pub const fn pinned_url(self) -> &'static str {
+        match self {
+            Self::NanoV1 => PINNED_AETHER_NANO_URL,
+            Self::SV1 => PINNED_AETHER_S_URL,
+            Self::ProV2 => PINNED_AETHER_PRO_URL,
+            Self::OmegaSV2 => PINNED_AETHER_OMEGA_S_URL,
+            Self::OmegaProV1 => PINNED_AETHER_OMEGA_PRO_URL,
+        }
+    }
+
+    pub const fn pinned_sha256(self) -> &'static str {
+        match self {
+            Self::NanoV1 => PINNED_AETHER_NANO_SHA256,
+            Self::SV1 => PINNED_AETHER_S_SHA256,
+            Self::ProV2 => PINNED_AETHER_PRO_SHA256,
+            Self::OmegaSV2 => PINNED_AETHER_OMEGA_S_SHA256,
+            Self::OmegaProV1 => PINNED_AETHER_OMEGA_PRO_SHA256,
+        }
+    }
+
+    pub const fn is_omega(self) -> bool {
+        matches!(self, Self::OmegaSV2 | Self::OmegaProV1)
+    }
+
+    pub fn identify_by_sha256(hex: &str) -> Option<Self> {
+        let h = hex.trim();
+        [
+            Self::NanoV1,
+            Self::SV1,
+            Self::ProV2,
+            Self::OmegaSV2,
+            Self::OmegaProV1,
+        ]
+        .into_iter()
+        .find(|v| v.pinned_sha256().eq_ignore_ascii_case(h))
+    }
+}
+
 pub const DEFAULT_YOLO_INPUT_SIZE: u32 = 640;
 pub const DEFAULT_YOLO_CONF_THRESHOLD: f32 = 0.25;
 pub const DEFAULT_YOLO_IOU_THRESHOLD: f32 = 0.45;
@@ -75,7 +192,10 @@ pub const fn onnx_compiled() -> bool {
     cfg!(feature = "onnx")
 }
 
-/// Resolve the local ONNX model cache directory (`AGENT_ANDROID_MODEL_DIR` or `~/.cache/agent-android/models`).
+/// Resolve the local ONNX model cache directory:
+/// `explicit` -> `AGENT_ANDROID_MODEL_DIR` -> `$XDG_CACHE_HOME/agent-android/models`
+/// -> `dirs::cache_dir()/agent-android/models` -> `~/.cache/agent-android/models`
+/// -> `std::env::temp_dir()/agent-android/models`.
 pub fn resolve_model_dir(explicit: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();
@@ -86,17 +206,100 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("agent-android").join("models");
+        }
+    }
     dirs::cache_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
         .join("agent-android")
         .join("models")
 }
 
-/// Returns `true` when `icon_detect_v3.onnx` is present on disk inside `model_dir` (or the default model dir).
+/// Select which cached `Aether` detector slot label to run based on whether semantic 10-role
+/// classification is preferred (e.g. AX tree absent/sparse `< 3` elements or `AxQuality::Unusable`).
+///
+/// - When `prefer_semantic_roles` is `true` and `has_omega` is `true`: `Some("aether-ui-omega")`
+/// - Otherwise when `has_primary` is `true`: `Some("aether-ui")`
+/// - Fallback when only `has_omega` is `true`: `Some("aether-ui-omega")`
+pub const fn select_aether_detector_slot(
+    has_primary: bool,
+    has_omega: bool,
+    prefer_semantic_roles: bool,
+) -> Option<&'static str> {
+    if prefer_semantic_roles && has_omega {
+        Some("aether-ui-omega")
+    } else if has_primary {
+        Some("aether-ui")
+    } else if has_omega {
+        Some("aether-ui-omega")
+    } else {
+        None
+    }
+}
+
+/// Return `true` when both `aether_ui_detect.onnx` and `aether_ui_omega_detect.onnx` are cached
+/// inside `model_dir` (or the default model dir), enabling AX-aware dual-slot auto-routing.
+pub fn aether_auto_routing_ready(model_dir: Option<&Path>) -> bool {
+    let dir = resolve_model_dir(model_dir);
+    dir.join(AETHER_UI_DETECT_FILENAME).is_file() && dir.join(AETHER_UI_OMEGA_FILENAME).is_file()
+}
+
+/// Resolve the active icon/UI detector file path inside `model_dir` with AX-aware slot routing:
+/// 1. When `prefer_semantic_roles` is `true`, prefers `aether_ui_omega_detect.onnx` over `aether_ui_detect.onnx`.
+/// 2. Otherwise prefers `aether_ui_detect.onnx` over `aether_ui_omega_detect.onnx`.
+/// 3. Falls back to legacy OmniParser `icon_detect_v3.onnx`, then raw upstream `icon_detect_v3.model.onnx`.
+///
+/// Returns `(path, is_aether_slot, is_omega_slot)`.
+pub fn resolve_icon_detector_file(
+    model_dir: Option<&Path>,
+    prefer_semantic_roles: bool,
+) -> Option<(PathBuf, bool, bool)> {
+    let dir = resolve_model_dir(model_dir);
+    let primary = dir.join(AETHER_UI_DETECT_FILENAME);
+    let omega = dir.join(AETHER_UI_OMEGA_FILENAME);
+    if let Some(slot) =
+        select_aether_detector_slot(primary.is_file(), omega.is_file(), prefer_semantic_roles)
+    {
+        return if slot == "aether-ui-omega" {
+            Some((omega, true, true))
+        } else {
+            Some((primary, true, false))
+        };
+    }
+    let legacy = dir.join(DEFAULT_ONNX_MODEL_FILENAME);
+    if legacy.is_file() {
+        return Some((legacy, false, false));
+    }
+    let legacy_alt = dir.join(LEGACY_OMNIPARSER_ALT_FILENAME);
+    if legacy_alt.is_file() {
+        return Some((legacy_alt, false, false));
+    }
+    None
+}
+
+/// Resolve the highest-priority cached icon/UI detector file path (default non-semantic routing).
+pub fn active_icon_detector_file(model_dir: Option<&Path>) -> Option<PathBuf> {
+    resolve_icon_detector_file(model_dir, false).map(|(p, _, _)| p)
+}
+
+/// Returns `true` when any supported UI/icon ONNX detector (`aether_ui_detect.onnx`,
+/// `aether_ui_omega_detect.onnx`, `icon_detect_v3.onnx`, or `icon_detect_v3.model.onnx`)
+/// is present on disk inside `model_dir` (or the default model dir).
 pub fn onnx_model_available(model_dir: Option<&Path>) -> bool {
-    resolve_model_dir(model_dir)
-        .join(DEFAULT_ONNX_MODEL_FILENAME)
-        .is_file()
+    active_icon_detector_file(model_dir).is_some()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
 }
 
 /// Verify an ONNX model file against an expected lowercase SHA-256 hex digest.
@@ -106,7 +309,7 @@ pub fn verify_model_sha256(path: &Path, expected_hex: &str) -> bool {
     };
     let mut h = Sha256::new();
     h.update(&bytes);
-    let actual = format!("{:x}", h.finalize());
+    let actual = hex_lower(h.finalize().as_slice());
     actual.eq_ignore_ascii_case(expected_hex.trim())
 }
 
@@ -198,6 +401,8 @@ fn sigmoid(x: f32) -> f32 {
 /// Supported layouts:
 /// - `[1, 4 + C, N]` (channels-first, standard Ultralytics YOLOv8/v9 export, e.g. `[1, 5, 8400]`)
 /// - `[1, N, 4 + C]` (channels-last, e.g. `[1, 8400, 5]`)
+/// - `[1, 1, N, 4 + C]`, `[1, 1, 4 + C, N]`, `[1, 4 + C, 1, N]`, `[1, N, 1, 4 + C]` (4D with singleton dim)
+/// - `[1, 4 + C, H, W]` or `[1, H, W, 4 + C]` (4D spatial feature grid)
 /// - `[4 + C, N]` or `[N, 4 + C]` (2D squeezed batch)
 ///
 /// Automatically handles both post-sigmoid probability scores (`[0.0, 1.0]`) and raw logits
@@ -222,11 +427,37 @@ pub fn decode_yolo_detections(
     }
 
     let (d1, d2) = match shape {
+        [0, ..] => return Ok(Vec::new()),
         [batch, a, b] if *batch >= 1 => (*a, *b),
+        [batch, 1, a, b] | [batch, a, 1, b] | [batch, a, b, 1] if *batch >= 1 => (*a, *b),
+        [batch, c, h, w] if *batch >= 1 => {
+            if *c == 0 || *h == 0 || *w == 0 {
+                return Ok(Vec::new());
+            }
+            let hw = h.checked_mul(*w).ok_or_else(|| {
+                VisionError::InvalidArgs(format!("YOLO output shape overflow: {shape:?}"))
+            })?;
+            let ch = c.checked_mul(*h).ok_or_else(|| {
+                VisionError::InvalidArgs(format!("YOLO output shape overflow: {shape:?}"))
+            })?;
+            if *c >= 5 && hw >= *c {
+                // Standard 4D NCHW spatial layout `[1, 4+C, H, W]` -> `[4+C, H*W]`.
+                (*c, hw)
+            } else if *w >= 5 {
+                // 4D NHWC spatial layout `[1, H, W, 4+C]` -> `[H*W, 4+C]`.
+                (ch, *w)
+            } else if *c >= 5 {
+                (*c, hw)
+            } else {
+                return Err(VisionError::InvalidArgs(format!(
+                    "Unsupported 4D YOLO output tensor shape {shape:?} (expected at least 5 channels)."
+                )));
+            }
+        }
         [a, b] => (*a, *b),
         _ => {
             return Err(VisionError::InvalidArgs(format!(
-                "Unsupported YOLO output tensor shape {shape:?} (expected [1, 4+C, N] or [1, N, 4+C])."
+                "Unsupported YOLO output tensor shape {shape:?} (expected 2D/3D/4D [1, 4+C, N] or [1, N, 4+C])."
             )));
         }
     };
@@ -367,6 +598,340 @@ pub fn decode_yolo_detections(
     }
 
     Ok(kept)
+}
+
+/// Map a D-FINE / `AetherUI-Omega` class index to its semantic role string.
+/// Single-class models (`num_classes != 10`) map to `"button"`.
+pub fn semantic_role_for_class(class_idx: usize, num_classes: usize) -> &'static str {
+    if num_classes == UI_SEMANTIC_ROLES_10.len() {
+        UI_SEMANTIC_ROLES_10
+            .get(class_idx)
+            .copied()
+            .unwrap_or("button")
+    } else {
+        "button"
+    }
+}
+
+/// Resolve minimum confidence threshold for `AetherUI` models, honoring `AGENT_ANDROID_AETHER_CONF`.
+pub fn resolve_aether_ui_min_conf(num_classes: usize, is_aether_ui: bool) -> f32 {
+    if let Ok(raw) = std::env::var(AETHER_UI_CONF_ENV) {
+        if let Ok(v) = raw.trim().parse::<f32>() {
+            if v.is_finite() && (0.05..=0.95).contains(&v) {
+                return v;
+            }
+        }
+    }
+    if !is_aether_ui {
+        return DEFAULT_YOLO_CONF_THRESHOLD;
+    }
+    if num_classes == UI_SEMANTIC_ROLES_10.len() {
+        DEFAULT_AETHER_UI_OMEGA_CONF
+    } else {
+        DEFAULT_AETHER_UI_CONF
+    }
+}
+
+/// Deduplicate overlapping or concentric duplicate UI detections (for example when Dual
+/// Micro+Macro query pools in `AetherUI-v3.1` fire twice on the same button/icon/switch).
+///
+/// Confidence values are unit-scale (`0.0..=1.0`). Keeps highest-confidence boxes first and
+/// suppresses a lower-confidence candidate when:
+/// - `IoU(cand, kept) >= iou_threshold` (promoting a specific Omega role onto a generic `"button"`
+///   when within `0.08` confidence), or
+/// - `intersection / min(area_cand, area_kept) >= nested_threshold` AND `max_area / min_area <= 2.4`
+///   and the two boxes do not carry distinct specific semantic roles (suppresses inner-glyph vs
+///   outer-circle duplicates while preserving genuine child icons nested inside cards/toolbars).
+pub fn dedup_ui_boxes_with_roles(
+    mut boxes: Vec<(BBox, f64, &'static str)>,
+    iou_threshold: f64,
+    nested_threshold: f64,
+) -> Vec<(BBox, f64, &'static str)> {
+    if boxes.len() <= 1 {
+        return boxes;
+    }
+    boxes.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.0.area().cmp(&a.0.area()))
+            .then_with(|| a.0.y.cmp(&b.0.y))
+            .then_with(|| a.0.x.cmp(&b.0.x))
+    });
+
+    let mut kept: Vec<(BBox, f64, &'static str)> = Vec::with_capacity(boxes.len());
+    for cand in boxes {
+        let (cb, c_conf, c_role) = cand;
+        let c_area = (cb.area() as f64).max(1.0);
+        let cx2 = cb.x2();
+        let cy2 = cb.y2();
+        let mut is_dup = false;
+        for (kb, k_conf, k_role) in &mut kept {
+            let ix1 = cb.x.max(kb.x);
+            let iy1 = cb.y.max(kb.y);
+            let ix2 = cx2.min(kb.x2());
+            let iy2 = cy2.min(kb.y2());
+            if ix2 <= ix1 || iy2 <= iy1 {
+                continue;
+            }
+            let inter = f64::from(ix2 - ix1) * f64::from(iy2 - iy1);
+            let k_area = (kb.area() as f64).max(1.0);
+            let union = (c_area + k_area - inter).max(1.0);
+            let iou = inter / union;
+            if iou >= iou_threshold {
+                if *k_role == "button" && c_role != "button" && c_conf + 0.08 >= *k_conf {
+                    *k_role = c_role;
+                }
+                is_dup = true;
+                break;
+            }
+            let min_area = c_area.min(k_area);
+            let max_area = c_area.max(k_area);
+            let distinct_specific_roles =
+                *k_role != "button" && c_role != "button" && *k_role != c_role;
+            if !distinct_specific_roles
+                && inter / min_area >= nested_threshold
+                && (max_area / min_area) <= 2.4
+            {
+                is_dup = true;
+                break;
+            }
+        }
+        if !is_dup {
+            kept.push(cand);
+        }
+    }
+    kept
+}
+
+/// Decode NMS-free D-FINE / `AetherUI` outputs (`logits [Q, C]` + `pred_boxes [Q, 4]` normalized
+/// `(cx, cy, w, h)`) supporting non-square `(input_w, input_h)`, exact `(scale_x, scale_y)`
+/// letterbox inversion, Omega specific-role preference, toolbar-peer rescue, and concentric
+/// Micro/Macro dedup. Returned confidence is unit-scale (`0.0..=1.0`, rounded to 3 decimals).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_dfine_outputs_with_roles_xy(
+    logits: &[f32],
+    num_queries: usize,
+    num_classes: usize,
+    pred_boxes: &[f32],
+    input_w: f32,
+    input_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    orig_w: u32,
+    orig_h: u32,
+    min_conf: f32,
+) -> Vec<(BBox, f64, &'static str)> {
+    if num_queries == 0
+        || num_classes == 0
+        || !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || logits.len() < num_queries * num_classes
+        || pred_boxes.len() < num_queries * 4
+    {
+        return Vec::new();
+    }
+    let rescue_floor = (min_conf - 0.22).max(0.32);
+    let mut out: Vec<(BBox, f64, &'static str)> = Vec::new();
+    let mut rescue_candidates: Vec<(BBox, f64, &'static str)> = Vec::new();
+
+    for q in 0..num_queries {
+        let mut max_logit = f32::NEG_INFINITY;
+        let mut best_cls = 0usize;
+        let row = &logits[q * num_classes..(q + 1) * num_classes];
+        for (ci, &v) in row.iter().enumerate() {
+            if v.is_finite() && v > max_logit {
+                max_logit = v;
+                best_cls = ci;
+            }
+        }
+        if !max_logit.is_finite() {
+            continue;
+        }
+        let mut prob = sigmoid(max_logit.clamp(-20.0, 20.0));
+        // For 10-role Omega, prefer a specific semantic role (`ci > 0`) over generic `"button"` (`0`)
+        // when it passes `min_conf` and sits within 0.08 probability of class 0.
+        if num_classes >= 2 && best_cls == 0 && prob >= min_conf {
+            let mut best_spec_prob = 0.0f32;
+            let mut best_spec_cls = 0usize;
+            for (ci, &v) in row.iter().enumerate().skip(1) {
+                if !v.is_finite() {
+                    continue;
+                }
+                let p = sigmoid(v.clamp(-20.0, 20.0));
+                if p >= min_conf && p + 0.08 >= prob && p > best_spec_prob {
+                    best_spec_prob = p;
+                    best_spec_cls = ci;
+                }
+            }
+            if best_spec_cls > 0 {
+                best_cls = best_spec_cls;
+                prob = best_spec_prob;
+            }
+        }
+        if prob < rescue_floor {
+            continue;
+        }
+        let b = &pred_boxes[q * 4..(q + 1) * 4];
+        if !b.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let cx = b[0] * input_w;
+        let cy = b[1] * input_h;
+        let bw = b[2] * input_w;
+        let bh = b[3] * input_h;
+        let x1 = ((cx - bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y1 = ((cy - bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let x2 = ((cx + bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y2 = ((cy + bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let px_w = (x2 - x1).round() as i32;
+        let px_h = (y2 - y1).round() as i32;
+        if px_w < 10 || px_h < 10 {
+            continue;
+        }
+        let conf = (f64::from(prob) * 1000.0).round() / 1000.0;
+        let item = (
+            BBox::new(x1.round() as i32, y1.round() as i32, px_w, px_h),
+            conf,
+            semantic_role_for_class(best_cls, num_classes),
+        );
+        if prob >= min_conf {
+            out.push(item);
+        } else if (16..=80).contains(&px_w) && (16..=80).contains(&px_h) {
+            rescue_candidates.push(item);
+        }
+    }
+
+    if !rescue_candidates.is_empty() {
+        let mut pool_centers: Vec<(i32, i32, i32, i32)> = out
+            .iter()
+            .filter(|(b, _, _)| (16..=88).contains(&b.width) && (16..=88).contains(&b.height))
+            .map(|(b, _, _)| {
+                let (cx, cy) = b.center();
+                (cx, cy, b.width, b.height)
+            })
+            .collect();
+        for (b, _, _) in &rescue_candidates {
+            let (cx, cy) = b.center();
+            pool_centers.push((cx, cy, b.width, b.height));
+        }
+        for cand in rescue_candidates {
+            let (cx, cy) = cand.0.center();
+            let cw = cand.0.width;
+            let ch = cand.0.height;
+            let mut h_peers = 0usize;
+            let mut v_peers = 0usize;
+            for &(px, py, pw, ph) in &pool_centers {
+                if (px - cx).abs() <= 4 && (py - cy).abs() <= 4 {
+                    continue;
+                }
+                let size_compat =
+                    (pw - cw).abs() <= cw.max(pw) / 2 && (ph - ch).abs() <= ch.max(ph) / 2;
+                if !size_compat {
+                    continue;
+                }
+                if (py - cy).abs() <= 18 && (px - cx).abs() >= 14 {
+                    h_peers += 1;
+                }
+                if (px - cx).abs() <= 18 && (py - cy).abs() >= 14 {
+                    v_peers += 1;
+                }
+            }
+            if h_peers >= 2 || v_peers >= 2 {
+                out.push(cand);
+            }
+        }
+    }
+
+    dedup_ui_boxes_with_roles(out, DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED)
+}
+
+/// Square-input convenience wrapper over [`decode_dfine_outputs_with_roles_xy`].
+#[allow(clippy::too_many_arguments)]
+pub fn decode_dfine_outputs_with_roles(
+    logits: &[f32],
+    num_queries: usize,
+    num_classes: usize,
+    pred_boxes: &[f32],
+    input_size: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale: f32,
+    orig_w: u32,
+    orig_h: u32,
+    min_conf: f32,
+) -> Vec<(BBox, f64, &'static str)> {
+    decode_dfine_outputs_with_roles_xy(
+        logits,
+        num_queries,
+        num_classes,
+        pred_boxes,
+        input_size,
+        input_size,
+        pad_x,
+        pad_y,
+        scale,
+        scale,
+        orig_w,
+        orig_h,
+        min_conf,
+    )
+}
+
+/// Resolve static `(height, width)` from an ONNX NCHW input shape (`[N, C, H, W]`),
+/// falling back to `default_size` per axis when dynamic (`<= 0`) or out of range.
+pub fn resolve_onnx_input_hw(dims: &[i64], default_size: u32) -> (u32, u32) {
+    let h = dims
+        .get(2)
+        .copied()
+        .filter(|&d| d > 0 && d <= 2048)
+        .map(|d| d as u32)
+        .unwrap_or(default_size);
+    let w = dims
+        .get(3)
+        .copied()
+        .filter(|&d| d > 0 && d <= 2048)
+        .map(|d| d as u32)
+        .unwrap_or(h);
+    (h, w)
+}
+
+/// Convert decoded `AetherUI` role-tagged boxes into normalized [`UiElement`] entries (`source: "onnx"`).
+pub fn aether_detections_to_ui_elements(
+    detections: &[(BBox, f64, &'static str)],
+    semantic_roles: bool,
+) -> Vec<UiElement> {
+    detections
+        .iter()
+        .enumerate()
+        .map(|(idx, &(bounds, conf, role))| {
+            let final_role = if semantic_roles { role } else { "icon" };
+            let label = if semantic_roles && role != "button" && role != "icon" {
+                format!("{role}_{}", idx + 1)
+            } else {
+                format!("icon_{}", idx + 1)
+            };
+            let norm_conf = (conf.clamp(0.0, 1.0) * 1000.0).round() / 1000.0;
+            UiElement {
+                element_ref: format!("@e{}", idx + 1),
+                label,
+                role: final_role.into(),
+                source: "onnx".into(),
+                center: bounds.center(),
+                bounds,
+                resource_id: None,
+                package: None,
+                clickable: true,
+                enabled: true,
+                confidence: Some(norm_conf),
+                focused: false,
+                selected: false,
+                checked: false,
+            }
+        })
+        .collect()
 }
 
 /// Convert decoded [`YoloDetection`] boxes into normalized [`UiElement`] entries (`source: "onnx"`).
@@ -536,23 +1101,25 @@ pub(crate) fn shared_ort_env() -> VisionResult<&'static ort::environment::Enviro
     }
 }
 
-/// Run ONNX icon detection with explicit confidence and NMS IoU thresholds.
-///
-/// - When compiled with `--features onnx`, loads `icon_detect_v3.onnx` from `model_dir`
-///   (or `AGENT_ANDROID_MODEL_DIR` / default cache), preprocesses `png_bytes` via
-///   [`letterbox_rgb_to_nchw_f32`], executes `ort::session::Session::run`, and decodes
-///   detections via [`decode_yolo_detections`].
-/// - When compiled without `--features onnx`, returns an honest
-///   [`VisionError::OcrUnavailable`] error rather than pretending inference ran.
-pub fn detect_onnx_icons_with_config(
-    png_bytes: &[u8],
+/// Run ONNX UI/icon detection on an already-decoded [`RgbImage`] with AX-aware dual-slot routing
+/// (`aether_ui_detect.onnx` / `aether_ui_omega_detect.onnx` -> legacy `icon_detect_v3.onnx` /
+/// `icon_detect_v3.model.onnx` fallback).
+pub fn detect_onnx_icons_from_rgb_routed(
+    rgb: &RgbImage,
     model_dir: Option<&Path>,
-    conf_threshold: f32,
+    prefer_semantic_roles: bool,
+    conf_override: Option<f32>,
     iou_threshold: f32,
 ) -> VisionResult<Vec<UiElement>> {
     #[cfg(not(feature = "onnx"))]
     {
-        let _ = (png_bytes, model_dir, conf_threshold, iou_threshold);
+        let _ = (
+            rgb,
+            model_dir,
+            prefer_semantic_roles,
+            conf_override,
+            iou_threshold,
+        );
         Err(VisionError::OcrUnavailable(
             "ONNX vision requires compiling with --features onnx".into(),
         ))
@@ -560,39 +1127,42 @@ pub fn detect_onnx_icons_with_config(
 
     #[cfg(feature = "onnx")]
     {
-        let dir = resolve_model_dir(model_dir);
-        let model_path = dir.join(DEFAULT_ONNX_MODEL_FILENAME);
-        if !model_path.is_file() {
+        let Some((model_path, is_aether_slot, is_omega_slot)) =
+            resolve_icon_detector_file(model_dir, prefer_semantic_roles)
+        else {
+            let dir = resolve_model_dir(model_dir);
             return Err(VisionError::OcrUnavailable(format!(
-                "ONNX icon model not found at {}",
-                model_path.display()
+                "ONNX UI/icon model not found in {} (expected {}, {}, or {})",
+                dir.display(),
+                AETHER_UI_DETECT_FILENAME,
+                AETHER_UI_OMEGA_FILENAME,
+                DEFAULT_ONNX_MODEL_FILENAME
             )));
-        }
+        };
 
         let session = crate::ort_runtime::cached_ort_session(&model_path)?;
         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
 
+        let default_size = if is_aether_slot {
+            960
+        } else {
+            DEFAULT_YOLO_INPUT_SIZE
+        };
         let (target_h, target_w) = session
             .inputs()
             .first()
             .and_then(|outlet| match outlet.dtype() {
                 ort::value::ValueType::Tensor { shape, .. } if shape.len() == 4 => {
-                    let h = shape[2];
-                    let w = shape[3];
-                    if h > 0 && w > 0 {
-                        Some((h as u32, w as u32))
-                    } else {
-                        None
-                    }
+                    let dims: Vec<i64> = shape.iter().copied().collect();
+                    Some(resolve_onnx_input_hw(&dims, default_size))
                 }
                 _ => None,
             })
-            .unwrap_or((DEFAULT_YOLO_INPUT_SIZE, DEFAULT_YOLO_INPUT_SIZE));
+            .unwrap_or((default_size, default_size));
 
-        let rgb = image::load_from_memory(png_bytes)?.to_rgb8();
         // Dark-mode screenshots get an automatic gamma lift before detection.
-        let rgb = apply_dark_mode_gamma_lift(&rgb);
-        let (nchw, letterbox) = letterbox_rgb_to_nchw_f32(&rgb, target_w, target_h)?;
+        let lifted = apply_dark_mode_gamma_lift(rgb);
+        let (nchw, letterbox) = letterbox_rgb_to_nchw_f32(&lifted, target_w, target_h)?;
 
         // Validate contiguous [1, 3, H, W] shape invariant before constructing the ort Tensor.
         let _shape_check =
@@ -616,6 +1186,58 @@ pub fn detect_onnx_icons_with_config(
             ));
         }
 
+        // Dual-output D-FINE / AetherUI graph (`logits [1, Q, C]` + `pred_boxes [1, Q, 4]`).
+        let has_dfine_outputs = outputs.len() >= 2
+            && (outputs.get("logits").is_some()
+                || outputs.get("pred_logits").is_some()
+                || is_aether_slot);
+        if has_dfine_outputs {
+            let logits_val = outputs
+                .get("logits")
+                .or_else(|| outputs.get("pred_logits"))
+                .unwrap_or(&outputs[0]);
+            let boxes_val = outputs
+                .get("pred_boxes")
+                .or_else(|| outputs.get("boxes"))
+                .unwrap_or(&outputs[1]);
+            let (l_shape, l_data) = logits_val.try_extract_tensor::<f32>().map_err(|e| {
+                VisionError::Backend(format!("failed to extract AetherUI logits tensor: {e}"))
+            })?;
+            let (b_shape, b_data) = boxes_val.try_extract_tensor::<f32>().map_err(|e| {
+                VisionError::Backend(format!("failed to extract AetherUI pred_boxes tensor: {e}"))
+            })?;
+            if l_shape.len() == 3 && b_shape.len() == 3 && b_shape[2] == 4 {
+                let num_queries = l_shape[1].max(0) as usize;
+                let num_classes = l_shape[2].max(0) as usize;
+                let min_conf = conf_override
+                    .unwrap_or_else(|| resolve_aether_ui_min_conf(num_classes, is_aether_slot));
+                let resized_w = ((letterbox.orig_width as f32 * letterbox.scale).round() as u32)
+                    .clamp(1, target_w);
+                let resized_h = ((letterbox.orig_height as f32 * letterbox.scale).round() as u32)
+                    .clamp(1, target_h);
+                let scale_x = resized_w as f32 / letterbox.orig_width.max(1) as f32;
+                let scale_y = resized_h as f32 / letterbox.orig_height.max(1) as f32;
+                let dets = decode_dfine_outputs_with_roles_xy(
+                    l_data,
+                    num_queries,
+                    num_classes,
+                    b_data,
+                    target_w as f32,
+                    target_h as f32,
+                    letterbox.pad_x,
+                    letterbox.pad_y,
+                    scale_x,
+                    scale_y,
+                    letterbox.orig_width,
+                    letterbox.orig_height,
+                    min_conf,
+                );
+                let use_semantic = is_omega_slot || num_classes == UI_SEMANTIC_ROLES_10.len();
+                return Ok(aether_detections_to_ui_elements(&dets, use_semantic));
+            }
+        }
+
+        // Single-output YOLO graph (supports 2D/3D/4D layouts).
         let (out_shape, out_data) = outputs[0].try_extract_tensor::<f32>().map_err(|e| {
             VisionError::Backend(format!("failed to extract f32 output tensor: {e}"))
         })?;
@@ -629,9 +1251,85 @@ pub fn detect_onnx_icons_with_config(
             dims.push(d as usize);
         }
 
-        let detections =
-            decode_yolo_detections(out_data, &dims, letterbox, conf_threshold, iou_threshold)?;
+        let conf = conf_override.unwrap_or(DEFAULT_YOLO_CONF_THRESHOLD);
+        let detections = decode_yolo_detections(out_data, &dims, letterbox, conf, iou_threshold)?;
         Ok(detections_to_ui_elements(&detections))
+    }
+}
+
+/// Run ONNX icon/UI detection with AX-aware dual-slot routing on PNG bytes.
+pub fn detect_onnx_icons_routed(
+    png_bytes: &[u8],
+    model_dir: Option<&Path>,
+    prefer_semantic_roles: bool,
+) -> VisionResult<Vec<UiElement>> {
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (png_bytes, model_dir, prefer_semantic_roles);
+        Err(VisionError::OcrUnavailable(
+            "ONNX vision requires compiling with --features onnx".into(),
+        ))
+    }
+
+    #[cfg(feature = "onnx")]
+    {
+        if resolve_icon_detector_file(model_dir, prefer_semantic_roles).is_none() {
+            let dir = resolve_model_dir(model_dir);
+            return Err(VisionError::OcrUnavailable(format!(
+                "ONNX UI/icon model not found in {}",
+                dir.display()
+            )));
+        }
+        let rgb = image::load_from_memory(png_bytes)?.to_rgb8();
+        detect_onnx_icons_from_rgb_routed(
+            &rgb,
+            model_dir,
+            prefer_semantic_roles,
+            None,
+            DEFAULT_YOLO_IOU_THRESHOLD,
+        )
+    }
+}
+
+/// Run ONNX icon detection with explicit confidence and NMS IoU thresholds.
+///
+/// - When compiled with `--features onnx`, loads the active UI/icon model (`aether_ui_detect.onnx`,
+///   `aether_ui_omega_detect.onnx`, or legacy `icon_detect_v3.onnx` / `icon_detect_v3.model.onnx`)
+///   from `model_dir` (or `AGENT_ANDROID_MODEL_DIR` / default cache), preprocesses `png_bytes` via
+///   [`letterbox_rgb_to_nchw_f32`], executes `ort::session::Session::run`, and decodes detections.
+/// - When compiled without `--features onnx`, returns an honest
+///   [`VisionError::OcrUnavailable`] error rather than pretending inference ran.
+pub fn detect_onnx_icons_with_config(
+    png_bytes: &[u8],
+    model_dir: Option<&Path>,
+    conf_threshold: f32,
+    iou_threshold: f32,
+) -> VisionResult<Vec<UiElement>> {
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = (png_bytes, model_dir, conf_threshold, iou_threshold);
+        Err(VisionError::OcrUnavailable(
+            "ONNX vision requires compiling with --features onnx".into(),
+        ))
+    }
+
+    #[cfg(feature = "onnx")]
+    {
+        if resolve_icon_detector_file(model_dir, false).is_none() {
+            let dir = resolve_model_dir(model_dir);
+            return Err(VisionError::OcrUnavailable(format!(
+                "ONNX icon model not found in {}",
+                dir.display()
+            )));
+        }
+        let rgb = image::load_from_memory(png_bytes)?.to_rgb8();
+        detect_onnx_icons_from_rgb_routed(
+            &rgb,
+            model_dir,
+            false,
+            Some(conf_threshold),
+            iou_threshold,
+        )
     }
 }
 
@@ -668,7 +1366,9 @@ pub struct VisionModelSpec {
 
 /// Pinned model manifest (all weights are strictly permissive: MIT, Apache-2.0 or BSD-3-Clause).
 ///
-/// - `icon_detect_v3`: OmniParser-v2.0 `icon_detect_v3` (YOLOv9-E, MIT) exported to ONNX.
+/// - `aether_ui_nano`: `minpeter/aether` `aether-nano-v1.onnx` (Apache-2.0, 12.3 MB, 1-class fast UI detector).
+/// - `aether_ui_omega`: `minpeter/aether` `aether-omega-s-v2.onnx` (Apache-2.0, 31.5 MB, 10-role semantic UI detector).
+/// - `icon_detect_v3`: legacy OmniParser-v2.0 `icon_detect_v3` (YOLOv9-E, MIT) exported to ONNX.
 /// - `ppocr_det` / `ppocr_rec` / `ppocr_dict`: PP-OCRv5 DBNet detector, Korean+English CRNN/SVTR
 ///   recognizer and its character dictionary (Apache-2.0, via `monkt/paddleocr-onnx`).
 /// - `ner_pii`: multilingual PII token-classification model (XLM-RoBERTa, int8, MIT).
@@ -680,6 +1380,22 @@ pub struct VisionModelSpec {
 /// - `icon_cls_prototypes`: locally generated `icon_cls/icon_prototypes.json` label-embedding bank
 ///   (no download source).
 pub const VISION_MODEL_MANIFEST: &[VisionModelSpec] = &[
+    VisionModelSpec {
+        id: "aether_ui_nano",
+        filename: AETHER_UI_DETECT_FILENAME,
+        url: PINNED_AETHER_NANO_URL,
+        sha256: PINNED_AETHER_NANO_SHA256,
+        license: "Apache-2.0",
+        size_hint_mb: 12,
+    },
+    VisionModelSpec {
+        id: "aether_ui_omega",
+        filename: AETHER_UI_OMEGA_FILENAME,
+        url: PINNED_AETHER_OMEGA_S_URL,
+        sha256: PINNED_AETHER_OMEGA_S_SHA256,
+        license: "Apache-2.0",
+        size_hint_mb: 32,
+    },
     VisionModelSpec {
         id: "icon_detect_v3",
         filename: "icon_detect_v3.onnx",
@@ -750,6 +1466,91 @@ pub const VISION_MODEL_MANIFEST: &[VisionModelSpec] = &[
 /// and copyleft weights (Apple ML Research, CC-BY-NC, GPL, AGPL, ...) must never be added.
 pub const PERMISSIVE_LICENSE_ALLOWLIST: [&str; 3] = ["MIT", "Apache-2.0", "BSD-3-Clause"];
 
+/// Download tier for `setup vision --download --tier <core|full>` and `models download`.
+///
+/// - [`VisionModelTier::Core`]: Lightweight core perception pack (~110 MiB):
+///   `aether_ui_nano` (12 MB) + PP-OCRv5 `ppocr_det` / `ppocr_rec` / `ppocr_dict` (98 MB).
+/// - [`VisionModelTier::Full`]: Complete vision pack: Core + `aether_ui_omega` (32 MB) +
+///   `icon_cls_visual` DINOv2-small (85 MB) + `ner_pii` / `ner_pii_tokenizer` (283 MB)
+///   (legacy `icon_detect_v3` is omitted from fresh downloads when AetherUI is used, unless
+///   already cached locally).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionModelTier {
+    Core,
+    #[default]
+    Full,
+}
+
+impl VisionModelTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" | "minimal" | "lite" => Some(Self::Core),
+            "full" | "all" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for VisionModelTier {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("Unsupported vision model tier '{s}' (expected core|full)."))
+    }
+}
+
+impl VisionModelTier {
+    /// Return `true` when `spec` belongs to this download tier.
+    pub fn includes(self, spec: &VisionModelSpec) -> bool {
+        if spec.url.is_empty() || spec.sha256.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Core => matches!(
+                spec.id,
+                "aether_ui_nano" | "ppocr_det" | "ppocr_rec" | "ppocr_dict"
+            ),
+            Self::Full => matches!(
+                spec.id,
+                "aether_ui_nano"
+                    | "aether_ui_omega"
+                    | "ppocr_det"
+                    | "ppocr_rec"
+                    | "ppocr_dict"
+                    | "ner_pii"
+                    | "ner_pii_tokenizer"
+                    | "icon_cls_visual"
+            ),
+        }
+    }
+
+    /// Approximate total download size in MiB for this tier.
+    pub fn total_size_hint_mb(self) -> u32 {
+        VISION_MODEL_MANIFEST
+            .iter()
+            .filter(|m| self.includes(m))
+            .map(|m| m.size_hint_mb)
+            .sum()
+    }
+}
+
+/// Return manifest entries belonging to `tier`.
+pub fn vision_models_for_tier(tier: VisionModelTier) -> Vec<&'static VisionModelSpec> {
+    VISION_MODEL_MANIFEST
+        .iter()
+        .filter(|m| tier.includes(m))
+        .collect()
+}
+
 /// Look up a manifest entry by [`VisionModelSpec::id`].
 pub fn vision_model_spec(id: &str) -> Option<&'static VisionModelSpec> {
     VISION_MODEL_MANIFEST.iter().find(|m| m.id == id)
@@ -804,9 +1605,10 @@ pub fn onnx_ocr_models_ready(model_dir: Option<&Path>) -> bool {
     all_installed(&["ppocr_det", "ppocr_rec", "ppocr_dict"], model_dir)
 }
 
-/// `true` when the `icon_detect_v3` model is present on disk.
+/// `true` when any UI/icon detector (`aether_ui_detect.onnx`, `aether_ui_omega_detect.onnx`,
+/// `icon_detect_v3.onnx`, or `icon_detect_v3.model.onnx`) is present on disk.
 pub fn onnx_icon_models_ready(model_dir: Option<&Path>) -> bool {
-    all_installed(&["icon_detect_v3"], model_dir)
+    active_icon_detector_file(model_dir).is_some()
 }
 
 #[cfg(test)]
@@ -817,6 +1619,8 @@ mod manifest_tests {
     fn manifest_entries_are_pinned_permissive_and_unique() {
         let ids: Vec<_> = VISION_MODEL_MANIFEST.iter().map(|m| m.id).collect();
         for want in [
+            "aether_ui_nano",
+            "aether_ui_omega",
             "icon_detect_v3",
             "ppocr_det",
             "ppocr_rec",
@@ -1109,7 +1913,7 @@ mod tests {
         std::fs::write(&path, b"synthetic-onnx-payload").unwrap();
         let mut h = Sha256::new();
         h.update(b"synthetic-onnx-payload");
-        let hex = format!("{:x}", h.finalize());
+        let hex = hex_lower(h.finalize().as_slice());
         assert!(verify_model_sha256(&path, &hex));
         assert!(!verify_model_sha256(&path, "0000"));
     }
@@ -1148,5 +1952,187 @@ mod tests {
         assert_eq!((lut[0], lut[255]), (0, 255));
         assert!(lut.windows(2).all(|w| w[0] <= w[1]), "monotonic");
         assert!(std::ptr::eq(lut, dark_mode_gamma_lut()), "cached");
+    }
+
+    #[test]
+    fn decode_yolo_handles_4d_singleton_and_spatial_tensors() {
+        let lb = LetterboxInfo {
+            orig_width: 640,
+            orig_height: 640,
+            target_width: 640,
+            target_height: 640,
+            scale: 1.0,
+            pad_x: 0.0,
+            pad_y: 0.0,
+        };
+        // 4D singleton `[1, 1, N=2, C=5]` (channels-last)
+        let data_cl = vec![
+            120.0, 140.0, 40.0, 40.0, 0.91, // pred 0
+            300.0, 320.0, 60.0, 50.0, 0.82, // pred 1
+        ];
+        let dets = decode_yolo_detections(&data_cl, &[1, 1, 2, 5], lb, 0.25, 0.45).unwrap();
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].bounds, BBox::new(100, 120, 40, 40));
+        assert_eq!(dets[1].bounds, BBox::new(270, 295, 60, 50));
+
+        // 4D spatial NCHW `[1, C=5, H=2, W=3]` => 6 predictions
+        let mut data_nchw = vec![0.0f32; 5 * 6];
+        // Pred index 4 (y=1, x=1): cx=200, cy=250, w=80, h=60, conf=0.88
+        data_nchw[4] = 200.0;
+        data_nchw[6 + 4] = 250.0;
+        data_nchw[12 + 4] = 80.0;
+        data_nchw[18 + 4] = 60.0;
+        data_nchw[24 + 4] = 0.88;
+        let dets_nchw = decode_yolo_detections(&data_nchw, &[1, 5, 2, 3], lb, 0.25, 0.45).unwrap();
+        assert_eq!(dets_nchw.len(), 1);
+        assert_eq!(dets_nchw[0].bounds, BBox::new(160, 220, 80, 60));
+
+        // 4D spatial NHWC `[1, H=2, W=2, C=5]` => 4 predictions
+        let mut data_nhwc = vec![0.0f32; 4 * 5];
+        let base = 2 * 5;
+        data_nhwc[base] = 400.0;
+        data_nhwc[base + 1] = 300.0;
+        data_nhwc[base + 2] = 100.0;
+        data_nhwc[base + 3] = 80.0;
+        data_nhwc[base + 4] = 0.95;
+        let dets_nhwc = decode_yolo_detections(&data_nhwc, &[1, 2, 2, 5], lb, 0.25, 0.45).unwrap();
+        assert_eq!(dets_nhwc.len(), 1);
+        assert_eq!(dets_nhwc[0].bounds, BBox::new(350, 260, 100, 80));
+
+        // Zero batch returns empty without error
+        assert!(
+            decode_yolo_detections(&[], &[0, 5, 10], lb, 0.25, 0.45)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn aether_dual_slot_routing_and_legacy_fallback() {
+        assert_eq!(
+            select_aether_detector_slot(true, true, false),
+            Some("aether-ui")
+        );
+        assert_eq!(
+            select_aether_detector_slot(true, true, true),
+            Some("aether-ui-omega")
+        );
+        assert_eq!(
+            select_aether_detector_slot(false, true, false),
+            Some("aether-ui-omega")
+        );
+        assert_eq!(
+            select_aether_detector_slot(true, false, true),
+            Some("aether-ui")
+        );
+        assert_eq!(select_aether_detector_slot(false, false, true), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!aether_auto_routing_ready(Some(dir.path())));
+        assert!(!onnx_icon_models_ready(Some(dir.path())));
+
+        // Legacy alt OmniParser filename works as fallback
+        std::fs::write(dir.path().join(LEGACY_OMNIPARSER_ALT_FILENAME), b"legacy").unwrap();
+        assert!(onnx_icon_models_ready(Some(dir.path())));
+        let (p, is_aether, is_omega) = resolve_icon_detector_file(Some(dir.path()), true).unwrap();
+        assert!(p.ends_with(LEGACY_OMNIPARSER_ALT_FILENAME));
+        assert!(!is_aether && !is_omega);
+
+        // Installing AetherUI primary + omega overrides legacy and enables AX-aware dual-slot routing
+        std::fs::write(dir.path().join(AETHER_UI_DETECT_FILENAME), b"nano").unwrap();
+        std::fs::write(dir.path().join(AETHER_UI_OMEGA_FILENAME), b"omega").unwrap();
+        assert!(aether_auto_routing_ready(Some(dir.path())));
+
+        let (p_fast, is_a1, is_o1) = resolve_icon_detector_file(Some(dir.path()), false).unwrap();
+        assert!(p_fast.ends_with(AETHER_UI_DETECT_FILENAME));
+        assert!(is_a1 && !is_o1);
+
+        let (p_sem, is_a2, is_o2) = resolve_icon_detector_file(Some(dir.path()), true).unwrap();
+        assert!(p_sem.ends_with(AETHER_UI_OMEGA_FILENAME));
+        assert!(is_a2 && is_o2);
+    }
+
+    #[test]
+    fn aether_dfine_decode_concentric_dedup_and_omega_role_promotion() {
+        // 10-role Omega: query 0 = generic button (logit 1.4 -> ~0.802) + switch (logit 1.15 -> ~0.759, within 0.08 -> promoted to switch!)
+        // query 1 = concentric slightly larger button on same icon -> suppressed by dedup
+        // query 2 = distinct small icon_button inside a large list_row -> both preserved!
+        let mut logits = vec![-10.0f32; 4 * 10];
+        // q0: button=1.4, switch(idx 4)=1.15
+        logits[0] = 1.4;
+        logits[4] = 1.15;
+        // q1: concentric button duplicate over q0
+        logits[10] = 0.9;
+        // q2: large list_row (idx 6)
+        logits[20 + 6] = 2.0;
+        // q3: small icon_button (idx 1) nested inside q2
+        logits[30 + 1] = 1.8;
+
+        let pred_boxes: Vec<f32> = vec![
+            0.5, 0.2, 0.10, 0.06, // q0: 64x38.4 at (288,109) in 640x640
+            0.5, 0.2, 0.12, 0.07, // q1: concentric duplicate (area ratio ~1.4 <= 2.4)
+            0.5, 0.6, 0.80, 0.15, // q2: large list_row
+            0.8, 0.6, 0.08, 0.08, // q3: distinct nested icon_button inside q2
+        ];
+
+        let dets = decode_dfine_outputs_with_roles(
+            &logits,
+            4,
+            10,
+            &pred_boxes,
+            640.0,
+            0.0,
+            0.0,
+            1.0,
+            640,
+            640,
+            0.48,
+        );
+        assert_eq!(
+            dets.len(),
+            3,
+            "concentric duplicate suppressed, nested child kept: {dets:?}"
+        );
+        assert!(
+            dets.iter().any(|(_, _, r)| *r == "switch"),
+            "Omega role promoted: {dets:?}"
+        );
+        assert!(dets.iter().any(|(_, _, r)| *r == "list_row"));
+        assert!(dets.iter().any(|(_, _, r)| *r == "icon_button"));
+
+        let elems = aether_detections_to_ui_elements(&dets, true);
+        assert_eq!(elems.len(), 3);
+        assert!(elems.iter().all(|e| e.source == "onnx"));
+        assert!(
+            elems
+                .iter()
+                .all(|e| e.confidence.is_some_and(|c| (0.0..=1.0).contains(&c)))
+        );
+        assert!(elems.iter().any(|e| e.role == "switch"));
+    }
+
+    #[test]
+    fn vision_model_tier_core_vs_full_manifests() {
+        assert_eq!(VisionModelTier::parse("core"), Some(VisionModelTier::Core));
+        assert_eq!(VisionModelTier::parse("full"), Some(VisionModelTier::Full));
+        assert_eq!(VisionModelTier::parse("unknown"), None);
+
+        let core = vision_models_for_tier(VisionModelTier::Core);
+        let core_ids: Vec<&str> = core.iter().map(|m| m.id).collect();
+        assert_eq!(
+            core_ids,
+            vec!["aether_ui_nano", "ppocr_det", "ppocr_rec", "ppocr_dict"]
+        );
+        assert_eq!(VisionModelTier::Core.total_size_hint_mb(), 110);
+
+        let full = vision_models_for_tier(VisionModelTier::Full);
+        let full_ids: Vec<&str> = full.iter().map(|m| m.id).collect();
+        assert!(full_ids.contains(&"aether_ui_nano"));
+        assert!(full_ids.contains(&"aether_ui_omega"));
+        assert!(full_ids.contains(&"icon_cls_visual"));
+        assert!(full_ids.contains(&"ner_pii"));
+        assert!(!full_ids.contains(&"icon_detect_v3"));
+        assert!(!full_ids.contains(&"icon_cls_prototypes"));
+        assert!(VisionModelTier::Full.total_size_hint_mb() > 110);
     }
 }

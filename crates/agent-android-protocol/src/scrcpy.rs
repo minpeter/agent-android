@@ -39,7 +39,7 @@ use crate::video_decode::{
     RawRgbStreamFramer, RgbVideoFrame, VideoDecodeWorker, inspect_annex_b, rgb24_to_png,
 };
 
-pub const SCRCPY_SERVER_VERSION: &str = "3.3.4";
+pub const SCRCPY_SERVER_VERSION: &str = "5.1";
 pub const SCRCPY_SERVER_ENV: &str = "AGENT_ANDROID_SCRCPY_SERVER";
 pub const SCRCPY_REMOTE_SERVER_JAR: &str = "/data/local/tmp/agent-android-scrcpy-server.jar";
 pub const SCRCPY_MAX_POINTERS: usize = 10;
@@ -719,6 +719,12 @@ impl ScrcpyStreamOptions {
             VideoCodec::parse_name(&self.video_codec).unwrap_or(self.codec)
         }
     }
+
+    /// Effective `control=` state: camera capture forces `control=false` because `scrcpy-server`
+    /// rejects display control messages in camera mode.
+    pub fn effective_control(&self) -> bool {
+        self.control && self.camera.is_none()
+    }
 }
 
 /// Validate a `video_codec_options` value for safe inclusion in the remote shell command
@@ -964,6 +970,13 @@ pub fn parse_scrcpy_video_handshake(buf: &[u8; 77]) -> ProtocolResult<ScrcpyHand
 
 /// Build the remote `app_process` shell command line for `com.genymobile.scrcpy.Server`.
 pub fn build_scrcpy_server_shell_cmd(scid: u32, opts: &ScrcpyStreamOptions) -> String {
+    let server_ver = sanitize_scrcpy_server_version(&opts.server_version);
+    let uses_v4_plus = server_ver
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_none_or(|major| major >= 4);
+    let effective_control = opts.effective_control();
     let mut parts = vec![
         format!("CLASSPATH={SCRCPY_REMOTE_SERVER_JAR}"),
         "app_process".to_string(),
@@ -972,21 +985,31 @@ pub fn build_scrcpy_server_shell_cmd(scid: u32, opts: &ScrcpyStreamOptions) -> S
         "/".to_string(),
         format!("--nice-name={SCRCPY_NICE_NAME}"),
         "com.genymobile.scrcpy.Server".to_string(),
-        sanitize_scrcpy_server_version(&opts.server_version),
+        server_ver,
         format!("scid={scid:08x}"),
         "tunnel_forward=true".to_string(),
         "audio=false".to_string(),
-        format!("control={}", opts.control),
+        format!("control={effective_control}"),
         "video=true".to_string(),
         "raw_stream=false".to_string(),
         "send_device_meta=true".to_string(),
-        "send_codec_meta=true".to_string(),
+        if uses_v4_plus {
+            "send_stream_meta=true"
+        } else {
+            "send_codec_meta=true"
+        }
+        .to_string(),
         "send_frame_meta=true".to_string(),
         "send_dummy_byte=true".to_string(),
         format!("power_on={}", opts.power_on),
         format!("clipboard_autosync={}", opts.clipboard_autosync),
         format!("video_codec={}", opts.effective_codec().as_scrcpy_arg()),
     ];
+    if uses_v4_plus {
+        // Avoid scrcpy-server v5.1's Android 17 VirtualDisplay desktop-mode content-switch
+        // regression (reverted to opt-in `vd_desktop_mode` post-v5.1).
+        parts.push("vd_system_decorations=false".to_string());
+    }
     if let Some(codec_opts) = opts
         .video_codec_options
         .as_deref()
@@ -1399,6 +1422,23 @@ async fn encode_builtin_raw_png(
     .flatten()
 }
 
+async fn encode_builtin_raw_rgb(raw: crate::video_decode::RawVideoFrame) -> Option<RgbVideoFrame> {
+    tokio::task::spawn_blocking(move || {
+        let rgb = raw.to_rgb24().ok()?;
+        Some(RgbVideoFrame {
+            rgb,
+            width: raw.width(),
+            height: raw.height(),
+            seq: raw.seq,
+            pts_us: raw.pts_us,
+            captured_at_ms: raw.captured_at_ms,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Destination for zero-PNG `ffmpeg -f rawvideo -pix_fmt rgb24` frames.
 #[derive(Clone)]
 struct RawRgbSink {
@@ -1426,6 +1466,8 @@ fn spawn_ffmpeg_pipe(
     fallback_w: u32,
     fallback_h: u32,
     raw_sink: Option<RawRgbSink>,
+    ffmpeg_gen: Arc<AtomicU64>,
+    my_gen: u64,
 ) -> Option<FfmpegPipeHandle> {
     let mut child = background_command(bin)
         .args(args)
@@ -1471,7 +1513,10 @@ fn spawn_ffmpeg_pipe(
                     }
                 }
             }
-            stats.write().await.ffmpeg_active = false;
+            if ffmpeg_gen.load(Ordering::Acquire) == my_gen {
+                stats.write().await.ffmpeg_active = false;
+                frame_seq_tx.send_modify(|_| {});
+            }
         });
         return Some(FfmpegPipeHandle {
             child,
@@ -1508,7 +1553,10 @@ fn spawn_ffmpeg_pipe(
                 }
             }
         }
-        stats.write().await.ffmpeg_active = false;
+        if ffmpeg_gen.load(Ordering::Acquire) == my_gen {
+            stats.write().await.ffmpeg_active = false;
+            frame_seq_tx.send_modify(|_| {});
+        }
     });
 
     Some(FfmpegPipeHandle {
@@ -1681,7 +1729,8 @@ impl ScrcpyStreamClient {
         } else {
             let spawned = adb.resolve_adb_path().and_then(|adb_bin| {
                 background_command(&adb_bin)
-                    .args(["-s", serial, "shell", &shell_cmd])
+                    .args(AdbClient::cli_target_args(serial))
+                    .args(["shell", &shell_cmd])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -1784,7 +1833,7 @@ impl ScrcpyStreamClient {
             return Err(launch.fail(err).await);
         };
 
-        let control_stream = if opts.control {
+        let control_stream = if opts.effective_control() {
             let control_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             let mut last_err = String::from("timeout");
             let mut opened = None;
@@ -1911,6 +1960,8 @@ impl ScrcpyStreamClient {
         };
 
         // Zero-PNG: pin rawvideo geometry to the handshake size; any failure falls back to PNG.
+        // Mid-stream `ScrcpyFrameHeader::Session` resizes respawn the rawvideo `ffmpeg` pipe with
+        // the new `(width, height)` so rotated frames are never aspect-ratio stretched.
         let raw_args = if zero_png && meta.width > 0 && meta.height > 0 {
             ffmpeg_rawvideo_output_args(&ffmpeg_args, meta.width, meta.height)
         } else {
@@ -1921,6 +1972,10 @@ impl ScrcpyStreamClient {
             width: meta.width,
             height: meta.height,
         });
+        let ffmpeg_gen = Arc::new(AtomicU64::new(0));
+        let mut active_ffmpeg_bin: Option<std::path::PathBuf> = None;
+        let mut active_ffmpeg_base_args: Vec<String> = Vec::new();
+        let mut active_raw_sink: Option<RawRgbSink> = None;
         let mut hw_fallback_bin: Option<std::path::PathBuf> = None;
         if let Some(bin) = use_ffmpeg {
             let sw_args = ffmpeg_low_delay_decode_args(&meta.codec);
@@ -1930,6 +1985,7 @@ impl ScrcpyStreamClient {
                 None
             };
             let spawn = |args: &[String], sink: Option<RawRgbSink>| {
+                let gen_id = ffmpeg_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 spawn_ffmpeg_pipe(
                     &bin,
                     args,
@@ -1941,16 +1997,26 @@ impl ScrcpyStreamClient {
                     meta.width,
                     meta.height,
                     sink,
+                    Arc::clone(&ffmpeg_gen),
+                    gen_id,
                 )
             };
             // Preferred attempt (raw when requested), then the PNG pipe as a clean fallback.
+            let mut started_with_raw = false;
             let mut started = match (&raw_args, &raw_sink) {
-                (Some(a), Some(sink)) => spawn(a, Some(sink.clone())),
+                (Some(a), Some(sink)) => {
+                    let h = spawn(a, Some(sink.clone()));
+                    if h.is_some() {
+                        started_with_raw = true;
+                    }
+                    h
+                }
                 _ => spawn(&ffmpeg_args, None),
             };
             if started.is_none() && raw_sink.is_some() {
                 started = spawn(&ffmpeg_args, None);
             }
+            let mut started_sw = false;
             let handle = match started {
                 Some(h) => {
                     if selected_hwaccel.is_some() {
@@ -1959,13 +2025,19 @@ impl ScrcpyStreamClient {
                     Some(h)
                 }
                 None if selected_hwaccel.is_some() => {
+                    started_sw = true;
                     if let Ok(mut st) = stats.try_write() {
                         st.hwaccel = None;
                         st.decoder_resets += 1;
                     }
                     match (&sw_raw_args, &raw_sink) {
                         (Some(a), Some(sink)) => {
-                            spawn(a, Some(sink.clone())).or_else(|| spawn(&sw_args, None))
+                            if let Some(h) = spawn(a, Some(sink.clone())) {
+                                started_with_raw = true;
+                                Some(h)
+                            } else {
+                                spawn(&sw_args, None)
+                            }
                         }
                         _ => spawn(&sw_args, None),
                     }
@@ -1975,6 +2047,11 @@ impl ScrcpyStreamClient {
             if let Some(h) = handle {
                 ffmpeg_active = true;
                 ffmpeg_stdin = Some(h.stdin);
+                active_ffmpeg_bin = Some(bin);
+                active_ffmpeg_base_args = if started_sw { sw_args } else { ffmpeg_args };
+                if started_with_raw {
+                    active_raw_sink = raw_sink.clone();
+                }
                 if let Ok(mut guard) = ffmpeg_child_slot.lock() {
                     *guard = Some(h.child);
                 }
@@ -2053,7 +2130,10 @@ impl ScrcpyStreamClient {
         let fallback_w_vid = meta.width;
         let fallback_h_vid = meta.height;
         let latest_frame_vid = Arc::clone(&latest_frame);
-        let raw_sink_vid = raw_sink.clone();
+        let mut raw_sink_vid = active_raw_sink;
+        let ffmpeg_bin_vid = active_ffmpeg_bin;
+        let mut ffmpeg_base_args_vid = active_ffmpeg_base_args;
+        let ffmpeg_gen_vid = Arc::clone(&ffmpeg_gen);
         let mpa_video_vid = Arc::clone(&mpa_video);
         let frame_seq_vid = Arc::clone(&frame_seq_tx);
         let frame_seq_counter_vid = Arc::clone(&frame_seq_counter);
@@ -2065,6 +2145,8 @@ impl ScrcpyStreamClient {
             let mut reader = video_stream;
             let mut ff_in = ffmpeg_stdin;
             let mut hw_fallback = hw_fallback_bin;
+            let mut current_fallback_w = fallback_w_vid;
+            let mut current_fallback_h = fallback_h_vid;
             let mut recent_config_packets: Vec<Vec<u8>> = Vec::new();
             let mut hdr = [0u8; 12];
             let codec_kind = VideoCodec::parse_codec_id(codec_id);
@@ -2082,11 +2164,104 @@ impl ScrcpyStreamClient {
                                 st.height = height;
                             }
                         }
+                        if width > 0 && height > 0 {
+                            current_fallback_w = width;
+                            current_fallback_h = height;
+                        }
+                        recent_config_packets.clear();
+                        mpa_video_vid.clear_config();
                         if let Some(ref w_arc) = worker_vid {
                             if let Ok(guard) = w_arc.lock() {
                                 if let Some(ref worker) = *guard {
                                     worker.reset();
                                 }
+                            }
+                        }
+                        // Respawn zero-PNG rawvideo `ffmpeg` pipe with the new `(width, height)`
+                        // so mid-stream rotation/resize never stretches frames to stale geometry.
+                        if ff_in.is_some()
+                            && width > 0
+                            && height > 0
+                            && let (Some(bin), Some(sink)) =
+                                (ffmpeg_bin_vid.as_ref(), raw_sink_vid.as_mut())
+                            && (sink.width != width || sink.height != height)
+                        {
+                            // Advance generation first so the retiring decode task never clears
+                            // `ffmpeg_active` on the newly spawned pipe.
+                            let next_gen = ffmpeg_gen_vid.fetch_add(1, Ordering::AcqRel) + 1;
+                            drop(ff_in.take());
+                            if let Ok(mut g) = ff_decode_vid.lock() {
+                                if let Some(t) = g.take() {
+                                    t.abort();
+                                }
+                            }
+                            if let Ok(mut g) = ff_child_vid.lock() {
+                                if let Some(mut c) = g.take() {
+                                    let _ = c.start_kill();
+                                }
+                            }
+                            sink.width = width;
+                            sink.height = height;
+                            let mut respawned =
+                                ffmpeg_rawvideo_output_args(&ffmpeg_base_args_vid, width, height)
+                                    .and_then(|raw_args| {
+                                        spawn_ffmpeg_pipe(
+                                            bin,
+                                            &raw_args,
+                                            Arc::clone(&latest_frame_vid),
+                                            Arc::clone(&frame_seq_vid),
+                                            Arc::clone(&frame_seq_counter_vid),
+                                            Arc::clone(&stats_vid),
+                                            Arc::clone(&pts_vid),
+                                            width,
+                                            height,
+                                            Some(sink.clone()),
+                                            Arc::clone(&ffmpeg_gen_vid),
+                                            next_gen,
+                                        )
+                                    });
+                            if respawned.is_none() && hw_fallback.take().is_some() {
+                                let sw_args = ffmpeg_low_delay_decode_args(&codec_name_vid);
+                                respawned = ffmpeg_rawvideo_output_args(&sw_args, width, height)
+                                    .and_then(|raw_args| {
+                                        spawn_ffmpeg_pipe(
+                                            bin,
+                                            &raw_args,
+                                            Arc::clone(&latest_frame_vid),
+                                            Arc::clone(&frame_seq_vid),
+                                            Arc::clone(&frame_seq_counter_vid),
+                                            Arc::clone(&stats_vid),
+                                            Arc::clone(&pts_vid),
+                                            width,
+                                            height,
+                                            Some(sink.clone()),
+                                            Arc::clone(&ffmpeg_gen_vid),
+                                            next_gen,
+                                        )
+                                    });
+                                if respawned.is_some() {
+                                    ffmpeg_base_args_vid = sw_args;
+                                    stats_vid.write().await.hwaccel = None;
+                                }
+                            }
+                            if let Some(new_handle) = respawned {
+                                if let Ok(mut g) = ff_child_vid.lock() {
+                                    *g = Some(new_handle.child);
+                                }
+                                if let Ok(mut g) = ff_stderr_vid.lock() {
+                                    *g = Some(new_handle.stderr_tail);
+                                }
+                                if let Ok(mut g) = ff_decode_vid.lock() {
+                                    *g = Some(new_handle.decode_task);
+                                }
+                                {
+                                    let mut st = stats_vid.write().await;
+                                    st.ffmpeg_active = true;
+                                    st.decoder_resets += 1;
+                                }
+                                ff_in = Some(new_handle.stdin);
+                            } else {
+                                stats_vid.write().await.ffmpeg_active = false;
                             }
                         }
                     }
@@ -2171,14 +2346,9 @@ impl ScrcpyStreamClient {
                                 st.sequence_headers_received += 1;
                             }
                         }
-                        // Demand-driven NALU fan-out: copy the payload into shared `Bytes` only when
-                        // someone is subscribed or the packet refreshes the late-join config cache.
-                        if mpa_video_vid.wants_frames()
-                            || is_config
-                            || detected_config
-                            || is_keyframe
-                            || detected_keyframe
-                        {
+                        // Demand-driven NALU fan-out: skip full IDR `Bytes::copy_from_slice` when
+                        // nobody is subscribed; only tiny codec parameter sets refresh the cache.
+                        if mpa_video_vid.wants_frames() {
                             let unit = EncodedVideoUnit::classify(
                                 mpa_codec,
                                 pts_us,
@@ -2186,6 +2356,21 @@ impl ScrcpyStreamClient {
                                 is_config,
                                 is_keyframe,
                             );
+                            mpa_video_vid.publish(unit);
+                        } else if is_config && !is_keyframe && !detected_keyframe {
+                            let unit = EncodedVideoUnit::classify(
+                                mpa_codec,
+                                pts_us,
+                                Bytes::copy_from_slice(&payload),
+                                true,
+                                false,
+                            );
+                            mpa_video_vid.publish(unit);
+                        } else if detected_config
+                            && let Some(cfg) = extract_codec_config(mpa_codec, &payload)
+                        {
+                            let unit =
+                                EncodedVideoUnit::classify(mpa_codec, pts_us, cfg, true, false);
                             mpa_video_vid.publish(unit);
                         }
                         // Keep only pure codec parameter-set bytes (never full keyframes) for
@@ -2218,18 +2403,21 @@ impl ScrcpyStreamClient {
                                             let _ = c.start_kill();
                                         }
                                     }
-                                    let sw_args = ffmpeg_low_delay_decode_args(&codec_name_vid);
+                                    let next_gen =
+                                        ffmpeg_gen_vid.fetch_add(1, Ordering::AcqRel) + 1;
+                                    let sw_base_args =
+                                        ffmpeg_low_delay_decode_args(&codec_name_vid);
                                     let (sw_args, sw_sink) =
                                         match raw_sink_vid.as_ref().and_then(|sink| {
                                             ffmpeg_rawvideo_output_args(
-                                                &sw_args,
+                                                &sw_base_args,
                                                 sink.width,
                                                 sink.height,
                                             )
                                             .map(|a| (a, sink.clone()))
                                         }) {
                                             Some((a, sink)) => (a, Some(sink)),
-                                            None => (sw_args, None),
+                                            None => (sw_base_args.clone(), None),
                                         };
                                     if let Some(mut sw_handle) = spawn_ffmpeg_pipe(
                                         &bin,
@@ -2239,10 +2427,13 @@ impl ScrcpyStreamClient {
                                         Arc::clone(&frame_seq_counter_vid),
                                         Arc::clone(&stats_vid),
                                         Arc::clone(&pts_vid),
-                                        fallback_w_vid,
-                                        fallback_h_vid,
+                                        current_fallback_w,
+                                        current_fallback_h,
                                         sw_sink,
+                                        Arc::clone(&ffmpeg_gen_vid),
+                                        next_gen,
                                     ) {
+                                        ffmpeg_base_args_vid = sw_base_args;
                                         let mut replayed_ok = true;
                                         let replay_slice = if cfg_only_for_replay {
                                             &recent_config_packets
@@ -2316,6 +2507,13 @@ impl ScrcpyStreamClient {
                 }
             }
             drop(ff_in);
+            if let Some(ref w_arc) = worker_vid {
+                if let Ok(guard) = w_arc.lock() {
+                    if let Some(ref worker) = *guard {
+                        worker.finish();
+                    }
+                }
+            }
             mpa_video_vid.close();
             // Wake any `latest_frame_after` / `latest_frame_rgb_after` waiters immediately
             // so callers fail fast on closed streams instead of waiting out their full timeout.
@@ -2462,13 +2660,30 @@ impl ScrcpyStreamClient {
     }
 
     /// Return the most recently decoded frame as tightly packed RGB24 (built-in decoder path).
+    /// Releases the worker mutex before running YUV->RGB conversion on `spawn_blocking`.
     pub async fn latest_frame_rgb(&self) -> Option<RgbVideoFrame> {
         if let Some(frame) = self.latest_rgb.read().await.clone() {
             return Some(frame);
         }
-        let w_arc = self.builtin_worker.as_ref()?;
-        let guard = w_arc.lock().ok()?;
-        guard.as_ref().and_then(|w| w.latest_frame_rgb())
+        let raw = self.builtin_worker.as_ref().and_then(|w_arc| {
+            w_arc
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().and_then(|w| w.latest_frame()))
+        })?;
+        encode_builtin_raw_rgb(raw).await
+    }
+
+    fn builtin_worker_is_finished(&self) -> bool {
+        self.builtin_worker
+            .as_ref()
+            .and_then(|w_arc| {
+                w_arc
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|w| w.is_finished()))
+            })
+            .unwrap_or(true)
     }
 
     /// Lazily PNG-encode the zero-PNG rawvideo slot (`None` when the slot is empty or its
@@ -2514,18 +2729,20 @@ impl ScrcpyStreamClient {
                 }
             }
             if let Some(ref w_arc) = self.builtin_worker {
-                let f = w_arc
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|w| w.latest_frame_rgb()))
-                    .filter(|f| f.seq > min_frame_seq);
-                if f.is_some() {
-                    return f;
+                let maybe_raw = w_arc.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .and_then(|w| w.latest_frame().filter(|f| f.seq > min_frame_seq))
+                });
+                if let Some(raw) = maybe_raw {
+                    if let Some(rgb) = encode_builtin_raw_rgb(raw).await {
+                        return Some(rgb);
+                    }
                 }
             }
             if self.mpa_video.metrics().closed {
+                let worker_done = self.builtin_worker_is_finished();
                 let st = self.stats.read().await;
-                if st.packets_received == 0 || (!st.ffmpeg_active && !st.builtin_decoder_active) {
+                if st.packets_received == 0 || (!st.ffmpeg_active && worker_done) {
                     return None;
                 }
             }
@@ -2606,8 +2823,9 @@ impl ScrcpyStreamClient {
                 }
             }
             if self.mpa_video.metrics().closed {
+                let worker_done = self.builtin_worker_is_finished();
                 let st = self.stats.read().await;
-                if st.packets_received == 0 || (!st.ffmpeg_active && !st.builtin_decoder_active) {
+                if st.packets_received == 0 || (!st.ffmpeg_active && worker_done) {
                     return None;
                 }
             }
@@ -2934,7 +3152,7 @@ mod tests {
         };
         let cmd = build_scrcpy_server_shell_cmd(0x0123_4567, &opts);
         assert!(cmd.contains(SCRCPY_REMOTE_SERVER_JAR));
-        assert!(cmd.contains("com.genymobile.scrcpy.Server 3.3.4"));
+        assert!(cmd.contains("com.genymobile.scrcpy.Server 5.1"));
         assert!(cmd.contains("scid=01234567"));
         assert!(cmd.contains("tunnel_forward=true"));
         assert!(cmd.contains("audio=false"));
@@ -3317,10 +3535,12 @@ mod tests {
 
         let cmd = build_scrcpy_server_shell_cmd(0x42, &defaults);
         assert!(cmd.contains(
-            "app_process / --nice-name=agent-android-scrcpy com.genymobile.scrcpy.Server 3.3.4"
+            "app_process / --nice-name=agent-android-scrcpy com.genymobile.scrcpy.Server 5.1"
         ));
         assert!(cmd.contains("scid=00000042"));
-        assert!(!cmd.contains("send_stream_meta"));
+        assert!(cmd.contains("send_stream_meta=true"));
+        assert!(!cmd.contains("send_codec_meta"));
+        assert!(cmd.contains("vd_system_decorations=false"));
         assert!(cmd.contains("power_on=false"));
         assert!(cmd.contains("control=true"));
         assert!(cmd.contains("clipboard_autosync=false"));
@@ -4311,5 +4531,252 @@ mod tests {
 
         client.close().await;
         video_srv.await.unwrap();
+    }
+
+    #[test]
+    fn scrcpy_v5_1_server_args_camera_control_and_legacy_override() {
+        let default_opts = ScrcpyStreamOptions::default();
+        assert_eq!(default_opts.server_version, "5.1");
+        assert!(default_opts.effective_control());
+        let cmd = build_scrcpy_server_shell_cmd(7, &default_opts);
+        assert!(cmd.contains("5.1 "));
+        assert!(cmd.contains("send_stream_meta=true"));
+        assert!(!cmd.contains("send_codec_meta=true"));
+        assert!(cmd.contains("vd_system_decorations=false"));
+        assert!(cmd.contains("control=true"));
+
+        // Camera capture forces `control=false` even when `options.control == true`.
+        let cam_opts = ScrcpyStreamOptions {
+            control: true,
+            camera: Some(CameraStreamOptions {
+                camera_id: Some("0".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!cam_opts.effective_control());
+        let cam_cmd = build_scrcpy_server_shell_cmd(8, &cam_opts);
+        assert!(cam_cmd.contains("control=false"));
+        assert!(!cam_cmd.contains("control=true"));
+        assert!(cam_cmd.contains("video_source=camera"));
+
+        // Explicit v3 override retains legacy `send_codec_meta=true` without v5 flags.
+        let v3_opts = ScrcpyStreamOptions {
+            server_version: "3.3.4".into(),
+            ..Default::default()
+        };
+        let v3_cmd = build_scrcpy_server_shell_cmd(9, &v3_opts);
+        assert!(v3_cmd.contains("3.3.4 "));
+        assert!(v3_cmd.contains("send_codec_meta=true"));
+        assert!(!v3_cmd.contains("send_stream_meta=true"));
+        assert!(!v3_cmd.contains("vd_system_decorations=false"));
+    }
+
+    #[tokio::test]
+    async fn scrcpy_builtin_mid_stream_eof_fails_fast_after_decoded_frame() {
+        use rusty_h264_common::YuvFrame;
+        use rusty_h264_encoder::{Encoder, EncoderConfig};
+
+        let mut enc = Encoder::new(EncoderConfig::baseline(48, 32)).unwrap();
+        let h264_bytes = enc.encode(&YuvFrame::black(48, 32));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let hs = build_mock_handshake("MidEofTest", SCRCPY_CODEC_ID_H264, 48, 32);
+            sock.write_all(&hs).await.unwrap();
+            let mut hdr = [0u8; 12];
+            hdr[0..8].copy_from_slice(&((1u64 << 62) | 5_000u64).to_be_bytes());
+            hdr[8..12].copy_from_slice(&(h264_bytes.len() as u32).to_be_bytes());
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&h264_bytes).await.unwrap();
+            sock.flush().await.unwrap();
+            // Immediately close video stream after sending 1 frame (mid-stream EOF).
+            sock.shutdown().await.unwrap();
+        });
+
+        let client =
+            ScrcpyStreamClient::connect_video_only_with_ffmpeg(addr, None, Duration::from_secs(3))
+                .await
+                .unwrap();
+
+        let f1 = client
+            .latest_frame_after(0, Duration::from_secs(3))
+            .await
+            .expect("first frame must still be drained before EOF");
+        assert_eq!(f1.frame_seq, 1);
+
+        // Waiting for a subsequent frame must fail fast (<1s) instead of hanging for 5s.
+        let t0 = std::time::Instant::now();
+        assert!(
+            client
+                .latest_frame_after(f1.frame_seq, Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "mid-stream EOF PNG wait took {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = std::time::Instant::now();
+        assert!(
+            client
+                .latest_frame_rgb_after(f1.frame_seq, Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "mid-stream EOF RGB wait took {:?}",
+            t1.elapsed()
+        );
+
+        client.close().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scrcpy_rawvideo_ffmpeg_respawns_on_session_resize() {
+        let Some(ffmpeg) = find_ffmpeg_bin() else {
+            return;
+        };
+        let encode_clip = |size: &str| {
+            let ff = ffmpeg.clone();
+            let sz = size.to_string();
+            async move {
+                let out = background_command(&ff)
+                    .args([
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("testsrc=size={sz}:rate=10"),
+                        "-frames:v",
+                        "3",
+                        "-c:v",
+                        "libx264",
+                        "-tune",
+                        "zerolatency",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-f",
+                        "h264",
+                        "pipe:1",
+                    ])
+                    .output()
+                    .await
+                    .ok()?;
+                (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+            }
+        };
+        let (Some(clip_a), Some(clip_b)) = (encode_clip("64x48").await, encode_clip("48x64").await)
+        else {
+            return;
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (resize_tx, resize_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mut resize_rx = resize_rx;
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&[0u8]).await.unwrap();
+            let hs = build_v5_handshake_body("ResizeZeroPng", SCRCPY_CODEC_ID_H264, 0, 64, 48);
+            sock.write_all(&hs).await.unwrap();
+
+            // Stream 64x48 packets continuously (as a live encoder does) until resize is signaled.
+            let mut pts = 10_000u64;
+            loop {
+                let mut hdr = [0u8; 12];
+                hdr[0..8].copy_from_slice(&((1u64 << 61) | pts).to_be_bytes());
+                hdr[8..12].copy_from_slice(&(clip_a.len() as u32).to_be_bytes());
+                if sock.write_all(&hdr).await.is_err() || sock.write_all(&clip_a).await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+                pts += 10_000;
+                tokio::select! {
+                    _ = &mut resize_rx => break,
+                    _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            }
+
+            // Emit v5 Session resize header (12 bytes, bit 63 set, new dims 48x64, no payload).
+            let mut sess_hdr = [0u8; 12];
+            sess_hdr[0..4].copy_from_slice(&0x8000_0000u32.to_be_bytes());
+            sess_hdr[4..8].copy_from_slice(&48u32.to_be_bytes());
+            sess_hdr[8..12].copy_from_slice(&64u32.to_be_bytes());
+            sock.write_all(&sess_hdr).await.unwrap();
+
+            // Stream 48x64 packets into the respawned rawvideo ffmpeg pipe.
+            for _ in 0..40 {
+                let mut hdr2 = [0u8; 12];
+                hdr2[0..8].copy_from_slice(&((1u64 << 61) | pts).to_be_bytes());
+                hdr2[8..12].copy_from_slice(&(clip_b.len() as u32).to_be_bytes());
+                if sock.write_all(&hdr2).await.is_err() || sock.write_all(&clip_b).await.is_err() {
+                    break;
+                }
+                let _ = sock.flush().await;
+                pts += 10_000;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let stream = BoxedAdbStream::new(TcpStream::connect(addr).await.unwrap());
+        let client = ScrcpyStreamClient::connect_streams_with_options(
+            stream,
+            None,
+            Some(ffmpeg),
+            &ScrcpyStreamOptions {
+                decoder_preference: HardwareDecoderPreference::FfmpegSoftware,
+                zero_png: true,
+                ..Default::default()
+            },
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        let f1 = client
+            .latest_frame_rgb_after(0, Duration::from_secs(8))
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "initial 64x48 rawvideo frame missing; meta={:?}, tails={}",
+                    client.meta(),
+                    client.diagnostic_tails()
+                )
+            });
+        assert_eq!((f1.width, f1.height), (64, 48));
+        assert_eq!(f1.rgb.len(), 64 * 48 * 3);
+
+        let _ = resize_tx.send(());
+
+        // Wait until respawned ffmpeg produces a 48x64 frame.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let mut cursor = f1.seq;
+        let f2 = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for resized 48x64 frame"
+            );
+            if let Some(frame) = client.latest_frame_rgb_after(cursor, remaining).await {
+                cursor = frame.seq;
+                if (frame.width, frame.height) == (48, 64) {
+                    break frame;
+                }
+            }
+        };
+        assert_eq!((f2.width, f2.height), (48, 64));
+        assert_eq!(f2.rgb.len(), 48 * 64 * 3);
+
+        client.close().await;
+        srv.abort();
     }
 }

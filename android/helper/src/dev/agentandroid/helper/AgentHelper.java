@@ -153,6 +153,8 @@ public final class AgentHelper {
 
     private static final int INJECT_ASYNC = 0;
     private static final int INJECT_WAIT_FOR_FINISH = 2;
+    /** Hidden MotionEvent.FLAG_NO_FOCUS_CHANGE (AOSP input.h / MotionEvent.java): prevents secondary-display touches from stealing display 0 focus. */
+    private static final int MOTION_EVENT_FLAG_NO_FOCUS_CHANGE = 0x40;
 
     private static final String XIAOMI_HINT =
             "Input injection was denied (INJECT_EVENTS). On Xiaomi/HyperOS/MIUI enable Developer options > "
@@ -389,13 +391,25 @@ public final class AgentHelper {
         }
     }
 
+    private static final class AxCacheEntry {
+        final long treeSeq;
+        final String prefixJson;
+        final String suffixJson;
+        AxCacheEntry(long treeSeq, String prefixJson, String suffixJson) {
+            this.treeSeq = treeSeq;
+            this.prefixJson = prefixJson;
+            this.suffixJson = suffixJson;
+        }
+    }
+
+    private static final int MAX_AX_CACHE_ENTRIES = 16;
+
     private HandlerThread handlerThread;
     private UiAutomation uiAutomation;
     private final AtomicBoolean axCacheDirty = new AtomicBoolean(true);
     private final AtomicLong axEventSeq = new AtomicLong(1L);
-    private volatile String axCachedJson = null;
-    private volatile long axCachedSeq = -1L;
-    private volatile int axCachedDisplayId = Integer.MIN_VALUE;
+    private final AtomicLong axTreeSeq = new AtomicLong(1L);
+    private final Map<String, AxCacheEntry> axCacheMap = new ConcurrentHashMap<>();
     private volatile boolean eventListenerActive = false;
     private final List<ToastRecord> recentToasts = new ArrayList<>();
     private volatile ScrollRecord lastScroll;
@@ -840,6 +854,12 @@ public final class AgentHelper {
                     writeLine(out, errJson("HELPER_BUSY", "Client slots saturated; only release_all is permitted."));
                     continue;
                 }
+                if ("ax_seq".equals(cmd)) {
+                    // Read-only atomic/volatile probe: bypass commandLock so long dumps/drags never stall polling.
+                    writeLine(out, axSeqJson());
+                    lastActivity = SystemClock.uptimeMillis();
+                    continue;
+                }
                 if ("fast_mode".equals(cmd)) {
                     writeLine(out, "{\"ok\":true,\"fast_mode\":true,\"fast_version\":" + FAST_VERSION
                             + ",\"helper_rev\":" + HELPER_REV + ",\"max_frame\":" + FAST_MAX_FRAME + "}");
@@ -896,9 +916,7 @@ public final class AgentHelper {
                 case "dump_ax":
                     return dumpAccessibilityTree(payload);
                 case "ax_seq":
-                    return "{\"ok\":true,\"seq\":" + axEventSeq.get()
-                            + ",\"dirty\":" + axCacheDirty.get()
-                            + ",\"event_listener\":" + eventListenerActive + "}";
+                    return axSeqJson();
                 case "get_clipboard":
                     return getClipboardJson();
                 case "set_clipboard":
@@ -1140,6 +1158,9 @@ public final class AgentHelper {
         }
         eventListenerActive = false;
         axCacheDirty.set(true);
+        axCacheMap.clear();
+        axTreeSeq.incrementAndGet();
+        axEventSeq.incrementAndGet();
     }
 
     private synchronized UiAutomation ensureUiAutomation() throws Exception {
@@ -1255,6 +1276,7 @@ public final class AgentHelper {
                         || et == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                         || et == AccessibilityEvent.TYPE_WINDOWS_CHANGED
                         || et == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+                    axTreeSeq.incrementAndGet();
                     axEventSeq.incrementAndGet();
                     axCacheDirty.set(true);
                 }
@@ -1294,6 +1316,8 @@ public final class AgentHelper {
                                     recentToasts.remove(0);
                                 }
                             }
+                            // Notify ax_seq pollers that a live toast arrived without invalidating the AX node tree cache.
+                            axEventSeq.incrementAndGet();
                         }
                     }
                 }
@@ -1532,28 +1556,30 @@ public final class AgentHelper {
                 return Integer.compare(b.win.layer, a.win.layer);
             }
         });
-        // Prune occluded lower-layer full-screen TYPE_APPLICATION windows (e.g. animating-out
-        // previous Activity behind the active Activity) so two screens never overlap in AX output.
-        boolean opaqueFullscreenAppSeen = false;
+        // Prune occluded lower-layer full-screen TYPE_APPLICATION windows per displayId
+        // (e.g. animating-out previous Activity behind the active Activity) so a fullscreen window
+        // on display 0 never prunes VirtualDisplay / secondary display windows.
+        Set<Integer> opaqueFullscreenDisplays = new HashSet<>();
         Iterator<RootEntry> it = rs.entries.iterator();
         while (it.hasNext()) {
             RootEntry entry = it.next();
             if (entry.win.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
                 continue;
             }
-            if (opaqueFullscreenAppSeen) {
+            int winDisplayId = entry.win.displayId;
+            if (opaqueFullscreenDisplays.contains(winDisplayId)) {
                 recycleNode(entry.root);
                 it.remove();
                 continue;
             }
-            Rect disp = displayRect(entry.win.displayId);
+            Rect disp = displayRect(winDisplayId);
             if (entry.win.bounds != null && disp != null && disp.width() > 0 && disp.height() > 0) {
                 if (entry.win.bounds.width() >= disp.width() * 0.85f
                         && entry.win.bounds.height() >= disp.height() * 0.85f) {
-                    opaqueFullscreenAppSeen = true;
+                    opaqueFullscreenDisplays.add(winDisplayId);
                 }
             } else if (entry.win.active) {
-                opaqueFullscreenAppSeen = true;
+                opaqueFullscreenDisplays.add(winDisplayId);
             }
         }
         return rs;
@@ -1792,21 +1818,68 @@ public final class AgentHelper {
         return o instanceof IBinder ? (IBinder) o : null;
     }
 
+    private static final Object DISPLAY_CONTROL_LOCK = new Object();
+    private static volatile Class<?> cachedDisplayControlClass;
+    private static volatile boolean displayControlChecked;
+    private static volatile Throwable displayControlError;
+
     private static Class<?> loadDisplayControlClass() throws Exception {
-        final String name = "com.android.server.display.DisplayControl";
-        try {
-            return Class.forName(name);
-        } catch (ClassNotFoundException ignored) {
+        Class<?> cached = cachedDisplayControlClass;
+        if (cached != null) {
+            return cached;
         }
-        // services.jar is not on the shell classpath on Android 14+; load it and its native library on demand.
-        try {
-            System.loadLibrary("android_servers");
-        } catch (Throwable ignored) {
+        if (displayControlChecked) {
+            Throwable err = displayControlError;
+            if (err instanceof Exception) {
+                throw (Exception) err;
+            }
+            if (err != null) {
+                throw new RuntimeException(err);
+            }
+            throw new ClassNotFoundException("com.android.server.display.DisplayControl unavailable");
         }
-        Class<?> dexLoader = Class.forName("dalvik.system.DexClassLoader");
-        Object cl = dexLoader.getConstructor(String.class, String.class, String.class, ClassLoader.class)
-                .newInstance("/system/framework/services.jar", null, null, ClassLoader.getSystemClassLoader());
-        return (Class<?>) ClassLoader.class.getDeclaredMethod("loadClass", String.class).invoke(cl, name);
+        synchronized (DISPLAY_CONTROL_LOCK) {
+            cached = cachedDisplayControlClass;
+            if (cached != null) {
+                return cached;
+            }
+            if (displayControlChecked) {
+                Throwable err = displayControlError;
+                if (err instanceof Exception) {
+                    throw (Exception) err;
+                }
+                if (err != null) {
+                    throw new RuntimeException(err);
+                }
+                throw new ClassNotFoundException("com.android.server.display.DisplayControl unavailable");
+            }
+            final String name = "com.android.server.display.DisplayControl";
+            try {
+                try {
+                    cached = Class.forName(name);
+                } catch (ClassNotFoundException ignored) {
+                    // services.jar is not on the shell classpath on Android 14+; load it and its native library once.
+                    try {
+                        System.loadLibrary("android_servers");
+                    } catch (Throwable ignored2) {
+                    }
+                    Class<?> dexLoader = Class.forName("dalvik.system.DexClassLoader");
+                    Object cl = dexLoader.getConstructor(String.class, String.class, String.class, ClassLoader.class)
+                            .newInstance("/system/framework/services.jar", null, null, ClassLoader.getSystemClassLoader());
+                    cached = (Class<?>) ClassLoader.class.getDeclaredMethod("loadClass", String.class).invoke(cl, name);
+                }
+                cachedDisplayControlClass = cached;
+                displayControlChecked = true;
+                return cached;
+            } catch (Throwable t) {
+                displayControlError = t;
+                displayControlChecked = true;
+                if (t instanceof Exception) {
+                    throw (Exception) t;
+                }
+                throw new RuntimeException(t);
+            }
+        }
     }
 
     private String displayInfoJson(String payload) {
@@ -1958,6 +2031,35 @@ public final class AgentHelper {
     // AX tree dump
     // ------------------------------------------------------------------
 
+    private String axSeqJson() {
+        return "{\"ok\":true,\"seq\":" + axEventSeq.get()
+                + ",\"dirty\":" + axCacheDirty.get()
+                + ",\"event_listener\":" + eventListenerActive + "}";
+    }
+
+    private String buildLiveToastsJson() {
+        StringBuilder sb = new StringBuilder();
+        long now = SystemClock.uptimeMillis();
+        int toastCount = 0;
+        synchronized (recentToasts) {
+            Iterator<ToastRecord> it = recentToasts.iterator();
+            while (it.hasNext()) {
+                ToastRecord tr = it.next();
+                if (tr.expiresAtMs < now) {
+                    it.remove();
+                    continue;
+                }
+                if (toastCount > 0) {
+                    sb.append(',');
+                }
+                toastCount++;
+                sb.append("{\"text\":").append(jsonStr(tr.text))
+                  .append(",\"package\":").append(jsonStr(tr.pkg)).append('}');
+            }
+        }
+        return sb.toString();
+    }
+
     private String dumpAccessibilityTree(String payload) throws Exception {
         int targetDisplayId = -1;
         boolean forceClear = true;
@@ -1988,23 +2090,30 @@ public final class AgentHelper {
         final int fDisplay = targetDisplayId;
         final boolean fForce = forceClear;
         final int fMax = maxNodes;
-        return runAxSingleFlight("dump:" + targetDisplayId, timeoutMs,
+        return runAxSingleFlight("dump:" + targetDisplayId + ":" + maxNodes, timeoutMs,
                 () -> dumpAccessibilityTreeInner(fDisplay, fForce, fMax));
     }
 
     private String dumpAccessibilityTreeInner(int targetDisplayId, boolean forceClear, int maxNodes) throws Exception {
         UiAutomation ua = ensureUiAutomation();
-        long seqBefore = axEventSeq.get();
-        if (!forceClear
-                && eventListenerActive
-                && !axCacheDirty.get()
-                && axCachedJson != null
-                && axCachedSeq == seqBefore
-                && axCachedDisplayId == targetDisplayId) {
-            return axCachedJson;
+        final String cacheKey = targetDisplayId + ":" + maxNodes;
+        long treeSeqBefore = axTreeSeq.get();
+        if (!forceClear && eventListenerActive && !axCacheDirty.get()) {
+            AxCacheEntry cached = axCacheMap.get(cacheKey);
+            if (cached != null && cached.treeSeq == treeSeqBefore) {
+                String toastsJson = buildLiveToastsJson();
+                long curEventSeq = axEventSeq.get();
+                return new StringBuilder(cached.prefixJson.length() + toastsJson.length() + cached.suffixJson.length() + 32)
+                        .append(cached.prefixJson)
+                        .append(toastsJson)
+                        .append(cached.suffixJson)
+                        .append(",\"ax_seq\":").append(curEventSeq).append('}')
+                        .toString();
+            }
         }
         clearAxCache(ua, forceClear);
-        long seqCaptured = axEventSeq.get();
+        long treeSeqCaptured = axTreeSeq.get();
+        long eventSeqCaptured = axEventSeq.get();
         RootSet rs = collectRoots(ua, targetDisplayId);
         for (int attempt = 0; attempt < 10; attempt++) {
             boolean needRetry = rs.entries.isEmpty() || (targetDisplayId <= 0 && !rs.activeFound && attempt < 3);
@@ -2061,41 +2170,33 @@ public final class AgentHelper {
             releaseRoots(rs);
         }
         sb.append("],\"toasts\":[");
-        long now = SystemClock.uptimeMillis();
-        int toastCount = 0;
-        synchronized (recentToasts) {
-            Iterator<ToastRecord> it = recentToasts.iterator();
-            while (it.hasNext()) {
-                ToastRecord tr = it.next();
-                if (tr.expiresAtMs < now) {
-                    it.remove();
-                    continue;
-                }
-                if (toastCount > 0) {
-                    sb.append(',');
-                }
-                toastCount++;
-                sb.append("{\"text\":").append(jsonStr(tr.text))
-                  .append(",\"package\":").append(jsonStr(tr.pkg)).append('}');
-            }
-        }
-        sb.append("],\"truncated\":").append(ctx.truncated);
-        sb.append(",\"walk_errors\":").append(ctx.errors);
-        sb.append(",\"ime_bounds\":");
+        String prefixJson = sb.toString();
+
+        StringBuilder tail = new StringBuilder(128);
+        tail.append("],\"truncated\":").append(ctx.truncated);
+        tail.append(",\"walk_errors\":").append(ctx.errors);
+        tail.append(",\"ime_bounds\":");
         if (imeBounds != null) {
-            sb.append(rectJson(imeBounds));
+            tail.append(rectJson(imeBounds));
         } else {
-            sb.append("null");
+            tail.append("null");
         }
-        sb.append(",\"ax_seq\":").append(seqCaptured);
-        sb.append('}');
-        String out = sb.toString();
-        if (!axCacheDirty.get() && axEventSeq.get() == seqCaptured && !ctx.truncated) {
-            axCachedJson = out;
-            axCachedSeq = seqCaptured;
-            axCachedDisplayId = targetDisplayId;
+        String suffixJson = tail.toString();
+
+        if (!axCacheDirty.get() && axTreeSeq.get() == treeSeqCaptured && !ctx.truncated) {
+            if (axCacheMap.size() >= MAX_AX_CACHE_ENTRIES && !axCacheMap.containsKey(cacheKey)) {
+                axCacheMap.clear();
+            }
+            axCacheMap.put(cacheKey, new AxCacheEntry(treeSeqCaptured, prefixJson, suffixJson));
         }
-        return out;
+        String toastsJson = buildLiveToastsJson();
+        long finalEventSeq = Math.max(eventSeqCaptured, axEventSeq.get());
+        return new StringBuilder(prefixJson.length() + toastsJson.length() + suffixJson.length() + 32)
+                .append(prefixJson)
+                .append(toastsJson)
+                .append(suffixJson)
+                .append(",\"ax_seq\":").append(finalEventSeq).append('}')
+                .toString();
     }
 
     private static String rectJson(Rect r) {
@@ -2152,8 +2253,17 @@ public final class AgentHelper {
                 cls = charSeqStr(node.getClassName());
                 int own = frameworkFlagsForClass(cls);
                 fw = inheritedFw | own;
+                boolean frameworkRoot = (own & ~inheritedFw) != 0;
+                // Refresh a WebView container ONCE at its root before child/extras queries,
+                // avoiding a per-DOM-node Binder IPC storm across hundreds of descendants.
+                if (frameworkRoot && (fw & FW_WEBVIEW) != 0) {
+                    try {
+                        node.refresh();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 childCount = node.getChildCount();
-                json = emitNodeJson(node, index, depth, fw, (own & ~inheritedFw) != 0, indexPath, childCount, ctx);
+                json = emitNodeJson(node, index, depth, fw, frameworkRoot, indexPath, childCount, ctx);
             } catch (RuntimeException e) {
                 ctx.errors++;
                 return;
@@ -2198,13 +2308,27 @@ public final class AgentHelper {
     private String emitNodeJson(AccessibilityNodeInfo node, int index, int depth, int fw, boolean frameworkRoot,
                                 String indexPath, int childCount, WalkCtx ctx) {
         boolean nextWebView = (fw & FW_WEBVIEW) != 0;
-        // Virtual Compose / WebView nodes can hand out stale snapshots: refresh when they are tagged.
+        // WebView root is already refreshed once in walkNode; never trigger per-descendant Binder refresh
+        // storms inside WebViews. Only refresh Compose-tagged virtual nodes, and read full extras AFTER refresh.
         String testTag = "";
         String roleDesc = "";
         String webRole = "";
         String targetUrl = "";
         try {
             Bundle extras = node.getExtras();
+            if (extras != null) {
+                CharSequence tag = extras.getCharSequence(COMPOSE_TEST_TAG_KEY);
+                if (tag != null) {
+                    testTag = tag.toString();
+                }
+            }
+            if (!nextWebView && !testTag.isEmpty()) {
+                try {
+                    node.refresh();
+                    extras = node.getExtras();
+                } catch (Throwable ignored) {
+                }
+            }
             if (extras != null) {
                 CharSequence tag = extras.getCharSequence(COMPOSE_TEST_TAG_KEY);
                 if (tag != null) {
@@ -2224,12 +2348,6 @@ public final class AgentHelper {
                 }
             }
         } catch (Throwable ignored) {
-        }
-        if (nextWebView || !testTag.isEmpty()) {
-            try {
-                node.refresh();
-            } catch (Throwable ignored) {
-            }
         }
 
         Rect bounds = new Rect();
@@ -2706,51 +2824,67 @@ public final class AgentHelper {
         return "{\"ok\":true,\"length\":" + text.length() + ",\"sem_synced\":" + semSynced + ",\"unchanged\":false}";
     }
 
-    private static boolean sig(Class<?>[] p, Class<?>... want) {
-        if (p.length != want.length) {
-            return false;
-        }
-        for (int i = 0; i < p.length; i++) {
-            if (p[i] != want[i]) {
-                return false;
+    /**
+     * Dynamically binds IClipboard AIDL parameters across Android 9-17 & OEM variants
+     * (String pkg / attributionTag / OEM extras, AttributionSource on API 31+, int userId/deviceId,
+     * long flags, boolean userAction/sync) instead of hardcoded signature ladders.
+     */
+    private static Object[] bindClipboardArgs(Class<?>[] params, ClipData clip) {
+        Object[] args = new Object[params.length];
+        boolean usedClip = false;
+        boolean usedPkg = false;
+        for (int i = 0; i < params.length; i++) {
+            Class<?> p = params[i];
+            if (p == ClipData.class) {
+                if (clip == null || usedClip) {
+                    return null;
+                }
+                args[i] = clip;
+                usedClip = true;
+            } else if (p == String.class) {
+                if (!usedPkg) {
+                    args[i] = SHELL_PACKAGE;
+                    usedPkg = true;
+                } else {
+                    args[i] = null;
+                }
+            } else if (Build.VERSION.SDK_INT >= 31 && p == AttributionSource.class) {
+                try {
+                    args[i] = new AttributionSource.Builder(SHELL_UID).setPackageName(SHELL_PACKAGE).build();
+                } catch (Throwable t) {
+                    return null;
+                }
+            } else if (p == int.class || p == Integer.class) {
+                args[i] = 0;
+            } else if (p == long.class || p == Long.class) {
+                args[i] = 0L;
+            } else if (p == boolean.class || p == Boolean.class) {
+                args[i] = Boolean.TRUE;
+            } else {
+                return null;
             }
         }
-        return true;
+        if (clip != null && !usedClip) {
+            return null;
+        }
+        return args;
     }
 
     private ClipData invokeGetPrimaryClip(Object svc) throws Exception {
         Throwable lastErr = null;
         for (Method m : svc.getClass().getMethods()) {
-            if (!"getPrimaryClip".equals(m.getName())) {
+            if (!"getPrimaryClip".equals(m.getName()) || m.isSynthetic() || m.isBridge()) {
                 continue;
             }
-            Class<?>[] params = m.getParameterTypes();
+            if (!ClipData.class.isAssignableFrom(m.getReturnType())) {
+                continue;
+            }
+            Object[] args = bindClipboardArgs(m.getParameterTypes(), null);
+            if (args == null) {
+                continue;
+            }
             try {
-                if (sig(params, String.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE);
-                }
-                if (sig(params, String.class, int.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, 0);
-                }
-                if (sig(params, String.class, String.class, int.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, null, 0);
-                }
-                // Android 14-16 / OEM (MIUI, HyperOS, ColorOS, Honor) signatures.
-                if (sig(params, String.class, int.class, String.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, 0, null);
-                }
-                if (sig(params, String.class, String.class, int.class, int.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, null, 0, 0);
-                }
-                if (sig(params, String.class, String.class, int.class, int.class, boolean.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, null, 0, 0, true);
-                }
-                if (sig(params, String.class, String.class, int.class, int.class, String.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, null, 0, 0, null);
-                }
-                if (sig(params, String.class, String.class, String.class, String.class, int.class, int.class, boolean.class)) {
-                    return (ClipData) m.invoke(svc, SHELL_PACKAGE, null, null, null, 0, 0, true);
-                }
+                return (ClipData) m.invoke(svc, args);
             } catch (Throwable t) {
                 lastErr = t;
             }
@@ -2762,43 +2896,16 @@ public final class AgentHelper {
     private void invokeSetPrimaryClip(Object svc, ClipData clip) throws Exception {
         Throwable lastErr = null;
         for (Method m : svc.getClass().getMethods()) {
-            if (!"setPrimaryClip".equals(m.getName())) {
+            if (!"setPrimaryClip".equals(m.getName()) || m.isSynthetic() || m.isBridge()) {
                 continue;
             }
-            Class<?>[] params = m.getParameterTypes();
+            Object[] args = bindClipboardArgs(m.getParameterTypes(), clip);
+            if (args == null) {
+                continue;
+            }
             try {
-                if (sig(params, ClipData.class, String.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, int.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, 0);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, String.class, int.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, null, 0);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, int.class, String.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, 0, null);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, String.class, int.class, int.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, null, 0, 0);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, String.class, int.class, int.class, boolean.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, null, 0, 0, true);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, String.class, int.class, int.class, String.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, null, 0, 0, null);
-                    return;
-                }
-                if (sig(params, ClipData.class, String.class, String.class, String.class, String.class, int.class, int.class, boolean.class)) {
-                    m.invoke(svc, clip, SHELL_PACKAGE, null, null, null, 0, 0, true);
-                    return;
-                }
+                m.invoke(svc, args);
+                return;
             } catch (Throwable t) {
                 lastErr = t;
             }
@@ -2888,8 +2995,9 @@ public final class AgentHelper {
     private MotionEvent motion(long downTime, int action, int pointerCount,
                                MotionEvent.PointerProperties[] props, MotionEvent.PointerCoords[] coords, int displayId) {
         long now = Math.max(downTime, SystemClock.uptimeMillis()); // never stamp events in the future
+        int flags = displayId > 0 ? MOTION_EVENT_FLAG_NO_FOCUS_CHANGE : 0;
         MotionEvent ev = MotionEvent.obtain(downTime, now, action, pointerCount, props, coords,
-                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+                0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, flags);
         applyDisplayId(ev, displayId);
         return ev;
     }
@@ -3492,6 +3600,167 @@ public final class AgentHelper {
         }
     }
 
+    /**
+     * Returns candidate DisplayManager instances in priority order:
+     * 1. Shell-context-bound DisplayManager(Context) (preserves com.android.shell opPackageName on Android 9-16)
+     * 2. Public Context.getSystemService(DisplayManager.class) / DISPLAY_SERVICE (Android 16/17 safe if ctor is restricted)
+     */
+    private static List<DisplayManager> obtainDisplayManagers(Context shellCtx) {
+        List<DisplayManager> candidates = new ArrayList<>(2);
+        try {
+            Constructor<DisplayManager> dmCtor = DisplayManager.class.getDeclaredConstructor(Context.class);
+            dmCtor.setAccessible(true);
+            DisplayManager dm = dmCtor.newInstance(shellCtx);
+            if (dm != null) {
+                candidates.add(dm);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            DisplayManager svc = shellCtx.getSystemService(DisplayManager.class);
+            if (svc == null) {
+                Object raw = shellCtx.getSystemService(Context.DISPLAY_SERVICE);
+                if (raw instanceof DisplayManager) {
+                    svc = (DisplayManager) raw;
+                }
+            }
+            if (svc != null && !candidates.contains(svc)) {
+                candidates.add(svc);
+            }
+        } catch (Throwable ignored) {
+        }
+        return candidates;
+    }
+
+    private static VirtualDisplay createVirtualDisplayViaConfig(
+            Context shellCtx, List<DisplayManager> managers,
+            String name, int width, int height, int dpi, Surface surface, int flags, int mirrorDisplayId)
+            throws Throwable {
+        Class<?> vdcBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+        Object builder = vdcBuilderCls
+                .getConstructor(String.class, int.class, int.class, int.class)
+                .newInstance(name, width, height, dpi);
+        vdcBuilderCls.getMethod("setFlags", int.class).invoke(builder, flags);
+        vdcBuilderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
+        if (mirrorDisplayId >= 0) {
+            try {
+                vdcBuilderCls.getMethod("setDisplayIdToMirror", int.class).invoke(builder, mirrorDisplayId);
+            } catch (Throwable t) {
+                if (mirrorDisplayId > 0) {
+                    throw t;
+                }
+            }
+        }
+        Object vdc = vdcBuilderCls.getMethod("build").invoke(builder);
+        Class<?> vdcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
+        Method createWithConfig = DisplayManager.class.getMethod("createVirtualDisplay", vdcCls);
+
+        Throwable lastErr = null;
+        for (DisplayManager dm : managers) {
+            try {
+                VirtualDisplay vd = (VirtualDisplay) createWithConfig.invoke(dm, vdc);
+                if (vd != null) {
+                    return vd;
+                }
+            } catch (Throwable t) {
+                lastErr = unwrap(t);
+            }
+        }
+        // Fallback: DisplayManagerGlobal.getInstance().createVirtualDisplay(Context, MediaProjection, VirtualDisplayConfig, ...)
+        try {
+            Class<?> dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgCls.getMethod("getInstance").invoke(null);
+            if (dmg != null) {
+                for (Method m : dmgCls.getMethods()) {
+                    if (!"createVirtualDisplay".equals(m.getName())) {
+                        continue;
+                    }
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (pts.length >= 3 && pts[0] == Context.class && pts[2] == vdcCls) {
+                        Object[] args = new Object[pts.length];
+                        args[0] = shellCtx;
+                        args[2] = vdc;
+                        try {
+                            Object res = m.invoke(dmg, args);
+                            if (res instanceof VirtualDisplay) {
+                                return (VirtualDisplay) res;
+                            }
+                        } catch (Throwable t) {
+                            lastErr = unwrap(t);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (lastErr == null) {
+                lastErr = unwrap(t);
+            }
+        }
+        if (lastErr != null) {
+            throw lastErr;
+        }
+        return null;
+    }
+
+    private static VirtualDisplay createVirtualDisplayLegacy(
+            List<DisplayManager> managers,
+            String name, int width, int height, int dpi, Surface surface, int flags) throws Throwable {
+        Throwable lastErr = null;
+        for (DisplayManager dm : managers) {
+            try {
+                VirtualDisplay vd = dm.createVirtualDisplay(name, width, height, dpi, surface, flags);
+                if (vd != null) {
+                    return vd;
+                }
+            } catch (Throwable t) {
+                lastErr = unwrap(t);
+            }
+        }
+        if (lastErr != null) {
+            throw lastErr;
+        }
+        return null;
+    }
+
+    /**
+     * Android 10-17 safe VirtualDisplay creation:
+     * - API 34+: prefers VirtualDisplayConfig.Builder (both headless and mirror, display 0 and secondary)
+     * - Falls back to DisplayManager.createVirtualDisplay(String, int, int, int, Surface, int) when mirrorDisplayId <= 0
+     */
+    private static VirtualDisplay createVirtualDisplayCompat(
+            Context shellCtx, String name, int width, int height, int dpi, Surface surface, int flags, int mirrorDisplayId)
+            throws Throwable {
+        List<DisplayManager> managers = obtainDisplayManagers(shellCtx);
+        Throwable firstErr = null;
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                VirtualDisplay vd = createVirtualDisplayViaConfig(
+                        shellCtx, managers, name, width, height, dpi, surface, flags, mirrorDisplayId);
+                if (vd != null) {
+                    return vd;
+                }
+            } catch (Throwable t) {
+                firstErr = unwrap(t);
+            }
+        }
+        if (mirrorDisplayId <= 0) {
+            try {
+                VirtualDisplay vd = createVirtualDisplayLegacy(managers, name, width, height, dpi, surface, flags);
+                if (vd != null) {
+                    return vd;
+                }
+            } catch (Throwable t) {
+                if (firstErr == null) {
+                    firstErr = unwrap(t);
+                }
+            }
+        }
+        if (firstErr != null) {
+            throw firstErr;
+        }
+        return null;
+    }
+
     private String vdisplayCreateJson(String payload) throws Exception {
         if (Build.VERSION.SDK_INT < 29) {
             return errJson("VDISPLAY_UNSUPPORTED", "Headless VirtualDisplay requires Android 10 (API 29) or higher.");
@@ -3509,30 +3778,49 @@ public final class AgentHelper {
         VirtualDisplay vd = null;
         try {
             // Non-secure flags only (FLAG_SECURE is strictly preserved by Android).
-            int flags = android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
-                    | android.hardware.display.DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+            int publicFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
+                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY;
+            int baseFlags = publicFlags
                     | (1 << 6)  // SUPPORTS_TOUCH
                     | (1 << 7)  // ROTATES_WITH_CONTENT
                     | (1 << 8); // DESTROY_CONTENT_ON_REMOVAL
-            if (Build.VERSION.SDK_INT >= 33) {
-                flags |= (1 << 10) // TRUSTED
-                      | (1 << 11)  // OWN_DISPLAY_GROUP
-                      | (1 << 12)  // ALWAYS_UNLOCKED
-                      | (1 << 13); // TOUCH_FEEDBACK_DISABLED
-            }
+            int api33Flags = baseFlags
+                    | (1 << 10) // TRUSTED
+                    | (1 << 11) // OWN_DISPLAY_GROUP
+                    | (1 << 12) // ALWAYS_UNLOCKED
+                    | (1 << 13); // TOUCH_FEEDBACK_DISABLED
+            int api34Flags = api33Flags
+                    | (1 << 14) // OWN_FOCUS
+                    | (1 << 16); // STEAL_TOP_FOCUS_DISABLED (never steals focus from display 0)
+
+            int[] flagTiers;
             if (Build.VERSION.SDK_INT >= 34) {
-                flags |= (1 << 14) // OWN_FOCUS
-                      | (1 << 16); // STEAL_TOP_FOCUS_DISABLED (never steals focus from display 0)
+                flagTiers = new int[]{api34Flags, api33Flags, baseFlags, publicFlags};
+            } else if (Build.VERSION.SDK_INT >= 33) {
+                flagTiers = new int[]{api33Flags, baseFlags, publicFlags};
+            } else {
+                flagTiers = new int[]{baseFlags, publicFlags};
             }
 
-            Class<?> dmCls = Class.forName("android.hardware.display.DisplayManager");
-            Constructor<?> dmCtor = dmCls.getDeclaredConstructor(Context.class);
-            dmCtor.setAccessible(true);
-            Object dm = dmCtor.newInstance(shellCtx);
-            Method createVd = dmCls.getMethod("createVirtualDisplay",
-                    String.class, int.class, int.class, int.class, Surface.class, int.class);
-            vd = (VirtualDisplay) createVd.invoke(
-                    dm, "agent-android-vd", width, height, dpi, reader.getSurface(), flags);
+            Throwable lastErr = null;
+            for (int f : flagTiers) {
+                try {
+                    vd = createVirtualDisplayCompat(
+                            shellCtx, "agent-android-vd", width, height, dpi, reader.getSurface(), f, -1);
+                    if (vd != null) {
+                        break;
+                    }
+                } catch (Throwable t) {
+                    Throwable root = unwrap(t);
+                    lastErr = root;
+                    if (!(root instanceof SecurityException)) {
+                        throw root;
+                    }
+                }
+            }
+            if (vd == null && lastErr != null) {
+                throw lastErr;
+            }
             if (vd == null || vd.getDisplay() == null) {
                 if (vd != null) {
                     try {
@@ -3919,51 +4207,61 @@ public final class AgentHelper {
         return n -> n.isEditable();
     }
 
-    private AccessibilityNodeInfo findDeepestAt(AccessibilityNodeInfo node, int x, int y, int depth, NodeFilter f) {
+    private AccessibilityNodeInfo findDeepestAt(AccessibilityNodeInfo node, int x, int y, int depth, NodeFilter f,
+                                                HashSet<AccessibilityNodeInfo> path) {
         if (node == null || depth > 80) {
             return null;
         }
-        Rect r = new Rect();
-        node.getBoundsInScreen(r);
-        boolean inside = r.contains(x, y);
-        if (depth > 0 && !r.isEmpty() && !inside) {
+        if (!path.add(node)) {
             return null;
         }
-        AccessibilityNodeInfo best = null;
-        int n = node.getChildCount();
-        for (int i = n - 1; i >= 0 && best == null; i--) { // later siblings draw on top
-            AccessibilityNodeInfo c = null;
-            try {
-                c = node.getChild(i);
-            } catch (RuntimeException e) {
-                continue;
+        try {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            boolean inside = r.contains(x, y);
+            if (depth > 0 && !r.isEmpty() && !inside) {
+                return null;
             }
-            if (c == null) {
-                continue;
+            AccessibilityNodeInfo best = null;
+            int n = node.getChildCount();
+            for (int i = n - 1; i >= 0 && best == null; i--) { // later siblings draw on top
+                AccessibilityNodeInfo c = null;
+                try {
+                    c = node.getChild(i);
+                } catch (RuntimeException e) {
+                    continue;
+                }
+                if (c == null) {
+                    continue;
+                }
+                AccessibilityNodeInfo found = findDeepestAt(c, x, y, depth + 1, f, path);
+                if (found != null) {
+                    best = found;
+                }
+                if (found != c) {
+                    recycleNode(c);
+                }
             }
-            AccessibilityNodeInfo found = findDeepestAt(c, x, y, depth + 1, f);
-            if (found != null) {
-                best = found;
+            if (best != null) {
+                return best;
             }
-            if (found != c) {
-                recycleNode(c);
+            if (inside && f.accept(node)) {
+                return node;
             }
+            return null;
+        } finally {
+            path.remove(node);
         }
-        if (best != null) {
-            return best;
-        }
-        if (inside && f.accept(node)) {
-            return node;
-        }
-        return null;
     }
 
     private AccessibilityNodeInfo findAtPoint(UiAutomation ua, int displayId, int x, int y, NodeFilter f) {
         RootSet rs = collectRoots(ua, displayId);
         AccessibilityNodeInfo result = null;
+        HashSet<AccessibilityNodeInfo> path = new HashSet<>();
         try {
             for (RootEntry e : rs.entries) {
-                AccessibilityNodeInfo hit = findDeepestAt(e.root, x, y, 0, f);
+                path.clear();
+                AccessibilityNodeInfo hit = findDeepestAt(e.root, x, y, 0, f, path);
                 if (hit != null) {
                     result = hit;
                     break;
@@ -3988,6 +4286,7 @@ public final class AgentHelper {
         }
         RootSet rs = collectRoots(ua, displayId);
         AccessibilityNodeInfo result = null;
+        HashSet<AccessibilityNodeInfo> path = new HashSet<>();
         try {
             for (RootEntry e : rs.entries) {
                 AccessibilityNodeInfo f = null;
@@ -3996,7 +4295,8 @@ public final class AgentHelper {
                 } catch (RuntimeException ignored) {
                 }
                 if (f == null) {
-                    f = findFocusedEditable(e.root, 0);
+                    path.clear();
+                    f = findFocusedEditable(e.root, 0, path);
                 }
                 if (f != null) {
                     result = f;
@@ -4185,7 +4485,9 @@ public final class AgentHelper {
             password = target.isPassword();
             boolean hintShown = Build.VERSION.SDK_INT >= 26 && target.isShowingHintText();
             String before = (password || hintShown) ? "" : charSeqStr(target.getText());
-            if (opts.hasPoint && !target.isFocused()) {
+            // On secondary / virtual displays (displayId > 0), skip ACTION_FOCUS so background IME paste
+            // never steals display 0's active window or IME focus.
+            if (opts.hasPoint && !target.isFocused() && opts.displayId <= 0) {
                 try {
                     target.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
                 } catch (Throwable ignored) {
@@ -4294,43 +4596,16 @@ public final class AgentHelper {
 
     private boolean clearClipboard(Object svc) {
         for (Method m : svc.getClass().getMethods()) {
-            if (!"clearPrimaryClip".equals(m.getName())) {
+            if (!"clearPrimaryClip".equals(m.getName()) || m.isSynthetic() || m.isBridge()) {
                 continue;
             }
-            Class<?>[] params = m.getParameterTypes();
+            Object[] args = bindClipboardArgs(m.getParameterTypes(), null);
+            if (args == null) {
+                continue;
+            }
             try {
-                if (sig(params, String.class)) {
-                    m.invoke(svc, SHELL_PACKAGE);
-                    return true;
-                }
-                if (sig(params, String.class, int.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, 0);
-                    return true;
-                }
-                if (sig(params, String.class, String.class, int.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, null, 0);
-                    return true;
-                }
-                if (sig(params, String.class, int.class, String.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, 0, null);
-                    return true;
-                }
-                if (sig(params, String.class, String.class, int.class, int.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, null, 0, 0);
-                    return true;
-                }
-                if (sig(params, String.class, String.class, int.class, int.class, boolean.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, null, 0, 0, true);
-                    return true;
-                }
-                if (sig(params, String.class, String.class, int.class, int.class, String.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, null, 0, 0, null);
-                    return true;
-                }
-                if (sig(params, String.class, String.class, String.class, String.class, int.class, int.class, boolean.class)) {
-                    m.invoke(svc, SHELL_PACKAGE, null, null, null, 0, 0, true);
-                    return true;
-                }
+                m.invoke(svc, args);
+                return true;
             } catch (Throwable ignored) {
             }
         }
@@ -4659,31 +4934,42 @@ public final class AgentHelper {
         }, "set_progress");
     }
 
-    private AccessibilityNodeInfo findFocusedEditable(AccessibilityNodeInfo node, int depth) {
+    private AccessibilityNodeInfo findFocusedEditable(AccessibilityNodeInfo node, int depth,
+                                                      HashSet<AccessibilityNodeInfo> path) {
         if (node == null || depth > 80) {
             return null;
         }
-        if (node.isFocused() && node.isEditable()) {
-            return node;
+        if (!path.add(node)) {
+            return null;
         }
-        int count = node.getChildCount();
-        for (int i = 0; i < count; i++) {
-            AccessibilityNodeInfo child = null;
-            try {
-                child = node.getChild(i);
-            } catch (RuntimeException e) {
-                continue;
+        try {
+            if (node.isFocused() && node.isEditable()) {
+                return node;
             }
-            AccessibilityNodeInfo found = findFocusedEditable(child, depth + 1);
-            if (found != null) {
-                if (found != child) {
-                    recycleNode(child);
+            int count = node.getChildCount();
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo child = null;
+                try {
+                    child = node.getChild(i);
+                } catch (RuntimeException e) {
+                    continue;
                 }
-                return found;
+                if (child == null) {
+                    continue;
+                }
+                AccessibilityNodeInfo found = findFocusedEditable(child, depth + 1, path);
+                if (found != null) {
+                    if (found != child) {
+                        recycleNode(child);
+                    }
+                    return found;
+                }
+                recycleNode(child);
             }
-            recycleNode(child);
+            return null;
+        } finally {
+            path.remove(node);
         }
-        return null;
     }
 
     // ------------------------------------------------------------------
@@ -4849,7 +5135,8 @@ public final class AgentHelper {
             ap.pressure = 0.0f;
             int action = MotionEvent.ACTION_POINTER_UP | (idx << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
             long now = Math.max(downTime, SystemClock.uptimeMillis());
-            int flags = Build.VERSION.SDK_INT >= 33 ? 0x20 : 0; // FLAG_CANCELED on API 33+
+            int flags = (Build.VERSION.SDK_INT >= 33 ? 0x20 : 0) // FLAG_CANCELED on API 33+
+                    | (displayId > 0 ? MOTION_EVENT_FLAG_NO_FOCUS_CHANGE : 0);
             MotionEvent ev = MotionEvent.obtain(downTime, now, action, active.size(), buildProps(), buildCoords(),
                     0, 0, 1.0f, 1.0f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, flags);
             applyDisplayId(ev, displayId);
@@ -5497,40 +5784,13 @@ public final class AgentHelper {
         int vdFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
                 | DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR;
         Context shellCtx = createShellContext();
-        Class<?> dmCls = Class.forName("android.hardware.display.DisplayManager");
-        Constructor<?> dmCtor = dmCls.getDeclaredConstructor(Context.class);
-        dmCtor.setAccessible(true);
-        Object dm = dmCtor.newInstance(shellCtx);
-
-        if (displayId == 0) {
-            try {
-                Method createVd = dmCls.getMethod("createVirtualDisplay",
-                        String.class, int.class, int.class, int.class, Surface.class, int.class);
-                VirtualDisplay vd = (VirtualDisplay) createVd.invoke(
-                        dm, "agent-android-video", encW, encH, dpi, surface, vdFlags);
-                if (vd != null) {
-                    return new MirrorDisplay(vd);
-                }
-            } catch (Throwable ignored) {
+        try {
+            VirtualDisplay vd = createVirtualDisplayCompat(
+                    shellCtx, "agent-android-video", encW, encH, dpi, surface, vdFlags, displayId);
+            if (vd != null) {
+                return new MirrorDisplay(vd);
             }
-        } else if (Build.VERSION.SDK_INT >= 34) {
-            try {
-                Class<?> vdcBuilderCls = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
-                Object builder = vdcBuilderCls
-                        .getConstructor(String.class, int.class, int.class, int.class)
-                        .newInstance("agent-android-video", encW, encH, dpi);
-                vdcBuilderCls.getMethod("setFlags", int.class).invoke(builder, vdFlags);
-                vdcBuilderCls.getMethod("setSurface", Surface.class).invoke(builder, surface);
-                Method setMirror = vdcBuilderCls.getMethod("setDisplayIdToMirror", int.class);
-                setMirror.invoke(builder, displayId);
-                Object vdc = vdcBuilderCls.getMethod("build").invoke(builder);
-                Class<?> vdcCls = Class.forName("android.hardware.display.VirtualDisplayConfig");
-                VirtualDisplay vd = (VirtualDisplay) dmCls.getMethod("createVirtualDisplay", vdcCls).invoke(dm, vdc);
-                if (vd != null) {
-                    return new MirrorDisplay(vd);
-                }
-            } catch (Throwable ignored) {
-            }
+        } catch (Throwable ignored) {
         }
 
         // Reflection fallback for SurfaceControl (API < 34 or secondary display), ALWAYS secure=false.
@@ -5604,6 +5864,8 @@ public final class AgentHelper {
             fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
             fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
+            // Repeat previous surface frame after 100ms of inactivity so static screens emit keyframes cleanly.
+            fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
             if (pair[0] > 0) {
                 fmt.setInteger(MediaFormat.KEY_PROFILE, pair[0]);
             }
@@ -5936,13 +6198,16 @@ public final class AgentHelper {
                 }
                 try {
                     OutputStream out = client.getOutputStream();
+                    byte[] hdr12 = new byte[12];
                     // 12-byte stream header: codec_id ("h264" u32 BE) + width (u32 BE) + height (u32 BE).
-                    writeIntBE(out, VIDEO_CODEC_ID_H264);
-                    writeIntBE(out, initW);
-                    writeIntBE(out, initH);
+                    putIntBE(hdr12, 0, VIDEO_CODEC_ID_H264);
+                    putIntBE(hdr12, 4, initW);
+                    putIntBE(hdr12, 8, initH);
+                    out.write(hdr12, 0, 12);
                     if (cfg != null && cfg.length > 0) {
-                        writeLongBE(out, VIDEO_PTS_FLAG_CONFIG);
-                        writeIntBE(out, cfg.length);
+                        putLongBE(hdr12, 0, VIDEO_PTS_FLAG_CONFIG);
+                        putIntBE(hdr12, 8, cfg.length);
+                        out.write(hdr12, 0, 12);
                         out.write(cfg);
                     }
                     out.flush();
@@ -5959,8 +6224,9 @@ public final class AgentHelper {
                         if (pkt == null) {
                             continue;
                         }
-                        writeLongBE(out, pkt.ptsAndFlags);
-                        writeIntBE(out, pkt.data.length);
+                        putLongBE(hdr12, 0, pkt.ptsAndFlags);
+                        putIntBE(hdr12, 8, pkt.data.length);
+                        out.write(hdr12, 0, 12);
                         out.write(pkt.data);
                         out.flush();
                     }
@@ -6230,16 +6496,19 @@ public final class AgentHelper {
                     try {
                         record.startRecording();
                         OutputStream out = client.getOutputStream();
+                        byte[] hdr12 = new byte[12];
                         // 12-byte header: codec ("raw " u32 BE) + sample_rate (u32 BE) + channels (u32 BE).
-                        writeIntBE(out, AUDIO_CODEC_RAW);
-                        writeIntBE(out, sampleRate);
-                        writeIntBE(out, channels);
+                        putIntBE(hdr12, 0, AUDIO_CODEC_RAW);
+                        putIntBE(hdr12, 4, sampleRate);
+                        putIntBE(hdr12, 8, channels);
+                        out.write(hdr12, 0, 12);
                         out.flush();
 
                         while (running.get()) {
                             int n = record.read(buf, 0, buf.length);
                             if (n > 0) {
-                                writeIntBE(out, n);
+                                putIntBE(hdr12, 0, n);
+                                out.write(hdr12, 0, 4);
                                 out.write(buf, 0, n);
                                 out.flush();
                             } else if (n < 0) {
@@ -6799,22 +7068,22 @@ public final class AgentHelper {
         return true;
     }
 
-    private static void writeIntBE(OutputStream out, int v) throws IOException {
-        out.write((v >>> 24) & 0xFF);
-        out.write((v >>> 16) & 0xFF);
-        out.write((v >>> 8) & 0xFF);
-        out.write(v & 0xFF);
+    private static void putIntBE(byte[] buf, int off, int v) {
+        buf[off] = (byte) (v >>> 24);
+        buf[off + 1] = (byte) (v >>> 16);
+        buf[off + 2] = (byte) (v >>> 8);
+        buf[off + 3] = (byte) v;
     }
 
-    private static void writeLongBE(OutputStream out, long v) throws IOException {
-        out.write((int) (v >>> 56) & 0xFF);
-        out.write((int) (v >>> 48) & 0xFF);
-        out.write((int) (v >>> 40) & 0xFF);
-        out.write((int) (v >>> 32) & 0xFF);
-        out.write((int) (v >>> 24) & 0xFF);
-        out.write((int) (v >>> 16) & 0xFF);
-        out.write((int) (v >>> 8) & 0xFF);
-        out.write((int) v & 0xFF);
+    private static void putLongBE(byte[] buf, int off, long v) {
+        buf[off] = (byte) (v >>> 56);
+        buf[off + 1] = (byte) (v >>> 48);
+        buf[off + 2] = (byte) (v >>> 40);
+        buf[off + 3] = (byte) (v >>> 32);
+        buf[off + 4] = (byte) (v >>> 24);
+        buf[off + 5] = (byte) (v >>> 16);
+        buf[off + 6] = (byte) (v >>> 8);
+        buf[off + 7] = (byte) v;
     }
 
     private static byte[] decodeHex(String hex) {

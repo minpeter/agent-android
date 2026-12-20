@@ -159,6 +159,15 @@ pub(super) fn check_dangerous_key_or_messenger_submit(
     None
 }
 
+pub(crate) fn sha256_digest_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
 pub(super) fn hash_action_args(req: &AndroidAction) -> String {
     let mut val = serde_json::to_value(req).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
@@ -167,7 +176,7 @@ pub(super) fn hash_action_args(req: &AndroidAction) -> String {
     let bytes = serde_json::to_vec(&val).unwrap_or_default();
     let mut h = Sha256::new();
     h.update(&bytes);
-    format!("{:x}", h.finalize())
+    sha256_digest_hex(h.finalize().as_slice())
 }
 
 pub(super) fn point_in_ax_bounds(x: i32, y: i32, b: AxBounds) -> bool {
@@ -335,7 +344,7 @@ pub(super) fn ax_tree_scroll_fingerprint(nodes: &[AxNode]) -> String {
         h.update(n.bounds.height.to_le_bytes());
         h.update(b"\n");
     }
-    format!("{:x}", h.finalize())
+    sha256_digest_hex(h.finalize().as_slice())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

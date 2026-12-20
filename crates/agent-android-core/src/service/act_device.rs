@@ -79,6 +79,139 @@ impl AndroidClient {
         })
     }
 
+    /// Unified local manual stop: records `pause.json`, advances takeover generation,
+    /// and releases active injected inputs without layering overlapping `estop.json` latches.
+    pub async fn stop_manual(
+        &self,
+        reason: Option<String>,
+        serial: Option<&str>,
+    ) -> CoreResult<Value> {
+        let eff_reason = reason.or_else(|| Some("stopped by user".to_string()));
+        self.policy.pause(eff_reason);
+        let takeover_gen = self.takeover_guard.increment().ok();
+        let release_res = self
+            .backend
+            .release_all_inputs(self.eff_serial(serial))
+            .await;
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "paused": true,
+            "stopped": true,
+            "reason": self.policy.pause_reason(),
+            "takeover_generation": takeover_gen,
+            "inputs_released": release_res.is_ok(),
+            "hid_released": release_res.is_ok(),
+        });
+        if let Err(err) = release_res {
+            out["release_error"] = json!({
+                "error": err.code(),
+                "message": err.to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Release active injected inputs for human interaction without latching `PAUSED_BY_HUMAN`.
+    /// Used by MCP/RPC `android_pause` / `pause` so agents cannot trap the operator behind
+    /// a persistent manual lock.
+    pub async fn release_control_for_human(
+        &self,
+        reason: Option<String>,
+        serial: Option<&str>,
+    ) -> CoreResult<Value> {
+        let release_res = self
+            .backend
+            .release_all_inputs(self.eff_serial(serial))
+            .await;
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "paused": false,
+            "reason": reason,
+            "inputs_released": release_res.is_ok(),
+            "hid_released": release_res.is_ok(),
+            "note": "Released active inputs for human interaction without setting a persistent manual stop; run `agent-android stop` locally to halt AI mutations.",
+        });
+        if let Err(err) = release_res {
+            out["release_error"] = json!({
+                "error": err.code(),
+                "message": err.to_string(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Clear all secondary/legacy latch files (`estop.json`, `taint.json`,
+    /// `session_taint.json`, `kill_switch.json`, `quarantine/*.quarantine.json`,
+    /// `hid-quarantine/*.quarantine.json`, and per-device subdirs) so a single
+    /// `agent-android resume` (or `agent-android stop --clear`) always restores control.
+    pub fn clear_legacy_locks(&self) {
+        fn remove_regular_file(path: &Path) {
+            if let Ok(meta) = std::fs::symlink_metadata(path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        // Clear root-level legacy latches (never following symlinks).
+        for name in [
+            "estop.json",
+            "taint.json",
+            "session_taint.json",
+            "kill_switch.json",
+        ] {
+            remove_regular_file(&self.runtime_dir.join(name));
+        }
+
+        // Clear in-memory taint tracker (and persist cleared state).
+        self.taint.clear_on_observe("operator_resume");
+
+        // Clear quarantine directories (`quarantine/` and legacy `hid-quarantine/`).
+        for qdir in [
+            self.quarantine.quarantine_dir(),
+            self.runtime_dir.join("hid-quarantine"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(&qdir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".quarantine.json"))
+                    {
+                        remove_regular_file(&path);
+                    }
+                }
+            }
+        }
+
+        // Clear any per-device subdirs under `<runtime_dir>/devices/*/`.
+        let devices_dir = self.runtime_dir.join("devices");
+        if let Ok(entries) = std::fs::read_dir(&devices_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                {
+                    for rel in [
+                        "estop.json",
+                        "taint.json",
+                        "session_taint.json",
+                        "kill_switch.json",
+                        "device-control/estop.json",
+                        "mock-control/estop.json",
+                    ] {
+                        remove_regular_file(&path.join(rel));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn resume(&self, operator_cli: bool) -> CoreResult<Value> {
         if !operator_cli {
             self.policy.resume(false)?;
@@ -94,17 +227,19 @@ impl AndroidClient {
             )?;
         }
         self.policy.resume(operator_cli)?;
+        self.clear_legacy_locks();
         let takeover_gen = self.takeover_guard.increment()?;
         Ok(json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
             "paused": false,
             "resumed": true,
+            "legacy_locks_cleared": true,
             "takeover_generation": takeover_gen,
         }))
     }
 
-    /// Operator-only local terminal resume clearing `<runtime_dir>/pause.json`.
+    /// Operator-only local terminal resume clearing `<runtime_dir>/pause.json` and all legacy locks.
     /// Never callable over daemon IPC or MCP.
     pub fn resume_local(&self) -> CoreResult<Value> {
         self.resume(true)
@@ -226,11 +361,6 @@ impl AndroidClient {
     pub async fn keep_awake_heartbeat(&self, serial: Option<&str>) -> CoreResult<Value> {
         self.estop.check_fast()?;
         self.enforce_control_enabled_and_not_paused("keep_awake_heartbeat")?;
-        let eff_serial = self.effective_quarantine_serial(serial);
-        self.quarantine.assert_not_quarantined(&eff_serial)?;
-        if eff_serial != "default" {
-            self.quarantine.assert_not_quarantined("default")?;
-        }
         self.taint.assert_clean()?;
         if self.control_lock.has_active_lease().unwrap_or(false) {
             let keys: Vec<String> = self

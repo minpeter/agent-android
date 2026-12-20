@@ -19,12 +19,18 @@ use image::imageops::{self, FilterType};
 use crate::error::{VisionError, VisionResult};
 use crate::ocr::{BBox, OcrEngine, UiElement};
 
-/// Default longest-side limit for DBNet input (PP-OCR `det_limit_side_len`).
-pub const DEFAULT_DBNET_LIMIT_SIDE_LEN: u32 = 960;
+/// Default longest-side limit for DBNet input (PP-OCRv5 `det_limit_side_len`).
+pub const DEFAULT_DBNET_LIMIT_SIDE_LEN: u32 = 1088;
+/// Environment override for DBNet longest-side limit (`320..=2048`).
+pub const DBNET_MAX_SIDE_ENV: &str = "AGENT_ANDROID_DBNET_MAX_SIDE";
 /// Recognition input height (PP-OCRv4 / v5 `rec_image_shape = [3, 48, W]`).
 pub const CRNN_INPUT_HEIGHT: u32 = 48;
 /// Widest recognition input (crops wider than this after resizing are squeezed to fit).
 pub const CRNN_MAX_WIDTH: u32 = 1600;
+/// Maximum aspect-width ratio within a single CRNN recognition bucket before starting a new batch.
+pub const CRNN_BUCKET_MAX_RATIO: f32 = 1.35;
+/// Maximum absolute right-padding (px) tolerated within a single CRNN recognition bucket.
+pub const CRNN_BUCKET_MAX_PAD_PX: u32 = 64;
 /// Default DBNet binarization threshold (`det_db_thresh`).
 pub const DEFAULT_DBNET_THRESHOLD: f32 = 0.3;
 /// Default mean-probability filter for a detected box (`det_db_box_thresh`).
@@ -32,7 +38,7 @@ pub const DEFAULT_DBNET_BOX_THRESHOLD: f32 = 0.6;
 /// Default unclip ratio (`det_db_unclip_ratio`).
 pub const DEFAULT_DBNET_UNCLIP_RATIO: f32 = 1.5;
 
-/// ImageNet mean / std (RGB order) used by PP-OCR detection models.
+/// ImageNet mean / std applied to OpenCV-style BGR channels `(B, G, R)` by PP-OCRv5 DBNet.
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
@@ -64,8 +70,33 @@ fn round_to_multiple_of_32(v: f32) -> u32 {
     (((v / 32.0).round() as u32).max(1)) * 32
 }
 
-/// Resize so the longest side is at most `limit_side_len`, round both sides to a multiple of 32
-/// and apply ImageNet normalization, producing an NCHW `f32` tensor.
+/// Resolve the DBNet longest-side limit, honoring `AGENT_ANDROID_DBNET_MAX_SIDE` (`320..=2048`).
+pub fn resolve_dbnet_max_side() -> u32 {
+    std::env::var(DBNET_MAX_SIDE_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(320, 2048))
+        .unwrap_or(DEFAULT_DBNET_LIMIT_SIDE_LEN)
+}
+
+/// Compute DBNet resized `(width, height)` (multiples of 32) keeping the longest edge `<= limit_side_len`.
+pub fn compute_dbnet_resize_dims(orig_w: u32, orig_h: u32, limit_side_len: u32) -> (u32, u32) {
+    let limit = limit_side_len.max(32);
+    let max_side = orig_w.max(orig_h);
+    let ratio = if max_side > limit {
+        limit as f32 / max_side as f32
+    } else {
+        1.0
+    };
+    (
+        round_to_multiple_of_32(orig_w as f32 * ratio),
+        round_to_multiple_of_32(orig_h as f32 * ratio),
+    )
+}
+
+/// Apply dark-mode gamma lift when needed, resize so the longest side is at most `limit_side_len`
+/// (rounded to a multiple of 32), and apply PP-OCRv5 BGR ImageNet normalization, producing a
+/// contiguous NCHW `f32` tensor `[1, 3, height, width]`.
 pub fn preprocess_dbnet_image(img: &RgbImage, limit_side_len: u32) -> VisionResult<DbnetInput> {
     let (ow, oh) = img.dimensions();
     if ow == 0 || oh == 0 {
@@ -73,28 +104,22 @@ pub fn preprocess_dbnet_image(img: &RgbImage, limit_side_len: u32) -> VisionResu
             "DBNet input image has zero size".into(),
         ));
     }
-    let limit = limit_side_len.max(32);
-    let max_side = ow.max(oh);
-    let ratio = if max_side > limit {
-        limit as f32 / max_side as f32
-    } else {
-        1.0
-    };
-    let nw = round_to_multiple_of_32(ow as f32 * ratio);
-    let nh = round_to_multiple_of_32(oh as f32 * ratio);
+    let lifted = crate::onnx_vision::apply_dark_mode_gamma_lift(img);
+    let (nw, nh) = compute_dbnet_resize_dims(ow, oh, limit_side_len);
     let resized;
-    let src = if (nw, nh) == (ow, oh) {
-        img
+    let src: &RgbImage = if (nw, nh) == (ow, oh) {
+        lifted.as_ref()
     } else {
-        resized = imageops::resize(img, nw, nh, FilterType::Triangle);
+        resized = imageops::resize(lifted.as_ref(), nw, nh, FilterType::Triangle);
         &resized
     };
     let plane = (nw * nh) as usize;
     let mut data = vec![0.0f32; 3 * plane];
     for (i, px) in src.pixels().enumerate() {
-        for c in 0..3 {
-            data[c * plane + i] = (f32::from(px.0[c]) / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
-        }
+        // Canonical OpenCV / PaddleOCR BGR channel order: ch0=B, ch1=G, ch2=R.
+        data[i] = (f32::from(px.0[2]) / 255.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0];
+        data[plane + i] = (f32::from(px.0[1]) / 255.0 - IMAGENET_MEAN[1]) / IMAGENET_STD[1];
+        data[2 * plane + i] = (f32::from(px.0[0]) / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
     }
     Ok(DbnetInput {
         data,
@@ -685,29 +710,57 @@ fn padded_crnn_width(content_w: u32) -> u32 {
     (content_w.div_ceil(8) * 8).max(48)
 }
 
-/// Fill a `[3, 48, padded_w]` plane block with the normalized `fill` colour, then draw `resized`.
-fn write_crnn_plane(out: &mut [f32], resized: &RgbImage, padded_w: u32, fill: [u8; 3]) {
-    let plane = (CRNN_INPUT_HEIGHT * padded_w) as usize;
-    for (c, &f) in fill.iter().enumerate() {
-        out[c * plane..(c + 1) * plane].fill(crnn_norm(f));
+/// Partition sorted recognition crop widths into width-homogeneous batches so short and very
+/// wide crops never share a batch (preventing excessive right-padding waste and CTC dilution).
+pub fn partition_rec_batches(
+    widths: &[u32],
+    max_batch: usize,
+    max_ratio: f32,
+    max_pad_px: u32,
+) -> Vec<std::ops::Range<usize>> {
+    if widths.is_empty() || max_batch == 0 {
+        return Vec::new();
     }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < widths.len() {
+        let first_w = widths[start].max(1);
+        let mut end = start + 1;
+        while end < widths.len() && (end - start) < max_batch {
+            let w = widths[end];
+            if (w as f32) > (first_w as f32) * max_ratio && w.saturating_sub(first_w) > max_pad_px {
+                break;
+            }
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
+
+/// Write `resized` into a zero-initialized `[3, 48, padded_w]` NCHW block in canonical
+/// OpenCV / PaddleOCR BGR channel order (`ch0=B, ch1=G, ch2=R`), leaving right-padding as
+/// PP-OCRv5's canonical `0.0f32` neutral pad.
+fn write_crnn_plane(out: &mut [f32], resized: &RgbImage, padded_w: u32) {
+    let plane = (CRNN_INPUT_HEIGHT * padded_w) as usize;
     for (x, y, px) in resized.enumerate_pixels() {
         let i = (y * padded_w + x) as usize;
-        for c in 0..3 {
-            out[c * plane + i] = crnn_norm(px.0[c]);
-        }
+        out[i] = crnn_norm(px.0[2]);
+        out[plane + i] = crnn_norm(px.0[1]);
+        out[2 * plane + i] = crnn_norm(px.0[0]);
     }
 }
 
-/// Crop `bounds` from `img`, resize to height 48 preserving aspect ratio, normalize to
-/// `[-1, 1]` (`(v / 255 - 0.5) / 0.5`) and right-pad to a multiple of 8 (min 48) with the
-/// normalized [`border_median_rgb`] colour of the crop.
+/// Crop `bounds` from `img`, resize to height 48 preserving aspect ratio, normalize in BGR order
+/// to `[-1, 1]` (`(v / 255 - 0.5) / 0.5`), and right-pad to a multiple of 8 (min 48) with
+/// canonical PP-OCRv5 `0.0f32` zero-padding.
 pub fn preprocess_crnn_crop(img: &RgbImage, bounds: BBox) -> VisionResult<CrnnInput> {
     let crop = crop_rgb(img, bounds)?;
     let (resized, content_w) = resize_for_crnn(&crop);
     let padded_w = padded_crnn_width(content_w);
     let mut data = vec![0.0f32; 3 * (CRNN_INPUT_HEIGHT * padded_w) as usize];
-    write_crnn_plane(&mut data, &resized, padded_w, border_median_rgb(&resized));
+    write_crnn_plane(&mut data, &resized, padded_w);
     Ok(CrnnInput {
         data,
         width: padded_w,
@@ -732,9 +785,10 @@ pub struct CrnnBatchInput {
     pub indices: Vec<usize>,
 }
 
-/// Build width-sorted recognition batches of at most `max_batch_size` crops (`0` falls back to
-/// [`CRNN_BATCH_SIZE`]). Crops are sorted by resized width so each batch pads little; each crop
-/// is right-padded to the batch width with its own [`border_median_rgb`] colour.
+/// Build width-sorted, width-ratio-bucketed recognition batches of at most `max_batch_size` crops
+/// (`0` falls back to [`CRNN_BATCH_SIZE`]). Crops are sorted by resized width and partitioned via
+/// [`partition_rec_batches`] (`max_ratio = 1.35`, `max_pad_px = 64`), then right-padded with
+/// canonical PP-OCRv5 `0.0f32` zero-padding in BGR channel order.
 pub fn preprocess_crnn_batch(crops: &[RgbImage], max_batch_size: usize) -> Vec<CrnnBatchInput> {
     let chunk = if max_batch_size == 0 {
         CRNN_BATCH_SIZE
@@ -750,31 +804,33 @@ pub fn preprocess_crnn_batch(crops: &[RgbImage], max_batch_size: usize) -> Vec<C
         })
         .collect();
     resized.sort_by_key(|(i, _, w)| (*w, *i));
-    resized
-        .chunks(chunk)
-        .map(|group| {
-            let max_w = group.iter().map(|(_, _, w)| *w).max().unwrap_or(1);
-            let width = padded_crnn_width(max_w);
-            let per = 3 * (CRNN_INPUT_HEIGHT * width) as usize;
-            let mut data = vec![0.0f32; per * group.len()];
-            for (slot, (_, img, _)) in group.iter().enumerate() {
-                write_crnn_plane(
-                    &mut data[slot * per..(slot + 1) * per],
-                    img,
-                    width,
-                    border_median_rgb(img),
-                );
-            }
-            CrnnBatchInput {
-                data,
-                batch: group.len(),
-                width,
-                height: CRNN_INPUT_HEIGHT,
-                resized_widths: group.iter().map(|(_, _, w)| *w).collect(),
-                indices: group.iter().map(|(i, _, _)| *i).collect(),
-            }
-        })
-        .collect()
+    let widths: Vec<u32> = resized.iter().map(|(_, _, w)| *w).collect();
+    partition_rec_batches(
+        &widths,
+        chunk,
+        CRNN_BUCKET_MAX_RATIO,
+        CRNN_BUCKET_MAX_PAD_PX,
+    )
+    .into_iter()
+    .map(|range| {
+        let group = &resized[range];
+        let max_w = group.iter().map(|(_, _, w)| *w).max().unwrap_or(1);
+        let width = padded_crnn_width(max_w);
+        let per = 3 * (CRNN_INPUT_HEIGHT * width) as usize;
+        let mut data = vec![0.0f32; per * group.len()];
+        for (slot, (_, img, _)) in group.iter().enumerate() {
+            write_crnn_plane(&mut data[slot * per..(slot + 1) * per], img, width);
+        }
+        CrnnBatchInput {
+            data,
+            batch: group.len(),
+            width,
+            height: CRNN_INPUT_HEIGHT,
+            resized_widths: group.iter().map(|(_, _, w)| *w).collect(),
+            indices: group.iter().map(|(i, _, _)| *i).collect(),
+        }
+    })
+    .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,7 +1059,7 @@ pub struct OnnxOcrOptions {
 impl Default for OnnxOcrOptions {
     fn default() -> Self {
         Self {
-            limit_side_len: DEFAULT_DBNET_LIMIT_SIDE_LEN,
+            limit_side_len: resolve_dbnet_max_side(),
             decode: DbnetDecodeOptions::default(),
             min_confidence: 35.0,
             merge_script_fragments: true,
@@ -1094,21 +1150,15 @@ pub fn run_onnx_ocr_with_options(
 
         let input = preprocess_dbnet_image(&rgb, opts.limit_side_len)?;
         let (h, w) = (input.height as usize, input.width as usize);
-        let (dims, prob) = run_f32(&det, [1, 3, h, w], input.data.clone())?;
+        let (orig_w, orig_h) = (input.orig_width, input.orig_height);
+        let (dims, prob) = run_f32(&det, [1, 3, h, w], input.data)?;
         if dims.len() < 2 {
             return Err(VisionError::Backend(format!(
                 "unexpected DBNet output rank: {dims:?}"
             )));
         }
         let (map_h, map_w) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-        let boxes = decode_dbnet_prob_map(
-            &prob,
-            map_w,
-            map_h,
-            input.orig_width,
-            input.orig_height,
-            &opts.decode,
-        )?;
+        let boxes = decode_dbnet_prob_map(&prob, map_w, map_h, orig_w, orig_h, &opts.decode)?;
 
         let mut crops = Vec::with_capacity(boxes.len());
         let mut crop_boxes = Vec::with_capacity(boxes.len());
@@ -1119,11 +1169,12 @@ pub fn run_onnx_ocr_with_options(
             }
         }
         let mut decoded: Vec<Option<CtcDecoded>> = vec![None; crops.len()];
-        for batch in preprocess_crnn_batch(&crops, CRNN_BATCH_SIZE) {
+        for mut batch in preprocess_crnn_batch(&crops, CRNN_BATCH_SIZE) {
+            let batch_data = std::mem::take(&mut batch.data);
             let (rdims, logits) = run_f32(
                 &rec,
                 [batch.batch, 3, batch.height as usize, batch.width as usize],
-                batch.data.clone(),
+                batch_data,
             )?;
             if rdims.len() != 3 || rdims[2] == 0 {
                 return Err(VisionError::Backend(format!(
@@ -1215,19 +1266,35 @@ mod tests {
     }
 
     #[test]
-    fn dbnet_preprocess_resizes_to_multiple_of_32_and_normalizes() {
+    fn dbnet_preprocess_resizes_to_multiple_of_32_and_normalizes_bgr() {
+        // Mean luma of (255, 0, 128) is ~90.8 >= 85.0 so dark-mode lift is not triggered.
         let img = RgbImage::from_pixel(100, 50, Rgb([255, 0, 128]));
-        let input = preprocess_dbnet_image(&img, 960).unwrap();
+        let input = preprocess_dbnet_image(&img, DEFAULT_DBNET_LIMIT_SIDE_LEN).unwrap();
+        assert_eq!(DEFAULT_DBNET_LIMIT_SIDE_LEN, 1088);
         assert_eq!((input.width, input.height), (96, 64));
         assert_eq!((input.orig_width, input.orig_height), (100, 50));
         assert_eq!(input.data.len(), 3 * 96 * 64);
         let plane = 96 * 64;
-        let r = (1.0 - 0.485) / 0.229;
+        // Canonical PaddleOCR BGR channel order: ch0=B(128), ch1=G(0), ch2=R(255).
+        let b = (128.0 / 255.0 - 0.485) / 0.229;
         let g = (0.0 - 0.456) / 0.224;
-        let b = (128.0 / 255.0 - 0.406) / 0.225;
-        assert!((input.data[0] - r).abs() < 1e-4);
-        assert!((input.data[plane] - g).abs() < 1e-4);
-        assert!((input.data[2 * plane + 10] - b).abs() < 1e-3);
+        let r = (1.0 - 0.406) / 0.225;
+        assert!((input.data[0] - b).abs() < 1e-3, "ch0 must be B");
+        assert!((input.data[plane] - g).abs() < 1e-4, "ch1 must be G");
+        assert!(
+            (input.data[2 * plane + 10] - r).abs() < 1e-3,
+            "ch2 must be R"
+        );
+
+        // Dark-mode screenshot (mean luma 40 < 85) gets gamma-lifted before BGR normalization.
+        let dark = RgbImage::from_pixel(64, 64, Rgb([40, 40, 40]));
+        let dark_in = preprocess_dbnet_image(&dark, DEFAULT_DBNET_LIMIT_SIDE_LEN).unwrap();
+        let lifted = ((40.0f32 / 255.0).powf(crate::onnx_vision::DARK_MODE_GAMMA) * 255.0).round();
+        let expected_b = (lifted / 255.0 - 0.485) / 0.229;
+        assert!(
+            (dark_in.data[0] - expected_b).abs() < 1e-3,
+            "dark screenshot must be gamma-lifted before DBNet"
+        );
     }
 
     #[test]
@@ -1310,11 +1377,19 @@ mod tests {
         assert!((c.data[0] + 1.0).abs() < 1e-3, "black -> -1");
         assert!((c.data[48 * 192 - 1] - 1.0).abs() < 1e-3, "white -> +1");
 
-        // Tall narrow crop is padded up to width 48 with the (white) border median colour.
+        // Tall narrow crop is right-padded up to width 48 with canonical PP-OCRv5 0.0f32.
         let t = preprocess_crnn_crop(&img, BBox::new(100, 0, 10, 100)).unwrap();
         assert_eq!(t.width, 48);
         assert_eq!(t.content_width, 5);
-        assert!((t.data[10] - 1.0).abs() < 1e-3, "padding is border median");
+        assert!(t.data[10].abs() < 1e-6, "padding must be canonical 0.0f32");
+
+        // BGR channel order check on a distinct RGB crop (R=255, G=0, B=0 -> ch0=-1, ch1=-1, ch2=+1).
+        let red = RgbImage::from_pixel(48, 48, Rgb([255, 0, 0]));
+        let rc = preprocess_crnn_crop(&red, BBox::new(0, 0, 48, 48)).unwrap();
+        let plane = 48 * 48;
+        assert!((rc.data[0] + 1.0).abs() < 1e-3, "ch0=B=0 -> -1.0");
+        assert!((rc.data[plane] + 1.0).abs() < 1e-3, "ch1=G=0 -> -1.0");
+        assert!((rc.data[2 * plane] - 1.0).abs() < 1e-3, "ch2=R=255 -> +1.0");
         assert!(preprocess_crnn_crop(&img, BBox::new(500, 500, 10, 10)).is_err());
     }
 
@@ -1574,7 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn crnn_batch_sorts_by_width_pads_with_border_median_and_chunks() {
+    fn crnn_batch_sorts_by_width_zero_pads_and_width_ratio_buckets() {
         let white = |w, h| RgbImage::from_pixel(w, h, Rgb([255, 255, 255]));
         let mut dark = RgbImage::from_pixel(48, 48, Rgb([0, 0, 0]));
         dark.put_pixel(20, 20, Rgb([255, 255, 255]));
@@ -1587,31 +1662,40 @@ mod tests {
             white(480, 48),
         ];
         let batches = preprocess_crnn_batch(&crops, 2);
-        assert_eq!(batches.len(), 3);
+        // Sorted widths: [48, 96, 96, 192, 480]. Width-ratio bucketing prevents 96 from sharing a batch with 192!
+        assert_eq!(batches.len(), 4);
         assert_eq!(batches[0].indices, vec![1, 0]);
         assert_eq!(batches[0].resized_widths, vec![48, 96]);
         assert_eq!(batches[0].width, 96);
         assert_eq!(batches[0].batch, 2);
         assert_eq!(batches[0].data.len(), 2 * 3 * 48 * 96);
-        assert_eq!(batches[1].indices, vec![3, 2]);
-        assert_eq!(batches[1].width, 192);
-        assert_eq!(batches[2].indices, vec![4]);
-        assert_eq!(batches[2].width, 480);
-        // The dark crop is padded with its own (black -> -1.0) border median, not zero.
+        assert_eq!(batches[1].indices, vec![3]);
+        assert_eq!(batches[1].width, 96);
+        assert_eq!(batches[2].indices, vec![2]);
+        assert_eq!(batches[2].width, 192);
+        assert_eq!(batches[3].indices, vec![4]);
+        assert_eq!(batches[3].width, 480);
+        let bucketed = preprocess_crnn_batch(&crops, 0);
+        assert_eq!(
+            bucketed.len(),
+            3,
+            "width-ratio bucketing splits wide outliers: {bucketed:?}"
+        );
+        assert_eq!(bucketed[0].resized_widths, vec![48, 96, 96]);
+        assert_eq!(bucketed[1].resized_widths, vec![192]);
+        assert_eq!(bucketed[2].resized_widths, vec![480]);
+
+        // The dark crop is right-padded with canonical 0.0f32, not border median (-1.0).
         let plane = 48 * 96;
         let last_col = 95;
-        assert!((batches[0].data[last_col] + 1.0).abs() < 1e-3);
-        assert!((batches[0].data[plane + last_col] + 1.0).abs() < 1e-3);
-        // The white crop in slot 1 is padded white (+1.0) where it is not padded at all.
+        assert!(batches[0].data[last_col].abs() < 1e-6);
+        assert!(batches[0].data[plane + last_col].abs() < 1e-6);
+        // The white crop in slot 1 has white (+1.0) inside its real content width.
         let slot1 = 3 * plane;
         assert!((batches[0].data[slot1 + 10] - 1.0).abs() < 1e-3);
-        // All indices covered exactly once; batch size 0 falls back to the default of 16.
-        let all: Vec<usize> = preprocess_crnn_batch(&crops, 0)
-            .iter()
-            .flat_map(|b| b.indices.clone())
-            .collect();
+        // All indices covered exactly once.
+        let all: Vec<usize> = bucketed.iter().flat_map(|b| b.indices.clone()).collect();
         assert_eq!(all.len(), 5);
-        assert_eq!(preprocess_crnn_batch(&crops, 0).len(), 1);
         assert!(preprocess_crnn_batch(&[], 16).is_empty());
         // Degenerate crops do not panic.
         let degenerate = preprocess_crnn_batch(&[RgbImage::new(0, 0)], 4);

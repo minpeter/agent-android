@@ -21,7 +21,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::process::Child;
@@ -29,7 +28,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::adb::{AdbClient, validate_remote_push_path};
+use crate::adb::{AdbClient, sha256_hex, validate_remote_push_path};
 use crate::audio::parse_secret_hex;
 use crate::ax::parse_helper_ax_dump;
 use crate::error::{ProtocolError, ProtocolResult};
@@ -43,7 +42,7 @@ pub const HELPER_DEX_REV: u32 = 8;
 pub const HELPER_V7_MIN_REV: u32 = 7;
 /// SHA-256 of `assets/agent-android-helper.dex` (rebuilt via `scripts/build_helper_dex.sh`).
 pub const EMBEDDED_HELPER_DEX_SHA256: &str =
-    "e4a5c4647162aec5126df262e90c3114f60ac8ba6d445f1137c156948441499c";
+    "11461d2b8f2e3f6aaad46f922a9ae1127350a5aa9a1cb3da632cc410badd37db";
 
 /// Compiled clean-room `agent-android-helper.dex` embedded directly in the binary.
 pub const EMBEDDED_HELPER_DEX: &[u8] = include_bytes!("../assets/agent-android-helper.dex");
@@ -55,9 +54,7 @@ pub const HELPER_NICE_NAME: &str = "agent-android-helper";
 
 /// SHA-256 hex digest of the embedded `agent-android-helper.dex`.
 pub fn embedded_helper_dex_sha256() -> String {
-    let mut h = Sha256::new();
-    h.update(EMBEDDED_HELPER_DEX);
-    format!("{:x}", h.finalize())
+    sha256_hex(EMBEDDED_HELPER_DEX)
 }
 
 /// Materialize the helper DEX to a local path (honoring `AGENT_ANDROID_HELPER_DEX` override).
@@ -72,11 +69,7 @@ pub fn materialize_helper_dex(runtime_dir: &std::path::Path) -> ProtocolResult<P
     let target = runtime_dir.join("agent-android-helper.dex");
     let expected = embedded_helper_dex_sha256();
     let needs_write = match std::fs::read(&target) {
-        Ok(existing) => {
-            let mut h = Sha256::new();
-            h.update(&existing);
-            format!("{:x}", h.finalize()) != expected
-        }
+        Ok(existing) => sha256_hex(&existing) != expected,
         Err(_) => true,
     };
     if needs_write {

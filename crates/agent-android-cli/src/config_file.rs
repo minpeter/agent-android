@@ -1,0 +1,417 @@
+//! Persistent user configuration (`agent-android config show|path|init|get|set|unset`).
+//!
+//! Stored in `$AGENT_ANDROID_CONFIG` or `$XDG_CONFIG_HOME/agent-android/config.toml`
+//! (falling back to `~/.config/agent-android/config.toml`) with `0600` Unix permissions.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agent_android_core::{CoreError, CoreResult};
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_ENV_VAR: &str = "AGENT_ANDROID_CONFIG";
+
+const ALLOWED_KEYS: &[&str] = &[
+    "serial",
+    "lang",
+    "model_dir",
+    "direct_adb",
+    "adb_host",
+    "adb_port",
+    "adb_path",
+];
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_adb: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_path: Option<String>,
+}
+
+impl UserConfig {
+    pub fn allowed_keys() -> &'static [&'static str] {
+        ALLOWED_KEYS
+    }
+
+    pub fn get(&self, key: &str) -> CoreResult<Option<&str>> {
+        match normalize_key(key)? {
+            "serial" => Ok(self.serial.as_deref()),
+            "lang" => Ok(self.lang.as_deref()),
+            "model_dir" => Ok(self.model_dir.as_deref()),
+            "direct_adb" => Ok(self.direct_adb.as_deref()),
+            "adb_host" => Ok(self.adb_host.as_deref()),
+            "adb_port" => Ok(self.adb_port.as_deref()),
+            "adb_path" => Ok(self.adb_path.as_deref()),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn set(&mut self, key: &str, value: String) -> CoreResult<()> {
+        let trimmed = value.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "config value for {key:?} must not be empty; use `config unset {key}` to clear"
+                ),
+            ));
+        }
+        match normalize_key(key)? {
+            "serial" => self.serial = Some(trimmed),
+            "lang" => {
+                let low = trimmed.to_ascii_lowercase();
+                if !matches!(low.as_str(), "en" | "ko") {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Invalid lang {trimmed:?}; expected en or ko"),
+                    ));
+                }
+                self.lang = Some(low);
+            }
+            "model_dir" => self.model_dir = Some(trimmed),
+            "direct_adb" => {
+                let low = trimmed.to_ascii_lowercase();
+                let norm = match low.as_str() {
+                    "1" | "true" | "yes" | "on" => "true",
+                    "0" | "false" | "no" | "off" => "false",
+                    _ => {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("Invalid direct_adb {trimmed:?}; expected true or false"),
+                        ));
+                    }
+                };
+                self.direct_adb = Some(norm.to_string());
+            }
+            "adb_host" => self.adb_host = Some(trimmed),
+            "adb_port" => {
+                let port: u16 = trimmed.parse().map_err(|_| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Invalid adb_port {trimmed:?}; expected 1..=65535"),
+                    )
+                })?;
+                if port == 0 {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "Invalid adb_port 0; expected 1..=65535",
+                    ));
+                }
+                self.adb_port = Some(port.to_string());
+            }
+            "adb_path" => self.adb_path = Some(trimmed),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub fn unset(&mut self, key: &str) -> CoreResult<()> {
+        match normalize_key(key)? {
+            "serial" => self.serial = None,
+            "lang" => self.lang = None,
+            "model_dir" => self.model_dir = None,
+            "direct_adb" => self.direct_adb = None,
+            "adb_host" => self.adb_host = None,
+            "adb_port" => self.adb_port = None,
+            "adb_path" => self.adb_path = None,
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub fn direct_adb_enabled(&self) -> bool {
+        self.direct_adb
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    }
+}
+
+fn normalize_key(raw: &str) -> CoreResult<&'static str> {
+    let low = raw.trim().to_ascii_lowercase().replace('-', "_");
+    ALLOWED_KEYS
+        .iter()
+        .copied()
+        .find(|&k| k == low)
+        .ok_or_else(|| {
+            CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported config key {raw:?}; supported keys: {}",
+                    ALLOWED_KEYS.join(", ")
+                ),
+            )
+        })
+}
+
+pub fn default_config_path() -> PathBuf {
+    if let Ok(raw) = std::env::var(CONFIG_ENV_VAR)
+        && !raw.trim().is_empty()
+    {
+        return PathBuf::from(raw.trim());
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg.trim())
+            .join("agent-android")
+            .join("config.toml");
+    }
+    dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("agent-android")
+        .join("config.toml")
+}
+
+/// Minimal flat `key = "value"` TOML loader (zero extra crate dependency).
+pub fn load_config_at(path: &Path) -> CoreResult<UserConfig> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(UserConfig::default()),
+        Err(err) => {
+            return Err(CoreError::coded(
+                "IO_ERROR",
+                format!("Failed reading config {}: {err}", path.display()),
+            ));
+        }
+    };
+    let mut cfg = UserConfig::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = unquote_toml_string(v.trim());
+        if ALLOWED_KEYS.contains(&key) && !val.is_empty() {
+            let _ = cfg.set(key, val);
+        }
+    }
+    Ok(cfg)
+}
+
+fn unquote_toml_string(raw: &str) -> String {
+    let s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn quote_toml_string(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for c in val.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Initialize a default `0600` config file if it does not already exist (or overwrite when `force`).
+pub fn init_config_at(path: &Path, force: bool) -> CoreResult<(UserConfig, bool)> {
+    if path.exists() && !force {
+        let existing = load_config_at(path)?;
+        return Ok((existing, false));
+    }
+    let cfg = UserConfig::default();
+    save_config_at(path, &cfg)?;
+    Ok((cfg, true))
+}
+
+pub fn save_config_at(path: &Path, cfg: &UserConfig) -> CoreResult<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(CoreError::coded(
+            "PATH_NOT_ALLOWED",
+            format!(
+                "Refusing to write config through symlink {}",
+                path.display()
+            ),
+        ));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut pairs: BTreeMap<&str, &str> = BTreeMap::new();
+    if let Some(ref v) = cfg.adb_host {
+        pairs.insert("adb_host", v);
+    }
+    if let Some(ref v) = cfg.adb_path {
+        pairs.insert("adb_path", v);
+    }
+    if let Some(ref v) = cfg.adb_port {
+        pairs.insert("adb_port", v);
+    }
+    if let Some(ref v) = cfg.direct_adb {
+        pairs.insert("direct_adb", v);
+    }
+    if let Some(ref v) = cfg.lang {
+        pairs.insert("lang", v);
+    }
+    if let Some(ref v) = cfg.model_dir {
+        pairs.insert("model_dir", v);
+    }
+    if let Some(ref v) = cfg.serial {
+        pairs.insert("serial", v);
+    }
+
+    let mut buf = String::from("# agent-android persistent CLI configuration (0600)\n");
+    for (k, v) in pairs {
+        buf.push_str(&format!("{k} = {}\n", quote_toml_string(v)));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let mut rand_bytes = [0u8; 8];
+    let _ = getrandom::fill(&mut rand_bytes);
+    let rand_hex: String = rand_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{seq}.{rand_hex}",
+        std::process::id(),
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(buf.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    #[cfg(windows)]
+    let rename_res = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            std::fs::rename(&tmp_path, path)
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, path);
+    if let Err(err) = rename_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_config_init_set_get_unset_and_0600_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("agent-android").join("config.toml");
+
+        let (initial, created) = init_config_at(&cfg_path, false).unwrap();
+        assert!(created);
+        assert_eq!(initial, UserConfig::default());
+        assert!(cfg_path.is_file());
+
+        // Second init without force is a no-op
+        let (_, created_again) = init_config_at(&cfg_path, false).unwrap();
+        assert!(!created_again);
+
+        let mut cfg = load_config_at(&cfg_path).unwrap();
+        cfg.set("lang", "ko".into()).unwrap();
+        cfg.set("serial", "R5CT123456A".into()).unwrap();
+        cfg.set("direct-adb", "true".into()).unwrap();
+        cfg.set("adb_port", "5037".into()).unwrap();
+        save_config_at(&cfg_path, &cfg).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "config.toml must have 0600 permissions");
+        }
+
+        let loaded = load_config_at(&cfg_path).unwrap();
+        assert_eq!(loaded.get("lang").unwrap(), Some("ko"));
+        assert_eq!(loaded.get("serial").unwrap(), Some("R5CT123456A"));
+        assert!(loaded.direct_adb_enabled());
+        assert_eq!(loaded.get("adb_port").unwrap(), Some("5037"));
+
+        // Invalid key / value fails closed
+        let mut bad = loaded;
+        assert!(bad.set("unknown_key", "x".into()).is_err());
+        assert!(bad.set("lang", "fr".into()).is_err());
+        assert!(bad.set("direct_adb", "maybe".into()).is_err());
+        assert!(bad.set("adb_port", "0".into()).is_err());
+        bad.unset("lang").unwrap();
+        assert_eq!(bad.get("lang").unwrap(), None);
+    }
+}

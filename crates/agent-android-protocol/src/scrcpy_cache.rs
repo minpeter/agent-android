@@ -19,13 +19,13 @@ use crate::error::{ProtocolError, ProtocolResult};
 use crate::scrcpy::find_scrcpy_server_jar;
 
 /// Pinned official Genymobile `scrcpy-server` release version.
-pub const SCRCPY_SERVER_VERSION: &str = "3.3.4";
+pub const SCRCPY_SERVER_VERSION: &str = "5.1";
 /// Official GitHub Release download URL for the pinned `scrcpy-server` JAR.
 pub const SCRCPY_SERVER_URL: &str =
-    "https://github.com/Genymobile/scrcpy/releases/download/v3.3.4/scrcpy-server-v3.3.4";
-/// Official SHA-256 checksum (from Genymobile `SHA256SUMS.txt` for `v3.3.4`).
+    "https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1";
+/// Official SHA-256 checksum (from Genymobile `v5.1` release asset digest).
 pub const SCRCPY_SERVER_SHA256: &str =
-    "8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e";
+    "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739";
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_JAR_BYTES: usize = 16 * 1024 * 1024;
@@ -335,7 +335,7 @@ mod tests {
     fn verify_scrcpy_jar_sha256_works_offline() {
         let dir = tempfile::tempdir().unwrap();
         let jar = dir.path().join("scrcpy-server.jar");
-        let payload = b"mock-scrcpy-jar-bytes-v3.3.4";
+        let payload = b"mock-scrcpy-jar-bytes-v5.1";
         std::fs::write(&jar, payload).unwrap();
         let digest = sha256_bytes_hex(payload);
 
@@ -375,7 +375,7 @@ mod tests {
         let (host, port, path) = parse_https_url(SCRCPY_SERVER_URL).unwrap();
         assert_eq!(host, "github.com");
         assert_eq!(port, 443);
-        assert!(path.ends_with("scrcpy-server-v3.3.4"));
+        assert!(path.ends_with("scrcpy-server-v5.1"));
         let decoded = decode_http_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
         assert_eq!(decoded, b"hello world");
     }

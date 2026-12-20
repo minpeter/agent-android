@@ -510,6 +510,14 @@ impl MpaChannel {
         lock(&self.state).config.clone()
     }
 
+    /// Drop cached codec parameter-set units (e.g. on mid-stream session resize / rotation
+    /// so late joiners never receive stale pre-resize SPS/PPS/VPS).
+    pub fn clear_config(&self) {
+        let mut st = lock(&self.state);
+        st.config.clear();
+        st.config_epoch_complete = false;
+    }
+
     /// Register a callback invoked (outside any internal lock) on demand edges.
     pub fn set_demand_callback(&self, cb: impl Fn(MpaDemandEvent) + Send + Sync + 'static) {
         *lock(&self.callback) = Some(Arc::new(cb));

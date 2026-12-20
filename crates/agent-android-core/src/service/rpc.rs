@@ -230,10 +230,86 @@ impl RpcDispatcher for AndroidClient {
                         "script": s,
                     }));
                 }
-                Err(CoreError::coded(
-                    "SCRIPT_LOCAL_ONLY",
-                    "Inline/named script execution runs inside the calling client process.",
-                ))
+                let src = if let Some(code) = params
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .or_else(|| params.get("script").and_then(Value::as_str))
+                {
+                    code.to_string()
+                } else if let Some(name) = params.get("name").and_then(Value::as_str) {
+                    crate::scripting::find_script(name)
+                        .ok_or_else(|| {
+                            CoreError::coded(
+                                "SCRIPT_NOT_FOUND",
+                                format!("Script '{name}' not found."),
+                            )
+                        })?
+                        .source
+                } else {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "script requires `code`, `name`, `list_only=true`, or `show`.",
+                    ));
+                };
+                let read_only = params
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let restrict_output_to_runtime = params
+                    .get("restrict_output_to_runtime")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let script_args = params
+                    .get("args")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let script_client =
+                    self.shared_for_script(if read_only { Some(false) } else { None });
+                let pause_flag = Arc::new(std::sync::atomic::AtomicBool::new(
+                    script_client.policy().is_paused(),
+                ));
+                let script_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watcher_client = Arc::clone(&script_client);
+                let watcher_pause = Arc::clone(&pause_flag);
+                let watcher_done = Arc::clone(&script_done);
+                let watcher = tokio::spawn(async move {
+                    while !watcher_done.load(std::sync::atomic::Ordering::Relaxed) {
+                        if watcher_client.policy().is_paused() {
+                            watcher_pause.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                });
+                let res = crate::scripting::run_script(
+                    script_client,
+                    src,
+                    crate::scripting::ScriptRunOptions {
+                        args: script_args,
+                        serial: params
+                            .get("serial")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        timeout_s: params.get("timeout_s").and_then(Value::as_f64),
+                        memory_mb: params
+                            .get("memory_mb")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as usize)
+                            .or(Some(64)),
+                        session_key: params
+                            .get("session_key")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        restrict_output_to_runtime,
+                        pause_abort: Some(pause_flag),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                script_done.store(true, std::sync::atomic::Ordering::Relaxed);
+                watcher.abort();
+                Ok(serde_json::to_value(res?)?)
             }
             "read_fast" => {
                 self.read_fast(
@@ -391,7 +467,13 @@ impl RpcDispatcher for AndroidClient {
                     .get("build_prototypes")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.setup_component_with_options(component, allow_download, build_prototypes)
+                let tier = match params.get("tier").and_then(Value::as_str) {
+                    Some(raw) => raw
+                        .parse::<agent_android_vision::VisionModelTier>()
+                        .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?,
+                    None => agent_android_vision::VisionModelTier::Full,
+                };
+                self.setup_component_with_tier(component, allow_download, build_prototypes, tier)
                     .await
             }
             "qa" => {
@@ -497,28 +579,22 @@ impl RpcDispatcher for AndroidClient {
                 };
                 self.wait_ready(&opts).await
             }
-            "pause" => Ok(self.pause(
-                params
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-            )),
-            "resume" => Err(CoreError::policy(
-                "OPERATOR_ONLY",
-                "`resume` is rejected unconditionally over daemon IPC; run `agent-android resume` directly in a local interactive terminal.",
-            )),
-            "estop" | "estop_trigger" => {
+            "pause" => {
                 let reason = params
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
-                let triggered_by = params
-                    .get("triggered_by")
-                    .and_then(Value::as_str)
-                    .unwrap_or("rpc");
                 let serial = params.get("serial").and_then(Value::as_str);
-                self.estop_trigger(reason, triggered_by, serial).await
+                self.release_control_for_human(reason, serial).await
             }
+            "resume" => Err(CoreError::policy(
+                "OPERATOR_ONLY",
+                "`resume` is rejected unconditionally over daemon IPC; run `agent-android resume` directly in a local interactive terminal.",
+            )),
+            "estop" | "estop_trigger" => Err(CoreError::policy(
+                "OPERATOR_ONLY",
+                "Triggering a manual stop/E-STOP is restricted to the local operator CLI (`agent-android stop`) and cannot be invoked over daemon IPC.",
+            )),
             "estop_status" => self.estop_status(),
             "estop_clear" | "estop_clear_local" => Err(CoreError::policy(
                 "OPERATOR_ONLY",

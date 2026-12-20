@@ -210,6 +210,19 @@ struct ConcatOutcome {
     warning: Option<String>,
 }
 
+async fn keep_first_segment(
+    first: &Path,
+    output: &Path,
+    reason: String,
+) -> ProtocolResult<ConcatOutcome> {
+    tokio::fs::copy(first, output).await?;
+    set_private_file_mode(output);
+    Ok(ConcatOutcome {
+        method: "first_segment_only",
+        warning: Some(reason),
+    })
+}
+
 /// Assemble local `segments` into `output` (`0600`): a single segment is moved, several are
 /// concatenated losslessly with `ffmpeg`; without `ffmpeg` (or on failure) only the first
 /// segment is kept and a warning is returned.
@@ -225,16 +238,8 @@ async fn assemble_segments(
             "No screen recording segments were captured.",
         ));
     };
-    let keep_first = |reason: String| -> ProtocolResult<ConcatOutcome> {
-        std::fs::copy(first, output)?;
-        set_private_file_mode(output);
-        Ok(ConcatOutcome {
-            method: "first_segment_only",
-            warning: Some(reason),
-        })
-    };
     if segments.len() == 1 {
-        std::fs::copy(first, output)?;
+        tokio::fs::copy(first, output).await?;
         set_private_file_mode(output);
         return Ok(ConcatOutcome {
             method: "single",
@@ -242,10 +247,15 @@ async fn assemble_segments(
         });
     }
     let Some(ffmpeg) = ffmpeg else {
-        return keep_first(format!(
-            "Host ffmpeg not found; kept only the first of {} segments.",
-            segments.len()
-        ));
+        return keep_first_segment(
+            first,
+            output,
+            format!(
+                "Host ffmpeg not found; kept only the first of {} segments.",
+                segments.len()
+            ),
+        )
+        .await;
     };
     let list_path = work_dir.join("concat_list.txt");
     write_private_file(&list_path, build_ffmpeg_concat_list(segments).as_bytes())?;
@@ -275,21 +285,40 @@ async fn assemble_segments(
                 .into_iter()
                 .rev()
                 .collect();
-            keep_first(format!(
-                "ffmpeg concat failed ({}); kept only the first of {} segments: {}",
-                out.status,
-                segments.len(),
-                tail.trim()
-            ))
+            keep_first_segment(
+                first,
+                output,
+                format!(
+                    "ffmpeg concat failed ({}); kept only the first of {} segments: {}",
+                    out.status,
+                    segments.len(),
+                    tail.trim()
+                ),
+            )
+            .await
         }
-        Ok(Err(err)) => keep_first(format!(
-            "ffmpeg concat could not run ({err}); kept only the first of {} segments.",
-            segments.len()
-        )),
-        Err(_) => keep_first(format!(
-            "ffmpeg concat timed out; kept only the first of {} segments.",
-            segments.len()
-        )),
+        Ok(Err(err)) => {
+            keep_first_segment(
+                first,
+                output,
+                format!(
+                    "ffmpeg concat could not run ({err}); kept only the first of {} segments.",
+                    segments.len()
+                ),
+            )
+            .await
+        }
+        Err(_) => {
+            keep_first_segment(
+                first,
+                output,
+                format!(
+                    "ffmpeg concat timed out; kept only the first of {} segments.",
+                    segments.len()
+                ),
+            )
+            .await
+        }
     }
 }
 
@@ -330,7 +359,7 @@ struct ActiveRecording {
 
 /// Sequentially run planned segments until all finish or `stop_flag` is raised.
 async fn run_segment_supervisor(
-    adb_bin: PathBuf,
+    adb: AdbClient,
     serial: String,
     plan: Vec<(String, u32)>,
     options: ScreenRecordOptions,
@@ -342,8 +371,50 @@ async fn run_segment_supervisor(
             break;
         }
         let cmd = build_screenrecord_shell_cmd(&remote, secs, &options);
+        // Prefer native `open_service_stream` (works across `--direct-adb`, TCP-5037 smart
+        // socket, and `transport_id:` targets with zero `adb` subprocess).
+        let service = format!("shell:{cmd}");
+        match adb
+            .open_service_stream(&serial, &service, Duration::from_secs(5))
+            .await
+        {
+            Ok(stream) => {
+                with_state(&state, |st| {
+                    st.started_remote.push(remote.clone());
+                });
+                let (read_half, write_half) = tokio::io::split(stream);
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(PID_WAIT_TIMEOUT, reader.read_line(&mut line)).await
+                {
+                    if n > 0 {
+                        if let Some(pid) = parse_remote_pid(&line) {
+                            with_state(&state, |st| st.current_pid = Some(pid));
+                        }
+                    }
+                }
+                let (tail, drain_handle) = spawn_pipe_drain(reader, DEFAULT_PIPE_TAIL_BYTES);
+                with_state(&state, |st| {
+                    st.stderr_tails.push(tail);
+                });
+                let _ = drain_handle.await;
+                drop(write_half);
+                with_state(&state, |st| st.current_pid = None);
+                continue;
+            }
+            Err(_) if adb.uses_direct_transport(&serial) => {
+                break;
+            }
+            Err(_) => {}
+        }
+
+        let Ok(adb_bin) = adb.resolve_adb_path() else {
+            break;
+        };
         let spawned = background_command(&adb_bin)
-            .args(["-s", serial.as_str(), "shell", cmd.as_str()])
+            .args(AdbClient::cli_target_args(&serial))
+            .args(["shell", cmd.as_str()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -471,7 +542,6 @@ impl ScreenRecorder {
                 "ADB client required for live screen recording.",
             )
         })?;
-        let adb_bin = adb_client.resolve_adb_path()?;
         let plan: Vec<(String, u32)> = segments
             .iter()
             .enumerate()
@@ -480,7 +550,7 @@ impl ScreenRecorder {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let state: SharedSegmentState = Arc::new(StdMutex::new(SegmentState::default()));
         let supervisor = tokio::spawn(run_segment_supervisor(
-            adb_bin,
+            adb_client.clone(),
             serial.to_string(),
             plan,
             options,
@@ -1035,5 +1105,133 @@ mod tests {
         let err = rec.start(None, "serial", None, 10.0).await.unwrap_err();
         assert_eq!(err.code(), "ADB_NOT_FOUND");
         assert_eq!(rec.status().await["recording"], false);
+    }
+
+    #[tokio::test]
+    async fn live_recording_uses_direct_adb_open_service_stream_without_adb_binary() {
+        use crate::adb::{
+            AdbServerRpc, SHELL_V2_ID_EXIT, SHELL_V2_ID_STDOUT, encode_shell_v2_packet,
+        };
+        use crate::direct_adb::{
+            A_CLSE, A_CNXN, A_MAXDATA, A_OKAY, A_OPEN, A_VERSION, A_WRTE, AdbKeyPair, AdbMessage,
+        };
+        use tokio::net::TcpListener;
+
+        let dead_5037 = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dev_addr = dev_listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = dev_listener.accept().await.unwrap();
+            let cnxn = AdbMessage::read_from(&mut sock, A_MAXDATA as usize)
+                .await
+                .unwrap();
+            assert_eq!(cnxn.command, A_CNXN);
+            AdbMessage::new(
+                A_CNXN,
+                A_VERSION,
+                A_MAXDATA,
+                b"device::features=shell_v2\0".to_vec(),
+            )
+            .write_to(&mut sock)
+            .await
+            .unwrap();
+
+            let mut rec_stream_ids: Option<(u32, u32)> = None;
+            let mut next_rid = 40u32;
+            loop {
+                let Ok(msg) = AdbMessage::read_from(&mut sock, A_MAXDATA as usize).await else {
+                    break;
+                };
+                match msg.command {
+                    A_OPEN => {
+                        let lid = msg.arg0;
+                        let rid = next_rid;
+                        next_rid += 1;
+                        let svc = String::from_utf8_lossy(&msg.payload)
+                            .trim_end_matches('\0')
+                            .to_string();
+                        AdbMessage::new(A_OKAY, rid, lid, [])
+                            .write_to(&mut sock)
+                            .await
+                            .unwrap();
+                        if svc.starts_with("shell:echo $$; exec screenrecord") {
+                            rec_stream_ids = Some((rid, lid));
+                            AdbMessage::new(A_WRTE, rid, lid, b"4321\n".to_vec())
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                        } else if svc.contains("kill -INT 4321") {
+                            // Reply exit 0 on shell_v2 and close the active screenrecord stream.
+                            let mut pkt = encode_shell_v2_packet(SHELL_V2_ID_STDOUT, b"");
+                            pkt.extend_from_slice(&encode_shell_v2_packet(SHELL_V2_ID_EXIT, &[0]));
+                            AdbMessage::new(A_WRTE, rid, lid, pkt)
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                            AdbMessage::new(A_CLSE, rid, lid, [])
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                            if let Some((rec_rid, rec_lid)) = rec_stream_ids.take() {
+                                AdbMessage::new(A_CLSE, rec_rid, rec_lid, [])
+                                    .write_to(&mut sock)
+                                    .await
+                                    .unwrap();
+                            }
+                        } else if svc.starts_with("shell,v2") {
+                            let pkt = encode_shell_v2_packet(SHELL_V2_ID_EXIT, &[0]);
+                            AdbMessage::new(A_WRTE, rid, lid, pkt)
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                            AdbMessage::new(A_CLSE, rid, lid, [])
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                        } else {
+                            // Close `sync:` pull cleanly so `stop(ignore_missing = true)` finishes fast.
+                            AdbMessage::new(A_CLSE, rid, lid, [])
+                                .write_to(&mut sock)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    A_WRTE => {
+                        AdbMessage::new(A_OKAY, msg.arg1, msg.arg0, [])
+                            .write_to(&mut sock)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent/adb-missing")),
+            AdbServerRpc::new("127.0.0.1", dead_5037),
+        )
+        .with_direct_mode(true)
+        .with_direct_key_pair(AdbKeyPair::generate().unwrap());
+        let serial = dev_addr.to_string();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = ScreenRecorder::new(tmp.path().to_path_buf(), false);
+        let started = rec
+            .start(Some(&adb), &serial, None, 30.0)
+            .await
+            .expect("recording start should work over --direct-adb without adb CLI");
+        assert_eq!(started["recording"], true);
+        assert_eq!(started["remote_pid_known"], true);
+        assert_eq!(started["segments_started"], 1);
+
+        let stopped = rec.stop(true).await.unwrap();
+        assert_eq!(stopped["stopped"], true);
+        assert_eq!(stopped["stop_method"], "kill_pid");
+        srv.abort();
     }
 }

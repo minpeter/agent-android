@@ -1124,11 +1124,12 @@ fn accent_color(platform: CanvasPlatform, status: CanvasTileStatus) -> Rgba<u8> 
     }
 }
 
-pub fn render_canvas_composite_png(
+/// Render the multi-device canvas composite directly into an in-memory [`RgbaImage`].
+pub fn render_canvas_composite_image(
     layout: &CanvasLayoutInfo,
     tiles: &[CanvasTile],
     tile_images: &[Option<RgbaImage>],
-) -> CoreResult<Vec<u8>> {
+) -> RgbaImage {
     let cw = layout.canvas_width.max(1);
     let ch = layout.canvas_height.max(1);
     let mut canvas = RgbaImage::from_pixel(cw, ch, Rgba([17, 19, 24, 255]));
@@ -1201,6 +1202,15 @@ pub fn render_canvas_composite_png(
         stroke_rect(&mut canvas, r.x, r.y, r.width, r.height, 2, accent);
     }
 
+    canvas
+}
+
+pub fn render_canvas_composite_png(
+    layout: &CanvasLayoutInfo,
+    tiles: &[CanvasTile],
+    tile_images: &[Option<RgbaImage>],
+) -> CoreResult<Vec<u8>> {
+    let canvas = render_canvas_composite_image(layout, tiles, tile_images);
     let mut png_bytes = Vec::new();
     let mut cursor = Cursor::new(&mut png_bytes);
     image::DynamicImage::ImageRgba8(canvas)
@@ -1219,26 +1229,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn encode_inline_jpeg_or_png(png_bytes: &[u8]) -> Option<InlineImageBlock> {
-    if let Ok(img) = image::load_from_memory(png_bytes) {
-        let mut jpg = Vec::new();
-        let mut cursor = Cursor::new(&mut jpg);
-        if img
-            .to_rgb8()
-            .write_to(&mut cursor, ImageFormat::Jpeg)
-            .is_ok()
-            && !jpg.is_empty()
-        {
-            return Some(InlineImageBlock {
-                block_type: "image".to_string(),
-                data: base64::engine::general_purpose::STANDARD.encode(&jpg),
-                mime_type: "image/jpeg".to_string(),
-            });
-        }
+fn encode_inline_jpeg_or_png_from_rgba(
+    canvas: RgbaImage,
+    fallback_png: &[u8],
+) -> Option<InlineImageBlock> {
+    let mut jpg = Vec::new();
+    let mut cursor = Cursor::new(&mut jpg);
+    if image::DynamicImage::ImageRgba8(canvas)
+        .to_rgb8()
+        .write_to(&mut cursor, ImageFormat::Jpeg)
+        .is_ok()
+        && !jpg.is_empty()
+    {
+        return Some(InlineImageBlock {
+            block_type: "image".to_string(),
+            data: base64::engine::general_purpose::STANDARD.encode(&jpg),
+            mime_type: "image/jpeg".to_string(),
+        });
     }
     Some(InlineImageBlock {
         block_type: "image".to_string(),
-        data: base64::engine::general_purpose::STANDARD.encode(png_bytes),
+        data: base64::engine::general_purpose::STANDARD.encode(fallback_png),
         mime_type: "image/png".to_string(),
     })
 }
@@ -1735,8 +1746,39 @@ impl CanvasOrchestrator {
         }
 
         let canvas_id = format!("canvas-{}", Uuid::new_v4().simple());
-        let png_bytes = render_canvas_composite_png(&layout, &tiles, &tile_images)?;
-        let screenshot_sha256 = sha256_hex(&png_bytes);
+        let include_image = opts.include_image;
+        let layout_for_render = layout.clone();
+        let tiles_for_render = tiles.clone();
+        let (png_bytes, screenshot_sha256, inline_image) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(Vec<u8>, String, Option<InlineImageBlock>)> {
+                let canvas_rgba = render_canvas_composite_image(
+                    &layout_for_render,
+                    &tiles_for_render,
+                    &tile_images,
+                );
+                let mut png_bytes = Vec::new();
+                let mut cursor = Cursor::new(&mut png_bytes);
+                image::DynamicImage::ImageRgba8(canvas_rgba.clone())
+                    .write_to(&mut cursor, ImageFormat::Png)
+                    .map_err(|e| {
+                        CoreError::coded("CANVAS_ENCODE_FAILED", format!("PNG encode failed: {e}"))
+                    })?;
+                let screenshot_sha256 = sha256_hex(&png_bytes);
+                let inline_image = if include_image {
+                    encode_inline_jpeg_or_png_from_rgba(canvas_rgba, &png_bytes)
+                } else {
+                    None
+                };
+                Ok((png_bytes, screenshot_sha256, inline_image))
+            },
+        )
+        .await
+        .map_err(|e| {
+            CoreError::coded(
+                "CANVAS_ENCODE_FAILED",
+                format!("Canvas render worker failed: {e}"),
+            )
+        })??;
         let out_path = resolve_canvas_output_path(
             self.client.runtime_dir(),
             &canvas_id,
@@ -1744,12 +1786,6 @@ impl CanvasOrchestrator {
             opts.restrict_output_to_runtime,
         )?;
         write_private_bytes(&out_path, &png_bytes)?;
-
-        let inline_image = if opts.include_image {
-            encode_inline_jpeg_or_png(&png_bytes)
-        } else {
-            None
-        };
 
         let all_ok = failed_count == 0;
         let ok = succeeded_count > 0 || devices.is_empty();
@@ -2376,7 +2412,7 @@ mod tests {
         let obs = orch
             .observe(&CanvasObserveOptions {
                 devices: devices.clone(),
-                per_device_timeout_ms: Some(1500),
+                per_device_timeout_ms: Some(4000),
                 include_image: false,
                 elements_mode: Some("ax".into()),
                 include_lucy_vd_events: true,

@@ -10,7 +10,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP 2025-11-25 server exposing 40 android_* tools (plus 5-tool compact profile, ui://agent-android/live-mirror MCP App resource, dynamic workflows, 4-profile compile-time schemas, OAuth 2.1 + PKCE S256, whole-request 15s Slowloris deadline, and stale-screen protection)."
+description = "Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP 2025-11-25 server exposing 41 android_* tools (plus 5-tool compact profile, ui://agent-android/live-mirror MCP App resource, dynamic workflows, 4-profile compile-time schemas, OAuth 2.1 + PKCE S256, whole-request 15s Slowloris deadline, and stale-screen protection)."
 
 [dependencies]
 agent-android-protocol.workspace = true

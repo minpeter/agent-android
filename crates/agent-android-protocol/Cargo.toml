@@ -10,7 +10,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Pure-Rust Android ADB/TCP-5037, dumpsys parsers, zero-APK clean-room helper DEX bridge, scrcpy-server v3.3.4 (v3/v4/v5 wire protocol), UIAutomator AX, logcat, and MP4 screen recording layer."
+description = "Pure-Rust Android ADB/TCP-5037, dumpsys parsers, zero-APK clean-room helper DEX bridge, scrcpy-server v5.1 (v3/v4/v5 wire protocol), UIAutomator AX, logcat, and MP4 screen recording layer."
 
 [dependencies]
 tokio.workspace = true
@@ -20,7 +20,6 @@ bytes.workspace = true
 base64.workspace = true
 uuid.workspace = true
 sha2.workspace = true
-sha2_11.workspace = true
 sha1.workspace = true
 rsa.workspace = true
 pkcs1.workspace = true
@@ -42,7 +41,7 @@ regex.workspace = true
 thiserror.workspace = true
 image.workspace = true
 dirs.workspace = true
-socket2 = { version = "0.6", features = ["all"] }
+socket2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

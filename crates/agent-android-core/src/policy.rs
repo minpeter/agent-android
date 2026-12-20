@@ -1622,7 +1622,7 @@ impl ControlPolicy {
         if self.is_paused() {
             return Err(CoreError::policy_with_details(
                 "PAUSED_BY_HUMAN",
-                "AI control is paused for human takeover. Run `agent-android resume` in a local terminal when ready.",
+                "AI control is paused for human takeover. Run `agent-android resume` (or `agent-android stop --clear`) in a local terminal when ready.",
                 json!({ "reason": self.pause_reason() }),
             ));
         }

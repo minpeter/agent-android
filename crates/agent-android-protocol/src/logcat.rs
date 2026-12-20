@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Child;
 use tokio::task::JoinHandle;
 
@@ -173,40 +173,27 @@ struct InnerState {
 
 type LogcatProcess = Arc<tokio::sync::Mutex<Option<(Option<Child>, JoinHandle<()>)>>>;
 
-fn ingest_line(state: &Mutex<InnerState>, out_path: Option<&PathBuf>, raw: &[u8]) {
+fn ingest_line(state: &Mutex<InnerState>, raw: &[u8]) -> Option<LogcatEntry> {
     let line = String::from_utf8_lossy(raw);
-    let parsed = {
-        let Ok(mut st) = state.lock() else {
-            return;
-        };
-        let seq = st.next_seq;
-        if let Some(entry) = parse_logcat_line(&line, seq) {
-            st.next_seq += 1;
-            while st.entries.len() >= st.max_entries {
-                st.entries.pop_front();
-            }
-            st.entries.push_back(entry.clone());
-            Some(entry)
-        } else {
-            None
-        }
+    let Ok(mut st) = state.lock() else {
+        return None;
     };
-    if let (Some(entry), Some(path)) = (parsed, out_path) {
-        if let Ok(mut json_line) = serde_json::to_string(&entry) {
-            json_line.push('\n');
-            use std::io::Write;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.create(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            if let Ok(mut f) = opts.open(path) {
-                let _ = f.write_all(json_line.as_bytes());
-            }
-        }
+    let seq = st.next_seq;
+    let entry = parse_logcat_line(&line, seq)?;
+    st.next_seq += 1;
+    while st.entries.len() >= st.max_entries {
+        st.entries.pop_front();
     }
+    st.entries.push_back(entry.clone());
+    Some(entry)
+}
+
+async fn open_logcat_writer(path: &PathBuf) -> Option<BufWriter<tokio::fs::File>> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.open(path).await.ok().map(BufWriter::new)
 }
 
 /// Pump raw lines from `reader` into the ring buffer until EOF / error.
@@ -216,13 +203,36 @@ async fn pump_lines<R: AsyncRead + Unpin>(
     out_path: Option<PathBuf>,
 ) {
     let mut reader = BufReader::new(reader);
+    let mut writer = match out_path.as_ref() {
+        Some(path) => open_logcat_writer(path).await,
+        None => None,
+    };
+    let mut unflushed = 0usize;
     let mut buf = Vec::with_capacity(512);
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf).await {
             Ok(0) | Err(_) => break,
-            Ok(_) => ingest_line(&state, out_path.as_ref(), &buf),
+            Ok(_) => {
+                if let Some(entry) = ingest_line(&state, &buf) {
+                    if let Some(w) = writer.as_mut() {
+                        if let Ok(mut json_line) = serde_json::to_string(&entry) {
+                            json_line.push('\n');
+                            if w.write_all(json_line.as_bytes()).await.is_ok() {
+                                unflushed += 1;
+                                if reader.buffer().is_empty() || unflushed >= 64 {
+                                    let _ = w.flush().await;
+                                    unflushed = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+    if let Some(w) = writer.as_mut() {
+        let _ = w.flush().await;
     }
     if let Ok(mut st) = state.lock() {
         st.running = false;
@@ -285,6 +295,10 @@ impl LogcatCapture {
 
         {
             let mut st = self.state.lock().unwrap();
+            if st.serial.as_deref().is_some_and(|prev| prev != serial) {
+                st.entries.clear();
+                st.next_seq = 1;
+            }
             st.running = true;
             st.serial = Some(serial.to_string());
             st.max_entries = max_entries.clamp(100, 50_000);
@@ -710,5 +724,60 @@ mod tests {
         }
         cap.stop().await;
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logcat_bufwriter_persists_jsonl_and_serial_switch_clears_buffer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out_path = tmp.path().join("logcat.jsonl");
+
+        // 1. Pump lines through persistent BufWriter and verify flushed JSONL output.
+        let (mut tx, rx) = tokio::io::duplex(4096);
+        let cap = LogcatCapture::new(false);
+        {
+            let mut st = cap.state.lock().unwrap();
+            st.running = true;
+            st.serial = Some("DEV-A".into());
+        }
+        let pump = tokio::spawn(pump_lines(
+            rx,
+            Arc::clone(&cap.state),
+            Some(out_path.clone()),
+        ));
+        use tokio::io::AsyncWriteExt;
+        tx.write_all(
+            b"12-08 10:00:00.001  10  20 I TagA : line one\n12-08 10:00:00.002  10  20 W TagB : line two\n",
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        pump.await.unwrap();
+
+        let raw = std::fs::read_to_string(&out_path).unwrap();
+        let lines: Vec<LogcatEntry> = raw
+            .lines()
+            .map(|l| serde_json::from_str::<LogcatEntry>(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].tag, "TagA");
+        assert_eq!(lines[1].tag, "TagB");
+        assert_eq!(lines[1].seq, 2);
+
+        // 2. Switching to a different serial clears stale entries and resets seq to 1.
+        let mock_cap = LogcatCapture::new(true);
+        mock_cap.start(None, "DEV-A", 100, None).await.unwrap();
+        let a_read = mock_cap.read(&LogcatFilter::default()).unwrap();
+        assert_eq!(a_read["count"], 3);
+        assert_eq!(a_read["next_cursor"], 3);
+
+        mock_cap.start(None, "DEV-B", 100, None).await.unwrap();
+        let b_read = mock_cap.read(&LogcatFilter::default()).unwrap();
+        assert_eq!(
+            b_read["count"], 3,
+            "switching serial must clear previous device's entries"
+        );
+        assert_eq!(b_read["entries"][0]["seq"], 1);
+        assert_eq!(b_read["next_cursor"], 3);
+        mock_cap.stop().await;
     }
 }
