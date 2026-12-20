@@ -1646,7 +1646,7 @@ async fn wave2_display_power_feature_match_setup_boot_count_deep_eval_ner_mask_a
 // v0.4.0: session taint, control_epoch fencing, zero-touch secrets, Vision Council, diagnose HTML
 // ---------------------------------------------------------------------------------------------
 
-const TEST_SECRET: &str = "S3cr3t-Pa55w0rd!-zq9";
+const TEST_FIXTURE_INPUT: &str = "example-test-placeholder";
 
 fn rw_client(tmp: &std::path::Path) -> (Arc<MockAndroidBackend>, AndroidClient) {
     let mock = Arc::new(MockAndroidBackend::new());
@@ -1855,7 +1855,7 @@ async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, client) = rw_client(tmp.path());
     let provider = InMemorySecretProvider::new();
-    provider.insert("login_pw", TEST_SECRET).unwrap();
+    provider.insert("login_pw", TEST_FIXTURE_INPUT).unwrap();
     let client = client
         .with_blocked_prefixes(vec![
             "viva.republica.toss".into(),
@@ -1934,17 +1934,17 @@ async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
     assert_eq!(res["alias"], "login_pw");
     assert_eq!(res["provider"], client.secret_provider.name());
     assert_eq!(res["redacted"], true);
-    assert_eq!(res["length"], TEST_SECRET.chars().count());
+    assert_eq!(res["length"], TEST_FIXTURE_INPUT.chars().count());
     assert_eq!(res["package"], "com.android.settings");
-    assert!(!res.to_string().contains(TEST_SECRET));
-    assert_eq!(mock.state.lock().unwrap().typed_text, TEST_SECRET);
+    assert!(!res.to_string().contains(TEST_FIXTURE_INPUT));
+    assert_eq!(mock.state.lock().unwrap().typed_text, TEST_FIXTURE_INPUT);
 
     let journal_json = serde_json::to_string(&client.journal().recent(64)).unwrap();
     assert!(journal_json.contains("fill_secret"));
-    assert!(!journal_json.contains(TEST_SECRET));
+    assert!(!journal_json.contains(TEST_FIXTURE_INPUT));
     let audit = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap_or_default();
     assert!(
-        !audit.contains(TEST_SECRET),
+        !audit.contains(TEST_FIXTURE_INPUT),
         "audit log must not contain the secret"
     );
 
@@ -1972,7 +1972,7 @@ async fn fill_secret_injects_alias_without_leaking_value_and_enforces_scope() {
         .await
         .unwrap();
     assert_eq!(rpc["redacted"], true);
-    assert!(!rpc.to_string().contains(TEST_SECRET));
+    assert!(!rpc.to_string().contains(TEST_FIXTURE_INPUT));
 }
 
 #[tokio::test]
@@ -1980,7 +1980,7 @@ async fn fill_secret_refuses_financial_auth_secure_paused_and_read_only() {
     let tmp = tempfile::tempdir().unwrap();
     let (mock, client) = rw_client(tmp.path());
     let provider = InMemorySecretProvider::new();
-    provider.insert("login_pw", TEST_SECRET).unwrap();
+    provider.insert("login_pw", TEST_FIXTURE_INPUT).unwrap();
     let client = client
         .with_blocked_prefixes(vec![
             "viva.republica.toss".into(),
@@ -2026,7 +2026,7 @@ async fn fill_secret_refuses_financial_auth_secure_paused_and_read_only() {
         let err = client.fill_secret(r).await.unwrap_err();
         assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "{pkg}");
         assert_eq!(err.exit_code(), EXIT_POLICY);
-        assert!(!err.to_string().contains(TEST_SECRET));
+        assert!(!err.to_string().contains(TEST_FIXTURE_INPUT));
     }
     assert!(mock.state.lock().unwrap().typed_text.is_empty());
 
@@ -4947,9 +4947,9 @@ async fn wave2_approval_broker_token_flow_and_replay_rejection() {
 
 #[test]
 fn wave2_scrub_secret_from_error_redacts_4char_chunks() {
-    let err = CoreError::coded("TYPE_FAIL", "ADB failed near chunk 's3cr' at index 0");
-    let scrubbed = super::helpers::scrub_secret_from_error(err, "my-s3cr3t-pass");
-    assert!(!format!("{scrubbed:?}").contains("s3cr"));
+    let err = CoreError::coded("TYPE_FAIL", "ADB failed near chunk 'abcd' at index 0");
+    let scrubbed = super::helpers::scrub_secret_from_error(err, "demo-abcd-input");
+    assert!(!format!("{scrubbed:?}").contains("abcd"));
     assert_eq!(scrubbed.code(), "TYPE_FAIL");
 }
 

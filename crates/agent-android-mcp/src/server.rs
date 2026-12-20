@@ -6527,7 +6527,7 @@ mod tests {
         }
     }
 
-    const MCP_TEST_SECRET: &str = "Mcp-S3cr3t-Pa55!-q7x";
+    const MCP_TEST_FIXTURE_INPUT: &str = "mcp-example-placeholder";
 
     fn first_search_ref(observe: &Value) -> (String, String) {
         let body: Value =
@@ -6551,7 +6551,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mock = Arc::new(agent_android_core::MockAndroidBackend::new());
         let provider = agent_android_core::InMemorySecretProvider::new();
-        provider.insert("login_pw", MCP_TEST_SECRET).unwrap();
+        provider.insert("login_pw", MCP_TEST_FIXTURE_INPUT).unwrap();
         let client = Arc::new(
             AndroidClient::with_backend(
                 mock.clone(),
@@ -6599,7 +6599,7 @@ mod tests {
             assert_eq!(res["isError"], true, "{pkg}");
             let text = res["content"][0]["text"].as_str().unwrap();
             assert!(text.contains("BLOCKED_SENSITIVE_APP"), "{pkg}: {text}");
-            assert!(!text.contains(MCP_TEST_SECRET));
+            assert!(!text.contains(MCP_TEST_FIXTURE_INPUT));
         }
         assert!(mock.state.lock().unwrap().typed_text.is_empty());
 
@@ -6620,13 +6620,16 @@ mod tests {
             .await;
         let text = res["content"][0]["text"].as_str().unwrap();
         assert_eq!(res["isError"], false, "{text}");
-        assert!(!res.to_string().contains(MCP_TEST_SECRET));
+        assert!(!res.to_string().contains(MCP_TEST_FIXTURE_INPUT));
         let body: Value = serde_json::from_str(text).unwrap();
         assert_eq!(body["redacted"], true);
         assert_eq!(body["alias"], "login_pw");
-        assert_eq!(mock.state.lock().unwrap().typed_text, MCP_TEST_SECRET);
+        assert_eq!(
+            mock.state.lock().unwrap().typed_text,
+            MCP_TEST_FIXTURE_INPUT
+        );
         let audit = std::fs::read_to_string(tmp.path().join("audit.jsonl")).unwrap_or_default();
-        assert!(!audit.contains(MCP_TEST_SECRET));
+        assert!(!audit.contains(MCP_TEST_FIXTURE_INPUT));
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ Instructions for coding agents working in this repository.
 - **Clean-room helper**: Keep the embedded `app_process` DEX (`crates/agent-android-protocol/assets/agent-android-helper.dex`, rebuilt via `./scripts/build_helper_dex.sh`) — never ship APK helpers. Keep all 6 `THIRD_PARTY_NOTICES` files byte-identical when updating pinned external artifacts (`scrcpy-server`, ONNX models).
 - **Safety invariants**: Read-only by default (`--allow-control` required for mutations), unified `agent-android stop` / `agent-android resume` (`OPERATOR_ONLY`) halt latch, zero `--allow-flag-secure` bypasses (report `FLAG_SECURE` accurately only), and never auto-retry on `outcome: "unknown"`.
 - **MCP & QuickJS contracts**: Keep `agent-android-mcp` `tools/call` responses compact single-line JSON (`serde_json::to_string`, zero newlines). Route `agent-android script` through the live daemon's Helper DEX connection with monotonic read-only `allow_control` clamping, and reject `async`/Promise scripts with `SCRIPT_ASYNC_UNSUPPORTED`.
+- **Secret-scanner-safe test fixtures**: In unit/integration tests (especially password masking, error scrubbing, and `fill_secret` tests), never pair password/secret keywords (`"Password"`, `TEST_SECRET`, etc.) with leetspeak or high-entropy-looking dummy strings. Use obviously non-sensitive placeholders (e.g. `"Mismatch"`, `"abcd1239"`, `"example-test-placeholder"`) to avoid GitGuardian false-positive alerts.
 
 ## Local Verification Gates
 
