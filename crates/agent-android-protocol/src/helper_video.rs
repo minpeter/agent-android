@@ -23,7 +23,7 @@ use crate::error::{ProtocolError, ProtocolResult};
 use crate::helper_dex::HelperDexClient;
 use crate::mpa_pipe::{
     EncodedVideoUnit, MPA_CHANNEL_VIDEO, MpaChannel, MpaCodec, MpaPipeHub, MpaPipeMetrics,
-    MpaSubscriber,
+    MpaSubscriber, extract_codec_config,
 };
 use crate::scrcpy::{SCRCPY_CODEC_ID_H264, codec_name_from_id};
 use crate::stream::BoxedAdbStream;
@@ -328,6 +328,7 @@ impl HelperVideoClient {
                                         .height
                                         .store(new_hdr.height, Ordering::Release);
                                     w.reset();
+                                    task_mpa.clear_config();
                                     task_mpa.request_idr();
                                 } else {
                                     task_counters.width.store(new_hdr.width, Ordering::Release);
@@ -366,8 +367,9 @@ impl HelperVideoClient {
                         .keyframes_received
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                // Demand-driven zero-copy NALU fan-out (config always refreshes the cache).
-                if task_mpa.wants_frames() || pkt.is_config || pkt.is_keyframe {
+                // Demand-driven zero-copy NALU fan-out: skip full IDR `Bytes::copy_from_slice`
+                // when nobody is subscribed; only tiny codec parameter sets refresh the cache.
+                if task_mpa.wants_frames() {
                     task_mpa.publish(EncodedVideoUnit::classify(
                         mpa_codec,
                         pkt.pts_us,
@@ -375,6 +377,20 @@ impl HelperVideoClient {
                         pkt.is_config,
                         pkt.is_keyframe,
                     ));
+                } else if pkt.is_config && !pkt.is_keyframe {
+                    task_mpa.publish(EncodedVideoUnit::classify(
+                        mpa_codec,
+                        pkt.pts_us,
+                        Bytes::copy_from_slice(&payload),
+                        true,
+                        false,
+                    ));
+                } else if pkt.is_config || pkt.is_keyframe {
+                    if let Some(cfg) = extract_codec_config(mpa_codec, &payload) {
+                        task_mpa.publish(EncodedVideoUnit::classify(
+                            mpa_codec, pkt.pts_us, cfg, true, false,
+                        ));
+                    }
                 }
                 if let Ok(guard) = task_worker.lock() {
                     if let Some(ref w) = *guard {
@@ -386,6 +402,7 @@ impl HelperVideoClient {
             if let Ok(guard) = task_worker.lock() {
                 if let Some(ref w) = *guard {
                     sync_dimensions_from_worker(&task_counters, w);
+                    w.finish();
                 }
             }
             task_counters.running.store(false, Ordering::SeqCst);
@@ -498,19 +515,35 @@ impl HelperVideoClient {
     }
 
     /// Latest decoded frame encoded lazily to PNG (cached per frame sequence).
+    /// Releases the worker mutex before running YUV->RGB/PNG encoding.
     pub fn latest_frame_png(&self) -> Option<EncodedVideoFrame> {
-        let guard = self.worker.lock().ok()?;
-        let w = guard.as_ref()?;
-        sync_dimensions_from_worker(&self.counters, w);
-        w.latest_frame_png()
+        let (raw, cache) = {
+            let guard = self.worker.lock().ok()?;
+            let w = guard.as_ref()?;
+            sync_dimensions_from_worker(&self.counters, w);
+            (w.latest_frame()?, w.png_cache_handle())
+        };
+        cache.encode_png(&raw).ok()
     }
 
     /// Latest decoded frame converted to tightly packed RGB24.
+    /// Releases the worker mutex before running YUV->RGB conversion.
     pub fn latest_frame_rgb(&self) -> Option<RgbVideoFrame> {
-        let guard = self.worker.lock().ok()?;
-        let w = guard.as_ref()?;
-        sync_dimensions_from_worker(&self.counters, w);
-        w.latest_frame_rgb()
+        let raw = {
+            let guard = self.worker.lock().ok()?;
+            let w = guard.as_ref()?;
+            sync_dimensions_from_worker(&self.counters, w);
+            w.latest_frame()?
+        };
+        let rgb = raw.to_rgb24().ok()?;
+        Some(RgbVideoFrame {
+            rgb,
+            width: raw.width(),
+            height: raw.height(),
+            seq: raw.seq,
+            pts_us: raw.pts_us,
+            captured_at_ms: raw.captured_at_ms,
+        })
     }
 
     /// Sequence number of the latest decoded frame (`0` before first frame).
@@ -522,7 +555,16 @@ impl HelperVideoClient {
             .unwrap_or(0)
     }
 
-    /// Wait up to `timeout` for a frame with `seq > min_seq`, then lazily PNG-encode it.
+    fn worker_is_finished(&self) -> bool {
+        self.worker
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|w| w.is_finished()))
+            .unwrap_or(true)
+    }
+
+    /// Wait up to `timeout` for a frame with `seq > min_seq`, then lazily PNG-encode it
+    /// on `spawn_blocking` (never holding the worker mutex across encoding).
     pub async fn latest_frame_after(
         &self,
         min_seq: u64,
@@ -534,13 +576,31 @@ impl HelperVideoClient {
             guard.as_ref()?.subscribe()
         };
         loop {
-            if let Some(frame) = self.latest_frame_png() {
-                if frame.seq > min_seq {
-                    return Some(frame);
+            let maybe_raw = {
+                let guard = self.worker.lock().ok()?;
+                guard.as_ref().and_then(|w| {
+                    sync_dimensions_from_worker(&self.counters, w);
+                    w.latest_frame()
+                        .filter(|f| f.seq > min_seq)
+                        .map(|f| (f, w.png_cache_handle()))
+                })
+            };
+            if let Some((raw, cache)) = maybe_raw {
+                if let Some(cached) = cache.cached_png(&raw) {
+                    return Some(cached);
+                }
+                if let Some(encoded) =
+                    tokio::task::spawn_blocking(move || cache.encode_png(&raw).ok())
+                        .await
+                        .ok()
+                        .flatten()
+                {
+                    return Some(encoded);
                 }
             }
-            if self.nalu_metrics().closed
-                && self.counters.packets_received.load(Ordering::Relaxed) == 0
+            if (self.nalu_metrics().closed || !self.counters.running.load(Ordering::Acquire))
+                && (self.counters.packets_received.load(Ordering::Relaxed) == 0
+                    || self.worker_is_finished())
             {
                 return None;
             }
@@ -552,7 +612,7 @@ impl HelperVideoClient {
     }
 
     /// Wait up to `timeout` for a frame with `seq > min_seq` and convert directly to RGB24
-    /// (zero PNG encode/decode overhead for fast JPEG screenshot paths).
+    /// on `spawn_blocking` (zero PNG encode/decode overhead, never holding the worker mutex).
     pub async fn latest_frame_rgb_after(
         &self,
         min_seq: u64,
@@ -564,13 +624,35 @@ impl HelperVideoClient {
             guard.as_ref()?.subscribe()
         };
         loop {
-            if let Some(frame) = self.latest_frame_rgb() {
-                if frame.seq > min_seq {
-                    return Some(frame);
+            let maybe_raw = {
+                let guard = self.worker.lock().ok()?;
+                guard.as_ref().and_then(|w| {
+                    sync_dimensions_from_worker(&self.counters, w);
+                    w.latest_frame().filter(|f| f.seq > min_seq)
+                })
+            };
+            if let Some(raw) = maybe_raw {
+                if let Some(rgb_frame) = tokio::task::spawn_blocking(move || {
+                    let rgb = raw.to_rgb24().ok()?;
+                    Some(RgbVideoFrame {
+                        rgb,
+                        width: raw.width(),
+                        height: raw.height(),
+                        seq: raw.seq,
+                        pts_us: raw.pts_us,
+                        captured_at_ms: raw.captured_at_ms,
+                    })
+                })
+                .await
+                .ok()
+                .flatten()
+                {
+                    return Some(rgb_frame);
                 }
             }
-            if self.nalu_metrics().closed
-                && self.counters.packets_received.load(Ordering::Relaxed) == 0
+            if (self.nalu_metrics().closed || !self.counters.running.load(Ordering::Acquire))
+                && (self.counters.packets_received.load(Ordering::Relaxed) == 0
+                    || self.worker_is_finished())
             {
                 return None;
             }
@@ -1266,5 +1348,71 @@ mod tests {
         assert!(client.nalu_metrics().closed);
         client.close().await;
         video_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_video_mid_stream_eof_fails_fast_after_decoded_frame() {
+        let secret = [0x44u8; HELPER_VIDEO_SECRET_LEN];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut enc = Encoder::new(EncoderConfig::baseline(48, 32)).unwrap();
+        let bitstream = enc.encode(&YuvFrame::black(48, 32));
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = [0u8; HELPER_VIDEO_SECRET_LEN];
+            sock.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, secret);
+            let mut hdr = [0u8; 12];
+            hdr[0..4].copy_from_slice(&SCRCPY_CODEC_ID_H264.to_be_bytes());
+            hdr[4..8].copy_from_slice(&48u32.to_be_bytes());
+            hdr[8..12].copy_from_slice(&32u32.to_be_bytes());
+            sock.write_all(&hdr).await.unwrap();
+            sock.write_all(&make_packet(100, false, true, &bitstream))
+                .await
+                .unwrap();
+            sock.flush().await.unwrap();
+            // Close immediately after first frame (mid-stream EOF).
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = HelperVideoClient::connect_tcp(addr, &secret, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let f1 = client
+            .latest_frame_after(0, Duration::from_secs(3))
+            .await
+            .expect("first decoded frame must arrive before EOF");
+        assert_eq!((f1.width, f1.height), (48, 32));
+
+        // Subsequent waits must fail fast (<1s) rather than waiting the full 5s timeout.
+        let t0 = std::time::Instant::now();
+        assert!(
+            client
+                .latest_frame_after(f1.seq, Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "helper video mid-stream EOF PNG wait took {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = std::time::Instant::now();
+        assert!(
+            client
+                .latest_frame_rgb_after(f1.seq, Duration::from_secs(5))
+                .await
+                .is_none()
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(1),
+            "helper video mid-stream EOF RGB wait took {:?}",
+            t1.elapsed()
+        );
+
+        client.close().await;
+        srv.await.unwrap();
     }
 }

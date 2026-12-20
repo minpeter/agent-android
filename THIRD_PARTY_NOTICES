@@ -8,9 +8,9 @@ All **third-party Rust dependencies and optional runtime components** are strict
 
 ## 1. Key Rust Dependencies & External Protocol / Tooling Notices
 
-- **`Genymobile/scrcpy` (`v3.3.4`, Apache License 2.0)** — <https://github.com/Genymobile/scrcpy>
-  - External optional runtime server JAR (`scrcpy-server-v3.3.4`, SHA-256 `8588238c9a5a00aa542906b6ec7e6d5541d9ffb9b5d0f6e1bc0e365e2303079e`) downloaded on demand by the user (`agent-android setup scrcpy --download`) and invoked over ADB. Not bundled in the repository or crates.
-  - `crates/agent-android-protocol/src/scrcpy.rs` and `crates/agent-android-protocol/src/scrcpy_cache.rs` implement a clean-room client pinned to `scrcpy-server` `v3.3.4` supporting `scrcpy` v3/v4/v5 wire-protocol framing.
+- **`Genymobile/scrcpy` (`v5.1`, Apache License 2.0)** — <https://github.com/Genymobile/scrcpy>
+  - External optional runtime server JAR (`scrcpy-server-v5.1`, SHA-256 `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`) downloaded on demand by the user (`agent-android setup scrcpy --download`) and invoked over ADB. Not bundled in the repository or crates.
+  - `crates/agent-android-protocol/src/scrcpy.rs` and `crates/agent-android-protocol/src/scrcpy_cache.rs` implement a clean-room client pinned to `scrcpy-server` `v5.1` supporting `scrcpy` v3/v4/v5 wire-protocol framing.
 - **`rusty_h264-decoder`, `rusty_h264-common`, `rusty_h264-encoder` (BSD-2-Clause License)** — Pure-Rust H.264 decoding/encoding used by `crates/agent-android-protocol` so `scrcpy` and Helper DEX Channel B video streams decode without GPL/LGPL libraries.
 - **`rquickjs` (MIT License)** — Embedded QuickJS JavaScript engine used by `crates/agent-android-core/src/scripting.rs` for `agent-android script`.
 - **`option-ext` (MPL-2.0 License)** — Unmodified transitive crates.io dependency (via `dirs` / `dirs-sys`), weak file-level copyleft (compatible with AGPL-3.0).
@@ -25,13 +25,15 @@ All **third-party Rust dependencies and optional runtime components** are strict
 
 `crates/agent-android-vision/src/onnx_vision.rs` and `crates/agent-android-core/src/ner.rs` support optional local ONNX inference via `ort` (`load-dynamic`). No weights are bundled in the repository or crates; users download pinned, SHA-256-verified models locally via `agent-android setup vision --download`:
 
-1. **`truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`icon_detect_v3.model.onnx`, YOLOv9-E — MIT License)**
-   - Clean-room MIT icon detector weights derived from `microsoft/OmniParser` v2.0 `icon_detect_v3`, explicitly avoiding AGPL-3.0 YOLOv8 weights.
-2. **`monkt/paddleocr-onnx` (`det.onnx`, `rec.onnx`, `dict.txt` — Apache License 2.0)**
+1. **`minpeter/aether` (`aether-nano-v1.onnx`, `aether-omega-s-v2.onnx`, commit `5af4a28e674303cd26e97a0d55dfd34fd2d18740` — Apache License 2.0)**
+   - Dual-slot D-FINE UI detector weights (1-class nano + 10-role semantic omega) used for AX-aware routed ONNX icon and interactive control detection.
+2. **`truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`icon_detect_v3.model.onnx`, YOLOv9-E — MIT License)**
+   - Clean-room MIT legacy fallback icon detector weights derived from `microsoft/OmniParser` v2.0 `icon_detect_v3`, explicitly avoiding AGPL-3.0 YOLOv8 weights.
+3. **`monkt/paddleocr-onnx` (`det.onnx`, `rec.onnx`, `dict.txt` — Apache License 2.0)**
    - Korean & English PP-OCRv5 ONNX text detection/recognition models.
-3. **`onnx-community/multilang-pii-ner-ONNX` (`model_int8.onnx`, `tokenizer.json` — MIT License)**
+4. **`onnx-community/multilang-pii-ner-ONNX` (`model_int8.onnx`, `tokenizer.json` — MIT License)**
    - Multilingual PII Named Entity Recognition model for local `--privacy-redact` masking.
-4. **`onnx-community/dinov2-small` (`model.onnx` — Apache License 2.0)**
+5. **`onnx-community/dinov2-small` (`model.onnx` — Apache License 2.0)**
    - Transformers.js ONNX export of upstream `facebook/dinov2-small` (Apache License 2.0) used for local visual icon classification (`crates/agent-android-vision/src/icon_cls.rs`).
 
 ---

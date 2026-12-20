@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -21,14 +21,15 @@ keywords = ["android", "adb", "mcp", "automation", "scrcpy"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.10.1" }
-agent-android-vision = { path = "crates/agent-android-vision", version = "0.10.1" }
-agent-android-core = { path = "crates/agent-android-core", version = "0.10.1" }
-agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.10.1" }
+agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.10.2" }
+agent-android-vision = { path = "crates/agent-android-vision", version = "0.10.2" }
+agent-android-core = { path = "crates/agent-android-core", version = "0.10.2" }
+agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.10.2" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+socket2 = { version = "0.6", features = ["all"] }
 
 # Serialization & schemas
 serde = { version = "1", features = ["derive"] }
@@ -40,8 +41,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 
 # Crypto / hashing / text / regex
-sha2 = "0.10"
-sha2_11 = { package = "sha2", version = "0.11" }
+sha2 = "0.11"
 sha1 = "0.11"
 rsa = { version = "0.10", features = ["pkcs1v15", "sha1"] }
 pkcs1 = { version = "0.8", features = ["pem", "std"] }

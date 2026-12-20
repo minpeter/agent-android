@@ -225,6 +225,54 @@ pub fn readback_matches_expected(
     false
 }
 
+#[inline]
+fn is_password_mask_bullet(ch: char) -> bool {
+    matches!(ch, '•' | '●' | '*' | '·' | '∙')
+}
+
+/// Verify AX readback of an Android password field (`password == true`) without expecting
+/// cleartext: accepts masked bullet strings (`•`, `●`, `*`, `·`, `∙`) whose character length
+/// matches `expected` (respecting `max_text_length`), including Android's brief transient
+/// reveal of the final typed character, as well as plaintext readback when "Show password" is on.
+pub fn readback_matches_masked_password(
+    readback: &str,
+    expected: &str,
+    max_text_length: Option<usize>,
+) -> bool {
+    let exp_len = expected.chars().count();
+    let capped_len = max_text_length
+        .filter(|&l| l > 0)
+        .map_or(exp_len, |l| exp_len.min(l));
+    if capped_len == 0 {
+        return readback.trim().is_empty();
+    }
+    if readback_matches_expected(readback, expected, max_text_length) {
+        return true;
+    }
+    let trimmed = readback.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let len_matches = chars.len() == capped_len || chars.len() == exp_len;
+    if !len_matches {
+        return false;
+    }
+    if chars.iter().all(|&c| is_password_mask_bullet(c)) {
+        return true;
+    }
+    // Android PasswordTransformationMethod transiently shows the last character while masking the prefix.
+    if chars.len() >= 2
+        && chars[..chars.len() - 1]
+            .iter()
+            .all(|&c| is_password_mask_bullet(c))
+    {
+        let target_last = expected.chars().nth(chars.len() - 1);
+        return target_last.is_some_and(|ch| ch == *chars.last().unwrap());
+    }
+    false
+}
+
 /// Parse a WebView CDP `/json` target list payload (HTTP body after `\r\n\r\n`) into synthetic
 /// accessibility nodes for foreground WebView augmentation when AX children are missing.
 pub fn parse_webview_cdp_targets_json(http_response: &str, package: &str) -> Vec<AxNode> {
@@ -2048,16 +2096,26 @@ impl AdbBackend {
                 )
                 .await
             {
-                // Prefer focused `role == "input"` over focused container nodes in multi-window trees
+                // Prefer focused `role == "input"` over focused container nodes in multi-window trees.
+                // Password fields (`password == true`) are verified by masked-bullet length readback.
                 let focused_input = dump
                     .nodes
                     .iter()
-                    .find(|n| n.focused && n.role == "input" && !n.password)
-                    .or_else(|| dump.nodes.iter().find(|n| n.focused && !n.password));
+                    .find(|n| n.focused && n.role == "input")
+                    .or_else(|| dump.nodes.iter().find(|n| n.focused));
                 if let Some(node) = focused_input {
-                    if readback_matches_expected(&node.text, expected, max_text_length)
-                        || readback_matches_expected(&node.label, expected, max_text_length)
-                    {
+                    let matched = if node.password {
+                        readback_matches_masked_password(&node.text, expected, max_text_length)
+                            || readback_matches_masked_password(
+                                &node.label,
+                                expected,
+                                max_text_length,
+                            )
+                    } else {
+                        readback_matches_expected(&node.text, expected, max_text_length)
+                            || readback_matches_expected(&node.label, expected, max_text_length)
+                    };
+                    if matched {
                         return true;
                     }
                 }
@@ -6108,7 +6166,7 @@ impl AndroidBackend for AdbBackend {
         let bytes = tokio::fs::read(&tmp_path).await?;
         let mut h = Sha256::new();
         h.update(&bytes);
-        let sha_hex = format!("{:x}", h.finalize());
+        let sha_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(Some(DeviceFileProbe {
             size_bytes: bytes.len() as u64,
             sha256: Some(sha_hex),
@@ -7781,7 +7839,7 @@ impl AndroidBackend for MockAndroidBackend {
         }
         let mut h = Sha256::new();
         h.update(bytes);
-        let sha_hex = format!("{:x}", h.finalize());
+        let sha_hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
         Ok(Some(DeviceFileProbe {
             size_bytes: bytes.len() as u64,
             sha256: Some(sha_hex),
@@ -8429,5 +8487,49 @@ mod tests {
             "expected dead 0-frame scrcpy stream to trigger long OEM crash cooldown"
         );
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn readback_matches_masked_password_bullets_and_max_length() {
+        for bullet in ['•', '●', '*', '·', '∙'] {
+            let masked: String = std::iter::repeat_n(bullet, 8).collect();
+            assert!(
+                readback_matches_masked_password(&masked, "abcd1239", None),
+                "bullet {bullet:?} should match 8-char input"
+            );
+            assert!(
+                !readback_matches_masked_password(&masked, "short", None),
+                "wrong length must be rejected"
+            );
+        }
+        // Respects max_text_length truncation (e.g. 6-digit PIN field)
+        assert!(readback_matches_masked_password(
+            "••••••",
+            "12345678",
+            Some(6)
+        ));
+        assert!(!readback_matches_masked_password(
+            "•••••",
+            "12345678",
+            Some(6)
+        ));
+        // Transient Android last-char reveal ("•••••••9") matches, wrong tail rejected
+        assert!(readback_matches_masked_password(
+            "•••••••9",
+            "abcd1239",
+            None
+        ));
+        assert!(!readback_matches_masked_password(
+            "•••••••x",
+            "abcd1239",
+            None
+        ));
+        // "Show password" plaintext fallback works; unrelated text of same length is rejected
+        assert!(readback_matches_masked_password(
+            "abcd1239", "abcd1239", None
+        ));
+        assert!(!readback_matches_masked_password(
+            "Mismatch", "abcd1239", None
+        ));
     }
 }

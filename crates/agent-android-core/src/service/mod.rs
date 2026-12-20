@@ -558,7 +558,7 @@ pub struct AndroidClient {
     prior_zen: Mutex<HashMap<String, String>>,
     tree_busy_until: Mutex<Option<Instant>>,
     pseudonyms: Mutex<PseudonymStore>,
-    ocr_cache: Mutex<FrameOcrCache>,
+    ocr_cache: Arc<Mutex<FrameOcrCache>>,
     journal: Arc<ExecutionJournal>,
     taint: Arc<TaintTracker>,
     secret_provider: Arc<dyn SecretProvider>,
@@ -695,7 +695,7 @@ impl AndroidClient {
             prior_zen: Mutex::new(HashMap::new()),
             tree_busy_until: Mutex::new(None),
             pseudonyms: Mutex::new(PseudonymStore::default()),
-            ocr_cache: Mutex::new(FrameOcrCache::default()),
+            ocr_cache: Arc::new(Mutex::new(FrameOcrCache::default())),
             journal: Arc::new(ExecutionJournal::new()),
             taint,
             secret_provider: Arc::new(CompositeSecretProvider::standard()),
@@ -756,7 +756,7 @@ impl AndroidClient {
             prior_zen: Mutex::new(HashMap::new()),
             tree_busy_until: Mutex::new(None),
             pseudonyms: Mutex::new(PseudonymStore::default()),
-            ocr_cache: Mutex::new(FrameOcrCache::default()),
+            ocr_cache: Arc::new(Mutex::new(FrameOcrCache::default())),
             journal: Arc::new(ExecutionJournal::new()),
             taint: device_taint,
             secret_provider: Arc::clone(&self.secret_provider),
@@ -772,6 +772,56 @@ impl AndroidClient {
             #[cfg(test)]
             skip_lineage_check_for_test: self.skip_lineage_check_for_test,
         }
+    }
+
+    /// Create a shared client view for daemon-hosted QuickJS `script` execution.
+    ///
+    /// Shares the live backend (keeping a single Helper DEX v8 `UiAutomation` connection and
+    /// `ax_seq` cache with zero `UIAUTOMATION_CONFLICT`), safety controllers, and caches, while
+    /// monotonically clamping `policy.allow_control` so a read-only CLI caller can never
+    /// escalate privileges through a control-enabled daemon.
+    pub(crate) fn shared_for_script(&self, allow_control_override: Option<bool>) -> Arc<Self> {
+        let is_mock = self.backend.is_mock();
+        let mut policy = self.policy.fork_for_device();
+        policy.allow_control = self.policy.allow_control && allow_control_override.unwrap_or(true);
+        let last_obs = self.last_obs.lock().unwrap().clone();
+        Arc::new(Self {
+            backend: Arc::clone(&self.backend),
+            policy,
+            runtime_dir: self.runtime_dir.clone(),
+            serial: self.serial.clone(),
+            control_lock: ControlLock::new(&self.runtime_dir, is_mock),
+            keep_awake: KeepAwakeManager::default(),
+            settings_journal: SettingsJournal::new(&self.runtime_dir),
+            logcat: LogcatCapture::new(is_mock),
+            recorder: ScreenRecorder::new(self.runtime_dir.clone(), is_mock),
+            obs_seq: AtomicU64::new(self.obs_seq.load(std::sync::atomic::Ordering::Relaxed)),
+            last_obs: Mutex::new(last_obs),
+            ref_stabilizer: Mutex::new(RefStabilizer::default()),
+            prior_zen: Mutex::new(HashMap::new()),
+            tree_busy_until: Mutex::new(None),
+            pseudonyms: Mutex::new(PseudonymStore::default()),
+            ocr_cache: Arc::clone(&self.ocr_cache),
+            journal: Arc::clone(&self.journal),
+            taint: Arc::clone(&self.taint),
+            secret_provider: Arc::clone(&self.secret_provider),
+            require_control_epoch: self.require_control_epoch,
+            last_seen_epoch: AtomicU64::new(
+                self.last_seen_epoch
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            last_seen_session_epochs: Mutex::new(
+                self.last_seen_session_epochs.lock().unwrap().clone(),
+            ),
+            quarantine: Arc::clone(&self.quarantine),
+            estop: Arc::clone(&self.estop),
+            steering: Arc::clone(&self.steering),
+            takeover_guard: Arc::clone(&self.takeover_guard),
+            approval_broker: Arc::clone(&self.approval_broker),
+            aoa_pool: Arc::clone(&self.aoa_pool),
+            #[cfg(test)]
+            skip_lineage_check_for_test: self.skip_lineage_check_for_test,
+        })
     }
 
     /// Override the minimum inter-action interval (in milliseconds) for deterministic harnesses
@@ -976,9 +1026,9 @@ impl AndroidClient {
             })
     }
 
-    /// Fail-closed preflight shared by every mutating entry point: refuses on E-STOP
-    /// (`ESTOP_ACTIVE`), quarantined HID input (`INPUT_QUARANTINED`), tainted session
-    /// (`SESSION_TAINTED`), and stale `control_epoch` tokens (`EPOCH_MISMATCH`).
+    /// Fail-closed preflight shared by every mutating entry point: refuses on explicit
+    /// operator E-STOP (`ESTOP_ACTIVE`), auto-clearing tainted session (`SESSION_TAINTED`),
+    /// and stale `control_epoch` tokens (`EPOCH_MISMATCH`).
     pub(super) fn preflight_mutation(
         &self,
         control_epoch: Option<u64>,
@@ -989,16 +1039,11 @@ impl AndroidClient {
 
     pub(super) fn preflight_mutation_for_serial(
         &self,
-        serial: Option<&str>,
+        _serial: Option<&str>,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
     ) -> CoreResult<()> {
         self.estop.check_fast()?;
-        let eff_serial = self.effective_quarantine_serial(serial);
-        self.quarantine.assert_not_quarantined(&eff_serial)?;
-        if eff_serial != "default" {
-            self.quarantine.assert_not_quarantined("default")?;
-        }
         self.taint.assert_clean()?;
         if self.policy.allow_control {
             if let Some(epoch) = control_epoch {
@@ -1067,15 +1112,17 @@ impl AndroidClient {
         );
     }
 
-    /// Record a redacted journal entry with trace metadata, trip `HIDInputQuarantine` on
-    /// `Outcome::Unknown` input mutations, and taint the session when un-observed.
+    /// Record a redacted journal entry with trace metadata and mark auto-clearing session
+    /// taint on `Outcome::Unknown` when no post-action observation was captured.
+    /// (Automatic `HIDInputQuarantine` latching is intentionally disabled so transient
+    /// delivery ambiguity never traps operators behind a persistent manual lock.)
     #[allow(clippy::too_many_arguments)]
     pub(super) fn finish_mutation_with_extras_for_serial(
         &self,
         action: &str,
         target: Option<String>,
         package: Option<String>,
-        serial: Option<&str>,
+        _serial: Option<&str>,
         control_epoch: Option<u64>,
         started: Instant,
         res: &CoreResult<Value>,
@@ -1108,14 +1155,6 @@ impl AndroidClient {
                 || "uncertain delivery outcome".to_string(),
                 |c| format!("outcome unknown ({c})"),
             );
-            if is_hid_input_action(action) {
-                let eff_serial = self.effective_quarantine_serial(serial);
-                let eff_epoch = control_epoch
-                    .or_else(|| self.control_lock.current_epoch().ok().filter(|&e| e > 0));
-                let _ = self
-                    .quarantine
-                    .trip(&eff_serial, action, &reason, eff_epoch);
-            }
             if !observed_after {
                 self.taint.mark_tainted(action, &reason, Some(entry.seq));
             }
@@ -1125,11 +1164,4 @@ impl AndroidClient {
     fn eff_serial<'a>(&'a self, override_serial: Option<&'a str>) -> Option<&'a str> {
         override_serial.or(self.serial.as_deref())
     }
-}
-
-fn is_hid_input_action(action: &str) -> bool {
-    matches!(
-        action,
-        "uhid_key" | "uhid_mouse" | "otg_key" | "otg_mouse" | "send_input_fast"
-    )
 }

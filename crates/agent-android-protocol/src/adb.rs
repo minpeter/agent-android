@@ -381,7 +381,7 @@ pub fn decode_raw_screencap_to_png(raw: &[u8]) -> ProtocolResult<(Vec<u8>, u32, 
         let encoder = PngEncoder::new_with_quality(
             Cursor::new(&mut png),
             CompressionType::Fast,
-            PngFilter::Adaptive,
+            PngFilter::Sub,
         );
         encoder
             .write_image(pixels, width, height, ColorType::Rgba8.into())
@@ -745,12 +745,22 @@ pub fn prefer_usb_duplicates(entries: &[(AdbDevice, Option<String>)]) -> Vec<Adb
     out.into_iter().map(|(d, _)| d).collect()
 }
 
+/// Format raw digest bytes as lowercase hexadecimal.
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(bytes);
-    format!("{:x}", h.finalize())
+    hex_lower(&h.finalize())
 }
 
 /// Parse `stat -c '%s %a'` output into `(size_bytes, octal_mode)` (e.g. `(10240, "400")`).
@@ -2486,7 +2496,9 @@ impl AdbClient {
         }
         if prefer_raw {
             if let Ok(raw) = self.exec_out(serial, &base, timeout).await {
-                if let Ok((png, w, h)) = decode_raw_screencap_to_png(&raw) {
+                if let Ok(Ok((png, w, h))) =
+                    tokio::task::spawn_blocking(move || decode_raw_screencap_to_png(&raw)).await
+                {
                     return Ok((png, w, h, "raw_rgba".into()));
                 }
             }

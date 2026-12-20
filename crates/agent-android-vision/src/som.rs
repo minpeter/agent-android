@@ -2,13 +2,14 @@
 //! translucent pixel coordinate grid overlay, region crop, and MCP inline JPEG/PNG encoder.
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgba, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, RgbImage, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{VisionError, VisionResult};
@@ -17,6 +18,10 @@ use crate::ocr::{BBox, UiElement};
 /// Editorial Electric Cobalt Set-of-Mark palette (`#3A5CFF`).
 pub const SOM_COBALT: Rgba<u8> = Rgba([58, 92, 255, 255]);
 pub const SOM_COBALT_LINE: Rgba<u8> = Rgba([58, 92, 255, 238]);
+/// Emerald green badge palette for ON switches (`#108A48`).
+pub const SOM_SWITCH_ON: Rgba<u8> = Rgba([16, 138, 72, 255]);
+/// Slate badge palette for OFF switches (`#475569`).
+pub const SOM_SWITCH_OFF: Rgba<u8> = Rgba([71, 85, 105, 255]);
 pub const SOM_WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
 pub const DEFAULT_INLINE_IMAGE_FORMAT: &str = "jpeg";
@@ -92,21 +97,85 @@ fn stroke_rect(
     fill_rect(img, x1 - w + 1, y0, x1, y1, color);
 }
 
-fn load_mono_font() -> Option<FontVec> {
-    for path in [
-        "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
-        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Monaco.ttf",
-        "C:/Windows/Fonts/consola.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = FontVec::try_from_vec(bytes) {
+fn load_ttc_face_covering(bytes: Vec<u8>, sample: Option<char>) -> Option<FontVec> {
+    if let Ok(font) = FontVec::try_from_vec(bytes.clone()) {
+        if sample.is_none_or(|c| font.glyph_id(c).0 != 0) {
+            return Some(font);
+        }
+    }
+    for index in 0..8u32 {
+        if let Ok(font) = FontVec::try_from_vec_and_index(bytes.clone(), index) {
+            if sample.is_none_or(|c| font.glyph_id(c).0 != 0) {
                 return Some(font);
             }
+        }
+    }
+    None
+}
+
+fn load_system_font(paths: &[&str], sample: Option<char>) -> Option<FontVec> {
+    for path in paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(font) = load_ttc_face_covering(bytes, sample) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+/// Process-wide cached `(mono, cjk)` SoM outline fonts loaded once via [`OnceLock`]
+/// (zero per-frame disk I/O).
+pub fn load_som_fonts() -> &'static (Option<FontVec>, Option<FontVec>) {
+    static SOM_FONTS: OnceLock<(Option<FontVec>, Option<FontVec>)> = OnceLock::new();
+    SOM_FONTS.get_or_init(|| {
+        let mono = load_system_font(
+            &[
+                "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Medium.ttf",
+                "/usr/share/fonts/TTF/JetBrainsMono-Medium.ttf",
+                "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/System/Library/Fonts/SFNSMono.ttf",
+                "/System/Library/Fonts/Monaco.ttf",
+                "C:/Windows/Fonts/consola.ttf",
+            ],
+            Some('0'),
+        );
+        let cjk = load_system_font(
+            &[
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+                "C:/Windows/Fonts/malgun.ttf",
+            ],
+            Some('가'),
+        );
+        (mono, cjk)
+    })
+}
+
+pub(crate) fn pick_font_for_char<'a>(
+    ch: char,
+    mono: Option<&'a FontVec>,
+    cjk: Option<&'a FontVec>,
+) -> Option<&'a FontVec> {
+    let (primary, secondary) = if ch.is_ascii() {
+        (mono, cjk)
+    } else {
+        (cjk, mono)
+    };
+    if let Some(f) = primary {
+        if f.glyph_id(ch).0 != 0 {
+            return Some(f);
+        }
+    }
+    if let Some(f) = secondary {
+        if f.glyph_id(ch).0 != 0 {
+            return Some(f);
         }
     }
     None
@@ -124,46 +193,73 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
         '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
         _ => [0x00; 7],
     }
 }
 
-fn draw_ascii_text(
+fn draw_text_with_fonts(
     img: &mut RgbaImage,
-    font: Option<&FontVec>,
+    fonts: &(Option<FontVec>, Option<FontVec>),
     text: &str,
     x: i32,
     y: i32,
     px: f32,
     color: Rgba<u8>,
 ) {
-    if let Some(f) = font {
+    let (mono, cjk) = (fonts.0.as_ref(), fonts.1.as_ref());
+    if mono.is_some() || cjk.is_some() {
         let scale = PxScale::from(px);
-        let scaled = f.as_scaled(scale);
-        let ascent = scaled.ascent();
+        let fallback_step = (px / 7.0).round().max(1.0) as i32;
         let mut cursor_x = x as f32;
         for ch in text.chars() {
-            let gid = f.glyph_id(ch);
-            let glyph =
-                gid.with_scale_and_position(scale, ab_glyph::point(cursor_x, y as f32 + ascent));
-            if let Some(outlined) = f.outline_glyph(glyph) {
-                let bb = outlined.px_bounds();
-                outlined.draw(|gx, gy, cov| {
-                    let alpha = (cov * f32::from(color[3])).round().clamp(0.0, 255.0) as u8;
-                    if alpha > 0 {
-                        alpha_blend(
-                            img,
-                            bb.min.x as i32 + gx as i32,
-                            bb.min.y as i32 + gy as i32,
-                            Rgba([color[0], color[1], color[2], alpha]),
-                        );
+            if let Some(f) = pick_font_for_char(ch, mono, cjk) {
+                let scaled = f.as_scaled(scale);
+                let ascent = scaled.ascent();
+                let gid = f.glyph_id(ch);
+                let glyph = gid
+                    .with_scale_and_position(scale, ab_glyph::point(cursor_x, y as f32 + ascent));
+                if let Some(outlined) = f.outline_glyph(glyph) {
+                    let bb = outlined.px_bounds();
+                    outlined.draw(|gx, gy, cov| {
+                        let alpha = (cov * f32::from(color[3])).round().clamp(0.0, 255.0) as u8;
+                        if alpha > 0 {
+                            alpha_blend(
+                                img,
+                                bb.min.x as i32 + gx as i32,
+                                bb.min.y as i32 + gy as i32,
+                                Rgba([color[0], color[1], color[2], alpha]),
+                            );
+                        }
+                    });
+                }
+                cursor_x += scaled.h_advance(gid);
+            } else {
+                let rows = glyph_5x7(ch);
+                let cx = cursor_x.round() as i32;
+                for (ry, bits) in rows.iter().enumerate() {
+                    for rx in 0..5 {
+                        if (bits >> (4 - rx)) & 1 == 1 {
+                            fill_rect(
+                                img,
+                                cx + rx * fallback_step,
+                                y + ry as i32 * fallback_step,
+                                cx + (rx + 1) * fallback_step - 1,
+                                y + (ry as i32 + 1) * fallback_step - 1,
+                                color,
+                            );
+                        }
                     }
-                });
+                }
+                cursor_x += (6 * fallback_step) as f32;
             }
-            cursor_x += scaled.h_advance(gid);
         }
         return;
     }
@@ -188,6 +284,176 @@ fn draw_ascii_text(
         }
         cx += 6 * step;
     }
+}
+
+/// Classify a Material/Android toggle switch pill inside `bounds` as ON (`Some(true)`),
+/// OFF (`Some(false)`), or indeterminate (`None`) from RGB pixels alone:
+/// 1. Accent chroma ratio inside the inner pill core (green/blue/teal/orange ON track >= 18%,
+///    achromatic gray OFF track <= 6%).
+/// 2. Bright thumb horizontal balance (right side brighter when ON, left side brighter when OFF).
+pub fn classify_switch_state_rgb(
+    rgb: &RgbImage,
+    bounds: BBox,
+    explicit_switch_role: bool,
+) -> Option<bool> {
+    let (img_w, img_h) = (rgb.width() as i32, rgb.height() as i32);
+    if bounds.width < 24 || bounds.height < 14 || img_w <= 0 || img_h <= 0 {
+        return None;
+    }
+    let x0 = (bounds.x + (bounds.width * 8) / 100).clamp(0, img_w - 1);
+    let x1 = (bounds.x + (bounds.width * 92) / 100).clamp(x0 + 1, img_w);
+    let y0 = (bounds.y + (bounds.height * 16) / 100).clamp(0, img_h - 1);
+    let y1 = (bounds.y + (bounds.height * 84) / 100).clamp(y0 + 1, img_h);
+    let inner_w = x1 - x0;
+    let inner_h = y1 - y0;
+    if inner_w < 12 || inner_h < 6 {
+        return None;
+    }
+
+    let left_end = x0 + (inner_w * 42) / 100;
+    let right_start = x0 + (inner_w * 58) / 100;
+    let step = if inner_w > 120 { 2 } else { 1 };
+
+    let mut total = 0u32;
+    let mut accent = 0u32;
+    let mut left_cnt = 0u32;
+    let mut right_cnt = 0u32;
+    let mut left_bright = 0u32;
+    let mut right_bright = 0u32;
+    let mut left_luma_sum = 0.0f64;
+    let mut right_luma_sum = 0.0f64;
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let p = rgb.get_pixel(x as u32, y as u32);
+            let (r, g, b) = (p[0], p[1], p[2]);
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let luma = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+
+            total += 1;
+            if chroma >= 40 && max_c >= 85 {
+                accent += 1;
+            }
+            let is_white_thumb = luma >= 180.0 && chroma <= 36;
+            if x < left_end {
+                left_cnt += 1;
+                left_luma_sum += luma;
+                if is_white_thumb {
+                    left_bright += 1;
+                }
+            } else if x >= right_start {
+                right_cnt += 1;
+                right_luma_sum += luma;
+                if is_white_thumb {
+                    right_bright += 1;
+                }
+            }
+            x += step;
+        }
+        y += step;
+    }
+
+    if total < 20 || left_cnt == 0 || right_cnt == 0 {
+        return None;
+    }
+    let accent_ratio = f64::from(accent) / f64::from(total);
+    let left_bright_ratio = f64::from(left_bright) / f64::from(left_cnt);
+    let right_bright_ratio = f64::from(right_bright) / f64::from(right_cnt);
+    let left_luma = left_luma_sum / f64::from(left_cnt);
+    let right_luma = right_luma_sum / f64::from(right_cnt);
+
+    // Chromatic ON track (emerald/blue/teal/orange).
+    if accent_ratio >= 0.18
+        && !(left_bright_ratio > right_bright_ratio + 0.25 && accent_ratio < 0.30)
+    {
+        if explicit_switch_role || (right_bright_ratio >= 0.12 && right_luma > left_luma + 14.0) {
+            return Some(true);
+        }
+    }
+
+    // Achromatic OFF track (gray track with bright thumb on the left).
+    if accent_ratio <= 0.06
+        && (left_bright_ratio > right_bright_ratio + 0.08
+            || (left_bright_ratio >= 0.10 && left_luma > right_luma + 10.0)
+            || left_luma > right_luma + 14.0)
+    {
+        return Some(false);
+    }
+
+    // High-contrast monochrome ON switch (explicit switch role, bright thumb on the right).
+    if explicit_switch_role
+        && accent_ratio <= 0.06
+        && right_bright_ratio > left_bright_ratio + 0.12
+        && right_luma > left_luma + 14.0
+    {
+        return Some(true);
+    }
+
+    None
+}
+
+fn is_switch_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("switch") || role.eq_ignore_ascii_case("toggle")
+}
+
+/// Inspect vision-detected switch candidates in `elements` against `rgb` pixels, updating
+/// `checked` (and role/label suffix `[ON]`/`[OFF]`) so both JSON observations and SoM badges
+/// expose switch state even when the Android Accessibility tree is absent.
+pub fn annotate_switch_states(rgb: &RgbImage, elements: &mut [UiElement]) {
+    let img_w = rgb.width() as i32;
+    for el in elements.iter_mut() {
+        let explicit = is_switch_role(&el.role);
+        let is_vision = matches!(el.source.as_str(), "onnx" | "vision" | "heuristic");
+        if !is_vision && !explicit {
+            continue;
+        }
+        // Preserve authoritative AX checked state for non-vision elements unless explicitly vision.
+        if !is_vision {
+            continue;
+        }
+        let b = el.bounds;
+        if b.width < 24 || b.height < 14 {
+            continue;
+        }
+        let aspect = f64::from(b.width) / f64::from(b.height.max(1));
+        let pill_shaped = (1.35..=2.55).contains(&aspect)
+            && (36..=220).contains(&b.width)
+            && (20..=120).contains(&b.height)
+            && b.x > img_w / 2;
+        if !explicit && !pill_shaped {
+            continue;
+        }
+        if let Some(is_on) = classify_switch_state_rgb(rgb, b, explicit) {
+            el.checked = is_on;
+            el.role = "switch".into();
+            let suffix = if is_on { "[ON]" } else { "[OFF]" };
+            if !el.label.contains("[ON]") && !el.label.contains("[OFF]") {
+                if el.label.trim().is_empty() {
+                    el.label = format!("switch {suffix}");
+                } else {
+                    el.label = format!("{} {suffix}", el.label.trim());
+                }
+            }
+        }
+    }
+}
+
+fn switch_badge_state(el: &UiElement) -> Option<bool> {
+    if is_switch_role(&el.role) {
+        return Some(el.checked);
+    }
+    let trimmed = el.label.trim();
+    if trimmed.ends_with("[ON]") || trimmed.ends_with("(ON)") {
+        return Some(true);
+    }
+    if trimmed.ends_with("[OFF]") || trimmed.ends_with("(OFF)") {
+        return Some(false);
+    }
+    None
 }
 
 fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
@@ -274,17 +540,13 @@ pub fn draw_som_markup(png_bytes: &[u8], elements: &[UiElement]) -> VisionResult
     draw_som_markup_with_options(png_bytes, elements, SomOptions::default())
 }
 
-/// Set-of-Mark renderer with viewport culling, logical-to-physical rescaling and
-/// descending-area paint order. Badge candidates, in preference order: above top-left, inside
-/// top-left, inside top-right, inside bottom-left, inside bottom-right.
-pub fn draw_som_markup_with_options(
-    png_bytes: &[u8],
-    elements: &[UiElement],
-    options: SomOptions,
-) -> VisionResult<Vec<u8>> {
-    let mut img = image::load_from_memory(png_bytes)?.to_rgba8();
+/// Paint Set-of-Mark boxes and badges directly onto an in-memory [`RgbaImage`] (zero PNG decode/encode).
+///
+/// Switches/toggles render emerald (`#108A48`) `000N ON` or slate (`#475569`) `000N OFF` badges
+/// with left/right gutter preference so the toggle thumb remains unobstructed.
+pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], options: SomOptions) {
     let (iw, ih) = (img.width(), img.height());
-    let font = load_mono_font();
+    let fonts = load_som_fonts();
     let badge_font_px = ((iw as f32 / 1080.0) * 18.0).clamp(13.0, 24.0);
     let badge_w = (badge_font_px * 3.1).round() as i32;
     let badge_h = (badge_font_px * 1.45).round() as i32;
@@ -297,8 +559,8 @@ pub fn draw_som_markup_with_options(
     };
     let stroke = ((f64::from(options.base_stroke.max(1)) * (sx + sy) / 2.0).round() as i32).max(1);
 
-    // (badge number, physical bounds); culled, then painted largest-first (stable).
-    let items: Vec<(usize, BBox)> = elements
+    // (badge number, physical bounds, optional switch state); culled, then painted largest-first.
+    let items: Vec<(usize, BBox, Option<bool>)> = elements
         .iter()
         .enumerate()
         .map(|(idx, el)| {
@@ -312,32 +574,57 @@ pub fn draw_som_markup_with_options(
             } else {
                 scale_bbox(el.bounds, sx, sy)
             };
-            (num, b)
+            (num, b, switch_badge_state(el))
         })
-        .filter(|(_, b)| !options.cull_offscreen || !is_offscreen(b, iw, ih))
+        .filter(|(_, b, _)| !options.cull_offscreen || !is_offscreen(b, iw, ih))
         .collect();
-    let order = som_paint_order(&items.iter().map(|(_, b)| *b).collect::<Vec<_>>());
-    let items: Vec<(usize, BBox)> = order.into_iter().map(|i| items[i]).collect();
+    let order = som_paint_order(&items.iter().map(|(_, b, _)| *b).collect::<Vec<_>>());
+    let items: Vec<(usize, BBox, Option<bool>)> = order.into_iter().map(|i| items[i]).collect();
 
     let mut placed: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(items.len());
-    for (num, b) in items {
-        let tag = format!("{num:04}");
-        stroke_rect(&mut img, b.x, b.y, b.x2(), b.y2(), stroke, SOM_COBALT_LINE);
+    for (num, b, sw_state) in items {
+        let (tag, cur_w, badge_bg, stroke_color) = match sw_state {
+            Some(true) => {
+                let tag = format!("{num:04} ON");
+                let w = (badge_font_px * (tag.len() as f32 * 0.68 + 0.6)).round() as i32;
+                (tag, w.max(badge_w), SOM_SWITCH_ON, SOM_SWITCH_ON)
+            }
+            Some(false) => {
+                let tag = format!("{num:04} OFF");
+                let w = (badge_font_px * (tag.len() as f32 * 0.68 + 0.6)).round() as i32;
+                (tag, w.max(badge_w), SOM_SWITCH_OFF, SOM_SWITCH_OFF)
+            }
+            None => (format!("{num:04}"), badge_w, SOM_COBALT, SOM_COBALT_LINE),
+        };
+        stroke_rect(img, b.x, b.y, b.x2(), b.y2(), stroke, stroke_color);
 
-        let candidates = badge_candidates(&b, badge_w, badge_h);
-        let mut rect = clamp_label_rect(candidates[0].0, candidates[0].1, badge_w, badge_h, iw, ih);
-        for cand in candidates {
-            let cand_rect = clamp_label_rect(cand.0, cand.1, badge_w, badge_h, iw, ih);
+        let mut cand_anchors: Vec<(i32, i32)> = Vec::with_capacity(7);
+        if sw_state.is_some() {
+            let cy_mid = ((b.y + b.y2()) - badge_h) / 2;
+            // Prefer left gutter -> right gutter so toggle pill stays visually unobstructed.
+            if b.x >= cur_w + 4 {
+                cand_anchors.push((b.x - cur_w - 3, cy_mid));
+            }
+            if b.x2() + cur_w + 4 < iw as i32 {
+                cand_anchors.push((b.x2() + 3, cy_mid));
+            }
+        }
+        cand_anchors.extend_from_slice(&badge_candidates(&b, cur_w, badge_h));
+
+        let mut rect =
+            clamp_label_rect(cand_anchors[0].0, cand_anchors[0].1, cur_w, badge_h, iw, ih);
+        for cand in cand_anchors {
+            let cand_rect = clamp_label_rect(cand.0, cand.1, cur_w, badge_h, iw, ih);
             if !placed.iter().any(|p| rects_overlap(*p, cand_rect)) {
                 rect = cand_rect;
                 break;
             }
         }
         placed.push(rect);
-        fill_rect(&mut img, rect.0, rect.1, rect.2, rect.3, SOM_COBALT);
-        draw_ascii_text(
-            &mut img,
-            font.as_ref(),
+        fill_rect(img, rect.0, rect.1, rect.2, rect.3, badge_bg);
+        draw_text_with_fonts(
+            img,
+            fonts,
             &tag,
             rect.0 + 4,
             rect.1 + 2,
@@ -345,7 +632,19 @@ pub fn draw_som_markup_with_options(
             SOM_WHITE,
         );
     }
+}
 
+/// Set-of-Mark renderer with viewport culling, logical-to-physical rescaling and
+/// descending-area paint order. Badge candidates, in preference order: above top-left, inside
+/// top-left, inside top-right, inside bottom-left, inside bottom-right (with left/right gutter
+/// preference for `[ON/OFF]` switches).
+pub fn draw_som_markup_with_options(
+    png_bytes: &[u8],
+    elements: &[UiElement],
+    options: SomOptions,
+) -> VisionResult<Vec<u8>> {
+    let mut img = image::load_from_memory(png_bytes)?.to_rgba8();
+    draw_som_markup_on_image(&mut img, elements, options);
     let mut out = Vec::new();
     DynamicImage::ImageRgba8(img).write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)
@@ -366,14 +665,11 @@ pub fn clamp_label_rect(
     (x0, y0, x0 + label_w - 1, y0 + label_h - 1)
 }
 
-/// Overlay a translucent pixel coordinate grid (`grid_step` px spacing, minimum `40`).
-///
-/// Major lines are cyan and labeled `x=<px>` / `y=<px>`; labels are clamped to stay inside the
-/// image. Thinner, warmer amber accent lines mark the midpoint between adjacent major lines.
-pub fn draw_coordinate_grid(png_bytes: &[u8], grid_step: u32) -> VisionResult<Vec<u8>> {
+/// Paint a translucent pixel coordinate grid (`grid_step` px spacing, minimum `40`) directly
+/// onto an in-memory [`RgbaImage`] (zero PNG decode/encode).
+pub fn draw_coordinate_grid_on_image(img: &mut RgbaImage, grid_step: u32) {
     let step = grid_step.max(40);
-    let mut img = image::load_from_memory(png_bytes)?.to_rgba8();
-    let font = load_mono_font();
+    let fonts = load_som_fonts();
     let line_color = Rgba([0, 212, 255, 110]);
     let accent_color = Rgba([255, 170, 40, 60]);
     let label_bg = Rgba([0, 0, 0, 150]);
@@ -387,64 +683,55 @@ pub fn draw_coordinate_grid(png_bytes: &[u8], grid_step: u32) -> VisionResult<Ve
     let half = (step / 2).max(1);
     let mut x = half;
     while x < w {
-        fill_rect(&mut img, x as i32, 0, x as i32, h as i32 - 1, accent_color);
+        fill_rect(img, x as i32, 0, x as i32, h as i32 - 1, accent_color);
         x += step;
     }
     let mut y = half;
     while y < h {
-        fill_rect(&mut img, 0, y as i32, w as i32 - 1, y as i32, accent_color);
+        fill_rect(img, 0, y as i32, w as i32 - 1, y as i32, accent_color);
         y += step;
     }
 
     let mut x = step;
     while x < w {
-        fill_rect(&mut img, x as i32, 0, x as i32, h as i32 - 1, line_color);
+        fill_rect(img, x as i32, 0, x as i32, h as i32 - 1, line_color);
         let text = format!("x={x}");
         let label_w = text.len() as i32 * char_w + 6;
         let (x0, y0, x1, y1) = clamp_label_rect(x as i32 + 2, 4, label_w, label_h, w, h);
-        fill_rect(&mut img, x0, y0, x1, y1, label_bg);
-        draw_ascii_text(
-            &mut img,
-            font.as_ref(),
-            &text,
-            x0 + 3,
-            y0 + 2,
-            font_px,
-            SOM_WHITE,
-        );
+        fill_rect(img, x0, y0, x1, y1, label_bg);
+        draw_text_with_fonts(img, fonts, &text, x0 + 3, y0 + 2, font_px, SOM_WHITE);
         x += step;
     }
     let mut y = step;
     while y < h {
-        fill_rect(&mut img, 0, y as i32, w as i32 - 1, y as i32, line_color);
+        fill_rect(img, 0, y as i32, w as i32 - 1, y as i32, line_color);
         let text = format!("y={y}");
         let label_w = text.len() as i32 * char_w + 6;
         let (x0, y0, x1, y1) = clamp_label_rect(4, y as i32 + 2, label_w, label_h, w, h);
-        fill_rect(&mut img, x0, y0, x1, y1, label_bg);
-        draw_ascii_text(
-            &mut img,
-            font.as_ref(),
-            &text,
-            x0 + 3,
-            y0 + 2,
-            font_px,
-            SOM_WHITE,
-        );
+        fill_rect(img, x0, y0, x1, y1, label_bg);
+        draw_text_with_fonts(img, fonts, &text, x0 + 3, y0 + 2, font_px, SOM_WHITE);
         y += step;
     }
+}
 
+/// Overlay a translucent pixel coordinate grid (`grid_step` px spacing, minimum `40`).
+///
+/// Major lines are cyan and labeled `x=<px>` / `y=<px>`; labels are clamped to stay inside the
+/// image. Thinner, warmer amber accent lines mark the midpoint between adjacent major lines.
+pub fn draw_coordinate_grid(png_bytes: &[u8], grid_step: u32) -> VisionResult<Vec<u8>> {
+    let mut img = image::load_from_memory(png_bytes)?.to_rgba8();
+    draw_coordinate_grid_on_image(&mut img, grid_step);
     let mut out = Vec::new();
     DynamicImage::ImageRgba8(img).write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
     Ok(out)
 }
 
-/// Crop `region` and optionally scale longest edge to `max_dim`, returning PNG bytes.
-pub fn transform_png(
-    png_bytes: &[u8],
+/// Crop `region` and optionally scale longest edge to `max_dim` on an already-decoded [`DynamicImage`].
+pub fn transform_dynamic_image(
+    mut img: DynamicImage,
     region: Option<RegionCrop>,
     max_dim: Option<u32>,
-) -> VisionResult<(Vec<u8>, u32, u32)> {
-    let mut img = image::load_from_memory(png_bytes)?;
+) -> VisionResult<DynamicImage> {
     if let Some(r) = region {
         let (w, h) = img.dimensions();
         if r.x >= w || r.y >= h || r.width == 0 || r.height == 0 {
@@ -466,6 +753,16 @@ pub fn transform_png(
             img = img.resize_exact(nw, nh, FilterType::Triangle);
         }
     }
+    Ok(img)
+}
+
+/// Crop `region` and optionally scale longest edge to `max_dim`, returning PNG bytes.
+pub fn transform_png(
+    png_bytes: &[u8],
+    region: Option<RegionCrop>,
+    max_dim: Option<u32>,
+) -> VisionResult<(Vec<u8>, u32, u32)> {
+    let img = transform_dynamic_image(image::load_from_memory(png_bytes)?, region, max_dim)?;
     let (fw, fh) = img.dimensions();
     let mut out = Vec::new();
     img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
@@ -896,5 +1193,125 @@ mod tests {
         assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']));
 
         assert!(encode_rgb24_inline_image_bytes(&[0u8; 12], 10, 10, None, None, None).is_err());
+    }
+
+    #[test]
+    fn som_fonts_are_cached_in_oncelock() {
+        let a = load_som_fonts();
+        let b = load_som_fonts();
+        assert!(
+            std::ptr::eq(a, b),
+            "load_som_fonts must return the same OnceLock ref"
+        );
+    }
+
+    #[test]
+    fn classify_switch_state_and_emerald_slate_gutter_badges() {
+        // Draw a 300x200 frame with two switches on the right half:
+        // - Top switch (200..260, 40..72): green ON track + bright white thumb on right
+        // - Bottom switch (200..260, 120..152): gray OFF track + bright white thumb on left
+        let mut rgb = RgbImage::from_pixel(300, 200, image::Rgb([245, 245, 245]));
+        // ON switch
+        for y in 40..72 {
+            for x in 200..260 {
+                let col = if x >= 234 {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([40, 195, 95])
+                };
+                rgb.put_pixel(x, y, col);
+            }
+        }
+        // OFF switch
+        for y in 120..152 {
+            for x in 200..260 {
+                let col = if x < 226 {
+                    image::Rgb([255, 255, 255])
+                } else {
+                    image::Rgb([130, 130, 130])
+                };
+                rgb.put_pixel(x, y, col);
+            }
+        }
+
+        let b_on = BBox::new(200, 40, 60, 32);
+        let b_off = BBox::new(200, 120, 60, 32);
+        assert_eq!(classify_switch_state_rgb(&rgb, b_on, true), Some(true));
+        assert_eq!(classify_switch_state_rgb(&rgb, b_off, true), Some(false));
+
+        let mut elems = vec![
+            UiElement {
+                element_ref: "@e1".into(),
+                label: "switch_1".into(),
+                role: "switch".into(),
+                source: "onnx".into(),
+                bounds: b_on,
+                center: b_on.center(),
+                clickable: true,
+                enabled: true,
+                ..UiElement::default()
+            },
+            UiElement {
+                element_ref: "@e2".into(),
+                label: "icon_2".into(),
+                role: "icon".into(),
+                source: "onnx".into(),
+                bounds: b_off,
+                center: b_off.center(),
+                clickable: true,
+                enabled: true,
+                ..UiElement::default()
+            },
+        ];
+        annotate_switch_states(&rgb, &mut elems);
+        assert!(elems[0].checked);
+        assert!(elems[0].label.ends_with("[ON]"));
+        assert!(!elems[1].checked);
+        assert_eq!(elems[1].role, "switch");
+        assert!(elems[1].label.ends_with("[OFF]"));
+
+        // Verify emerald (#108A48) and slate (#475569) badges are painted in the left gutter!
+        let mut rgba = DynamicImage::ImageRgb8(rgb).to_rgba8();
+        draw_som_markup_on_image(&mut rgba, &elems, SomOptions::default());
+        let mut emerald_gutter = 0usize;
+        let mut slate_gutter = 0usize;
+        for y in 35..80u32 {
+            for x in 100..200u32 {
+                if *rgba.get_pixel(x, y) == SOM_SWITCH_ON {
+                    emerald_gutter += 1;
+                }
+            }
+        }
+        for y in 115..160u32 {
+            for x in 100..200u32 {
+                if *rgba.get_pixel(x, y) == SOM_SWITCH_OFF {
+                    slate_gutter += 1;
+                }
+            }
+        }
+        assert!(
+            emerald_gutter > 100,
+            "expected emerald ON gutter badge, got {emerald_gutter}"
+        );
+        assert!(
+            slate_gutter > 100,
+            "expected slate OFF gutter badge, got {slate_gutter}"
+        );
+    }
+
+    #[test]
+    fn in_memory_som_grid_transform_matches_byte_wrappers() {
+        let raw = blank_png(300, 300);
+        let els = [elem(1, 60, 80, 120, 60)];
+        let via_bytes = draw_coordinate_grid(&draw_som_markup(&raw, &els).unwrap(), 100).unwrap();
+        let (via_bytes_t, bw, bh) = transform_png(&via_bytes, None, Some(150)).unwrap();
+
+        let mut img = image::load_from_memory(&raw).unwrap().to_rgba8();
+        draw_som_markup_on_image(&mut img, &els, SomOptions::default());
+        draw_coordinate_grid_on_image(&mut img, 100);
+        let dyn_img =
+            transform_dynamic_image(DynamicImage::ImageRgba8(img), None, Some(150)).unwrap();
+        assert_eq!(dyn_img.dimensions(), (bw, bh));
+        assert_eq!(dyn_img.to_rgba8(), decode(&via_bytes_t));
     }
 }

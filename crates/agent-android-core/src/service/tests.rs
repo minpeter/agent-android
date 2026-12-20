@@ -2086,7 +2086,7 @@ async fn vision_council_demerges_ocr_box_spanning_two_ax_buttons_in_hybrid_obser
         .unwrap();
     let mut hasher = Sha256::new();
     hasher.update(&cap.png_bytes);
-    let frame_sha = format!("{:x}", hasher.finalize());
+    let frame_sha = sha256_digest_hex(hasher.finalize().as_slice());
     let merged_bounds = BBox::new(100, 500, 420, 100);
     let merged = UiElement {
         element_ref: "@e1".into(),
@@ -2197,9 +2197,14 @@ async fn setup_vision_skips_local_only_prototype_bank_when_computing_readiness()
     assert_eq!(proto["local_only"], true);
     assert!(proto["url"].is_null());
     assert_eq!(proto["sha256_verified"], false);
+    assert_eq!(proto["in_tier"], false);
+    let expected_full =
+        agent_android_vision::vision_models_for_tier(agent_android_vision::VisionModelTier::Full)
+            .len() as u64;
+    assert_eq!(val["required_count"].as_u64().unwrap(), expected_full);
     assert_eq!(
-        val["required_count"].as_u64().unwrap() + 1,
-        val["manifest_count"].as_u64().unwrap()
+        val["manifest_count"].as_u64().unwrap(),
+        agent_android_vision::VISION_MODEL_MANIFEST.len() as u64
     );
 }
 
@@ -3255,7 +3260,7 @@ async fn vlm_redaction_fails_closed_on_ax_error_and_masks_ocr_pii() {
     let cap = mock.capture_screen(None, true, None, None).await.unwrap();
     let mut h = Sha256::new();
     h.update(&cap.png_bytes);
-    let frame_sha = format!("{:x}", h.finalize());
+    let frame_sha = sha256_digest_hex(h.finalize().as_slice());
     let pii_bounds = BBox::new(100, 300, 420, 48);
     let ner_bounds = BBox::new(100, 360, 420, 48);
     let ocr_pii = UiElement {
@@ -3684,7 +3689,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
     let payload = b"MODEL_ONNX_PAYLOAD_OK".to_vec();
     let mut ph = Sha256::new();
     ph.update(&payload);
-    let good_sha = format!("{:x}", ph.finalize());
+    let good_sha = sha256_digest_hex(ph.finalize().as_slice());
 
     let ca_cert = CertificateDer::from(TEST_HTTPS_CA_DER.to_vec());
     let leaf_cert = CertificateDer::from(TEST_HTTPS_LEAF_DER.to_vec());
@@ -3957,7 +3962,8 @@ async fn wave2_hid_quarantine_persists_across_client_restarts_and_blocks_mutatio
     let rt = tmp.path();
 
     let client1 = AndroidClient::mock(true, false, false, None, Some(rt));
-    // Simulate an Outcome::Unknown on a mutating input action (`uhid_mouse`)
+    // Simulate an Outcome::Unknown on a mutating input action (`uhid_mouse`):
+    // marks auto-clearing session taint WITHOUT auto-tripping persistent HID quarantine.
     client1.finish_mutation(
         "uhid_mouse",
         Some("mouse".into()),
@@ -3968,18 +3974,12 @@ async fn wave2_hid_quarantine_persists_across_client_restarts_and_blocks_mutatio
     );
     assert!(client1.taint().state().tainted);
     let q_st = client1.quarantine_status(None).unwrap();
-    assert_eq!(q_st["quarantined"], true);
+    assert_eq!(q_st["quarantined"], false);
 
     // Fresh AndroidClient instance (simulates process/daemon restart)
     let client2 = AndroidClient::mock(true, false, false, None, Some(rt));
-    // Even after a fresh observe clears in-memory session taint, disk quarantine persists!
-    let _ = client2.observe(&ObserveOptions::default()).await.unwrap();
-    assert!(!client2.taint().state().tainted);
-
-    let st2 = client2.status(None, None).await.unwrap();
-    assert_eq!(st2["quarantine"]["quarantined"], true);
-
-    let act_err = client2
+    // Before observing, SESSION_TAINTED blocks mutating actions cleanly.
+    let taint_err = client2
         .act(&AndroidAction {
             action: "tap".into(),
             x: Some(100.0),
@@ -3988,24 +3988,11 @@ async fn wave2_hid_quarantine_persists_across_client_restarts_and_blocks_mutatio
         })
         .await
         .unwrap_err();
-    assert_eq!(act_err.code(), "INPUT_QUARANTINED");
-    assert_eq!(act_err.exit_code(), EXIT_POLICY);
+    assert_eq!(taint_err.code(), "SESSION_TAINTED");
 
-    let otg_err = client2
-        .otg_op("key", Some("a"), 0, 0, 0, None)
-        .await
-        .unwrap_err();
-    assert_eq!(otg_err.code(), "INPUT_QUARANTINED");
-
-    let rpc_clear_err = client2
-        .dispatch("quarantine_clear", json!({}))
-        .await
-        .unwrap_err();
-    assert_eq!(rpc_clear_err.code(), "OPERATOR_ONLY");
-
-    let cleared = client2.quarantine_clear_local(None).unwrap();
-    assert_eq!(cleared["cleared"], true);
-    assert_eq!(cleared["quarantined"], false);
+    // A fresh observe automatically clears session taint and restores mutations without manual quarantine clear!
+    let _ = client2.observe(&ObserveOptions::default()).await.unwrap();
+    assert!(!client2.taint().state().tainted);
 
     let ok_tap = client2
         .act(&AndroidAction {
@@ -4017,6 +4004,162 @@ async fn wave2_hid_quarantine_persists_across_client_restarts_and_blocks_mutatio
         .await
         .unwrap();
     assert_eq!(ok_tap["ok"], true);
+
+    // Even if a legacy quarantine file exists on disk, it no longer blocks `act`/`otg`
+    // and RPC `quarantine_clear` remains OPERATOR_ONLY while `resume_local()` sweeps it away.
+    client2
+        .quarantine()
+        .trip(crate::MOCK_DEVICE_SERIAL, "uhid_mouse", "legacy", None)
+        .unwrap();
+    assert_eq!(
+        client2.quarantine_status(None).unwrap()["quarantined"],
+        true
+    );
+    let rpc_clear_err = client2
+        .dispatch("quarantine_clear", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_clear_err.code(), "OPERATOR_ONLY");
+
+    let cleared = client2.resume_local().unwrap();
+    assert_eq!(cleared["legacy_locks_cleared"], true);
+    assert_eq!(
+        client2.quarantine_status(None).unwrap()["quarantined"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn wave2_unified_stop_resume_clears_legacy_locks_and_rpc_never_latches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt = tmp.path();
+    let client = AndroidClient::mock(true, false, false, None, Some(rt));
+
+    // 1. RPC `pause` releases inputs cleanly without latching `PAUSED_BY_HUMAN`.
+    let paused = client
+        .dispatch("pause", json!({ "reason": "human typing" }))
+        .await
+        .unwrap();
+    assert_eq!(paused["ok"], true);
+    assert_eq!(paused["paused"], false);
+    assert_eq!(paused["inputs_released"], true);
+    assert!(!client.policy().is_paused());
+
+    // 2. RPC `estop` / `estop_trigger` is rejected with OPERATOR_ONLY.
+    for method in ["estop", "estop_trigger"] {
+        let err = client
+            .dispatch(method, json!({ "reason": "agent" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "OPERATOR_ONLY");
+    }
+    assert_eq!(client.estop_status().unwrap()["active"], false);
+
+    // 3. Subsequent `act` still succeeds immediately.
+    let ok_tap = client
+        .act(&AndroidAction {
+            action: "tap".into(),
+            x: Some(50.0),
+            y: Some(60.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok_tap["ok"], true);
+
+    // 4. Local manual stop (`stop_manual`) latches `pause.json` and blocks `act`.
+    let stopped = client
+        .stop_manual(Some("operator halt".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(stopped["paused"], true);
+    assert_eq!(stopped["stopped"], true);
+    let paused_err = client
+        .act(&AndroidAction {
+            action: "tap".into(),
+            x: Some(50.0),
+            y: Some(60.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(paused_err.code(), "PAUSED_BY_HUMAN");
+
+    // 5. Seed every legacy lock file + per-device estop; one `resume_local()` clears all of them.
+    client.estop().trigger("legacy", "cli").unwrap();
+    client.taint().mark_tainted("tap", "legacy", None);
+    client
+        .quarantine()
+        .trip("emulator-5554", "uhid_key", "legacy", None)
+        .unwrap();
+    let legacy_hid_q = rt.join("hid-quarantine");
+    std::fs::create_dir_all(&legacy_hid_q).unwrap();
+    std::fs::write(legacy_hid_q.join("old.quarantine.json"), b"{}").unwrap();
+    std::fs::write(rt.join("session_taint.json"), b"{}").unwrap();
+    std::fs::write(rt.join("kill_switch.json"), b"{}").unwrap();
+    let dev_estop = rt.join("devices").join("dev1").join("estop.json");
+    std::fs::create_dir_all(dev_estop.parent().unwrap()).unwrap();
+    std::fs::write(&dev_estop, b"{}").unwrap();
+
+    let resumed = client.resume_local().unwrap();
+    assert_eq!(resumed["ok"], true);
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(resumed["legacy_locks_cleared"], true);
+    assert!(!client.policy().is_paused());
+    assert_eq!(client.estop_status().unwrap()["active"], false);
+    assert!(!client.taint().state().tainted);
+    assert!(!rt.join("estop.json").exists());
+    assert!(!rt.join("session_taint.json").exists());
+    assert!(!rt.join("kill_switch.json").exists());
+    assert!(!legacy_hid_q.join("old.quarantine.json").exists());
+    assert!(!dev_estop.exists());
+    assert_eq!(
+        client.quarantine_status(Some("emulator-5554")).unwrap()["quarantined"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn wave2_models_tier_core_status_verify_and_clear_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model_dir = tmp.path().join("models");
+    let client = AndroidClient::mock(false, false, false, None, Some(tmp.path()));
+
+    let core_st = client
+        .models_status(
+            Some(&model_dir),
+            agent_android_vision::VisionModelTier::Core,
+        )
+        .await
+        .unwrap();
+    assert_eq!(core_st["ok"], true);
+    assert_eq!(core_st["tier"], "core");
+    assert_eq!(core_st["required_count"], 4);
+    assert_eq!(core_st["ready"], false);
+
+    // Seed a corrupted model file: `models_verify` must report it in `failed` and `models_clear` must remove it.
+    let nano_spec = agent_android_vision::VISION_MODEL_MANIFEST
+        .iter()
+        .find(|m| m.id == "aether_ui_nano")
+        .unwrap();
+    let nano_path = model_dir.join(nano_spec.filename);
+    std::fs::create_dir_all(nano_path.parent().unwrap()).unwrap();
+    std::fs::write(&nano_path, b"corrupt-bytes").unwrap();
+
+    let verify = client.models_verify(Some(&model_dir)).unwrap();
+    assert_eq!(verify["ok"], false);
+    assert!(
+        verify["failed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "aether_ui_nano")
+    );
+
+    let cleared = client.models_clear(Some(&model_dir)).unwrap();
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["removed_count"], 1);
+    assert!(!nano_path.exists());
 }
 
 #[tokio::test]
@@ -4309,7 +4452,7 @@ async fn wave2_ipv6_url_parser_and_streaming_https_sha256_to_file() {
     let payload: Vec<u8> = (0..100_000usize).map(|i| (i % 251) as u8).collect();
     let mut ph = Sha256::new();
     ph.update(&payload);
-    let good_sha = format!("{:x}", ph.finalize());
+    let good_sha = sha256_digest_hex(ph.finalize().as_slice());
 
     let mut roots = RootCertStore::empty();
     roots
@@ -5428,4 +5571,70 @@ async fn v091_default_autonomy_allows_apps_without_hardcoded_blocklist() {
             .code(),
         "FLAG_SECURE_BLOCKED"
     );
+}
+
+#[tokio::test]
+async fn rpc_script_runs_on_shared_backend_enforces_read_only_and_rejects_async() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Control-enabled daemon client:
+    let daemon = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+
+    // 1. Named read-only script (`screen-summary`) executes over RPC on shared backend cleanly.
+    let summary = daemon
+        .dispatch(
+            "script",
+            json!({
+                "name": "screen-summary",
+                "read_only": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary["ok"], true);
+    assert!(summary["value"]["labels"].is_array());
+    assert!(summary["value"]["count"].is_number());
+
+    // 2. Read-only RPC caller CANNOT escalate to mutating actions through a control-enabled daemon.
+    let ro_tap_err = daemon
+        .dispatch(
+            "script",
+            json!({
+                "code": "android.tap({ x: 100, y: 200 });",
+                "read_only": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ro_tap_err.code(), "SCRIPT_ERROR");
+    assert!(
+        ro_tap_err.to_string().contains("CONTROL_DISABLED"),
+        "expected CONTROL_DISABLED in read-only script error, got {ro_tap_err:?}"
+    );
+
+    // 3. Control-enabled RPC caller CAN run mutating script cleanly.
+    let rw_tap = daemon
+        .dispatch(
+            "script",
+            json!({
+                "code": "android.tap({ x: 100, y: 200 });",
+                "read_only": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rw_tap["ok"], true);
+    assert_eq!(rw_tap["value"]["ok"], true);
+
+    // 4. Async scripts are rejected with SCRIPT_ASYNC_UNSUPPORTED over RPC too.
+    let async_err = daemon
+        .dispatch(
+            "script",
+            json!({
+                "code": "async function f(){ return 1; } f();",
+                "read_only": true,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(async_err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
 }

@@ -1,5 +1,5 @@
 //! Reusable MCP JSON-RPC 2.0 stdio and Streamable HTTP `2025-11-25` server
-//! exposing all 40 `android_*` tools (never exposing `resume`, `estop_clear`, or
+//! exposing all 41 `android_*` tools (never exposing `resume`, `estop_clear`, or
 //! `quarantine_clear`), or the 5-tool `compact` profile, plus `ui://agent-android/live-mirror`
 //! MCP App resources.
 
@@ -463,7 +463,7 @@ impl McpServer {
         self
     }
 
-    /// Select the tool profile: `Full` (all 40 tools, default) or `Compact` (5 high-leverage tools).
+    /// Select the tool profile: `Full` (all 41 tools, default) or `Compact` (5 high-leverage tools).
     /// `tools/list` and `tools/call` only expose tools in the active profile.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
@@ -1292,15 +1292,7 @@ impl McpServer {
             return tool_error_result(&err);
         }
 
-        if suffix == "pause"
-            || (suffix == "estop"
-                && args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("trigger")
-                    .trim()
-                    .eq_ignore_ascii_case("trigger"))
-        {
+        if suffix == "pause" {
             self.frame_lease.revoke_all();
         }
 
@@ -1320,6 +1312,11 @@ impl McpServer {
                 .get("include_empty")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+        let compact_observe_requested = suffix == "observe"
+            && args
+                .get("compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
         match Box::pin(self.dispatch_tool(suffix, args)).await {
             Ok((mut payload, inline_img)) => {
@@ -1333,6 +1330,8 @@ impl McpServer {
                 }
                 if compact_read_requested {
                     compact_read_payload(&mut payload);
+                } else if compact_observe_requested {
+                    compact_observe_payload(&mut payload);
                 }
                 if self.fence_untrusted {
                     fence_untrusted_payload(suffix, &mut payload);
@@ -1665,14 +1664,44 @@ impl McpServer {
             return None;
         }
 
-        // Script execution, workflow management, flows, and benchmarks stay in-process so read-only
-        // MCP clients never escalate to a control-enabled daemon, workflows stay server-scoped,
-        // and JUnit / flow files honor local MCP confinement.
-        if matches!(
-            base,
-            "script" | "manage_workflows" | "flow" | "bench" | "canvas"
-        ) {
+        // Workflow management, flows, benchmarks, and multi-device canvas stay in-process so
+        // workflows remain server-scoped and JUnit/flow files honor local MCP confinement.
+        if matches!(base, "manage_workflows" | "flow" | "bench" | "canvas") {
             return None;
+        }
+        if base == "script" {
+            let list_only = args
+                .get("list_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_show = args
+                .get("show")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if list_only || has_show {
+                return None;
+            }
+            if args
+                .get("restrict_output_to_runtime")
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                return Some(Err(CoreError::policy(
+                    "UNSAFE_OUTPUT_PATH",
+                    "MCP `android_script` always confines script outputs to the private runtime directory.",
+                )));
+            }
+            if let Some(script_args) = args.get("args").and_then(Value::as_object)
+                && let Err(err) = self.validate_script_args_confinement(script_args)
+            {
+                return Some(Err(err));
+            }
+            if self.client.policy().is_paused() {
+                return Some(Err(CoreError::policy(
+                    "PAUSED_BY_HUMAN",
+                    "Device control is paused by human operator.",
+                )));
+            }
         }
         if base == "vdisplay"
             && args
@@ -1687,13 +1716,19 @@ impl McpServer {
             let op = args
                 .get("action")
                 .and_then(Value::as_str)
-                .unwrap_or("trigger")
+                .unwrap_or("status")
                 .trim()
                 .to_ascii_lowercase();
             if matches!(op.as_str(), "clear" | "clear_local") {
                 return Some(Err(CoreError::policy(
                     "OPERATOR_ONLY",
-                    "`estop clear` is operator-only and never exposed over MCP; run `agent-android estop --clear` in a local terminal.",
+                    "`estop clear` is operator-only and never exposed over MCP; run `agent-android resume` (or `agent-android stop --clear`) in a local terminal.",
+                )));
+            }
+            if matches!(op.as_str(), "trigger" | "") {
+                return Some(Err(CoreError::policy(
+                    "OPERATOR_ONLY",
+                    "Triggering a manual stop/E-STOP is operator-only and never exposed over MCP; run `agent-android stop` in a local terminal.",
                 )));
             }
         }
@@ -2044,6 +2079,21 @@ impl McpServer {
                     }
                 }
             }
+            "script" => {
+                params.insert(
+                    "read_only".into(),
+                    Value::Bool(!self.client.policy().allow_control),
+                );
+                params.insert("restrict_output_to_runtime".into(), Value::Bool(true));
+                if let Some(sk) = self.resolve_session_key(
+                    params
+                        .get("session_key")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                ) {
+                    params.insert("session_key".into(), Value::String(sk));
+                }
+            }
             "eval" => {
                 rpc_method = "eval_task";
             }
@@ -2054,21 +2104,21 @@ impl McpServer {
                 let op = params
                     .get("action")
                     .and_then(Value::as_str)
-                    .unwrap_or("trigger")
+                    .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
                 match op.as_str() {
                     "status" => rpc_method = "estop_status",
                     "trigger" | "" => {
-                        params.insert("triggered_by".into(), Value::String("mcp".into()));
-                        rpc_method = "estop_trigger";
+                        return Some(Err(CoreError::policy(
+                            "OPERATOR_ONLY",
+                            "Triggering a manual stop/E-STOP is operator-only and cannot be invoked over MCP; run `agent-android stop` in a local terminal.",
+                        )));
                     }
                     other => {
                         return Some(Err(CoreError::coded(
                             "INVALID_PARAMS",
-                            format!(
-                                "Unsupported estop action '{other}' (expected trigger|status)."
-                            ),
+                            format!("Unsupported estop action '{other}' (expected status)."),
                         )));
                     }
                 }
@@ -2490,7 +2540,12 @@ impl McpServer {
             }
             "pause" => {
                 let p: PauseParams = serde_json::from_value(args)?;
-                Ok((self.client.pause(p.reason), None))
+                Ok((
+                    self.client
+                        .release_control_for_human(p.reason, None)
+                        .await?,
+                    None,
+                ))
             }
             "wait" => {
                 let p: WaitParams = serde_json::from_value(args)?;
@@ -3174,27 +3229,22 @@ impl McpServer {
                 let op = p
                     .action
                     .as_deref()
-                    .unwrap_or("trigger")
+                    .unwrap_or("status")
                     .trim()
                     .to_ascii_lowercase();
                 match op.as_str() {
                     "clear" | "clear_local" => Err(CoreError::policy(
                         "OPERATOR_ONLY",
-                        "`estop clear` is operator-only and cannot be called over MCP; run `agent-android estop --clear` in a local terminal.",
+                        "`estop clear` is operator-only and cannot be called over MCP; run `agent-android resume` (or `agent-android stop --clear`) in a local terminal.",
+                    )),
+                    "trigger" | "" => Err(CoreError::policy(
+                        "OPERATOR_ONLY",
+                        "Triggering a manual stop/E-STOP is operator-only and cannot be called over MCP; run `agent-android stop` in a local terminal.",
                     )),
                     "status" => Ok((self.client.estop_status()?, None)),
-                    "trigger" | "" => {
-                        self.frame_lease.revoke_all();
-                        Ok((
-                            self.client
-                                .estop_trigger(p.reason, "mcp", p.serial.as_deref())
-                                .await?,
-                            None,
-                        ))
-                    }
                     other => Err(CoreError::coded(
                         "INVALID_PARAMS",
-                        format!("Unsupported estop action '{other}' (expected trigger|status)."),
+                        format!("Unsupported estop action '{other}' (expected status)."),
                     )),
                 }
             }
@@ -3575,16 +3625,58 @@ fn fence_untrusted_walk(tool: &str, v: &mut Value, under_untrusted_key: bool, in
     }
 }
 
-/// Serialize an MCP tool JSON payload: pretty-print compact responses for readability,
-/// and switch to compact single-line JSON once pretty output exceeds ~6 KiB so larger
-/// `android_observe` / `android_read` results fit inline inside LLM context budgets.
+/// Serialize an MCP tool JSON payload as compact single-line JSON (zero newlines)
+/// to minimize token overhead inside LLM context budgets (matching `agent-iphone-mcp`).
 fn serialize_mcp_tool_payload(payload: &Value) -> String {
-    let pretty = serde_json::to_string_pretty(payload).unwrap_or_else(|_| "{}".into());
-    if pretty.len() > 6_000 {
-        serde_json::to_string(payload).unwrap_or(pretty)
-    } else {
-        pretty
+    serde_json::to_string(payload).unwrap_or_else(|_| "{}".into())
+}
+
+/// Opt-in compact payload stripping for `android_observe` (`compact: true`):
+/// strips default `false` state booleans (`focused`, `selected`, `checked`, `clickable`),
+/// default `true` `enabled`, empty/null fields, and repeated `package`/`source` strings matching
+/// the top-level `foreground_package`/`elements_source`, cutting observe element JSON by ~30-50%
+/// without dropping `@eN` refs, labels, roles, bounds, centers, or any active state flag.
+fn compact_observe_payload(payload: &mut Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let fg_pkg = obj
+        .get("foreground_package")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let top_src = obj
+        .get("elements_source")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    if let Some(elems) = obj.get_mut("elements").and_then(Value::as_array_mut) {
+        for elem in elems.iter_mut() {
+            let Some(map) = elem.as_object_mut() else {
+                continue;
+            };
+            if let Some(ref fg) = fg_pkg {
+                if map.get("package").and_then(Value::as_str) == Some(fg.as_str()) {
+                    map.remove("package");
+                }
+            }
+            if let Some(ref src) = top_src {
+                if map.get("source").and_then(Value::as_str) == Some(src.as_str()) {
+                    map.remove("source");
+                }
+            }
+            map.retain(|k, v| match v {
+                Value::Null => false,
+                Value::String(s) if s.is_empty() && k != "label" => false,
+                Value::Bool(false)
+                    if matches!(k.as_str(), "focused" | "selected" | "checked" | "clickable") =>
+                {
+                    false
+                }
+                Value::Bool(true) if k == "enabled" => false,
+                _ => true,
+            });
+        }
     }
+    obj.insert("compact".into(), Value::Bool(true));
 }
 
 /// Compact a raw `android_read` / `android_ax` Accessibility payload for token efficiency:
@@ -3865,7 +3957,7 @@ fn tool_error_result(err: &CoreError) -> Value {
     json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string_pretty(&err.to_json_envelope()).unwrap_or_else(|_| "{}".into()),
+            "text": serde_json::to_string(&err.to_json_envelope()).unwrap_or_else(|_| "{}".into()),
         }],
         "isError": true,
     })
@@ -6240,7 +6332,7 @@ mod tests {
             vd_mcp["content"][0]["text"]
         );
 
-        // Verify all 4 schema profiles remain 40 tools & 0 violations
+        // Verify all 4 schema profiles remain 41 tools & 0 violations
         for profile in [
             SchemaProfile::StrictMcp,
             SchemaProfile::Gemini,
@@ -6280,7 +6372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_list_full_has_40_and_compact_has_5_and_validate_on_all_profiles() {
+    async fn tools_list_full_has_41_and_compact_has_5_and_validate_on_all_profiles() {
         let tmp = tempfile::tempdir().unwrap();
         for schema in ALL_PROFILES {
             for (profile, expected) in [(ToolProfile::Full, 41), (ToolProfile::Compact, 5)] {
@@ -6329,7 +6421,7 @@ mod tests {
                     assert!(names.contains(&"android_otg".to_string()));
                 }
             }
-            // Full-catalog builder: 40 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
+            // Full-catalog builder: 41 tools, no `resume`/`estop_clear`/`quarantine_clear`, zero violations.
             let defs = build_tool_definitions_for_profile("android_", true, schema);
             assert_eq!(defs.len(), 41);
             assert!(!defs.iter().any(|t| t.name.ends_with("resume")));
@@ -7381,15 +7473,26 @@ mod tests {
         assert!(html1.contains("data:image/jpeg;base64,"));
         assert!(!html1.to_ascii_lowercase().contains("resume"));
 
-        // 4. Pause engages Privacy Curtain and revokes the frame lease immediately.
-        let _ = srv
-            .call_tool("android_pause", json!({ "reason": "manual check" }))
+        // 4. MCP `android_pause` revokes frame lease & releases inputs WITHOUT latching `PAUSED_BY_HUMAN`,
+        // while a local operator manual stop (`client.pause`) engages the Privacy Curtain.
+        let mcp_pause = srv
+            .call_tool("android_pause", json!({ "reason": "human typing" }))
             .await;
+        assert_eq!(mcp_pause["isError"], false);
+        assert!(
+            mcp_pause["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"paused\":false")
+        );
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         assert!(srv.frame_lease().current_frame(now_ms).is_none());
+        assert!(!client.policy().is_paused());
+
+        client.pause(Some("manual check".into()));
 
         let read_paused = srv
             .handle_json_line(
@@ -7508,7 +7611,12 @@ mod tests {
             None,
             Some(tmp_ctrl.path()),
         ));
-        let ctrl = McpServer::new(ctrl_client, "android_", None, SchemaProfile::Gemini);
+        let ctrl = McpServer::new(
+            Arc::clone(&ctrl_client),
+            "android_",
+            None,
+            SchemaProfile::Gemini,
+        );
 
         let obs = ctrl
             .call_tool(
@@ -7578,17 +7686,25 @@ mod tests {
                 .contains("EPOCH_MISMATCH")
         );
 
+        // Triggering E-STOP over MCP is rejected (`OPERATOR_ONLY`) so agents cannot latch manual locks.
         let estop_trig = ctrl
             .call_tool(
                 "android_estop",
                 json!({ "action": "trigger", "reason": "unit test stop" }),
             )
             .await;
-        assert_eq!(
-            estop_trig["isError"], false,
-            "{}",
+        assert_eq!(estop_trig["isError"], true);
+        assert!(
             estop_trig["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("OPERATOR_ONLY")
         );
+        // Local operator E-STOP activates `estop.json`, which MCP `android_estop(status)` can read.
+        ctrl_client
+            .estop_trigger(Some("local operator stop".into()), "cli", None)
+            .await
+            .unwrap();
         let estop_st = ctrl
             .call_tool("android_estop", json!({ "action": "status" }))
             .await;
@@ -7597,7 +7713,7 @@ mod tests {
             estop_st["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("\"active\": true")
+                .contains("\"active\":true")
         );
         let estop_clr = ctrl
             .call_tool("android_estop", json!({ "action": "clear" }))
@@ -9649,5 +9765,93 @@ mod tests {
         assert_eq!(act_body["ok"], true);
         assert_eq!(act_body["outcome"], "done");
         assert_eq!(act_body["succeeded"], 2);
+    }
+
+    #[tokio::test]
+    async fn android_observe_compact_mode_strips_default_boilerplate_and_is_opt_in() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = McpServer::new(client, "android_", None, SchemaProfile::default());
+
+        // Default (compact omitted): non-breaking full element schema
+        let full_res = srv
+            .call_tool("android_observe", json!({ "include_image": false }))
+            .await;
+        assert_eq!(full_res["isError"], false);
+        let full_text = full_res["content"][0]["text"].as_str().unwrap();
+        let full_body: Value = serde_json::from_str(full_text).unwrap();
+        assert!(full_body.get("compact").is_none());
+
+        // Opt-in compact: true strips default booleans & repeated package/source while preserving refs/bounds/active flags
+        let compact_res = srv
+            .call_tool(
+                "android_observe",
+                json!({ "include_image": false, "compact": true }),
+            )
+            .await;
+        assert_eq!(compact_res["isError"], false);
+        let compact_text = compact_res["content"][0]["text"].as_str().unwrap();
+        let compact_body: Value = serde_json::from_str(compact_text).unwrap();
+        assert_eq!(compact_body["compact"], true);
+        assert!(
+            compact_text.len() < full_text.len(),
+            "compact observe payload ({}) should be smaller than full ({})",
+            compact_text.len(),
+            full_text.len()
+        );
+        let elems = compact_body["elements"].as_array().unwrap();
+        assert!(!elems.is_empty());
+        for el in elems {
+            assert!(el.get("ref").is_some());
+            assert!(el.get("bounds").is_some());
+            assert!(el.get("center").is_some());
+            assert_ne!(el.get("focused"), Some(&json!(false)));
+            assert_ne!(el.get("selected"), Some(&json!(false)));
+            assert_ne!(el.get("checked"), Some(&json!(false)));
+            assert_ne!(el.get("enabled"), Some(&json!(true)));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_payloads_and_errors_are_compact_single_line_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = McpServer::new(client, "android_", None, SchemaProfile::default());
+
+        // Success response (`android_status`) must be compact single-line JSON (zero `\n`).
+        let ok_res = srv.call_tool("android_status", json!({})).await;
+        assert_eq!(ok_res["isError"], false);
+        let ok_text = ok_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !ok_text.contains('\n'),
+            "MCP success payload must be compact single-line JSON, got:\n{ok_text}"
+        );
+        let ok_val: Value = serde_json::from_str(ok_text).unwrap();
+        assert_eq!(ok_val["ok"], true);
+
+        // Error response (`CONTROL_DISABLED` on `android_act`) must also be compact single-line JSON.
+        let err_res = srv
+            .call_tool("android_act", json!({ "action": "home" }))
+            .await;
+        assert_eq!(err_res["isError"], true);
+        let err_text = err_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !err_text.contains('\n'),
+            "MCP error payload must be compact single-line JSON, got:\n{err_text}"
+        );
+        let err_val: Value = serde_json::from_str(err_text).unwrap();
+        assert_eq!(err_val["error"], "CONTROL_DISABLED");
     }
 }

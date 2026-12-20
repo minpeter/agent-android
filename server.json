@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.minpeter/agent-android",
   "title": "agent-android",
-  "description": "Zero-Python pure-Rust CLI & MCP server (Streamable HTTP 2025-11-25, 41 android_* tools including multi-device android_canvas + 5-tool compact profile, ui://agent-android/live-mirror MCP App resource, dynamic workflows, opt-in OAuth 2.1 + PKCE S256 with operator consent) for observing and controlling physical Android devices over USB or Wireless ADB (read-only by default, embedded helper DEX v8 with event-gated read_fast/ax_seq cache, scrcpy-server v3.3.4, IME-safe Korean input, ONNX Vision --som + NER PII masking, fail-closed E-STOP & HID quarantine guards, user-controlled opt-in package blocking).",
-  "version": "0.10.1",
+  "description": "Zero-Python pure-Rust CLI & MCP server (Streamable HTTP 2025-11-25, 41 android_* tools including multi-device android_canvas + 5-tool compact profile, ui://agent-android/live-mirror MCP App resource, dynamic workflows, opt-in OAuth 2.1 + PKCE S256 with operator consent) for observing and controlling physical Android devices over USB or Wireless ADB (read-only by default, embedded helper DEX v8 with event-gated read_fast/ax_seq cache, scrcpy-server v5.1, IME-safe Korean input, AetherUI + PP-OCRv5 ONNX Vision --som + NER PII masking, unified operator stop/resume & auto-clearing session taint, user-controlled opt-in package blocking).",
+  "version": "0.10.2",
   "websiteUrl": "https://github.com/minpeter/agent-android",
   "repository": {
     "url": "https://github.com/minpeter/agent-android",
@@ -13,7 +13,7 @@
     {
       "registryType": "cargo",
       "identifier": "agent-android",
-      "version": "0.10.1",
+      "version": "0.10.2",
       "runtimeHint": "agent-android-mcp",
       "transport": {
         "type": "stdio"

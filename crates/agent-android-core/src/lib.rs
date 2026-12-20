@@ -33,9 +33,12 @@ pub mod state_journal;
 pub mod steering;
 pub mod vlm;
 pub mod webview_cdp;
+pub mod whisper_pool;
 
 pub use agent_android_protocol::LogcatFilter;
-pub use agent_android_vision::{InlineImageBlock, RegionCrop};
+pub use agent_android_vision::{
+    InlineImageBlock, RegionCrop, VisionModelTier, vision_models_for_tier,
+};
 pub use anti_self_approval::{
     ACTIVE_AGENT_PIDS_FILENAME, AGENT_ANCESTOR_PATTERNS, AGENT_ENV_MARKERS, LineageVerdict,
     check_ancestor_cmdlines, check_env_for_agent_markers, evaluate_lineage_from_inputs,
@@ -57,7 +60,8 @@ pub use backend::{
     MockAndroidBackend, build_ax_semantic_elements, classify_transport_error,
     detect_am_start_error, is_helper_trippable_error, is_valid_android_component,
     is_watchdog_exit_error, normalize_readback_text, normalize_uri_scheme,
-    parse_webview_cdp_targets_json, readback_matches_expected, resolve_app_alias,
+    parse_webview_cdp_targets_json, readback_matches_expected, readback_matches_masked_password,
+    resolve_app_alias,
 };
 pub use bench::{
     BenchEvalFixture, BenchEvalSummary, LatencyGateResult, LatencyStats, SafetyBenchReport,
@@ -79,8 +83,8 @@ pub use canvas::{
     DEFAULT_CANVAS_HEADER_PX, DEFAULT_CANVAS_MAX_CONCURRENCY, DEFAULT_CANVAS_PADDING_PX,
     DEFAULT_CANVAS_TILE_MAX_DIM, DEFAULT_CANVAS_TIMEOUT_MS, LUCY_VD_EVENT_SCHEMA,
     LucyVdCanvasEvent, compute_canvas_layout, parse_canvas_device_specs, parse_element_number,
-    project_bounds_to_canvas, render_canvas_composite_png, resolve_device_target,
-    scale_tile_dimensions, validate_canvas_alias, validate_canvas_device_id,
+    project_bounds_to_canvas, render_canvas_composite_image, render_canvas_composite_png,
+    resolve_device_target, scale_tile_dimensions, validate_canvas_alias, validate_canvas_device_id,
 };
 pub use control_lock::{
     ControlLock, ControlLockResponse, ControlLockWaitResponse, KeepAwakeManager, PublicLease,
@@ -181,14 +185,21 @@ pub use state_journal::{
 pub use steering::{SteeringMessage, SteeringQueue, TakeoverObservationGuard};
 pub use vlm::{
     CachedVlmResponse, GroundedAction, GroundedActionKind, GroundingElement, VLM_ALLOW_ENV,
-    VLM_API_KEY_ENV, VLM_BASE_URL_ENV, VLM_CACHE_MAX_ENTRIES_ENV, VLM_CACHE_TTL_ENV, VLM_MODEL_ENV,
-    VLM_PROVIDER_ENV, VLM_TIMEOUT_ENV, VisualAssertResult, VisualGroundResult, VisualQueryResult,
-    VlmCacheKey, VlmCacheStats, VlmCallContext, VlmConfig, VlmProvider, VlmResponseCache,
-    call_vlm_visual_assert, call_vlm_visual_ground, call_vlm_visual_query, global_vlm_cache,
-    parse_grounded_action, prepare_redacted_vlm_jpeg, validate_vlm_ready,
+    VLM_API_KEY_ENV, VLM_BASE_URL_ENV, VLM_CACHE_MAX_ENTRIES_ENV, VLM_CACHE_TTL_ENV,
+    VLM_COORD_MODE_ENV, VLM_MODEL_ENV, VLM_PROVIDER_ENV, VLM_TIMEOUT_ENV, VisualAssertResult,
+    VisualGroundResult, VisualQueryResult, VlmCacheKey, VlmCacheStats, VlmCallContext, VlmConfig,
+    VlmCoordMode, VlmProvider, VlmResponseCache, call_vlm_visual_assert, call_vlm_visual_ground,
+    call_vlm_visual_query, global_vlm_cache, parse_grounded_action,
+    parse_grounded_action_with_coord_mode, prepare_redacted_vlm_jpeg, validate_vlm_ready,
 };
 pub use webview_cdp::{
     CdpTarget, DEFAULT_SENSITIVE_URL_MARKERS, DevToolsSocketKind, DevToolsUnixSocket,
     WebViewCdpContext, WebViewCdpPolicy, extract_cdp_ax_elements, extract_cdp_dom_elements,
     parse_cdp_targets, parse_devtools_unix_sockets,
+};
+pub use whisper_pool::{
+    WHISPER_NO_SERVER_ENV, WHISPER_SERVER_BIN_ENV, WHISPER_SERVER_URL_ENV,
+    discover_whisper_server_bin, discover_whisper_server_url, is_loopback_whisper_url,
+    parse_whisper_http_endpoint, post_whisper_inference, resident_whisper_server_disabled,
+    shutdown_resident_whisper_servers, transcribe_wav_with_pool,
 };

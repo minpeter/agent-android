@@ -320,11 +320,44 @@ pub fn normalized_bbox_to_pixels(x: f64, y: f64, w: f64, h: f64, img_w: u32, img
     )
 }
 
+/// Select the best valid Apple Vision OCR candidate from `topCandidates(3)`:
+/// prefers the first non-empty candidate that passes `min_confidence` (and prefers candidates
+/// containing alphanumeric/Hangul/CJK characters over pure punctuation noise when a close
+/// runner-up exists within 0.08 confidence).
+pub fn select_best_vision_candidate<'a>(
+    candidates: &[(&'a str, f64)],
+    min_confidence: f64,
+) -> Option<(&'a str, f64)> {
+    let mut valid: Vec<(&'a str, f64)> = Vec::new();
+    for &(raw, conf) in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(norm) = filter_and_normalize_unit_confidence(conf, min_confidence) {
+            valid.push((trimmed, norm));
+        }
+    }
+    let first = *valid.first()?;
+    let first_has_alnum = first.0.chars().any(|c| c.is_alphanumeric());
+    if !first_has_alnum {
+        if let Some(&better) = valid
+            .iter()
+            .skip(1)
+            .find(|&&(s, c)| s.chars().any(|ch| ch.is_alphanumeric()) && c + 0.08 >= first.1)
+        {
+            return Some(better);
+        }
+    }
+    Some(first)
+}
+
 /// Apple Vision `VNRecognizeTextRequest` OCR (macOS only), returning one [`UiElement`] per
 /// recognized text line with `source: "apple_vision"` and normalized confidence in `0.0..=1.0`
 /// (`min_confidence` filters on the `0.0..=100.0` percentage scale).
 ///
-/// The PNG is written to a private (`0600`) temporary file that is removed on return.
+/// Decodes image dimensions from headers only and passes `png_bytes` in-memory via `NSData`
+/// (zero temporary file I/O), with language correction disabled and `topCandidates(3)`.
 #[cfg(target_os = "macos")]
 pub fn extract_macos_vision(
     png_bytes: &[u8],
@@ -333,30 +366,25 @@ pub fn extract_macos_vision(
 ) -> VisionResult<Vec<UiElement>> {
     use objc2::AnyThread;
     use objc2::rc::Retained;
-    use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
     use objc2_vision::{
         VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
     };
 
-    let (img_w, img_h) = image::load_from_memory(png_bytes)?.dimensions();
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("frame.png");
-    std::fs::write(&path, png_bytes)?;
-    let path_str = path
-        .to_str()
-        .ok_or_else(|| VisionError::Backend("non-UTF-8 temporary path for Apple Vision".into()))?;
-
-    let url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+    let (img_w, img_h) = image::ImageReader::new(Cursor::new(png_bytes))
+        .with_guessed_format()
+        .map_err(VisionError::Io)?
+        .into_dimensions()?;
+    let data = NSData::with_bytes(png_bytes);
     let options = NSDictionary::new();
-    // SAFETY: `url` and `options` are valid retained Foundation objects that outlive the call;
-    // `alloc()` yields a fresh uninitialized handler consumed by `initWithURL_options`.
-    #[allow(unsafe_code)]
-    let handler = unsafe {
-        VNImageRequestHandler::initWithURL_options(VNImageRequestHandler::alloc(), &url, &options)
-    };
+    let handler = VNImageRequestHandler::initWithData_options(
+        VNImageRequestHandler::alloc(),
+        &data,
+        &options,
+    );
     let request = VNRecognizeTextRequest::new();
     request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-    request.setUsesLanguageCorrection(true);
+    request.setUsesLanguageCorrection(false);
     let languages = tesseract_lang_to_vision_languages(lang);
     if !languages.is_empty() {
         let ns: Vec<Retained<NSString>> = languages.iter().map(|l| NSString::from_str(l)).collect();
@@ -372,17 +400,13 @@ pub fn extract_macos_vision(
     let mut out = Vec::new();
     if let Some(results) = request.results() {
         for obs in results.iter() {
-            let candidates = obs.topCandidates(1);
-            let Some(top) = candidates.iter().next() else {
-                continue;
-            };
-            let label = top.string().to_string();
-            let label = label.trim();
-            if label.is_empty() {
-                continue;
-            }
-            let Some(norm_conf) =
-                filter_and_normalize_unit_confidence(f64::from(top.confidence()), min_confidence)
+            let candidates = obs.topCandidates(3);
+            let owned: Vec<(String, f64)> = candidates
+                .iter()
+                .map(|c| (c.string().to_string(), f64::from(c.confidence())))
+                .collect();
+            let refs: Vec<(&str, f64)> = owned.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+            let Some((label, norm_conf)) = select_best_vision_candidate(&refs, min_confidence)
             else {
                 continue;
             };
@@ -592,6 +616,7 @@ pub fn vision_capabilities() -> serde_json::Value {
         "onnx_model_available": crate::onnx_vision::onnx_model_available(None),
         "onnx_ocr_models_ready": crate::onnx_vision::onnx_ocr_models_ready(None),
         "onnx_icon_models_ready": crate::onnx_vision::onnx_icon_models_ready(None),
+        "aether_auto_routing_ready": crate::onnx_vision::aether_auto_routing_ready(None),
         "ort_runtime_available": crate::ort_runtime::ort_runtime_available(),
         "active_execution_provider": crate::ort_runtime::active_execution_provider(),
         "macos_vision_available": cfg!(target_os = "macos"),
@@ -797,6 +822,28 @@ mod tests {
             caps["pure_rust_template_color_matcher"],
             serde_json::json!(true)
         );
+        assert!(caps["aether_auto_routing_ready"].is_boolean());
+    }
+
+    #[test]
+    fn select_best_vision_candidate_prefers_valid_alnum_runner_up() {
+        // First candidate empty -> falls through to second
+        assert_eq!(
+            select_best_vision_candidate(&[("   ", 0.99), ("Settings", 0.88)], 35.0),
+            Some(("Settings", 0.88))
+        );
+        // Pure punctuation noise beaten by close alphanumeric candidate within 0.08
+        assert_eq!(
+            select_best_vision_candidate(&[("---", 0.90), ("Wi-Fi", 0.85)], 35.0),
+            Some(("Wi-Fi", 0.85))
+        );
+        // Normal alphanumeric top candidate is preserved
+        assert_eq!(
+            select_best_vision_candidate(&[("123456", 0.92), ("123458", 0.89)], 35.0),
+            Some(("123456", 0.92))
+        );
+        // Below min_confidence returns None
+        assert_eq!(select_best_vision_candidate(&[("Noise", 0.20)], 35.0), None);
     }
 
     #[test]

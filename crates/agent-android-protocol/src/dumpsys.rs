@@ -61,21 +61,149 @@ fn iter_window_blocks(windows_out: &str) -> Vec<(String, Vec<&str>)> {
     blocks
 }
 
+fn contains_token_kv(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = text[start..].find(needle) {
+        let idx = start + rel;
+        let boundary_before = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'(' | b',' | b';' | b'['
+            );
+        if boundary_before {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
 fn is_window_block_visible(block: &str) -> bool {
     if block.contains("mViewVisibility=0x8") || block.contains("mViewVisibility=0x4") {
         return false;
     }
-    if block.contains("isOnScreen=false") || block.contains("isVisible=false") {
+    if block.contains("isOnScreen=false")
+        || block.contains("isVisible=false")
+        || block.contains("isVisibleNow()=false")
+        || block.contains("isReadyForDisplay()=false")
+        || block.contains("isReadyForDisplay=false")
+    {
         return false;
     }
     if block.contains("mHasSurface=false") && !block.contains("mHasSurface=true") {
         return false;
     }
+    if (block.contains("mSurfaceShown=false") && !block.contains("mSurfaceShown=true"))
+        || (block.contains("mShown=false") && !block.contains("mShown=true"))
+        || (contains_token_kv(block, "shown=false") && !contains_token_kv(block, "shown=true"))
+    {
+        return false;
+    }
+    if block.contains("mHidden=true") && !block.contains("mHidden=false") {
+        return false;
+    }
+    if block.contains("mDrawState=NO_SURFACE") && !block.contains("mDrawState=HAS_DRAWN") {
+        return false;
+    }
+    if block.contains("mRemoving=true")
+        || block.contains("mDestroying=true")
+        || block.contains("mRemoved=true")
+        || block.contains("mPolicyVisibility=false")
+        || block.contains("mAppOpVisibility=false")
+    {
+        return false;
+    }
+    if block.contains("mVisibleRequested=false")
+        && !block.contains("isVisible=true")
+        && !block.contains("isOnScreen=true")
+    {
+        return false;
+    }
     block.contains("isOnScreen=true")
         || block.contains("isVisible=true")
         || block.contains("mHasSurface=true")
+        || block.contains("mDrawState=HAS_DRAWN")
         || block.contains("mViewVisibility=0x0")
         || (!block.contains("mHasSurface=") && !block.contains("isOnScreen="))
+}
+
+/// Android `WindowManager.LayoutParams.FLAG_SECURE` bit (`0x00002000`).
+const WM_LAYOUT_FLAG_SECURE: u32 = 0x0000_2000;
+/// SurfaceFlinger `layer_state_t::eLayerHidden` bit (`0x01`).
+const SF_LAYER_FLAG_HIDDEN: u32 = 0x01;
+/// SurfaceFlinger `layer_state_t::eLayerSecure` bit (`0x80`).
+const SF_LAYER_FLAG_SECURE: u32 = 0x80;
+
+/// Parse a `0x`-prefixed, `#`-prefixed, or Samsung One UI bare-hex `u32` flag word.
+fn parse_hex_flag_token(raw: &str) -> Option<u32> {
+    let token = raw
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '}' | ')' | ',' | ';' | ']' | '|'))
+        .next()
+        .unwrap_or("")
+        .trim();
+    let hex = token
+        .strip_prefix("0x")
+        .or_else(|| token.strip_prefix("0X"))
+        .or_else(|| token.strip_prefix('#'))
+        .unwrap_or(token);
+    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// Returns `true` when a `Window #N` block sets `FLAG_SECURE` via `mSecure=true`,
+/// named `FLAG_SECURE`, or hex/bare-hex `fl=` / `flags=` bit `0x00002000` (Samsung One UI).
+fn window_block_has_flag_secure(block: &str) -> bool {
+    if block.contains("mSecure=true") || block.contains("FLAG_SECURE") {
+        return true;
+    }
+    let bytes = block.as_bytes();
+    for key in ["fl=", "flags="] {
+        let mut start = 0usize;
+        while let Some(rel) = block[start..].find(key) {
+            let idx = start + rel;
+            let boundary_before = idx == 0
+                || matches!(
+                    bytes[idx - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'(' | b',' | b';' | b'['
+                );
+            let value_start = idx + key.len();
+            if boundary_before {
+                if let Some(mask) = parse_hex_flag_token(&block[value_start..]) {
+                    if (mask & WM_LAYOUT_FLAG_SECURE) != 0 {
+                        return true;
+                    }
+                }
+            }
+            start = value_start;
+        }
+    }
+    false
+}
+
+fn has_flag_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|tok| tok == word)
+}
+
+/// Evaluate a SurfaceFlinger `layerFlags=` or `flags=` right-hand side.
+/// Returns `(is_secure, is_hidden)` honoring both symbolic names (`OPAQUE | SECURE`)
+/// and hex / bare-hex `layer_state_t` bitmasks (`0x80` = `eLayerSecure`, `0x01` = `eLayerHidden`).
+fn parse_sf_flags_value(rhs: &str) -> (bool, bool) {
+    let trimmed = rhs.trim();
+    let mut is_secure = has_flag_word(trimmed, "SECURE");
+    let mut is_hidden = has_flag_word(trimmed, "HIDDEN");
+    if let Some(mask) = parse_hex_flag_token(trimmed) {
+        if (mask & SF_LAYER_FLAG_SECURE) != 0 {
+            is_secure = true;
+        }
+        if (mask & SF_LAYER_FLAG_HIDDEN) != 0 {
+            is_hidden = true;
+        }
+    }
+    (is_secure, is_hidden)
 }
 
 /// Parse foreground package, activity, and visible multi-window packages from `dumpsys`.
@@ -169,6 +297,10 @@ pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> Foregr
 }
 
 /// Detect `FLAG_SECURE` windows from `dumpsys window windows` and optional `SurfaceFlinger`.
+///
+/// Honors visible `Window #N` blocks carrying `mSecure=true`, named `FLAG_SECURE`, or
+/// hex / Samsung One UI bare-hex `fl=`/`flags=` bit `0x2000`, while excluding hidden /
+/// non-drawn windows and non-flag layer names containing the substring `"SECURE"`.
 pub fn parse_flag_secure(windows_out: &str, surfaceflinger_out: &str) -> FlagSecureState {
     let mut secure_windows = Vec::new();
     for (title, lines) in iter_window_blocks(windows_out) {
@@ -176,16 +308,39 @@ pub fn parse_flag_secure(windows_out: &str, surfaceflinger_out: &str) -> FlagSec
         if !is_window_block_visible(&block) {
             continue;
         }
-        if block.contains("mSecure=true") || block.contains("FLAG_SECURE") {
+        if window_block_has_flag_secure(&block) {
             push_unique(&mut secure_windows, title);
         }
     }
 
     let mut secure_layers = Vec::new();
     let mut current_layer: Option<String> = None;
+    let mut current_layer_hidden = false;
+    let mut current_layer_secure = false;
+
+    let flush_layer = |layer: &mut Option<String>,
+                       hidden: &mut bool,
+                       secure: &mut bool,
+                       out: &mut Vec<String>| {
+        if *secure && !*hidden {
+            if let Some(name) = layer.take() {
+                push_unique(out, name);
+            }
+        }
+        *layer = None;
+        *hidden = false;
+        *secure = false;
+    };
+
     for line in surfaceflinger_out.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("+ Layer") || trimmed.starts_with("Layer ") {
+            flush_layer(
+                &mut current_layer,
+                &mut current_layer_hidden,
+                &mut current_layer_secure,
+                &mut secure_layers,
+            );
             if let Some(open) = trimmed.find('(') {
                 if let Some(close) = trimmed.rfind(')') {
                     if close > open + 1 {
@@ -193,25 +348,56 @@ pub fn parse_flag_secure(windows_out: &str, surfaceflinger_out: &str) -> FlagSec
                     }
                 }
             }
+            continue;
         }
-        let is_flags_prop = trimmed.starts_with("layerFlags=") || trimmed.starts_with("flags=");
-        if trimmed.contains("SECURE") {
-            if is_flags_prop {
-                if let Some(ref layer) = current_layer {
-                    push_unique(&mut secure_layers, layer.clone());
-                } else {
+
+        if let Some(rhs) = trimmed
+            .strip_prefix("layerFlags=")
+            .or_else(|| trimmed.strip_prefix("flags="))
+        {
+            let (is_sec, is_hid) = parse_sf_flags_value(rhs);
+            if is_hid {
+                current_layer_hidden = true;
+            }
+            if is_sec {
+                if current_layer.is_some() {
+                    current_layer_secure = true;
+                } else if !is_hid {
                     push_unique(&mut secure_layers, trimmed.to_string());
                 }
-            } else if trimmed.contains('|') {
-                let first_col = trimmed.split('|').next().unwrap_or("").trim();
-                if !first_col.is_empty() {
+            }
+        } else if trimmed.starts_with("isHidden=true") || trimmed.starts_with("hidden=true") {
+            current_layer_hidden = true;
+        } else if trimmed.starts_with("isSecure=true") || trimmed.starts_with("secure=true") {
+            if current_layer.is_some() {
+                current_layer_secure = true;
+            }
+        } else if trimmed.contains('|') {
+            let mut cols = trimmed.split('|');
+            let first_col = cols.next().unwrap_or("").trim();
+            if !first_col.is_empty() {
+                let mut row_secure = false;
+                let mut row_hidden = false;
+                for col in cols {
+                    if has_flag_word(col, "SECURE") {
+                        row_secure = true;
+                    }
+                    if has_flag_word(col, "HIDDEN") {
+                        row_hidden = true;
+                    }
+                }
+                if row_secure && !row_hidden {
                     push_unique(&mut secure_layers, first_col.to_string());
                 }
-            } else if let Some(ref layer) = current_layer {
-                push_unique(&mut secure_layers, layer.clone());
             }
         }
     }
+    flush_layer(
+        &mut current_layer,
+        &mut current_layer_hidden,
+        &mut current_layer_secure,
+        &mut secure_layers,
+    );
 
     let sf_secure = !secure_layers.is_empty();
     let flag_secure = !secure_windows.is_empty() || sf_secure;
@@ -1368,5 +1554,92 @@ Current Notification Manager state:
         assert_eq!(parse_credential_type("nothing here\n"), None);
         let auth = parse_auth_state("", "", "", "", "");
         assert_eq!(auth.credential_type, None);
+    }
+
+    #[test]
+    fn flag_secure_samsung_one_ui_bare_hex_hidden_windows_and_sf_accuracy() {
+        // 1. Samsung One UI bare-hex `fl=81812100` (bit 0x2000 set) on a visible window -> true.
+        let one_ui_visible_secure = "\
+  Window #1 Window{1a2b3c4 u0 com.bank.app/com.bank.app.PinActivity}:
+    mOwnerUid=10234 mShowToOwnerOnly=true package=com.bank.app
+    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fmt=TRANSLUCENT fl=81812100 pfl=12020000}
+    mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false
+    mSurfaceShown=true mDrawState=HAS_DRAWN
+";
+        assert!(parse_flag_secure(one_ui_visible_secure, "").flag_secure);
+
+        // 2. Samsung One UI bare-hex `fl=81810100` (bit 0x2000 clear), even with `pfl=2000`
+        //    and `samsungFlags=0x2000` -> false (must NOT false-positive on private/OEM flags).
+        let one_ui_visible_non_secure = "\
+  Window #1 Window{1a2b3c4 u0 com.normal.app/com.normal.app.MainActivity}:
+    mAttrs={(0,0)(fillxfill) ty=BASE_APPLICATION fl=81810100 pfl=2000 privateFlags=0x2000 samsungFlags=2000 semFlags=0x2000}
+    mHasSurface=true isReadyForDisplay()=true mSurfaceShown=true mDrawState=HAS_DRAWN
+";
+        assert!(!parse_flag_secure(one_ui_visible_non_secure, "").flag_secure);
+
+        // 3. Hidden / non-drawn Samsung One UI windows with FLAG_SECURE must NOT false-positive.
+        for hidden_marker in [
+            "mDrawState=NO_SURFACE",
+            "mSurfaceShown=false",
+            "mHidden=true",
+            "shown=false",
+            "isReadyForDisplay()=false",
+            "mRemoving=true",
+            "mVisibleRequested=false",
+        ] {
+            let win = format!(
+                "\
+  Window #2 Window{{deadbeef u0 com.samsung.android.biometrics/BiometricPrompt}}:
+    mAttrs={{(0,0)(fillxfill) fl=81812100 FLAG_SECURE}}
+    mSecure=true
+    {hidden_marker}
+"
+            );
+            assert!(
+                !parse_flag_secure(&win, "").flag_secure,
+                "hidden window with `{hidden_marker}` must not trigger flag_secure"
+            );
+        }
+
+        // 4. Genuine visible FLAG_SECURE window alongside a hidden secure window -> true.
+        let mixed = format!(
+            "\
+  Window #0 Window{{aaaa u0 com.samsung.hidden/Hidden}}:
+    mAttrs={{fl=81812100}}
+    mSurfaceShown=false mDrawState=NO_SURFACE
+{one_ui_visible_secure}"
+        );
+        assert!(parse_flag_secure(&mixed, "").flag_secure);
+
+        // 5. SurfaceFlinger: layer name containing "SECURE" with non-secure flags -> false.
+        let sf_name_only = "\
++ Layer (com.example.SECURE_notes/com.example.MainActivity#0)
+  z= 0, pos=(0, 0), size=(1080, 2400), flags=0x00000002 (OPAQUE)
+";
+        assert!(!parse_flag_secure("", sf_name_only).flag_secure);
+
+        // 6. SurfaceFlinger: hidden secure layer (`HIDDEN | SECURE` or `flags=0x00000081`) -> false.
+        let sf_hidden_symbolic = "\
++ Layer (com.bank.app/com.bank.PinActivity#0)
+  layerFlags=0x00000081 (HIDDEN | SECURE)
+";
+        assert!(!parse_flag_secure("", sf_hidden_symbolic).flag_secure);
+        let sf_hidden_hex = "\
++ Layer (com.bank.app/com.bank.PinActivity#0)
+  flags=81
+";
+        assert!(!parse_flag_secure("", sf_hidden_hex).flag_secure);
+
+        // 7. SurfaceFlinger: visible secure layer (bare-hex `flags=82` or `OPAQUE | SECURE`) -> true.
+        let sf_visible_bare_hex = "\
++ Layer (com.bank.app/com.bank.PinActivity#0)
+  flags=82
+";
+        assert!(parse_flag_secure("", sf_visible_bare_hex).flag_secure);
+        let sf_visible_symbolic = "\
++ Layer (com.bank.app/com.bank.PinActivity#0)
+  flags=0x00000082 (OPAQUE | SECURE)
+";
+        assert!(parse_flag_secure("", sf_visible_symbolic).flag_secure);
     }
 }

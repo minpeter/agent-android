@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod add_mcp;
+mod config_file;
 mod mirror;
 mod repl;
 
@@ -34,7 +35,7 @@ use agent_android_mcp::{
     serve_http_mcp_with_options, validate_catalog,
 };
 use agent_android_protocol::TouchPlan;
-use agent_android_vision::MatchOrder;
+use agent_android_vision::{MatchOrder, VisionModelTier};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
@@ -105,12 +106,86 @@ struct Cli {
     #[arg(long, global = true)]
     human: bool,
 
-    /// Language for --human output (en|ko).
-    #[arg(long, global = true, default_value = "en")]
-    lang: String,
+    /// Language for --human output (en|ko; defaults to config.toml or `en`).
+    #[arg(long, global = true)]
+    lang: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    fn effective_lang(&self) -> &str {
+        self.lang.as_deref().unwrap_or("en")
+    }
+}
+
+#[derive(Debug, Args)]
+struct ModelsArgs {
+    #[command(subcommand)]
+    action: ModelsAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsAction {
+    /// Inspect installed vision models and SHA-256 verification status.
+    Status {
+        /// Vision model tier for readiness reporting (`core` ~110 MiB | `full`).
+        #[arg(long, default_value = "full", value_parser = ["core", "full"])]
+        tier: String,
+        /// Optional override model cache directory.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+    },
+    /// Download and SHA-256 verify pinned vision models (`--tier core` ~110 MiB | `--tier full`).
+    Download {
+        /// Vision model tier (`core` ~110 MiB: AetherUI Nano + PP-OCRv5; `full`: all pinned models).
+        #[arg(long, default_value = "core", value_parser = ["core", "full"])]
+        tier: String,
+        /// Also build procedural icon prototype crops (`icon_cls/icon_prototypes.json`, `0600`).
+        #[arg(long)]
+        build_prototypes: bool,
+        /// Optional override model cache directory.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+    },
+    /// Verify SHA-256 digests of all installed vision models.
+    Verify {
+        /// Optional override model cache directory.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+    },
+    /// Remove cached manifest model files from the local model directory.
+    Clear {
+        /// Optional override model cache directory.
+        #[arg(long)]
+        model_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Show the resolved persistent CLI configuration (`0600` TOML).
+    Show,
+    /// Print the resolved configuration file path.
+    Path,
+    /// Create a default `0600` config.toml if it does not already exist (or overwrite with `--force`).
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Get a single configuration key (`serial`, `lang`, `model_dir`, `direct_adb`, `adb_host`, `adb_port`, `adb_path`).
+    Get { key: String },
+    /// Set a configuration key in `config.toml` (`0600`).
+    Set { key: String, value: String },
+    /// Unset a configuration key in `config.toml`.
+    Unset { key: String },
 }
 
 #[derive(Debug, Args)]
@@ -391,10 +466,17 @@ enum Commands {
         /// Allow network download of missing components (default: status check only).
         #[arg(long)]
         download: bool,
+        /// Vision model tier (`core` ~110 MiB: AetherUI Nano + PP-OCRv5; `full`: all pinned models).
+        #[arg(long, default_value = "full", value_parser = ["core", "full"])]
+        tier: String,
         /// Build procedural icon prototype crops (`icon_cls/icon_prototypes.json`, `0600`) for `vision` / `all`.
         #[arg(long)]
         build_prototypes: bool,
     },
+    /// Manage local ONNX vision models (`status` | `download` | `verify` | `clear`).
+    Models(ModelsArgs),
+    /// Manage persistent CLI configuration (`show` | `path` | `init` | `get` | `set` | `unset`, `0600` TOML).
+    Config(ConfigArgs),
     /// Evaluate a deterministic TaskEval JSON spec against live device state (read-only).
     Eval {
         /// TaskEval JSON spec (`{"task_id":"...","assertions":[...]}`).
@@ -829,12 +911,21 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
-    /// Pause AI mutations for human takeover.
+    /// Manually stop AI control mutations and release active inputs (run `agent-android resume` or `stop --clear` to restore).
+    Stop {
+        /// Optional reason recorded with the manual stop.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Clear an active manual stop and any legacy lock files (equivalent to `agent-android resume`).
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Pause AI mutations and release active inputs for human takeover (alias for `stop`).
     Pause {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Resume AI control (local operator terminal ONLY; never exposed over MCP).
+    /// Resume AI control mutations (local operator terminal ONLY; clears manual stop and any legacy locks).
     Resume,
     /// Trigger Emergency Stop (pauses AI, releases control_lock & active inputs), inspect status, or operator-clear (--clear).
     Estop {
@@ -1152,7 +1243,7 @@ enum Commands {
         /// MCP server executable (default: sibling `agent-android-mcp`, else `PATH`).
         #[arg(long)]
         binary_path: Option<String>,
-        /// MCP tool profile: full (40 tools) or compact (5 tools).
+        /// MCP tool profile: full (41 tools) or compact (5 tools).
         #[arg(long, default_value = "full")]
         profile: String,
         /// Remove only the agent-android entry.
@@ -1189,7 +1280,7 @@ enum Commands {
         tools: Option<String>,
         #[arg(long, default_value = "gemini")]
         schema_profile: String,
-        /// MCP tool profile: full (40 tools, default) or compact (5 tools).
+        /// MCP tool profile: full (41 tools, default) or compact (5 tools).
         #[arg(long, default_value = "full", env = "AGENT_ANDROID_MCP_PROFILE")]
         profile: String,
         #[arg(long)]
@@ -1288,13 +1379,107 @@ async fn main() {
     std::process::exit(exit_code);
 }
 
-async fn run_cli(cli: Cli) -> i32 {
-    let cmd_name = match &cli.command {
+/// Map every CLI subcommand to its canonical `--human` formatter command name so all
+/// EN/KO formatters (`status`, `observe`, `doctor`, `devices`, `act`, `wait*`, `flow`, `diagnose`)
+/// execute cleanly instead of falling through to a generic `"command"` label.
+fn human_command_name(cmd: &Commands) -> &'static str {
+    match cmd {
         Commands::Status => "status",
         Commands::Observe(_) | Commands::Snapshot(_) => "observe",
         Commands::Doctor { .. } => "doctor",
-        _ => "command",
-    };
+        Commands::Devices { .. } => "devices",
+        Commands::Act { .. }
+        | Commands::Tap { .. }
+        | Commands::Swipe { .. }
+        | Commands::Scroll { .. }
+        | Commands::Pinch { .. }
+        | Commands::Type { .. }
+        | Commands::Fill { .. }
+        | Commands::FillSecret { .. }
+        | Commands::Key { .. }
+        | Commands::Button { .. }
+        | Commands::Home { .. }
+        | Commands::Back { .. }
+        | Commands::Rotate { .. }
+        | Commands::Launch { .. }
+        | Commands::Terminate { .. }
+        | Commands::DisplayPower { .. }
+        | Commands::Pull { .. }
+        | Commands::Push { .. } => "act",
+        Commands::Wait { .. } => "wait",
+        Commands::WaitReady { .. } => "wait_ready",
+        Commands::WaitAuth { .. } => "wait_auth",
+        Commands::Flow { .. } => "flow",
+        Commands::Diagnose { .. } => "diagnose",
+        Commands::Capabilities => "capabilities",
+        Commands::Schema { .. } => "schema",
+        Commands::Apps { .. } => "apps",
+        Commands::Icons => "icons",
+        Commands::Screenshot { .. } => "screenshot",
+        Commands::Cameras => "cameras",
+        Commands::Read { .. } => "read",
+        Commands::Ax { .. } => "ax",
+        Commands::Find { .. } => "find",
+        Commands::FindVisual { .. } => "find_visual",
+        Commands::Qa { .. } => "qa",
+        Commands::Setup { .. } => "setup",
+        Commands::Models(_) => "models",
+        Commands::Config(_) => "config",
+        Commands::Eval { .. } => "eval",
+        Commands::Vdisplay { .. } => "vdisplay",
+        Commands::Batch { .. } => "batch",
+        Commands::Stop { .. } => "stop",
+        Commands::Pause { .. } => "pause",
+        Commands::Resume => "resume",
+        Commands::Estop { .. } => "estop",
+        Commands::Quarantine { .. } => "quarantine",
+        Commands::Say { .. } => "say",
+        Commands::Approvals { .. } => "approvals",
+        Commands::Lock { .. } => "lock",
+        Commands::Daemon { .. } => "daemon",
+        Commands::Script { .. } => "script",
+        Commands::PairWifi { .. } => "pair_wifi",
+        Commands::Connect { .. } => "connect",
+        Commands::Dnd { .. } => "dnd",
+        Commands::Logcat { .. } => "logcat",
+        Commands::Record { .. } => "record",
+        Commands::Bench { .. } => "bench",
+        Commands::AssertVisual { .. } => "assert_visual",
+        Commands::QueryVisual { .. } => "query_visual",
+        Commands::GroundVisual { .. } => "ground_visual",
+        Commands::Audio { .. } => "audio",
+        Commands::Otg { .. } => "otg",
+        Commands::VisionDag { .. } => "vision_dag",
+        Commands::Fleet { .. } => "fleet",
+        Commands::Canvas(_) => "canvas",
+        Commands::Repl => "repl",
+        Commands::AddMcp { .. } => "add_mcp",
+        Commands::ServeMirror { .. } => "serve_mirror",
+        Commands::Mcp { .. } => "mcp",
+    }
+}
+
+async fn run_cli(mut cli: Cli) -> i32 {
+    let cmd_name = human_command_name(&cli.command);
+
+    // Apply persistent `config.toml` defaults (explicit CLI flags / env vars always win).
+    let cfg_path = config_file::default_config_path();
+    let user_cfg = config_file::load_config_at(&cfg_path).unwrap_or_default();
+    if cli.serial.is_none() {
+        cli.serial = user_cfg.serial.clone();
+    }
+    if cli.lang.is_none() {
+        cli.lang = user_cfg.lang.clone();
+    }
+    if !cli.direct_adb && user_cfg.direct_adb_enabled() {
+        cli.direct_adb = true;
+    }
+
+    // Fast path for `config` (zero device I/O, no daemon)
+    if let Commands::Config(ref cfg_args) = cli.command {
+        let res = run_config_command(&cfg_path, cfg_args);
+        return finish_result("config", res, &cli);
+    }
 
     // Fast path for `schema` (zero device I/O)
     if let Commands::Schema {
@@ -1317,7 +1502,13 @@ async fn run_cli(cli: Cli) -> i32 {
                     "violations": violations,
                     "tools": tools,
                 });
-                emit_output("schema", &payload, cli.pretty, cli.human, &cli.lang);
+                emit_output(
+                    "schema",
+                    &payload,
+                    cli.pretty,
+                    cli.human,
+                    cli.effective_lang(),
+                );
                 return if violations.is_empty() {
                     EXIT_OK
                 } else {
@@ -1331,7 +1522,7 @@ async fn run_cli(cli: Cli) -> i32 {
                     &err.to_json_envelope(),
                     cli.pretty,
                     cli.human,
-                    &cli.lang,
+                    cli.effective_lang(),
                 );
                 return err.exit_code();
             }
@@ -1532,7 +1723,7 @@ async fn run_cli(cli: Cli) -> i32 {
                 .to_json_envelope(),
                 cli.pretty,
                 cli.human,
-                &cli.lang,
+                cli.effective_lang(),
             );
             return EXIT_FAILED;
         };
@@ -1544,7 +1735,7 @@ async fn run_cli(cli: Cli) -> i32 {
                     &CoreError::coded("INVALID_PARAMS", m).to_json_envelope(),
                     cli.pretty,
                     cli.human,
-                    &cli.lang,
+                    cli.effective_lang(),
                 );
                 return EXIT_FAILED;
             }
@@ -1602,7 +1793,7 @@ async fn run_cli(cli: Cli) -> i32 {
                     &err.to_json_envelope(),
                     cli.pretty,
                     cli.human,
-                    &cli.lang,
+                    cli.effective_lang(),
                 );
                 err.exit_code()
             }
@@ -1622,7 +1813,7 @@ async fn run_cli(cli: Cli) -> i32 {
                     &err.to_json_envelope(),
                     cli.pretty,
                     cli.human,
-                    &cli.lang,
+                    cli.effective_lang(),
                 );
                 err.exit_code()
             }
@@ -1796,17 +1987,124 @@ async fn run_cli(cli: Cli) -> i32 {
                     &err.to_json_envelope(),
                     cli.pretty,
                     cli.human,
-                    &cli.lang,
+                    cli.effective_lang(),
                 );
                 return EXIT_FAILED;
             }
         }
     }
 
+    let release_daemon_reason: Option<Option<String>> = match &cli.command {
+        Commands::Stop {
+            clear: false,
+            reason,
+        }
+        | Commands::Pause { reason }
+        | Commands::Estop {
+            clear: false,
+            status: false,
+            reason,
+        } if !cli.no_daemon && !cli.mock => Some(reason.clone()),
+        _ => None,
+    };
+
     let client = build_client(&cli, &rt_dir);
     let res = dispatch_command(Arc::clone(&client), &cli, sess_key.as_deref()).await;
+    if res.is_ok()
+        && let Some(reason) = release_daemon_reason
+    {
+        let ep = default_ipc_endpoint(Some(&rt_dir));
+        if daemon_is_alive(&ep).await {
+            let _ = call_ipc(
+                &ep,
+                "pause",
+                json!({ "reason": reason, "serial": cli.serial }),
+            )
+            .await;
+        }
+    }
     client.sleep_session().await;
     finish_result(cmd_name, res, &cli)
+}
+
+fn resolve_cli_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit {
+        return Some(dir.to_path_buf());
+    }
+    let cfg_path = config_file::default_config_path();
+    config_file::load_config_at(&cfg_path)
+        .ok()
+        .and_then(|cfg| cfg.model_dir)
+        .map(PathBuf::from)
+}
+
+fn run_config_command(path: &Path, args: &ConfigArgs) -> CoreResult<Value> {
+    match &args.action {
+        ConfigAction::Path => Ok(json!({
+            "ok": true,
+            "outcome": "done",
+            "path": path.display().to_string(),
+            "exists": path.exists(),
+        })),
+        ConfigAction::Show => {
+            let cfg = config_file::load_config_at(path)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "path": path.display().to_string(),
+                "exists": path.exists(),
+                "allowed_keys": config_file::UserConfig::allowed_keys(),
+                "config": cfg,
+            }))
+        }
+        ConfigAction::Init { force } => {
+            let (cfg, created) = config_file::init_config_at(path, *force)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "path": path.display().to_string(),
+                "created": created,
+                "config": cfg,
+            }))
+        }
+        ConfigAction::Get { key } => {
+            let cfg = config_file::load_config_at(path)?;
+            let val = cfg.get(key)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "path": path.display().to_string(),
+                "key": key,
+                "value": val,
+            }))
+        }
+        ConfigAction::Set { key, value } => {
+            let mut cfg = config_file::load_config_at(path)?;
+            cfg.set(key, value.clone())?;
+            config_file::save_config_at(path, &cfg)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "path": path.display().to_string(),
+                "key": key,
+                "value": cfg.get(key)?,
+                "config": cfg,
+            }))
+        }
+        ConfigAction::Unset { key } => {
+            let mut cfg = config_file::load_config_at(path)?;
+            cfg.unset(key)?;
+            config_file::save_config_at(path, &cfg)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "path": path.display().to_string(),
+                "key": key,
+                "value": Value::Null,
+                "config": cfg,
+            }))
+        }
+    }
 }
 
 /// P0-CL-02: gate for `agent-android resume`. Requires BOTH stdin and stdout to be a local
@@ -2293,15 +2591,18 @@ fn cli_to_daemon_rpc(
         Commands::Setup {
             component,
             download,
+            tier,
             build_prototypes,
         } => Some(Ok((
             "setup",
             json!({
                 "component": component,
                 "allow_download": download,
+                "tier": tier,
                 "build_prototypes": build_prototypes,
             }),
         ))),
+        Commands::Models(_) | Commands::Config(_) => None,
         Commands::Eval { spec, display_id } => {
             let mut parsed: TaskEvalSpec = match serde_json::from_str(spec) {
                 Ok(s) => s,
@@ -2958,24 +3259,18 @@ fn cli_to_daemon_rpc(
                 "control_epoch": control_epoch,
             }),
         ))),
-        Commands::Pause { reason } => Some(Ok(("pause", json!({ "reason": reason })))),
-        // P0-CL-02: the daemon rejects IPC `resume`, `estop_clear`, and `quarantine_clear`
-        // (`OPERATOR_ONLY`); clearing is always handled locally after TTY confirmation.
+        // Unified local manual stop / pause / estop / resume always mutate local runtime state
+        // directly (daemon IPC `pause` only releases inputs and IPC `estop_trigger` is OPERATOR_ONLY).
+        Commands::Stop { .. } => None,
+        Commands::Pause { .. } => None,
         Commands::Resume => None,
         Commands::Estop { clear: true, .. } => None,
         Commands::Estop { status: true, .. } => Some(Ok(("estop_status", json!({})))),
         Commands::Estop {
-            reason,
             status: false,
             clear: false,
-        } => Some(Ok((
-            "estop_trigger",
-            json!({
-                "reason": reason,
-                "triggered_by": "cli",
-                "serial": cli.serial,
-            }),
-        ))),
+            ..
+        } => None,
         Commands::Quarantine { action } => {
             if matches!(action.trim().to_ascii_lowercase().as_str(), "status" | "") {
                 Some(Ok(("quarantine_status", json!({ "serial": cli.serial }))))
@@ -3207,12 +3502,47 @@ fn cli_to_daemon_rpc(
                 format!("Failed to read VisionDAG file {}: {err}", file.display()),
             ))),
         },
+        Commands::Script {
+            code,
+            name,
+            list,
+            show,
+            args,
+            timeout,
+        } => {
+            if *list || show.is_some() {
+                return None;
+            }
+            let parsed_args: Map<String, Value> = match args {
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        return Some(Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("Invalid script --args JSON: {err}"),
+                        )));
+                    }
+                },
+                None => Map::new(),
+            };
+            Some(Ok((
+                "script",
+                json!({
+                    "code": code,
+                    "name": name,
+                    "args": parsed_args,
+                    "serial": cli.serial,
+                    "timeout_s": timeout,
+                    "session_key": sk,
+                    "read_only": !cli.allow_control,
+                }),
+            )))
+        }
         Commands::Bench { .. }
         | Commands::Flow { .. }
         | Commands::Fleet { .. }
         | Commands::Canvas(_)
         | Commands::Repl
-        | Commands::Script { .. }
         | Commands::Schema { .. }
         | Commands::Daemon { .. }
         | Commands::Mcp { .. }
@@ -3411,7 +3741,13 @@ fn is_policy_error_code(code: &str) -> bool {
 fn finish_result(cmd_name: &str, res: CoreResult<Value>, cli: &Cli) -> i32 {
     match res {
         Ok(payload) => {
-            emit_output(cmd_name, &payload, cli.pretty, cli.human, &cli.lang);
+            emit_output(
+                cmd_name,
+                &payload,
+                cli.pretty,
+                cli.human,
+                cli.effective_lang(),
+            );
             if payload.get("ok").and_then(Value::as_bool) == Some(false) {
                 if payload.get("outcome").and_then(Value::as_str) == Some("unknown") {
                     return EXIT_UNKNOWN;
@@ -3434,7 +3770,7 @@ fn finish_result(cmd_name: &str, res: CoreResult<Value>, cli: &Cli) -> i32 {
                 &err.to_json_envelope(),
                 cli.pretty,
                 cli.human,
-                &cli.lang,
+                cli.effective_lang(),
             );
             err.exit_code()
         }
@@ -3666,12 +4002,47 @@ async fn dispatch_command(
         Commands::Setup {
             component,
             download,
+            tier,
             build_prototypes,
         } => {
+            let parsed_tier: VisionModelTier = tier
+                .parse()
+                .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?;
             client
-                .setup_component_with_options(component, *download, *build_prototypes)
+                .setup_component_with_tier(component, *download, *build_prototypes, parsed_tier)
                 .await
         }
+        Commands::Models(args) => match &args.action {
+            ModelsAction::Status { tier, model_dir } => {
+                let parsed_tier: VisionModelTier = tier
+                    .parse()
+                    .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?;
+                let eff_dir = resolve_cli_model_dir(model_dir.as_deref());
+                client.models_status(eff_dir.as_deref(), parsed_tier).await
+            }
+            ModelsAction::Download {
+                tier,
+                build_prototypes,
+                model_dir,
+            } => {
+                let parsed_tier: VisionModelTier = tier
+                    .parse()
+                    .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?;
+                let eff_dir = resolve_cli_model_dir(model_dir.as_deref());
+                client
+                    .models_download(eff_dir.as_deref(), parsed_tier, *build_prototypes)
+                    .await
+            }
+            ModelsAction::Verify { model_dir } => {
+                let eff_dir = resolve_cli_model_dir(model_dir.as_deref());
+                client.models_verify(eff_dir.as_deref())
+            }
+            ModelsAction::Clear { model_dir } => {
+                let eff_dir = resolve_cli_model_dir(model_dir.as_deref());
+                client.models_clear(eff_dir.as_deref())
+            }
+        },
+        Commands::Config(args) => run_config_command(&config_file::default_config_path(), args),
         Commands::Eval { spec, display_id } => {
             let mut parsed: TaskEvalSpec = serde_json::from_str(spec).map_err(|e| {
                 CoreError::coded("INVALID_PARAMS", format!("Invalid --spec JSON: {e}"))
@@ -4346,7 +4717,19 @@ async fn dispatch_command(
                 })
                 .await
         }
-        Commands::Pause { reason } => Ok(client.pause(reason.clone())),
+        Commands::Stop { reason, clear } => {
+            if *clear {
+                authorize_operator_resume(
+                    std::io::stdin().is_terminal(),
+                    std::io::stdout().is_terminal(),
+                    confirm_resume_on_tty,
+                )?;
+                client.resume_local()
+            } else {
+                client.stop_manual(reason.clone(), serial).await
+            }
+        }
+        Commands::Pause { reason } => client.stop_manual(reason.clone(), serial).await,
         Commands::Resume => {
             // P0-CL-02: only a human at a real local terminal may resume AI control; clear
             // `pause.json` locally instead of sending a spoofable `operator_cli` flag over IPC.
@@ -6465,6 +6848,7 @@ mod tests {
         assert_eq!(fleet_res["drivers"][1]["platform"], "android_emulator");
 
         // 7. estop trigger/status/--clear and quarantine status/clear gates.
+        // Manual `estop` trigger runs locally (never over daemon IPC) so agents cannot trigger it remotely.
         let estop_trig = parse_cli([
             "agent-android",
             "--mock",
@@ -6475,10 +6859,7 @@ mod tests {
             "cli test",
         ])
         .unwrap();
-        assert_eq!(
-            cli_to_daemon_rpc(&estop_trig, None).unwrap().unwrap().0,
-            "estop_trigger"
-        );
+        assert!(cli_to_daemon_rpc(&estop_trig, None).is_none());
         let trig_res = dispatch_command(Arc::clone(&client_ro), &estop_trig, None)
             .await
             .unwrap();
@@ -7190,5 +7571,206 @@ mod tests {
         assert_eq!(act_out["schema"], "agent-canvas/v1");
         assert_eq!(act_out["ok"], true);
         assert_eq!(act_out["succeeded"], 2);
+    }
+
+    #[test]
+    fn human_command_name_routes_all_formatted_cli_commands() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["agent-android", "status"], "status"),
+            (&["agent-android", "observe"], "observe"),
+            (&["agent-android", "snapshot"], "observe"),
+            (&["agent-android", "doctor"], "doctor"),
+            (&["agent-android", "devices"], "devices"),
+            (&["agent-android", "act", "home"], "act"),
+            (&["agent-android", "tap", "100", "200"], "act"),
+            (&["agent-android", "fill", "@e1", "hello"], "act"),
+            (&["agent-android", "home"], "act"),
+            (&["agent-android", "back"], "act"),
+            (&["agent-android", "wait", "--text", "Done"], "wait"),
+            (&["agent-android", "wait-ready"], "wait_ready"),
+            (&["agent-android", "wait-auth"], "wait_auth"),
+            (&["agent-android", "flow", "run", "plan.yaml"], "flow"),
+            (&["agent-android", "diagnose"], "diagnose"),
+        ];
+        for (argv, expected) in cases {
+            let cli = parse_cli(argv.iter().copied()).unwrap();
+            assert_eq!(
+                human_command_name(&cli.command),
+                *expected,
+                "human routing mismatch for {argv:?}"
+            );
+        }
+        // Verify EN/KO formatters actually fire for newly wired commands (`devices`, `act`, `wait`, `flow`, `diagnose`)
+        let devices_out = format_human(
+            "devices",
+            &json!({"ok": true, "devices": [{"serial": "emu-1", "state": "device"}]}),
+            "ko",
+        );
+        assert!(devices_out.contains("1대: emu-1(device)"), "{devices_out}");
+        let act_out = format_human(
+            "act",
+            &json!({"ok": true, "action": "tap", "outcome": "done", "transport": "helper_dex"}),
+            "en",
+        );
+        assert!(act_out.contains("Action: tap"), "{act_out}");
+        let diag_out = format_human(
+            "diagnose",
+            &json!({"ok": true, "output_path": "/tmp/diag.zip"}),
+            "ko",
+        );
+        assert!(diag_out.contains("번들: /tmp/diag.zip"), "{diag_out}");
+        assert_eq!(
+            human_command_name(&parse_cli(["agent-android", "stop"]).unwrap().command),
+            "stop"
+        );
+        assert_eq!(
+            human_command_name(
+                &parse_cli(["agent-android", "models", "status"])
+                    .unwrap()
+                    .command
+            ),
+            "models"
+        );
+        assert_eq!(
+            human_command_name(
+                &parse_cli(["agent-android", "config", "show"])
+                    .unwrap()
+                    .command
+            ),
+            "config"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_cli_stop_models_config_and_setup_tier_parse_and_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tmp.path().to_str().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+
+        // 1. `stop` writes pause.json locally and never routes to daemon IPC; `stop --clear` never routes either.
+        let stop_cli = parse_cli([
+            "agent-android",
+            "--mock",
+            "--runtime-dir",
+            rt,
+            "stop",
+            "--reason",
+            "manual review",
+        ])
+        .unwrap();
+        assert!(cli_to_daemon_rpc(&stop_cli, None).is_none());
+        let stop_res = dispatch_command(Arc::clone(&client), &stop_cli, None)
+            .await
+            .unwrap();
+        assert_eq!(stop_res["paused"], true);
+        assert_eq!(stop_res["stopped"], true);
+        assert!(tmp.path().join("pause.json").exists());
+
+        let stop_clear_cli = parse_cli([
+            "agent-android",
+            "--mock",
+            "--runtime-dir",
+            rt,
+            "stop",
+            "--clear",
+        ])
+        .unwrap();
+        assert!(cli_to_daemon_rpc(&stop_clear_cli, None).is_none());
+
+        // 2. `setup vision --tier core` parses and routes tier cleanly.
+        let setup_core = parse_cli([
+            "agent-android",
+            "--mock",
+            "--runtime-dir",
+            rt,
+            "setup",
+            "vision",
+            "--tier",
+            "core",
+        ])
+        .unwrap();
+        let (rpc_method, rpc_params) = cli_to_daemon_rpc(&setup_core, None).unwrap().unwrap();
+        assert_eq!(rpc_method, "setup");
+        assert_eq!(rpc_params["tier"], "core");
+
+        // 3. `models status --tier core --model-dir <tmp>`
+        let mdir = tmp.path().join("models");
+        let mdir_s = mdir.to_str().unwrap();
+        let models_st = parse_cli([
+            "agent-android",
+            "--mock",
+            "--runtime-dir",
+            rt,
+            "models",
+            "status",
+            "--tier",
+            "core",
+            "--model-dir",
+            mdir_s,
+        ])
+        .unwrap();
+        let st_res = dispatch_command(Arc::clone(&client), &models_st, None)
+            .await
+            .unwrap();
+        assert_eq!(st_res["tier"], "core");
+        assert_eq!(st_res["required_count"], 4);
+
+        // 4. `config init / set / get` against a temp path
+        let cfg_path = tmp.path().join("cfg").join("config.toml");
+        let init_out = run_config_command(
+            &cfg_path,
+            &ConfigArgs {
+                action: ConfigAction::Init { force: false },
+            },
+        )
+        .unwrap();
+        assert_eq!(init_out["created"], true);
+        let set_out = run_config_command(
+            &cfg_path,
+            &ConfigArgs {
+                action: ConfigAction::Set {
+                    key: "lang".into(),
+                    value: "ko".into(),
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(set_out["value"], "ko");
+        let get_out = run_config_command(
+            &cfg_path,
+            &ConfigArgs {
+                action: ConfigAction::Get { key: "lang".into() },
+            },
+        )
+        .unwrap();
+        assert_eq!(get_out["value"], "ko");
+
+        // 5. `script` routes to daemon RPC with `read_only` matching `--allow-control`, while `--list`/`--show` stay local.
+        let script_ro = parse_cli(["agent-android", "script", "--name", "screen-summary"]).unwrap();
+        let (m_ro, p_ro) = cli_to_daemon_rpc(&script_ro, None).unwrap().unwrap();
+        assert_eq!(m_ro, "script");
+        assert_eq!(p_ro["name"], "screen-summary");
+        assert_eq!(p_ro["read_only"], true);
+
+        let script_rw = parse_cli([
+            "agent-android",
+            "--allow-control",
+            "script",
+            "--code",
+            "android.status()",
+        ])
+        .unwrap();
+        let (m_rw, p_rw) = cli_to_daemon_rpc(&script_rw, None).unwrap().unwrap();
+        assert_eq!(m_rw, "script");
+        assert_eq!(p_rw["read_only"], false);
+
+        let script_list = parse_cli(["agent-android", "script", "--list"]).unwrap();
+        assert!(cli_to_daemon_rpc(&script_list, None).is_none());
     }
 }

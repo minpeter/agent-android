@@ -40,7 +40,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha1::Sha1;
-use sha2_11::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
@@ -107,6 +107,12 @@ const ANDROID_RSA_BYTES: usize = ANDROID_RSA_KEY_BITS / 8; // 256
 const ANDROID_PUBKEY_STRUCT_LEN: usize = 4 + 4 + ANDROID_RSA_BYTES * 2 + 4; // 524
 const ADB_HEADER_LEN: usize = 24;
 const MAX_PAIRING_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Bounded per-stream RX channel capacity for [`DirectAdbStream`].
+///
+/// With deferred `A_OKAY` flow control, compliant `adbd` keeps at most one unacknowledged
+/// `A_WRTE` in flight per stream; this cap prevents unbounded memory growth if a peer
+/// ignores flow control while keeping `reader_task` non-blocking across multiplexed streams.
+pub const DIRECT_ADB_RX_CHANNEL_CAPACITY: usize = 64;
 
 /// Returns `true` when `AGENT_ANDROID_DIRECT_ADB` is set to a truthy value (`1`/`true`/`yes`).
 pub fn direct_adb_env_enabled() -> bool {
@@ -136,12 +142,28 @@ pub struct AdbPacketHeader {
 impl AdbPacketHeader {
     /// Construct a header for `command` with computed `data_check` and `magic = command ^ 0xFFFF_FFFF`.
     pub fn new(command: u32, arg0: u32, arg1: u32, payload: &[u8]) -> Self {
+        Self::new_with_checksum(command, arg0, arg1, payload, true)
+    }
+
+    /// Construct a header for `command`, optionally skipping the legacy byte-sum `data_check`
+    /// when `compute_checksum` is `false` (valid on ADB protocol >= `A_VERSION` `0x0100_0001`).
+    pub fn new_with_checksum(
+        command: u32,
+        arg0: u32,
+        arg1: u32,
+        payload: &[u8],
+        compute_checksum: bool,
+    ) -> Self {
         Self {
             command,
             arg0,
             arg1,
             data_length: payload.len() as u32,
-            data_check: payload_checksum(payload),
+            data_check: if compute_checksum {
+                payload_checksum(payload)
+            } else {
+                0
+            },
             magic: command ^ 0xFFFF_FFFF,
         }
     }
@@ -217,13 +239,57 @@ impl AdbMessage {
     /// FunctionFS (`adbd`) receives the 24-byte short-packet header and the payload in distinct
     /// bulk OUT transfers with ZLP computed strictly on `payload.len() % wMaxPacketSize == 0`.
     pub async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> ProtocolResult<()> {
-        let hdr = AdbPacketHeader::new(self.command, self.arg0, self.arg1, &self.payload).encode();
+        self.write_to_with_checksum(writer, true).await
+    }
+
+    /// Like [`Self::write_to`], optionally skipping the byte-sum `data_check` on `A_VERSION`
+    /// (`0x0100_0001`) peers while keeping split header/payload flushes for USB ZLP framing.
+    pub async fn write_to_with_checksum<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        compute_checksum: bool,
+    ) -> ProtocolResult<()> {
+        let hdr = AdbPacketHeader::new_with_checksum(
+            self.command,
+            self.arg0,
+            self.arg1,
+            &self.payload,
+            compute_checksum,
+        )
+        .encode();
         writer.write_all(&hdr).await?;
         writer.flush().await?;
         if !self.payload.is_empty() {
             writer.write_all(&self.payload).await?;
             writer.flush().await?;
         }
+        Ok(())
+    }
+
+    /// Write header + payload in a single coalesced write + flush for stream transports
+    /// (TCP / TLS `A_STLS`), avoiding two syscalls / two TLS records per ADB packet.
+    pub async fn write_to_coalesced<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut W,
+        compute_checksum: bool,
+    ) -> ProtocolResult<()> {
+        let hdr = AdbPacketHeader::new_with_checksum(
+            self.command,
+            self.arg0,
+            self.arg1,
+            &self.payload,
+            compute_checksum,
+        )
+        .encode();
+        if self.payload.is_empty() {
+            writer.write_all(&hdr).await?;
+        } else {
+            let mut combined = Vec::with_capacity(ADB_HEADER_LEN + self.payload.len());
+            combined.extend_from_slice(&hdr);
+            combined.extend_from_slice(&self.payload);
+            writer.write_all(&combined).await?;
+        }
+        writer.flush().await?;
         Ok(())
     }
 
@@ -1462,17 +1528,19 @@ pub async fn open_usb_adb_transport(serial: Option<&str>) -> ProtocolResult<UsbB
 trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> AsyncStream for T {}
 
+type RxChunk = (Vec<u8>, Option<u32>);
+
 enum StreamSlot {
     Pending {
         open_tx: oneshot::Sender<ProtocolResult<u32>>,
-        rx_tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx_tx: mpsc::Sender<RxChunk>,
         write_ready: Arc<AtomicBool>,
         write_notify: Arc<Notify>,
         remote_closed: Arc<AtomicBool>,
     },
     Open {
         remote_id: u32,
-        rx_tx: mpsc::UnboundedSender<Vec<u8>>,
+        rx_tx: mpsc::Sender<RxChunk>,
         write_ready: Arc<AtomicBool>,
         write_notify: Arc<Notify>,
         remote_closed: Arc<AtomicBool>,
@@ -1516,6 +1584,7 @@ fn drain_slots_on_close(slots: &StdMutex<HashMap<u32, StreamSlot>>) {
 pub struct DirectAdbConnection {
     banner: String,
     features: Vec<String>,
+    peer_version: u32,
     max_data: usize,
     next_local_id: AtomicU32,
     tx: mpsc::UnboundedSender<AdbMessage>,
@@ -1555,7 +1624,7 @@ impl DirectAdbConnection {
             })??;
         let _ = stream.set_nodelay(true);
         let server_name = ServerName::IpAddress(addr.ip().into());
-        Self::connect_with_tls_upgrade(stream, Some(server_name), key_pair, timeout).await
+        Self::connect_with_tls_upgrade(stream, Some(server_name), key_pair, timeout, true).await
     }
 
     /// Connect directly to `<host>:<port>`.
@@ -1602,7 +1671,8 @@ impl DirectAdbConnection {
             .map_err(|_| {
                 ProtocolError::coded("ADB_TIMEOUT", "Timed out opening direct USB ADB transport.")
             })??;
-        Self::connect_transport(usb, key_pair, timeout).await
+        // USB FunctionFS requires separate header/payload bulk OUT transfers for ZLP framing.
+        Self::connect_with_tls_upgrade(usb, None, key_pair, timeout, false).await
     }
 
     /// Connect over any `AsyncRead + AsyncWrite` transport (loopback TCP, `duplex`, USB bulk).
@@ -1614,7 +1684,7 @@ impl DirectAdbConnection {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        Self::connect_with_tls_upgrade(stream, None, key_pair, timeout).await
+        Self::connect_with_tls_upgrade(stream, None, key_pair, timeout, true).await
     }
 
     async fn connect_with_tls_upgrade<S>(
@@ -1622,6 +1692,7 @@ impl DirectAdbConnection {
         tls_server_name: Option<ServerName<'static>>,
         key_pair: AdbKeyPair,
         timeout: Duration,
+        coalesce_writes: bool,
     ) -> ProtocolResult<Self>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1629,25 +1700,35 @@ impl DirectAdbConnection {
         tokio::time::timeout(timeout, async {
             let mut transport: Box<dyn AsyncStream> = Box::new(stream);
             let cnxn_banner = b"host::features=shell_v2,cmd,stat_v2,ls_v2,abb_exec\0";
-            AdbMessage::new(A_CNXN, A_VERSION, A_MAXDATA, &cnxn_banner[..])
-                .write_to(&mut transport)
-                .await?;
+            let cnxn_msg = AdbMessage::new(A_CNXN, A_VERSION, A_MAXDATA, &cnxn_banner[..]);
+            if coalesce_writes {
+                cnxn_msg.write_to_coalesced(&mut transport, true).await?;
+            } else {
+                cnxn_msg.write_to(&mut transport).await?;
+            }
 
             let mut sent_signature = false;
             let mut sent_pubkey = false;
-            let (peer_maxdata, banner) = loop {
+            let (peer_version, peer_maxdata, banner) = loop {
                 let msg = AdbMessage::read_from(&mut transport, A_MAXDATA as usize).await?;
                 match msg.command {
                     A_CNXN => {
                         let banner = String::from_utf8_lossy(&msg.payload)
                             .trim_end_matches('\0')
                             .to_string();
-                        break ((msg.arg1 as usize).clamp(4096, A_MAXDATA as usize), banner);
+                        break (
+                            msg.arg0,
+                            (msg.arg1 as usize).clamp(4096, A_MAXDATA as usize),
+                            banner,
+                        );
                     }
                     A_STLS => {
-                        AdbMessage::new(A_STLS, A_STLS_VERSION, 0, [])
-                            .write_to(&mut transport)
-                            .await?;
+                        let stls = AdbMessage::new(A_STLS, A_STLS_VERSION, 0, []);
+                        if coalesce_writes {
+                            stls.write_to_coalesced(&mut transport, true).await?;
+                        } else {
+                            stls.write_to(&mut transport).await?;
+                        }
                         let tls_cfg = Arc::new(build_adb_tls_client_config(Some(&key_pair))?);
                         let connector = TlsConnector::from(tls_cfg);
                         let server_name = tls_server_name.clone().unwrap_or_else(|| {
@@ -1675,16 +1756,22 @@ impl DirectAdbConnection {
                         if !sent_signature {
                             sent_signature = true;
                             let sig = key_pair.sign_auth_token(&msg.payload)?;
-                            AdbMessage::new(A_AUTH, A_AUTH_SIGNATURE, 0, sig)
-                                .write_to(&mut transport)
-                                .await?;
+                            let auth = AdbMessage::new(A_AUTH, A_AUTH_SIGNATURE, 0, sig);
+                            if coalesce_writes {
+                                auth.write_to_coalesced(&mut transport, true).await?;
+                            } else {
+                                auth.write_to(&mut transport).await?;
+                            }
                         } else if !sent_pubkey {
                             sent_pubkey = true;
                             let pk =
                                 key_pair.android_pubkey_auth_payload("agent-android@localhost")?;
-                            AdbMessage::new(A_AUTH, A_AUTH_RSAPUBLICKEY, 0, pk)
-                                .write_to(&mut transport)
-                                .await?;
+                            let auth = AdbMessage::new(A_AUTH, A_AUTH_RSAPUBLICKEY, 0, pk);
+                            if coalesce_writes {
+                                auth.write_to_coalesced(&mut transport, true).await?;
+                            } else {
+                                auth.write_to(&mut transport).await?;
+                            }
                         } else {
                             return Err(ProtocolError::with_hint(
                                 "DEVICE_UNAUTHORIZED",
@@ -1711,6 +1798,8 @@ impl DirectAdbConnection {
             let (shutdown_tx, mut writer_shutdown_rx) = watch::channel(false);
             let mut reader_shutdown_rx = shutdown_tx.subscribe();
 
+            // ADB protocol >= A_VERSION (0x0100_0001) omits the legacy byte-sum payload checksum.
+            let compute_checksum = peer_version < A_VERSION;
             let writer_closed = Arc::clone(&closed);
             let writer_slots = Arc::clone(&slots);
             let writer_shutdown_tx = shutdown_tx.clone();
@@ -1724,7 +1813,14 @@ impl DirectAdbConnection {
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    if msg.write_to(&mut write_half).await.is_err() {
+                    let write_res = if coalesce_writes {
+                        msg.write_to_coalesced(&mut write_half, compute_checksum)
+                            .await
+                    } else {
+                        msg.write_to_with_checksum(&mut write_half, compute_checksum)
+                            .await
+                    };
+                    if write_res.is_err() {
                         break;
                     }
                 }
@@ -1823,26 +1919,49 @@ impl DirectAdbConnection {
                         A_WRTE => {
                             let remote_id = msg.arg0;
                             let local_id = msg.arg1;
-                            let mut ack_remote = None;
+                            let mut overflow_close: Option<(u32, u32)> = None;
                             {
-                                let map = reader_slots.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(StreamSlot::Open {
-                                    remote_id: known_remote,
-                                    rx_tx,
-                                    ..
-                                }) = map.get(&local_id)
-                                {
-                                    let _ = rx_tx.send(msg.payload);
-                                    let rid = if remote_id != 0 {
-                                        remote_id
+                                let mut map =
+                                    reader_slots.lock().unwrap_or_else(|e| e.into_inner());
+                                let rid_and_overflow =
+                                    if let Some(StreamSlot::Open {
+                                        remote_id: known_remote,
+                                        rx_tx,
+                                        ..
+                                    }) = map.get(&local_id)
+                                    {
+                                        let rid = if remote_id != 0 {
+                                            remote_id
+                                        } else {
+                                            *known_remote
+                                        };
+                                        // Defer `A_OKAY` until `DirectAdbStream::poll_read`
+                                        // dequeues this chunk, providing end-to-end ADB
+                                        // flow-control backpressure without ever blocking
+                                        // `reader_task` across multiplexed streams.
+                                        match rx_tx.try_send((msg.payload, Some(rid))) {
+                                            Ok(()) => None,
+                                            Err(mpsc::error::TrySendError::Full(_)) => Some(rid),
+                                            Err(mpsc::error::TrySendError::Closed(_)) => None,
+                                        }
                                     } else {
-                                        *known_remote
+                                        None
                                     };
-                                    ack_remote = Some(rid);
+                                if let Some(rid) = rid_and_overflow {
+                                    if let Some(StreamSlot::Open {
+                                        write_notify,
+                                        remote_closed,
+                                        ..
+                                    }) = map.remove(&local_id)
+                                    {
+                                        remote_closed.store(true, Ordering::Release);
+                                        write_notify.notify_waiters();
+                                    }
+                                    overflow_close = Some((local_id, rid));
                                 }
                             }
-                            if let Some(rid) = ack_remote {
-                                let _ = reader_tx.send(AdbMessage::new(A_OKAY, local_id, rid, []));
+                            if let Some((lid, rid)) = overflow_close {
+                                let _ = reader_tx.send(AdbMessage::new(A_CLSE, lid, rid, []));
                             }
                         }
                         A_CLSE => {
@@ -1884,6 +2003,7 @@ impl DirectAdbConnection {
             Ok(Self {
                 banner,
                 features,
+                peer_version,
                 max_data: peer_maxdata,
                 next_local_id: AtomicU32::new(1),
                 tx,
@@ -1900,6 +2020,10 @@ impl DirectAdbConnection {
 
     pub fn device_banner(&self) -> &str {
         &self.banner
+    }
+
+    pub fn peer_version(&self) -> u32 {
+        self.peer_version
     }
 
     pub fn features(&self) -> &[String] {
@@ -1928,7 +2052,7 @@ impl DirectAdbConnection {
         }
         let local_id = self.next_local_id.fetch_add(1, Ordering::Relaxed);
         let (open_tx, open_rx) = oneshot::channel();
-        let (rx_tx, rx_rx) = mpsc::unbounded_channel();
+        let (rx_tx, rx_rx) = mpsc::channel(DIRECT_ADB_RX_CHANNEL_CAPACITY);
         let write_ready = Arc::new(AtomicBool::new(true));
         let write_notify = Arc::new(Notify::new());
         let remote_closed = Arc::new(AtomicBool::new(false));
@@ -2161,7 +2285,7 @@ pub struct DirectAdbStream {
     remote_id: u32,
     max_data: usize,
     tx: mpsc::UnboundedSender<AdbMessage>,
-    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    rx: mpsc::Receiver<RxChunk>,
     pending: Vec<u8>,
     pending_pos: usize,
     slots: Arc<StdMutex<HashMap<u32, StreamSlot>>>,
@@ -2221,7 +2345,14 @@ impl AsyncRead for DirectAdbStream {
                 return Poll::Ready(Ok(()));
             }
             match Pin::new(&mut self.rx).poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => {
+                Poll::Ready(Some((chunk, ack_remote))) => {
+                    if let Some(rid) = ack_remote {
+                        if !self.closed && !self.remote_closed.load(Ordering::Acquire) {
+                            let _ = self
+                                .tx
+                                .send(AdbMessage::new(A_OKAY, self.local_id, rid, []));
+                        }
+                    }
                     if !chunk.is_empty() {
                         self.pending = chunk;
                         self.pending_pos = 0;
@@ -3055,6 +3186,243 @@ mod tests {
             .await
             .expect("server should receive A_CLSE for orphaned stream")
             .unwrap();
+        conn.close().await;
+    }
+
+    #[tokio::test]
+    async fn adb_message_write_to_coalesced_and_skip_checksum_on_a_version() {
+        #[derive(Default)]
+        struct WriteCountRecorder {
+            writes: Vec<Vec<u8>>,
+            flushes: usize,
+        }
+        impl AsyncWrite for WriteCountRecorder {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.writes.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes += 1;
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. write_to_coalesced emits header+payload in a SINGLE write + SINGLE flush.
+        let mut rec = WriteCountRecorder::default();
+        let payload = b"hello coalesced".to_vec();
+        AdbMessage::new(A_WRTE, 1, 2, payload.clone())
+            .write_to_coalesced(&mut rec, false)
+            .await
+            .unwrap();
+        assert_eq!(rec.writes.len(), 1);
+        assert_eq!(rec.flushes, 1);
+        assert_eq!(rec.writes[0].len(), ADB_HEADER_LEN + payload.len());
+        let hdr_bytes: [u8; ADB_HEADER_LEN] = rec.writes[0][..ADB_HEADER_LEN].try_into().unwrap();
+        let hdr = AdbPacketHeader::decode(&hdr_bytes).unwrap();
+        assert_eq!(hdr.data_check, 0, "checksum must be 0 when skipped");
+        assert_eq!(&rec.writes[0][ADB_HEADER_LEN..], payload.as_slice());
+
+        // 2. Wire check over loopback TCP: A_VERSION (0x0100_0001) skips checksums,
+        //    A_VERSION_MIN (0x0100_0000) keeps byte-sum checksums.
+        let client_kp = AdbKeyPair::generate().unwrap();
+        for (peer_ver, expect_nonzero_check) in [(A_VERSION, false), (A_VERSION_MIN, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = AdbMessage::read_from(&mut sock, A_MAXDATA as usize)
+                    .await
+                    .unwrap();
+                AdbMessage::new(A_CNXN, peer_ver, A_MAXDATA, b"device::features=shell_v2\0")
+                    .write_to(&mut sock)
+                    .await
+                    .unwrap();
+                // Inspect raw 24-byte header of client's A_OPEN.
+                let mut raw_hdr = [0u8; ADB_HEADER_LEN];
+                sock.read_exact(&mut raw_hdr).await.unwrap();
+                let open_hdr = AdbPacketHeader::decode(&raw_hdr).unwrap();
+                assert_eq!(open_hdr.command, A_OPEN);
+                let mut body = vec![0u8; open_hdr.data_length as usize];
+                sock.read_exact(&mut body).await.unwrap();
+                if expect_nonzero_check {
+                    assert_eq!(open_hdr.data_check, payload_checksum(&body));
+                    assert_ne!(open_hdr.data_check, 0);
+                } else {
+                    assert_eq!(open_hdr.data_check, 0);
+                }
+                AdbMessage::new(A_OKAY, 10, open_hdr.arg0, [])
+                    .write_to(&mut sock)
+                    .await
+                    .unwrap();
+                AdbMessage::new(A_CLSE, 10, open_hdr.arg0, [])
+                    .write_to(&mut sock)
+                    .await
+                    .unwrap();
+            });
+
+            let conn =
+                DirectAdbConnection::connect_tcp(addr, client_kp.clone(), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+            assert_eq!(conn.peer_version(), peer_ver);
+            let mut s = conn
+                .open_service("exec:true", Duration::from_secs(3))
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).await.unwrap();
+            conn.close().await;
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_adb_bounded_rx_defers_a_okay_and_isolates_multiplexed_streams() {
+        let client_kp = AdbKeyPair::generate().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (s1_sent_tx, s1_sent_rx) = oneshot::channel::<()>();
+        let (s2_acked_tx, s2_acked_rx) = oneshot::channel::<()>();
+        let (s1_acked_tx, s1_acked_rx) = oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = AdbMessage::read_from(&mut sock, A_MAXDATA as usize)
+                .await
+                .unwrap();
+            AdbMessage::new(A_CNXN, A_VERSION, A_MAXDATA, b"device::features=shell_v2\0")
+                .write_to(&mut sock)
+                .await
+                .unwrap();
+
+            // Accept two A_OPEN streams: s1 (remote 101) and s2 (remote 102).
+            let open1 = AdbMessage::read_from(&mut sock, A_MAXDATA as usize)
+                .await
+                .unwrap();
+            let lid1 = open1.arg0;
+            AdbMessage::new(A_OKAY, 101, lid1, [])
+                .write_to(&mut sock)
+                .await
+                .unwrap();
+
+            let open2 = AdbMessage::read_from(&mut sock, A_MAXDATA as usize)
+                .await
+                .unwrap();
+            let lid2 = open2.arg0;
+            AdbMessage::new(A_OKAY, 102, lid2, [])
+                .write_to(&mut sock)
+                .await
+                .unwrap();
+
+            // Send A_WRTE on s1 (consumer has NOT read s1 yet).
+            AdbMessage::new(A_WRTE, 101, lid1, b"slow-stream-data".to_vec())
+                .write_to(&mut sock)
+                .await
+                .unwrap();
+            let _ = s1_sent_tx.send(());
+
+            // Must NOT receive A_OKAY for s1 while consumer hasn't read s1!
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(60),
+                    AdbMessage::read_from(&mut sock, A_MAXDATA as usize),
+                )
+                .await
+                .is_err(),
+                "A_OKAY must be deferred until DirectAdbStream::poll_read consumes the chunk"
+            );
+
+            // Now send A_WRTE on s2 — consumer reads s2, so s2 gets A_OKAY while s1 is still stalled.
+            AdbMessage::new(A_WRTE, 102, lid2, b"fast-stream-data".to_vec())
+                .write_to(&mut sock)
+                .await
+                .unwrap();
+            let ack2 = tokio::time::timeout(
+                Duration::from_secs(2),
+                AdbMessage::read_from(&mut sock, A_MAXDATA as usize),
+            )
+            .await
+            .expect("s2 A_OKAY should arrive promptly")
+            .unwrap();
+            assert_eq!(ack2.command, A_OKAY);
+            assert_eq!(ack2.arg0, lid2);
+            assert_eq!(ack2.arg1, 102);
+            let _ = s2_acked_tx.send(());
+
+            // Once consumer reads s1, A_OKAY for s1 must arrive.
+            let ack1 = tokio::time::timeout(
+                Duration::from_secs(2),
+                AdbMessage::read_from(&mut sock, A_MAXDATA as usize),
+            )
+            .await
+            .expect("s1 A_OKAY should arrive once consumer reads s1")
+            .unwrap();
+            assert_eq!(ack1.command, A_OKAY);
+            assert_eq!(ack1.arg0, lid1);
+            assert_eq!(ack1.arg1, 101);
+            let _ = s1_acked_tx.send(());
+
+            // Overflow test: flood s1 beyond DIRECT_ADB_RX_CHANNEL_CAPACITY without consumer reading ->
+            // reader_task must close s1 with A_CLSE instead of deadlocking.
+            for _ in 0..(DIRECT_ADB_RX_CHANNEL_CAPACITY + 2) {
+                AdbMessage::new(A_WRTE, 101, lid1, vec![0x42; 16])
+                    .write_to(&mut sock)
+                    .await
+                    .unwrap();
+            }
+            let clse = tokio::time::timeout(
+                Duration::from_secs(2),
+                AdbMessage::read_from(&mut sock, A_MAXDATA as usize),
+            )
+            .await
+            .expect("overflowing unread stream must trigger A_CLSE")
+            .unwrap();
+            assert_eq!(clse.command, A_CLSE);
+            assert_eq!(clse.arg0, lid1);
+            assert_eq!(clse.arg1, 101);
+        });
+
+        let conn = DirectAdbConnection::connect_tcp(addr, client_kp, Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut s1 = conn
+            .open_service("exec:s1", Duration::from_secs(3))
+            .await
+            .unwrap();
+        let mut s2 = conn
+            .open_service("exec:s2", Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        s1_sent_rx.await.unwrap();
+
+        // Read s2 while s1 remains unread.
+        let mut buf2 = [0u8; 32];
+        let n2 = s2.read(&mut buf2).await.unwrap();
+        assert_eq!(&buf2[..n2], b"fast-stream-data");
+        s2_acked_rx.await.unwrap();
+
+        // Now read s1 -> triggers deferred A_OKAY for s1.
+        let mut buf1 = [0u8; 32];
+        let n1 = s1.read(&mut buf1).await.unwrap();
+        assert_eq!(&buf1[..n1], b"slow-stream-data");
+        s1_acked_rx.await.unwrap();
+
+        // Wait for server overflow test to finish cleanly while s1 is left unread.
+        tokio::time::timeout(Duration::from_secs(3), srv)
+            .await
+            .expect("server overflow verification must finish")
+            .unwrap();
+        drop(s1);
+        drop(s2);
         conn.close().await;
     }
 }

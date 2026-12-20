@@ -10,6 +10,6 @@
     "test:all": "bun run test:pbt && bun run test:mbt"
   },
   "devDependencies": {
-    "@anomaly/tear": "^0.3.1"
+    "@anomaly/tear": "^0.4.0"
   }
 }

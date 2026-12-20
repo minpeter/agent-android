@@ -220,7 +220,7 @@ fn now_epoch_f64() -> f64 {
 fn hash_session_key(session_key: &str) -> String {
     let mut h = Sha256::new();
     h.update(session_key.as_bytes());
-    format!("{:x}", h.finalize())
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn resolve_session_key(explicit: Option<&str>) -> Option<String> {

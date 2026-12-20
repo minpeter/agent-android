@@ -10,10 +10,12 @@
 
 use std::io::Cursor;
 
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 
 use crate::error::{VisionError, VisionResult};
 use crate::ocr::UiElement;
+use crate::som::{load_som_fonts, pick_font_for_char};
 
 /// Banner used when the caller passes an empty banner string.
 pub const DEFAULT_WIREFRAME_BANNER: &str = "AX WIREFRAME - CAPTURE BLOCKED";
@@ -296,7 +298,60 @@ fn outline_rect(img: &mut RgbImage, x: i64, y: i64, w: i64, h: i64, thick: i64, 
     fill_rect(img, x + w - t, y, t, h, c);
 }
 
-fn draw_text(img: &mut RgbImage, x: i64, y: i64, text: &str, scale: u32, c: Rgb<u8>) {
+fn blend_rgb(img: &mut RgbImage, x: i64, y: i64, c: Rgb<u8>, cov: f32) {
+    if x < 0 || y < 0 || x >= i64::from(img.width()) || y >= i64::from(img.height()) {
+        return;
+    }
+    let a = cov.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let dst = img.get_pixel_mut(x as u32, y as u32);
+    let inv = 1.0 - a;
+    dst[0] = (f32::from(c[0]) * a + f32::from(dst[0]) * inv).round() as u8;
+    dst[1] = (f32::from(c[1]) * a + f32::from(dst[1]) * inv).round() as u8;
+    dst[2] = (f32::from(c[2]) * a + f32::from(dst[2]) * inv).round() as u8;
+}
+
+fn wireframe_font_px(scale: u32) -> f32 {
+    // Linear 10/20/30 px scaling matches the 1x/2x/3x cell metrics of the 5x7 fallback grid
+    // under ab_glyph's full-line PxScale while keeping scale-1 labels legible inside compact boxes.
+    match scale {
+        0 | 1 => 10.0,
+        2 => 20.0,
+        _ => 30.0,
+    }
+}
+
+fn measure_text_px(
+    text: &str,
+    scale: u32,
+    fonts: &(Option<FontVec>, Option<FontVec>),
+) -> (u32, u32) {
+    let (mono, cjk) = (fonts.0.as_ref(), fonts.1.as_ref());
+    if mono.is_none() && cjk.is_none() {
+        return (
+            text_width(text.chars().count(), scale),
+            GLYPH_HEIGHT.saturating_mul(scale),
+        );
+    }
+    let px = wireframe_font_px(scale);
+    let ab_scale = PxScale::from(px);
+    let fallback_adv =
+        f32::from((GLYPH_ADVANCE.saturating_mul(scale)).min(u32::from(u16::MAX)) as u16);
+    let mut width_f = 0.0f32;
+    for ch in text.chars() {
+        if let Some(f) = pick_font_for_char(ch, mono, cjk) {
+            let scaled = f.as_scaled(ab_scale);
+            width_f += scaled.h_advance(f.glyph_id(ch));
+        } else {
+            width_f += fallback_adv;
+        }
+    }
+    (width_f.ceil().max(0.0) as u32, px.ceil().max(1.0) as u32)
+}
+
+fn draw_text_bitmap(img: &mut RgbImage, x: i64, y: i64, text: &str, scale: u32, c: Rgb<u8>) {
     let s = i64::from(scale);
     let mut cx = x;
     for ch in text.chars() {
@@ -309,6 +364,52 @@ fn draw_text(img: &mut RgbImage, x: i64, y: i64, text: &str, scale: u32, c: Rgb<
             }
         }
         cx += i64::from(GLYPH_ADVANCE) * s;
+    }
+}
+
+fn draw_text(img: &mut RgbImage, x: i64, y: i64, text: &str, scale: u32, c: Rgb<u8>) {
+    let fonts = load_som_fonts();
+    let (mono, cjk) = (fonts.0.as_ref(), fonts.1.as_ref());
+    if mono.is_none() && cjk.is_none() {
+        draw_text_bitmap(img, x, y, text, scale, c);
+        return;
+    }
+    let px = wireframe_font_px(scale);
+    let ab_scale = PxScale::from(px);
+    let s = i64::from(scale);
+    let mut cursor_x = x as f32;
+    for ch in text.chars() {
+        if let Some(f) = pick_font_for_char(ch, mono, cjk) {
+            let scaled = f.as_scaled(ab_scale);
+            let ascent = scaled.ascent();
+            let gid = f.glyph_id(ch);
+            let glyph_out =
+                gid.with_scale_and_position(ab_scale, ab_glyph::point(cursor_x, y as f32 + ascent));
+            if let Some(outlined) = f.outline_glyph(glyph_out) {
+                let bb = outlined.px_bounds();
+                outlined.draw(|gx, gy, cov| {
+                    blend_rgb(
+                        img,
+                        i64::from(bb.min.x as i32) + i64::from(gx),
+                        i64::from(bb.min.y as i32) + i64::from(gy),
+                        c,
+                        cov,
+                    );
+                });
+            }
+            cursor_x += scaled.h_advance(gid);
+        } else {
+            let g = glyph(ch);
+            let cx = cursor_x.round() as i64;
+            for (row, bits) in g.iter().enumerate() {
+                for col in 0..GLYPH_WIDTH {
+                    if bits & (1 << (GLYPH_WIDTH - 1 - col)) != 0 {
+                        fill_rect(img, cx + i64::from(col) * s, y + row as i64 * s, s, s, c);
+                    }
+                }
+            }
+            cursor_x += (GLYPH_ADVANCE.saturating_mul(scale)) as f32;
+        }
     }
 }
 
@@ -397,24 +498,32 @@ pub fn is_sensitive_wireframe_element(el: &UiElement) -> bool {
 ///
 /// Candidates are tried in order; at scale 1 a long first candidate is truncated with `..`.
 fn fit_text(candidates: &[String], inner_w: u32, inner_h: u32) -> Option<(String, u32)> {
+    let fonts = load_som_fonts();
     for cand in candidates {
         if cand.is_empty() {
             continue;
         }
         for scale in (1..=3u32).rev() {
-            if GLYPH_HEIGHT * scale <= inner_h && text_width(cand.chars().count(), scale) <= inner_w
-            {
+            let (tw, th) = measure_text_px(cand, scale, fonts);
+            if th <= inner_h && tw <= inner_w {
                 return Some((cand.clone(), scale));
             }
         }
     }
-    if inner_h >= GLYPH_HEIGHT {
-        let max_chars = ((inner_w + 1) / GLYPH_ADVANCE) as usize;
+    let (_, min_h) = measure_text_px("A", 1, fonts);
+    if inner_h >= min_h {
         let first = candidates.first()?;
-        if max_chars >= 5 && first.chars().count() > max_chars {
-            let mut t: String = first.chars().take(max_chars - 2).collect();
-            t.push_str("..");
-            return Some((t, 1));
+        let chars: Vec<char> = first.chars().collect();
+        if chars.len() >= 3 {
+            // Binary-like trim from the end to fit with ".." using actual font advance widths.
+            for take_n in (1..chars.len()).rev() {
+                let mut t: String = chars[..take_n].iter().collect();
+                t.push_str("..");
+                let (tw, th) = measure_text_px(&t, 1, fonts);
+                if th <= inner_h && tw <= inner_w {
+                    return Some((t, 1));
+                }
+            }
         }
     }
     None
@@ -526,6 +635,7 @@ pub fn render_ax_wireframe_png(
     }
 
     // Banner bar on top.
+    let fonts = load_som_fonts();
     let banner_text = normalize_text(if banner.trim().is_empty() {
         DEFAULT_WIREFRAME_BANNER
     } else {
@@ -535,20 +645,29 @@ pub fn render_ax_wireframe_png(
     let avail = width.saturating_sub(2 * pad);
     let mut scale = 1u32;
     for s in (1..=3u32).rev() {
-        if text_width(banner_text.chars().count(), s) <= avail {
+        let (tw, _) = measure_text_px(&banner_text, s, fonts);
+        if tw <= avail {
             scale = s;
             break;
         }
     }
-    let bar_h = (GLYPH_HEIGHT * scale + 2 * pad).min(height);
+    let (_, text_h) = measure_text_px(&banner_text, scale, fonts);
+    let bar_h = (text_h + 2 * pad).min(height);
     fill_rect(&mut img, 0, 0, cw, i64::from(bar_h), BANNER_BG);
-    let max_chars = (avail.saturating_add(1) / GLYPH_ADVANCE) as usize;
-    let shown: String = banner_text.chars().take(max_chars).collect();
-    if bar_h >= GLYPH_HEIGHT * scale {
+    let mut shown = String::new();
+    for ch in banner_text.chars() {
+        let mut next = shown.clone();
+        next.push(ch);
+        if measure_text_px(&next, scale, fonts).0 > avail {
+            break;
+        }
+        shown = next;
+    }
+    if bar_h >= text_h && !shown.is_empty() {
         draw_text(
             &mut img,
             i64::from(pad),
-            i64::from((bar_h - GLYPH_HEIGHT * scale) / 2),
+            i64::from((bar_h - text_h) / 2),
             &shown,
             scale,
             BANNER_FG,
@@ -795,7 +914,7 @@ mod tests {
         let long = vec!["VERY LONG LABEL WITHOUT REF".to_string()];
         let (t, s) = fit_text(&long, 60, 10).unwrap();
         assert_eq!(s, 1);
-        assert!(t.ends_with("..") && text_width(t.chars().count(), 1) <= 60);
+        assert!(t.ends_with("..") && measure_text_px(&t, 1, load_som_fonts()).0 <= 60);
     }
 
     #[test]
@@ -832,5 +951,48 @@ mod tests {
         let img = decode(&render_ax_wireframe_png(&[private_el], 240, 120, "").unwrap());
         assert_eq!(*img.get_pixel(20, 50), WARN_OUTLINE);
         assert_eq!(*img.get_pixel(190, 80), WARN_FILL);
+    }
+
+    #[test]
+    fn korean_cjk_labels_render_distinctly_and_sensitive_korean_redacts() {
+        let box_rect = BBox::new(10, 45, 240, 60);
+        let ko_png = render_ax_wireframe_png(
+            &[el("@e1", "설정 확인", "button", box_rect)],
+            280,
+            130,
+            "한글",
+        )
+        .unwrap();
+        let qm_png =
+            render_ax_wireframe_png(&[el("@e1", "?? ??", "button", box_rect)], 280, 130, "한글")
+                .unwrap();
+        let ko_img = decode(&ko_png);
+        assert_eq!(ko_img.dimensions(), (280, 130));
+        // When a system CJK outline font is present, Korean text must not degrade into `??`.
+        if load_som_fonts().1.is_some() {
+            assert_ne!(
+                ko_png, qm_png,
+                "CJK outline font should render real Hangul glyphs instead of question marks"
+            );
+        }
+        // Sensitive Korean label must still redact identically to `[PRIVATE]`.
+        let sens_a = render_ax_wireframe_png(
+            &[el("@e2", "비밀번호 입력 A", "edit", box_rect)],
+            280,
+            130,
+            "",
+        )
+        .unwrap();
+        let sens_b = render_ax_wireframe_png(
+            &[el("@e2", "비밀번호 입력 Z9999", "edit", box_rect)],
+            280,
+            130,
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            sens_a, sens_b,
+            "sensitive Korean labels must produce byte-identical redacted wireframes"
+        );
     }
 }

@@ -10,24 +10,26 @@ use agent_android_protocol::{
     HardwareDecoderPreference, SCRCPY_CACHE_SERVER_VERSION, SCRCPY_SERVER_SHA256,
     ScrcpyStreamOptions, VideoCodec, WhisperConfig, analyze_pcm16, cached_scrcpy_jar_path,
     detect_permission_dialog, embedded_helper_dex_sha256, encode_wav_pcm16, find_ffmpeg_bin,
-    find_in_path, find_scrcpy_server_jar, resolve_or_cache_scrcpy_server_jar, transcribe_wav_file,
+    find_in_path, find_scrcpy_server_jar, resolve_or_cache_scrcpy_server_jar,
 };
 use agent_android_vision::{
-    AxQuality, BBox, DEFAULT_WIREFRAME_BANNER, FeatureMatchOptions, ICON_CLS_EMBED_DIM,
-    ICON_CLS_PROTOTYPES_FILENAME, ImageBudgetConfig, InlineImageBlock, PRIVATE_PLACEHOLDER,
-    PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, SomOptions, TemplateMatchOptions,
-    UiElement, VISION_MODEL_MANIFEST, VisionDag, active_execution_provider, assess_ax_tree_quality,
+    AxQuality, BBox, DEFAULT_WIREFRAME_BANNER, DEFAULT_YOLO_IOU_THRESHOLD, FeatureMatchOptions,
+    ICON_CLS_EMBED_DIM, ICON_CLS_PROTOTYPES_FILENAME, ImageBudgetConfig, InlineImageBlock,
+    PRIVATE_PLACEHOLDER, PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, SomOptions,
+    TemplateMatchOptions, UiElement, VISION_MODEL_MANIFEST, VisionDag, VisionModelTier,
+    active_execution_provider, annotate_switch_states, assess_ax_tree_quality,
     build_procedural_prototype_crops, check_installed_models, classify_remaining_icons,
-    detect_onnx_icons, diff_elements_ignoring_chrome, draw_coordinate_grid,
-    draw_som_markup_with_options, embed_prototype_crops, encode_inline_image_bytes,
-    encode_inline_image_sized, encode_rgb24_inline_image_bytes, enforce_image_budget,
-    enrich_vision_elements_with_ax, execute_vision_dag, find_tesseract_bin, frame_diff_ratio,
-    fuse_text_and_icons, is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions,
-    match_color_regions_png, match_feature_png, match_features_multi_png,
-    match_template_png_with_options, match_templates_batch_png, onnx_compiled,
-    onnx_model_available, ort_runtime_available, parse_rgb_spec, render_ax_wireframe_png,
-    resolve_model_dir, run_ocr_cached, structural_skeleton_equal_ignoring_chrome, transform_png,
-    verify_installed_model, vision_capabilities, write_prototypes_json_with_encoder,
+    detect_onnx_icons_from_rgb_routed, detect_onnx_icons_routed, diff_elements_ignoring_chrome,
+    draw_coordinate_grid_on_image, draw_som_markup_on_image, embed_prototype_crops,
+    encode_dynamic_inline_image, encode_inline_image_bytes, encode_inline_image_sized,
+    encode_rgb24_inline_image_bytes, enforce_image_budget, enrich_vision_elements_with_ax,
+    execute_vision_dag, find_tesseract_bin, frame_diff_ratio, fuse_text_and_icons,
+    is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions, match_color_regions_png,
+    match_feature_png, match_features_multi_png, match_template_png_with_options,
+    match_templates_batch_png, onnx_compiled, onnx_model_available, ort_runtime_available,
+    parse_rgb_spec, render_ax_wireframe_png, resolve_model_dir, run_ocr_cached,
+    structural_skeleton_equal_ignoring_chrome, transform_dynamic_image, verify_installed_model,
+    vision_capabilities, vision_models_for_tier, write_prototypes_json_with_encoder,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -1565,18 +1567,42 @@ impl AndroidClient {
         allow_download: bool,
         build_prototypes: bool,
     ) -> CoreResult<Value> {
+        self.setup_component_with_tier(
+            component,
+            allow_download,
+            build_prototypes,
+            VisionModelTier::Full,
+        )
+        .await
+    }
+
+    /// Upgrade of [`Self::setup_component_with_options`] supporting tiered vision downloads
+    /// (`VisionModelTier::Core` ~110 MiB vs `VisionModelTier::Full`).
+    pub async fn setup_component_with_tier(
+        &self,
+        component: &str,
+        allow_download: bool,
+        build_prototypes: bool,
+        tier: VisionModelTier,
+    ) -> CoreResult<Value> {
         let comp = component.trim().to_ascii_lowercase();
         let cache_dir = self.runtime_dir.join("cache");
         match comp.as_str() {
             "scrcpy" => self.setup_scrcpy(&cache_dir, allow_download).await,
-            "vision" => self.setup_vision(allow_download, build_prototypes).await,
+            "vision" => {
+                self.setup_vision_with_tier(allow_download, build_prototypes, tier)
+                    .await
+            }
             "all" => {
                 let sc = self.setup_scrcpy(&cache_dir, allow_download).await?;
-                let vis = self.setup_vision(allow_download, build_prototypes).await?;
+                let vis = self
+                    .setup_vision_with_tier(allow_download, build_prototypes, tier)
+                    .await?;
                 Ok(json!({
                     "ok": true,
                     "outcome": Outcome::Done.as_str(),
                     "component": "all",
+                    "tier": tier.as_str(),
                     "allow_download": allow_download,
                     "build_prototypes": build_prototypes,
                     "scrcpy": sc,
@@ -1627,13 +1653,24 @@ impl AndroidClient {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn setup_vision(
         &self,
         allow_download: bool,
         build_prototypes: bool,
     ) -> CoreResult<Value> {
+        self.setup_vision_with_tier(allow_download, build_prototypes, VisionModelTier::Full)
+            .await
+    }
+
+    pub(super) async fn setup_vision_with_tier(
+        &self,
+        allow_download: bool,
+        build_prototypes: bool,
+        tier: VisionModelTier,
+    ) -> CoreResult<Value> {
         let model_dir = resolve_model_dir(None);
-        self.setup_vision_in_dir(&model_dir, allow_download, build_prototypes)
+        self.setup_vision_in_dir_with_tier(&model_dir, allow_download, build_prototypes, tier)
             .await
     }
 
@@ -1647,10 +1684,29 @@ impl AndroidClient {
         allow_download: bool,
         build_prototypes: bool,
     ) -> CoreResult<Value> {
+        self.setup_vision_in_dir_with_tier(
+            model_dir,
+            allow_download,
+            build_prototypes,
+            VisionModelTier::Full,
+        )
+        .await
+    }
+
+    /// Tiered variant of [`Self::setup_vision_in_dir`]: `VisionModelTier::Core` (~110 MiB:
+    /// AetherUI Nano + PP-OCRv5 det/rec/dict) or `VisionModelTier::Full` (all pinned models).
+    pub async fn setup_vision_in_dir_with_tier(
+        &self,
+        model_dir: &Path,
+        allow_download: bool,
+        build_prototypes: bool,
+        tier: VisionModelTier,
+    ) -> CoreResult<Value> {
+        let tier_specs = vision_models_for_tier(tier);
         let mut downloaded_ids: Vec<&'static str> = Vec::new();
         if allow_download {
             ensure_private_dir(model_dir)?;
-            for spec in VISION_MODEL_MANIFEST {
+            for spec in &tier_specs {
                 if spec.url.is_empty() || spec.sha256.is_empty() {
                     continue;
                 }
@@ -1711,13 +1767,12 @@ impl AndroidClient {
             });
         }
 
+        let tier_ids: std::collections::HashSet<&'static str> =
+            tier_specs.iter().map(|s| s.id).collect();
         let statuses = check_installed_models(Some(model_dir));
         let mut ready_count = 0usize;
         let mut required_ready = 0usize;
-        let required_total = VISION_MODEL_MANIFEST
-            .iter()
-            .filter(|m| !m.url.is_empty())
-            .count();
+        let required_total = tier_specs.iter().filter(|m| !m.url.is_empty()).count();
         let models: Vec<Value> = statuses
             .into_iter()
             .map(|st| {
@@ -1725,10 +1780,11 @@ impl AndroidClient {
                     ready_count += 1;
                 }
                 let spec = VISION_MODEL_MANIFEST.iter().find(|m| m.id == st.id);
+                let in_tier = tier_ids.contains(st.id);
                 // Locally generated assets (e.g. `icon_cls_prototypes`) have no download URL or
                 // pinned digest: report presence only and never treat them as a hard requirement.
                 let local_only = spec.is_some_and(|s| s.url.is_empty());
-                if st.installed && !local_only {
+                if st.installed && !local_only && in_tier {
                     required_ready += 1;
                 }
                 let sha_ok = st.installed
@@ -1737,6 +1793,7 @@ impl AndroidClient {
                 json!({
                     "id": st.id,
                     "filename": st.filename,
+                    "in_tier": in_tier,
                     "installed": st.installed,
                     "size_bytes": st.size_bytes,
                     "sha256_verified": sha_ok,
@@ -1752,6 +1809,7 @@ impl AndroidClient {
             "ok": true,
             "outcome": Outcome::Done.as_str(),
             "component": "vision",
+            "tier": tier.as_str(),
             "model_dir": model_dir.display().to_string(),
             "allow_download": allow_download,
             "build_prototypes": build_prototypes,
@@ -1775,6 +1833,115 @@ impl AndroidClient {
             out["prototypes_encoder"] = Value::String(enc.to_string());
         }
         Ok(out)
+    }
+
+    /// Inspect installed vision models in `model_dir` (or resolved default model dir).
+    pub async fn models_status(
+        &self,
+        model_dir: Option<&Path>,
+        tier: VisionModelTier,
+    ) -> CoreResult<Value> {
+        let dir = resolve_model_dir(model_dir);
+        let mut res = self
+            .setup_vision_in_dir_with_tier(&dir, false, false, tier)
+            .await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("operation".into(), Value::String("status".into()));
+        }
+        Ok(res)
+    }
+
+    /// Download vision models for `tier` (`core` ~110 MiB or `full`) into `model_dir`.
+    pub async fn models_download(
+        &self,
+        model_dir: Option<&Path>,
+        tier: VisionModelTier,
+        build_prototypes: bool,
+    ) -> CoreResult<Value> {
+        let dir = resolve_model_dir(model_dir);
+        let mut res = self
+            .setup_vision_in_dir_with_tier(&dir, true, build_prototypes, tier)
+            .await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("operation".into(), Value::String("download".into()));
+        }
+        Ok(res)
+    }
+
+    /// Verify SHA-256 digests of all installed manifest models in `model_dir`.
+    pub fn models_verify(&self, model_dir: Option<&Path>) -> CoreResult<Value> {
+        let dir = resolve_model_dir(model_dir);
+        let statuses = check_installed_models(Some(&dir));
+        let mut verified = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        let mut missing: Vec<String> = Vec::new();
+        let mut models: Vec<Value> = Vec::with_capacity(statuses.len());
+        for st in statuses {
+            let spec = VISION_MODEL_MANIFEST.iter().find(|m| m.id == st.id);
+            let local_only = spec.is_some_and(|s| s.url.is_empty());
+            let sha_ok = if !st.installed {
+                if !local_only {
+                    missing.push(st.id.to_string());
+                }
+                false
+            } else if local_only {
+                true
+            } else if spec.is_some_and(|s| verify_installed_model(s, Some(&dir))) {
+                verified += 1;
+                true
+            } else {
+                failed.push(st.id.to_string());
+                false
+            };
+            models.push(json!({
+                "id": st.id,
+                "filename": st.filename,
+                "installed": st.installed,
+                "local_only": local_only,
+                "sha256_verified": sha_ok,
+                "size_bytes": st.size_bytes,
+            }));
+        }
+        Ok(json!({
+            "ok": failed.is_empty(),
+            "outcome": Outcome::Done.as_str(),
+            "operation": "verify",
+            "model_dir": dir.display().to_string(),
+            "verified_count": verified,
+            "failed": failed,
+            "missing": missing,
+            "models": models,
+        }))
+    }
+
+    /// Remove cached vision model files declared in [`VISION_MODEL_MANIFEST`] from `model_dir`
+    /// without following symlinks.
+    pub fn models_clear(&self, model_dir: Option<&Path>) -> CoreResult<Value> {
+        let dir = resolve_model_dir(model_dir);
+        let mut removed: Vec<String> = Vec::new();
+        let mut reclaimed_bytes: u64 = 0;
+        for spec in VISION_MODEL_MANIFEST {
+            let path = dir.join(spec.filename);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let len = meta.len();
+                if std::fs::remove_file(&path).is_ok() {
+                    removed.push(spec.id.to_string());
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "operation": "clear",
+            "model_dir": dir.display().to_string(),
+            "removed": removed,
+            "removed_count": removed.len(),
+            "reclaimed_bytes": reclaimed_bytes,
+        }))
     }
 
     /// Execute the strictly zero-mutation Live Read-Only QA Harness.
@@ -2050,8 +2217,10 @@ impl AndroidClient {
         let raw_cap_sha256 = {
             let mut rh = Sha256::new();
             rh.update(&capture.png_bytes);
-            format!("{:x}", rh.finalize())
+            sha256_digest_hex(rh.finalize().as_slice())
         };
+
+        let mut onnx_vision_error: Option<String> = None;
 
         if !capture.capture_blocked && mode != "none" {
             let need_ax =
@@ -2173,38 +2342,34 @@ impl AndroidClient {
                 None
             };
 
-            let isolate_host_onnx_cache = cfg!(test)
-                && self.is_mock()
-                && std::env::var_os(agent_android_vision::MODEL_DIR_ENV).is_none();
-            let run_ocr = |png: &[u8]| -> Vec<UiElement> {
+            let isolate_host_onnx_cache =
+                self.is_mock() && std::env::var_os(agent_android_vision::MODEL_DIR_ENV).is_none();
+            let ocr_roi = opts.region.map_or_else(
+                || BBox::new(0, 0, 0, 0),
+                |r| {
+                    let sr = scale_region_between(r, disp_w, disp_h, capture.width, capture.height);
+                    BBox::new(sr.x as i32, sr.y as i32, sr.width as i32, sr.height as i32)
+                },
+            );
+            let run_ocr_sync = move |cache_arc: &Arc<Mutex<FrameOcrCache>>,
+                                     sha: &str,
+                                     png: &[u8],
+                                     lang: &str|
+                  -> Vec<UiElement> {
                 if png.is_empty() {
                     return Vec::new();
                 }
-                let roi = opts.region.map_or_else(
-                    || BBox::new(0, 0, 0, 0),
-                    |r| {
-                        let sr =
-                            scale_region_between(r, disp_w, disp_h, capture.width, capture.height);
-                        BBox::new(sr.x as i32, sr.y as i32, sr.width as i32, sr.height as i32)
-                    },
-                );
-                let mut cache = self.ocr_cache.lock().unwrap();
+                let mut cache = cache_arc.lock().unwrap();
                 if isolate_host_onnx_cache {
                     let eng = agent_android_vision::TesseractOcrEngine {
                         min_confidence: 35.0,
                     };
                     agent_android_vision::run_ocr_cached_with_engine(
-                        &eng,
-                        &mut cache,
-                        &raw_cap_sha256,
-                        png,
-                        roi,
-                        ocr_lang,
+                        &eng, &mut cache, sha, png, ocr_roi, lang,
                     )
                     .unwrap_or_default()
                 } else {
-                    run_ocr_cached(&mut cache, &raw_cap_sha256, png, roi, ocr_lang)
-                        .unwrap_or_default()
+                    run_ocr_cached(&mut cache, sha, png, ocr_roi, lang).unwrap_or_default()
                 }
             };
 
@@ -2218,21 +2383,26 @@ impl AndroidClient {
                     };
                 }
                 "ocr" => {
-                    let ocr = run_ocr(&capture.png_bytes);
-                    elements = if ocr.is_empty() {
-                        ocr
-                    } else {
-                        let mut fused =
-                            fuse_text_and_icons(ocr, Vec::new(), capture.width, capture.height);
-                        scale_elements_between(
-                            &mut fused,
-                            capture.width,
-                            capture.height,
-                            disp_w,
-                            disp_h,
-                        );
-                        fused
-                    };
+                    let cache_arc = Arc::clone(&self.ocr_cache);
+                    let sha = raw_cap_sha256.clone();
+                    let png = capture.png_bytes.clone();
+                    let lang = ocr_lang.to_string();
+                    let cap_w = capture.width;
+                    let cap_h = capture.height;
+                    elements = tokio::task::spawn_blocking(move || {
+                        let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
+                        if ocr.is_empty() {
+                            ocr
+                        } else {
+                            let mut fused = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                            scale_elements_between(&mut fused, cap_w, cap_h, disp_w, disp_h);
+                            fused
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        CoreError::coded("OBSERVE_WORKER_FAILED", format!("OCR worker failed: {e}"))
+                    })?;
                     elements_source = "ocr".into();
                 }
                 "vision" => {
@@ -2240,67 +2410,108 @@ impl AndroidClient {
                         && !isolate_host_onnx_cache
                         && onnx_compiled()
                         && onnx_model_available(None);
-                    let (ocr, onnx_elems) = if run_yolo {
-                        std::thread::scope(|s| {
-                            let yolo_handle = s.spawn(|| {
-                                detect_onnx_icons(&capture.png_bytes, None).unwrap_or_default()
-                            });
-                            let ocr = run_ocr(&capture.png_bytes);
-                            let onnx_elems = yolo_handle.join().unwrap_or_default();
-                            (ocr, onnx_elems)
-                        })
-                    } else {
-                        (run_ocr(&capture.png_bytes), Vec::new())
-                    };
-                    let ocr_label: String = ocr
-                        .first()
-                        .map(|e| e.source.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            if isolate_host_onnx_cache {
-                                "tesseract".to_string()
+                    let prefer_semantic_roles = ax_elems.len() < 3
+                        || ax_quality
+                            .as_ref()
+                            .is_some_and(|q| q.quality == AxQuality::Unusable);
+                    let cache_arc = Arc::clone(&self.ocr_cache);
+                    let sha = raw_cap_sha256.clone();
+                    let png = capture.png_bytes.clone();
+                    let lang = ocr_lang.to_string();
+                    let cap_w = capture.width;
+                    let cap_h = capture.height;
+                    let cached_rgb_owned = cached_rgb.take();
+
+                    let (vision_fused, vision_parts, onnx_err) =
+                        tokio::task::spawn_blocking(move || {
+                            let mut rgb_opt = cached_rgb_owned;
+                            if rgb_opt.is_none() && !png.is_empty() {
+                                if let Ok(dyn_img) = image::load_from_memory(&png) {
+                                    rgb_opt = Some(dyn_img.to_rgb8());
+                                }
+                            }
+                            let (ocr, onnx_res) = if run_yolo {
+                                let rgb_ref = rgb_opt.as_ref();
+                                std::thread::scope(|s| {
+                                    let yolo_handle = s.spawn(|| match rgb_ref {
+                                        Some(rgb_img) => detect_onnx_icons_from_rgb_routed(
+                                            rgb_img,
+                                            None,
+                                            prefer_semantic_roles,
+                                            None,
+                                            DEFAULT_YOLO_IOU_THRESHOLD,
+                                        ),
+                                        None => detect_onnx_icons_routed(
+                                            &png,
+                                            None,
+                                            prefer_semantic_roles,
+                                        ),
+                                    });
+                                    let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
+                                    let onnx_res = match yolo_handle.join() {
+                                        Ok(r) => r,
+                                        Err(_) => Err(agent_android_vision::VisionError::Backend(
+                                            "ONNX vision worker thread panicked".into(),
+                                        )),
+                                    };
+                                    (ocr, onnx_res)
+                                })
                             } else {
-                                match agent_android_vision::active_ocr_backend() {
-                                    "none" => "tesseract".to_string(),
-                                    other => other.to_string(),
+                                (run_ocr_sync(&cache_arc, &sha, &png, &lang), Ok(Vec::new()))
+                            };
+                            let (onnx_elems, onnx_err) = match onnx_res {
+                                Ok(v) => (v, None),
+                                Err(err) => {
+                                    eprintln!(
+                                        "[agent-android] warn: ONNX UI/icon detector failed during observe (prefer_semantic_roles={prefer_semantic_roles}): {err}"
+                                    );
+                                    (Vec::new(), Some(err.to_string()))
                                 }
+                            };
+                            let ocr_label: String = ocr
+                                .first()
+                                .map(|e| e.source.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| {
+                                    if isolate_host_onnx_cache {
+                                        "tesseract".to_string()
+                                    } else {
+                                        match agent_android_vision::active_ocr_backend() {
+                                            "none" => "tesseract".to_string(),
+                                            other => other.to_string(),
+                                        }
+                                    }
+                                });
+                            let mut vision_parts: Vec<String> = Vec::new();
+                            if !ocr.is_empty() {
+                                vision_parts.push(ocr_label);
                             }
-                        });
-                    let mut vision_parts: Vec<&str> = Vec::new();
-                    if !ocr.is_empty() {
-                        vision_parts.push(ocr_label.as_str());
-                    }
-                    let has_onnx = !onnx_elems.is_empty();
-                    if has_onnx {
-                        vision_parts.push("onnx");
-                    }
-                    let vision_fused = if !ocr.is_empty() || has_onnx {
-                        // Vision Council: fuse OCR text + YOLO icons (drops chrome / bogus glyphs,
-                        // merges wrapped text, binds captions to icons) even when YOLO is empty,
-                        // then lazily name remaining generic icons (DINOv2 -> procedural heuristic).
-                        let mut fused =
-                            fuse_text_and_icons(ocr, onnx_elems, capture.width, capture.height);
-                        if !capture.png_bytes.is_empty() {
-                            if cached_rgb.is_none() {
-                                if let Ok(dyn_img) = image::load_from_memory(&capture.png_bytes) {
-                                    cached_rgb = Some(dyn_img.to_rgb8());
+                            let has_onnx = !onnx_elems.is_empty();
+                            if has_onnx {
+                                vision_parts.push("onnx".to_string());
+                            }
+                            let vision_fused = if !ocr.is_empty() || has_onnx {
+                                let mut fused =
+                                    fuse_text_and_icons(ocr, onnx_elems, cap_w, cap_h);
+                                if let Some(ref rgb_img) = rgb_opt {
+                                    annotate_switch_states(rgb_img, &mut fused);
+                                    classify_remaining_icons(rgb_img, &mut fused, None);
                                 }
-                            }
-                            if let Some(ref rgb_img) = cached_rgb {
-                                classify_remaining_icons(rgb_img, &mut fused, None);
-                            }
-                        }
-                        scale_elements_between(
-                            &mut fused,
-                            capture.width,
-                            capture.height,
-                            disp_w,
-                            disp_h,
-                        );
-                        fused
-                    } else {
-                        Vec::new()
-                    };
+                                scale_elements_between(&mut fused, cap_w, cap_h, disp_w, disp_h);
+                                fused
+                            } else {
+                                Vec::new()
+                            };
+                            (vision_fused, vision_parts, onnx_err)
+                        })
+                        .await
+                        .map_err(|e| {
+                            CoreError::coded(
+                                "OBSERVE_WORKER_FAILED",
+                                format!("Vision worker failed: {e}"),
+                            )
+                        })?;
+                    onnx_vision_error = onnx_err;
                     if !ax_elems.is_empty() && !vision_fused.is_empty() {
                         elements = enrich_vision_elements_with_ax(vision_fused, &ax_elems);
                         elements_source = format!("hybrid({ax_src}+{})", vision_parts.join("+"));
@@ -2324,25 +2535,29 @@ impl AndroidClient {
                             q.quality == AxQuality::Unusable || q.blind_area_ratio >= 0.20
                         });
                         if needs_ocr_fusion {
-                            let ocr = run_ocr(&capture.png_bytes);
-                            let fused = if ocr.is_empty() {
-                                ocr
-                            } else {
-                                let mut f = fuse_text_and_icons(
-                                    ocr,
-                                    Vec::new(),
-                                    capture.width,
-                                    capture.height,
-                                );
-                                scale_elements_between(
-                                    &mut f,
-                                    capture.width,
-                                    capture.height,
-                                    disp_w,
-                                    disp_h,
-                                );
-                                f
-                            };
+                            let cache_arc = Arc::clone(&self.ocr_cache);
+                            let sha = raw_cap_sha256.clone();
+                            let png = capture.png_bytes.clone();
+                            let lang = ocr_lang.to_string();
+                            let cap_w = capture.width;
+                            let cap_h = capture.height;
+                            let fused = tokio::task::spawn_blocking(move || {
+                                let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
+                                if ocr.is_empty() {
+                                    ocr
+                                } else {
+                                    let mut f = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                                    scale_elements_between(&mut f, cap_w, cap_h, disp_w, disp_h);
+                                    f
+                                }
+                            })
+                            .await
+                            .map_err(|e| {
+                                CoreError::coded(
+                                    "OBSERVE_WORKER_FAILED",
+                                    format!("OCR fusion worker failed: {e}"),
+                                )
+                            })?;
                             if !fused.is_empty() {
                                 elements = enrich_vision_elements_with_ax(fused, &ax_elems);
                                 elements_source = format!("hybrid({ax_src}+ocr)");
@@ -2355,21 +2570,29 @@ impl AndroidClient {
                             elements_source = ax_src;
                         }
                     } else {
-                        let ocr = run_ocr(&capture.png_bytes);
-                        elements = if ocr.is_empty() {
-                            ocr
-                        } else {
-                            let mut f =
-                                fuse_text_and_icons(ocr, Vec::new(), capture.width, capture.height);
-                            scale_elements_between(
-                                &mut f,
-                                capture.width,
-                                capture.height,
-                                disp_w,
-                                disp_h,
-                            );
-                            f
-                        };
+                        let cache_arc = Arc::clone(&self.ocr_cache);
+                        let sha = raw_cap_sha256.clone();
+                        let png = capture.png_bytes.clone();
+                        let lang = ocr_lang.to_string();
+                        let cap_w = capture.width;
+                        let cap_h = capture.height;
+                        elements = tokio::task::spawn_blocking(move || {
+                            let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
+                            if ocr.is_empty() {
+                                ocr
+                            } else {
+                                let mut f = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                                scale_elements_between(&mut f, cap_w, cap_h, disp_w, disp_h);
+                                f
+                            }
+                        })
+                        .await
+                        .map_err(|e| {
+                            CoreError::coded(
+                                "OBSERVE_WORKER_FAILED",
+                                format!("OCR fallback worker failed: {e}"),
+                            )
+                        })?;
                         elements_source = if elements.is_empty() {
                             "none".into()
                         } else {
@@ -2539,29 +2762,138 @@ impl AndroidClient {
         } else {
             (0, 0, disp_w, disp_h)
         };
-        if !final_png.is_empty() {
-            if opts.som && !elements.is_empty() {
-                let som_opts = SomOptions {
-                    logical_size: Some((disp_w, disp_h)),
-                    ..Default::default()
-                };
-                final_png = draw_som_markup_with_options(&final_png, &elements, som_opts)?;
-            }
-            if opts.grid {
-                final_png = draw_coordinate_grid(&final_png, opts.grid_step.unwrap_or(200))?;
-            }
-            if opts.region.is_some() || opts.max_dim.is_some() {
-                let png_region = opts
-                    .region
-                    .map(|r| scale_region_between(r, disp_w, disp_h, png_w, png_h));
-                let (transformed, _, _) = transform_png(&final_png, png_region, opts.max_dim)?;
-                final_png = transformed;
-            }
-        }
+        let budget_cfg = ImageBudgetConfig::default();
+        let (final_png, sha256, inline_block, inline_image_size) = if !final_png.is_empty() {
+            let need_som = opts.som && !elements.is_empty();
+            let need_grid = opts.grid;
+            let grid_step = opts.grid_step.unwrap_or(200);
+            let png_region = opts
+                .region
+                .map(|r| scale_region_between(r, disp_w, disp_h, png_w, png_h));
+            let max_dim = opts.max_dim;
+            let include_image = opts.include_image;
+            let image_format = opts.image_format.clone();
+            let image_quality = opts.image_quality;
+            let som_elements = if need_som {
+                elements.clone()
+            } else {
+                Vec::new()
+            };
+            let budget_copy = budget_cfg.clone();
 
-        let mut h = Sha256::new();
-        h.update(&final_png);
-        let sha256 = format!("{:x}", h.finalize());
+            // Single-pass in-memory image pipeline (SoM -> grid -> region/max_dim -> PNG + direct inline JPEG)
+            // executed off the Tokio runtime worker pool via `spawn_blocking`.
+            type ObserveImageOut = (
+                Vec<u8>,
+                String,
+                Option<InlineImageBlock>,
+                Option<(u32, u32)>,
+            );
+            tokio::task::spawn_blocking(move || -> CoreResult<ObserveImageOut> {
+                let need_transform =
+                    need_som || need_grid || png_region.is_some() || max_dim.is_some();
+                let (png_out, dyn_for_inline): (Vec<u8>, Option<image::DynamicImage>) =
+                    if need_transform {
+                        let mut dyn_img = image::load_from_memory(&final_png).map_err(|e| {
+                            CoreError::coded(
+                                "IMAGE_DECODE_FAILED",
+                                format!("Image decode failed: {e}"),
+                            )
+                        })?;
+                        if need_som || need_grid {
+                            let mut rgba = dyn_img.to_rgba8();
+                            if need_som {
+                                let som_opts = SomOptions {
+                                    logical_size: Some((disp_w, disp_h)),
+                                    ..Default::default()
+                                };
+                                draw_som_markup_on_image(&mut rgba, &som_elements, som_opts);
+                            }
+                            if need_grid {
+                                draw_coordinate_grid_on_image(&mut rgba, grid_step);
+                            }
+                            dyn_img = image::DynamicImage::ImageRgba8(rgba);
+                        }
+                        if png_region.is_some() || max_dim.is_some() {
+                            dyn_img = transform_dynamic_image(dyn_img, png_region, max_dim)?;
+                        }
+                        let mut encoded_png = Vec::new();
+                        dyn_img
+                            .write_to(
+                                &mut std::io::Cursor::new(&mut encoded_png),
+                                image::ImageFormat::Png,
+                            )
+                            .map_err(|e| {
+                                CoreError::coded(
+                                    "IMAGE_ENCODE_FAILED",
+                                    format!("PNG encode failed: {e}"),
+                                )
+                            })?;
+                        (encoded_png, Some(dyn_img))
+                    } else {
+                        (final_png, None)
+                    };
+
+                let mut h = Sha256::new();
+                h.update(&png_out);
+                let sha256 = sha256_digest_hex(h.finalize().as_slice());
+
+                let (inline_block, inline_image_size) = if include_image {
+                    let (block, iw, ih) = match dyn_for_inline {
+                        Some(dyn_img) => encode_dynamic_inline_image(
+                            dyn_img,
+                            image_format.as_deref(),
+                            max_dim,
+                            image_quality,
+                        )?,
+                        None => encode_inline_image_sized(
+                            &png_out,
+                            image_format.as_deref(),
+                            max_dim,
+                            image_quality,
+                        )?,
+                    };
+                    let raw_est = block.data.len() * 3 / 4;
+                    if block.data.len() > budget_copy.max_b64_bytes
+                        || raw_est > budget_copy.max_raw_bytes
+                    {
+                        let budgeted = enforce_image_budget(&png_out, &budget_copy)?;
+                        let mime = if budgeted.format == "png" {
+                            "image/png"
+                        } else {
+                            "image/jpeg"
+                        };
+                        (
+                            Some(InlineImageBlock {
+                                block_type: "image".into(),
+                                data: B64.encode(&budgeted.bytes),
+                                mime_type: mime.into(),
+                            }),
+                            Some((budgeted.width, budgeted.height)),
+                        )
+                    } else {
+                        (Some(block), Some((iw, ih)))
+                    }
+                } else {
+                    (None, None)
+                };
+
+                Ok((png_out, sha256, inline_block, inline_image_size))
+            })
+            .await
+            .map_err(|e| {
+                CoreError::coded(
+                    "OBSERVE_WORKER_FAILED",
+                    format!("Image pipeline worker failed: {e}"),
+                )
+            })??
+        } else {
+            let mut h = Sha256::new();
+            h.update(&final_png);
+            let sha256 = sha256_digest_hex(h.finalize().as_slice());
+            (final_png, sha256, None, None)
+        };
+
         let seq = self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let obs_id = format!("obs_{seq}_{}", &sha256[..8]);
 
@@ -2575,37 +2907,6 @@ impl AndroidClient {
             };
             write_private_bytes(&path, &final_png)?;
             Some(path)
-        } else {
-            None
-        };
-
-        let mut inline_image_size: Option<(u32, u32)> = None;
-        let budget_cfg = ImageBudgetConfig::default();
-        let inline_block = if opts.include_image && !final_png.is_empty() {
-            let (block, iw, ih) = encode_inline_image_sized(
-                &final_png,
-                opts.image_format.as_deref(),
-                opts.max_dim,
-                opts.image_quality,
-            )?;
-            let raw_est = block.data.len() * 3 / 4;
-            if block.data.len() > budget_cfg.max_b64_bytes || raw_est > budget_cfg.max_raw_bytes {
-                let budgeted = enforce_image_budget(&final_png, &budget_cfg)?;
-                let mime = if budgeted.format == "png" {
-                    "image/png"
-                } else {
-                    "image/jpeg"
-                };
-                inline_image_size = Some((budgeted.width, budgeted.height));
-                Some(InlineImageBlock {
-                    block_type: "image".into(),
-                    data: B64.encode(&budgeted.bytes),
-                    mime_type: mime.into(),
-                })
-            } else {
-                inline_image_size = Some((iw, ih));
-                Some(block)
-            }
         } else {
             None
         };
@@ -2758,6 +3059,9 @@ impl AndroidClient {
         }
         if let Some(reason) = ax_fallback_reason {
             payload["ax_fallback_reason"] = Value::String(reason);
+        }
+        if let Some(err_msg) = onnx_vision_error {
+            payload["onnx_vision_error"] = Value::String(err_msg);
         }
         if let Some(ws) = wait_stable_meta {
             payload["wait_stable"] = ws;
@@ -3068,16 +3372,18 @@ impl AndroidClient {
             }
         }
         // Run OCR PII/NER detection (`detect_pii_spans` + `detect_ner_spans_hybrid`) over OCR text elements
-        // and union all detected boxes with AX redaction boxes before encoding for VLM.
-        let mut h = Sha256::new();
-        h.update(&capture.png_bytes);
-        let raw_sha = format!("{:x}", h.finalize());
-        let mut ocr_elems = {
-            let mut cache = self.ocr_cache.lock().unwrap();
+        // off the Tokio worker thread and union all detected boxes with AX redaction boxes before VLM encoding.
+        let cache_arc = Arc::clone(&self.ocr_cache);
+        let png_for_ocr = capture.png_bytes.clone();
+        let mut ocr_elems = tokio::task::spawn_blocking(move || {
+            let mut h = Sha256::new();
+            h.update(&png_for_ocr);
+            let raw_sha = sha256_digest_hex(h.finalize().as_slice());
+            let mut cache = cache_arc.lock().unwrap();
             match run_ocr_cached(
                 &mut cache,
                 &raw_sha,
-                &capture.png_bytes,
+                &png_for_ocr,
                 BBox::new(0, 0, 0, 0),
                 "kor+eng",
             ) {
@@ -3085,13 +3391,15 @@ impl AndroidClient {
                 _ => run_ocr_cached(
                     &mut cache,
                     &raw_sha,
-                    &capture.png_bytes,
+                    &png_for_ocr,
                     BBox::new(0, 0, 0, 0),
                     "eng",
                 )
                 .unwrap_or_default(),
             }
-        };
+        })
+        .await
+        .unwrap_or_default();
         if !ocr_elems.is_empty() {
             let ocr_boxes = {
                 let mut store = self.pseudonyms.lock().unwrap();
@@ -3535,11 +3843,16 @@ impl AndroidClient {
         write_private_bytes(&wav_path, &wav)?;
 
         let transcript = if transcribe {
-            Some(transcribe_wav_file(
-                &wav_path,
-                levels.rms_dbfs,
-                &WhisperConfig::default(),
-            )?)
+            Some(
+                crate::whisper_pool::transcribe_wav_with_pool(
+                    &wav,
+                    &wav_path,
+                    levels.rms_dbfs,
+                    &WhisperConfig::default(),
+                    None,
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -4230,7 +4543,7 @@ pub(super) async fn download_https_to_file_with_roots(
             std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
         }
 
-        let actual = format!("{:x}", hasher.finalize());
+        let actual = sha256_digest_hex(hasher.finalize().as_slice());
         if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
             return Err(CoreError::coded(
                 "VISION_SHA256_MISMATCH",

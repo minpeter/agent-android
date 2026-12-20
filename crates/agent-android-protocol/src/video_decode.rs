@@ -260,8 +260,9 @@ pub struct DecodedVideoFrame {
 pub struct BuiltInVideoDecoder {
     codec: String,
     decoder: H264Decoder,
-    sps_pps_prefix: Vec<u8>,
-    sps_raw: Vec<u8>,
+    last_sps: Vec<u8>,
+    last_pps: Vec<u8>,
+    last_dims: Option<(usize, usize)>,
     awaiting_idr: bool,
     dropped_waiting_idr: u64,
     resets: u64,
@@ -283,12 +284,35 @@ impl BuiltInVideoDecoder {
         Ok(Self {
             codec: normalized,
             decoder: H264Decoder::new(),
-            sps_pps_prefix: Vec::new(),
-            sps_raw: Vec::new(),
+            last_sps: Vec::new(),
+            last_pps: Vec::new(),
+            last_dims: None,
             awaiting_idr: false,
             dropped_waiting_idr: 0,
             resets: 0,
         })
+    }
+
+    fn sps_pps_prefix(&self) -> Vec<u8> {
+        let cap = (if self.last_sps.is_empty() {
+            0
+        } else {
+            4 + self.last_sps.len()
+        }) + (if self.last_pps.is_empty() {
+            0
+        } else {
+            4 + self.last_pps.len()
+        });
+        let mut prefix = Vec::with_capacity(cap);
+        if !self.last_sps.is_empty() {
+            prefix.extend_from_slice(&[0, 0, 0, 1]);
+            prefix.extend_from_slice(&self.last_sps);
+        }
+        if !self.last_pps.is_empty() {
+            prefix.extend_from_slice(&[0, 0, 0, 1]);
+            prefix.extend_from_slice(&self.last_pps);
+        }
+        prefix
     }
 
     pub fn codec(&self) -> &str {
@@ -321,8 +345,8 @@ impl BuiltInVideoDecoder {
         self.decoder = H264Decoder::new();
         self.awaiting_idr = true;
         self.resets += 1;
-        if !self.sps_pps_prefix.is_empty() {
-            let prefix = self.sps_pps_prefix.clone();
+        let prefix = self.sps_pps_prefix();
+        if !prefix.is_empty() {
             let _ = self.decode_guarded(&prefix);
         }
     }
@@ -361,37 +385,55 @@ impl BuiltInVideoDecoder {
             return Ok(Vec::new());
         }
 
-        // Cache latest SPS/PPS so config-only packets prime the decoder and IDR packets
-        // always have valid parameter sets even after a decoder reset.
-        let mut new_config = Vec::new();
+        // Cache latest SPS and PPS separately so split SPS/PPS packets never clobber each
+        // other, and IDR packets always have valid parameter sets even after a decoder reset.
         let mut new_sps: Option<&[u8]> = None;
+        let mut new_pps: Option<&[u8]> = None;
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
         let mut has_slice = false;
         for nal in &nals {
             match nal.kind {
-                NalUnitKind::Sps | NalUnitKind::Pps => {
-                    new_config.extend_from_slice(&[0, 0, 0, 1]);
-                    new_config.extend_from_slice(nal.payload);
-                    if nal.kind == NalUnitKind::Sps {
-                        new_sps = Some(nal.payload);
-                    }
+                NalUnitKind::Sps => {
+                    has_sps = true;
+                    new_sps = Some(nal.payload);
                 }
-                NalUnitKind::IdrSlice | NalUnitKind::NonIdrSlice => {
+                NalUnitKind::Pps => {
+                    has_pps = true;
+                    new_pps = Some(nal.payload);
+                }
+                NalUnitKind::IdrSlice => {
+                    has_idr = true;
+                    has_slice = true;
+                }
+                NalUnitKind::NonIdrSlice => {
                     has_slice = true;
                 }
                 _ => {}
             }
         }
+        let mut sps_changed = false;
         if let Some(sps) = new_sps {
-            if !self.sps_raw.is_empty() && self.sps_raw != sps {
+            if !self.last_sps.is_empty() && self.last_sps != sps {
                 // Resolution / profile / session change: drop reference state and wait for IDR.
+                sps_changed = true;
                 self.decoder = H264Decoder::new();
+                self.last_dims = None;
                 self.awaiting_idr = true;
                 self.resets += 1;
             }
-            self.sps_raw = sps.to_vec();
+            self.last_sps = sps.to_vec();
         }
-        if !new_config.is_empty() {
-            self.sps_pps_prefix = new_config;
+        if let Some(pps) = new_pps {
+            self.last_pps = pps.to_vec();
+        }
+        if sps_changed && !has_pps && !self.last_pps.is_empty() {
+            // Re-prime the freshly reset decoder with cached PPS if the packet carried only SPS.
+            let mut pps_annex = Vec::with_capacity(4 + self.last_pps.len());
+            pps_annex.extend_from_slice(&[0, 0, 0, 1]);
+            pps_annex.extend_from_slice(&self.last_pps);
+            let _ = self.decode_guarded(&pps_annex);
         }
 
         if !has_slice {
@@ -400,18 +442,19 @@ impl BuiltInVideoDecoder {
             return Ok(Vec::new());
         }
 
-        let info = inspect_annex_b(annex_b);
         if self.awaiting_idr {
-            if !info.has_idr {
+            if !has_idr {
                 self.dropped_waiting_idr += 1;
                 return Ok(Vec::new());
             }
             self.awaiting_idr = false;
         }
-        let needs_prefix = (!info.has_sps || !info.has_pps) && !self.sps_pps_prefix.is_empty();
-        let decoded = if needs_prefix && info.has_idr {
-            let mut combined = Vec::with_capacity(self.sps_pps_prefix.len() + annex_b.len());
-            combined.extend_from_slice(&self.sps_pps_prefix);
+        let needs_prefix =
+            (!has_sps || !has_pps) && (!self.last_sps.is_empty() || !self.last_pps.is_empty());
+        let decoded = if needs_prefix && has_idr {
+            let prefix = self.sps_pps_prefix();
+            let mut combined = Vec::with_capacity(prefix.len() + annex_b.len());
+            combined.extend_from_slice(&prefix);
             combined.extend_from_slice(annex_b);
             self.decode_guarded(&combined)
         } else {
@@ -419,10 +462,42 @@ impl BuiltInVideoDecoder {
         };
 
         match decoded {
-            Ok(Some(yuv)) => Ok(vec![yuv]),
+            Ok(Some(yuv)) => {
+                let dims = (yuv.width, yuv.height);
+                if let Some(prev) = self.last_dims
+                    && prev != dims
+                    && !has_idr
+                {
+                    // Unexpected dimension jump on a non-IDR slice (e.g. missed SPS packet):
+                    // reset decoder reference state so corrupted/mismatched frames are never emitted.
+                    self.reset();
+                    self.last_dims = None;
+                    return Ok(Vec::new());
+                }
+                self.last_dims = Some(dims);
+                Ok(vec![yuv])
+            }
             Ok(None) => Ok(Vec::new()),
             Err(err) => {
+                // On an IDR failure (e.g. resolution discontinuity where SPS/PPS changed in-band
+                // without an explicit reset), try once on a clean decoder primed with latest SPS/PPS.
                 self.reset();
+                self.last_dims = None;
+                if has_idr {
+                    let retry_buf;
+                    let retry_input: &[u8] = if !has_sps || !has_pps {
+                        let prefix = self.sps_pps_prefix();
+                        retry_buf = [prefix.as_slice(), annex_b].concat();
+                        &retry_buf
+                    } else {
+                        annex_b
+                    };
+                    if let Ok(Some(yuv)) = self.decode_guarded(retry_input) {
+                        self.awaiting_idr = false;
+                        self.last_dims = Some((yuv.width, yuv.height));
+                        return Ok(vec![yuv]);
+                    }
+                }
                 Err(err)
             }
         }
@@ -516,6 +591,7 @@ enum DecodeItem {
 struct DecodeQueue {
     items: VecDeque<DecodeItem>,
     stopped: bool,
+    eof: bool,
 }
 
 struct DecodeShared {
@@ -529,6 +605,7 @@ struct DecodeShared {
     resets: AtomicU64,
     awaiting_idr: AtomicBool,
     needs_keyframe: AtomicBool,
+    finished: AtomicBool,
     width: AtomicU32,
     height: AtomicU32,
     last_error: StdMutex<Option<String>>,
@@ -590,6 +667,7 @@ impl VideoDecodeWorker {
             queue: StdMutex::new(DecodeQueue {
                 items: VecDeque::new(),
                 stopped: false,
+                eof: false,
             }),
             cv: Condvar::new(),
             slot: StdMutex::new(None),
@@ -600,6 +678,7 @@ impl VideoDecodeWorker {
             resets: AtomicU64::new(0),
             awaiting_idr: AtomicBool::new(false),
             needs_keyframe: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             width: AtomicU32::new(0),
             height: AtomicU32::new(0),
             last_error: StdMutex::new(None),
@@ -648,13 +727,28 @@ impl VideoDecodeWorker {
     /// Reset the decoder (session / resolution change) and wait for the next IDR keyframe.
     pub fn reset(&self) {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if q.stopped {
+        if q.stopped || q.eof {
             return;
         }
         q.items.push_back(DecodeItem::Reset);
         drop(q);
         self.shared.needs_keyframe.store(true, Ordering::Relaxed);
         self.shared.cv.notify_one();
+    }
+
+    /// Signal graceful upstream EOF: drain any already-queued packets on the decode thread,
+    /// mark [`Self::is_finished`] and wake all frame-sequence waiters immediately.
+    pub fn finish(&self) {
+        {
+            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.eof = true;
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// `true` once the decode thread has exited after [`Self::finish`] or [`Self::stop`].
+    pub fn is_finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
     }
 
     /// `true` while the decoder is waiting for an IDR keyframe (callers should then request a
@@ -767,6 +861,8 @@ impl VideoDecodeWorker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.shared.finished.store(true, Ordering::Release);
+        self.shared.seq_tx.send_modify(|_| {});
     }
 }
 
@@ -823,10 +919,17 @@ fn decode_thread_main(shared: Arc<DecodeShared>, mut decoder: BuiltInVideoDecode
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if q.stopped {
+                    shared.finished.store(true, Ordering::Release);
+                    shared.seq_tx.send_modify(|_| {});
                     return;
                 }
                 if let Some(item) = q.items.pop_front() {
                     break item;
+                }
+                if q.eof {
+                    shared.finished.store(true, Ordering::Release);
+                    shared.seq_tx.send_modify(|_| {});
+                    return;
                 }
                 q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
@@ -1309,6 +1412,110 @@ mod tests {
         let st2 = worker.stats();
         assert!(!st2.needs_keyframe);
         assert_eq!(st2.frames_decoded, 2);
+    }
+
+    #[tokio::test]
+    async fn split_sps_and_pps_packets_never_clobber_each_other_and_worker_finishes_cleanly() {
+        use rusty_h264_common::YuvFrame;
+        use rusty_h264_encoder::{Encoder, EncoderConfig};
+
+        let mut enc = Encoder::new(EncoderConfig::baseline(32, 32)).unwrap();
+        let bitstream = enc.encode(&YuvFrame::black(32, 32));
+        let mut sps_pkt = Vec::new();
+        let mut pps_pkt = Vec::new();
+        let mut idr_pkt = Vec::new();
+        for nal in split_annex_b_nals(&bitstream) {
+            let dst = match nal.kind {
+                NalUnitKind::Sps => &mut sps_pkt,
+                NalUnitKind::Pps => &mut pps_pkt,
+                _ => &mut idr_pkt,
+            };
+            dst.extend_from_slice(&[0, 0, 0, 1]);
+            dst.extend_from_slice(nal.payload);
+        }
+        assert!(!sps_pkt.is_empty());
+        assert!(!pps_pkt.is_empty());
+        assert!(!idr_pkt.is_empty());
+
+        // Separate SPS packet followed by separate PPS packet followed by IDR must decode
+        // without PPS clobbering SPS.
+        let mut dec = BuiltInVideoDecoder::new("h264").unwrap();
+        assert!(dec.push_packet_raw(&sps_pkt).unwrap().is_empty());
+        assert!(dec.push_packet_raw(&pps_pkt).unwrap().is_empty());
+        let f1 = dec.push_packet_raw(&idr_pkt).unwrap();
+        assert_eq!(f1.len(), 1);
+        assert_eq!((f1[0].width, f1[0].height), (32, 32));
+
+        // After reset(), a PPS-only update must NOT clobber cached SPS; subsequent IDR decodes.
+        dec.reset();
+        assert!(dec.push_packet_raw(&pps_pkt).unwrap().is_empty());
+        let f2 = dec.push_packet_raw(&idr_pkt).unwrap();
+        assert_eq!(f2.len(), 1);
+        assert_eq!((f2[0].width, f2[0].height), (32, 32));
+
+        // VideoDecodeWorker::finish() drains already-queued packets then marks is_finished().
+        let worker = VideoDecodeWorker::spawn("h264", None).unwrap();
+        worker.submit(10, sps_pkt);
+        worker.submit(20, pps_pkt);
+        worker.submit(30, idr_pkt);
+        worker.finish();
+        let decoded = worker
+            .wait_for_frame_after(0, Duration::from_secs(2))
+            .await
+            .expect("worker must drain queued split SPS+PPS+IDR before exiting");
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !worker.is_finished() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(worker.is_finished());
+    }
+
+    #[test]
+    fn resolution_discontinuity_resets_decoder_and_recovers_on_new_idr() {
+        use rusty_h264_common::YuvFrame;
+        use rusty_h264_encoder::{Encoder, EncoderConfig};
+
+        let mut enc_a = Encoder::new(EncoderConfig::baseline(32, 32)).unwrap();
+        let bs_a = enc_a.encode(&YuvFrame::black(32, 32));
+        let mut enc_b = Encoder::new(EncoderConfig::baseline(64, 48)).unwrap();
+        let bs_b = enc_b.encode(&YuvFrame::black(64, 48));
+
+        let mut sps_b = Vec::new();
+        let mut pps_b = Vec::new();
+        let mut idr_b = Vec::new();
+        for nal in split_annex_b_nals(&bs_b) {
+            let dst = match nal.kind {
+                NalUnitKind::Sps => &mut sps_b,
+                NalUnitKind::Pps => &mut pps_b,
+                _ => &mut idr_b,
+            };
+            dst.extend_from_slice(&[0, 0, 0, 1]);
+            dst.extend_from_slice(nal.payload);
+        }
+
+        let mut dec = BuiltInVideoDecoder::new("h264").unwrap();
+        let f1 = dec.push_packet_raw(&bs_a).unwrap();
+        assert_eq!(f1.len(), 1);
+        assert_eq!((f1[0].width, f1[0].height), (32, 32));
+        assert_eq!(dec.resets(), 0);
+
+        // New SPS triggers guarded decoder reset and drops non-IDR slices until new IDR.
+        assert!(dec.push_packet_raw(&sps_b).unwrap().is_empty());
+        assert!(dec.awaiting_idr());
+        assert_eq!(dec.resets(), 1);
+
+        let non_idr = [0u8, 0, 0, 1, 0x41, 0x9A, 0x00, 0x11];
+        assert!(dec.push_packet_raw(&non_idr).unwrap().is_empty());
+        assert_eq!(dec.dropped_waiting_idr(), 1);
+
+        // Separate PPS followed by IDR at the new 64x48 resolution decodes cleanly.
+        assert!(dec.push_packet_raw(&pps_b).unwrap().is_empty());
+        let f2 = dec.push_packet_raw(&idr_b).unwrap();
+        assert_eq!(f2.len(), 1);
+        assert_eq!((f2[0].width, f2[0].height), (64, 48));
+        assert!(!dec.awaiting_idr());
     }
 }
 
