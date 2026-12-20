@@ -1109,6 +1109,9 @@ fn run_script_blocking(
                     return this.act(Object.assign({ action: "swipe", direction }, opts || {}));
                 },
                 drag(opts) { return this.act(Object.assign({ action: "drag" }, opts || {})); },
+                stroke(points, opts) { return this.act(Object.assign({ action: "stroke", points }, opts || {})); },
+                strokes(strokes, opts) { return this.act(Object.assign({ action: "strokes", strokes }, opts || {})); },
+                svgPath(svg_path, opts) { return this.act(Object.assign({ action: "svg_path", svg_path }, opts || {})); },
                 pinch(opts) { return this.act(Object.assign({ action: "pinch" }, opts || {})); },
                 scroll(direction, opts) {
                     if (direction && typeof direction === "object") {

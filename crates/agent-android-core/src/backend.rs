@@ -4854,8 +4854,9 @@ impl AndroidBackend for AdbBackend {
                 "multi_touch TouchPlan injection requires embedded helper DEX v4.",
             )
         })?;
+        let timeout = Duration::from_millis(u64::from(plan.duration_ms()).saturating_add(15_000));
         let resp = helper
-            .inject_touch_plan(plan, Duration::from_secs(15))
+            .inject_touch_plan(plan, timeout)
             .await
             .map_err(|e| classify_transport_error("Touch plan", e))?;
         Ok(json!({

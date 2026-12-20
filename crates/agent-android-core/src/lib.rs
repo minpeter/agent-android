@@ -171,8 +171,8 @@ pub use secrets::{
 pub use selector::{SelectorQuery, fuzzy_text_similarity, normalize_selector_text};
 pub use service::{
     AndroidAction, AndroidClient, FillSecretRequest, FindVisualOptions, ObserveOptions,
-    WaitAuthOptions, WaitOptions, WaitReadyOptions, adaptive_swipe_duration, format_human,
-    pick_unoccluded_tap_point,
+    StrokePoint, StrokeSpec, WaitAuthOptions, WaitOptions, WaitReadyOptions,
+    adaptive_swipe_duration, format_human, pick_unoccluded_tap_point,
 };
 pub use sqlite_reader::{
     ParsedSelectQuery, SqliteQueryResult, SqliteValue, query_sqlite_bytes, query_sqlite_file,

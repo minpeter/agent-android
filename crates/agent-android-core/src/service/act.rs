@@ -1313,6 +1313,157 @@ impl AndroidClient {
                     .map_err(|msg| CoreError::coded("TOUCH_PLAN_INVALID", msg))?;
                 self.backend.inject_touch_plan(&plan, serial_opt).await
             }
+            "stroke" => {
+                let pts = req.points.as_ref().ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "stroke requires `points` (`[[x, y], ...]` with >= 2 waypoints).",
+                    )
+                })?;
+                if pts.len() < 2 {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        "stroke requires at least 2 waypoints.",
+                    ));
+                }
+                let geom = self
+                    .backend
+                    .get_geometry(serial_opt, req.display_id)
+                    .await?;
+                let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+                let mut px_pts = Vec::with_capacity(pts.len());
+                for pt in pts {
+                    let (rx, ry) = pt.xy();
+                    let (resolved, _) = resolve_rotated_point(rx, ry, space, geom)?;
+                    px_pts.push(resolved);
+                }
+                let dur_ms =
+                    (req.duration.unwrap_or(0.35).clamp(0.03, 15.0) * 1000.0).round() as u32;
+                let seg = agent_android_protocol::StrokeSegment {
+                    points: px_pts,
+                    duration_ms: dur_ms,
+                    steps: req.steps,
+                };
+                let plans =
+                    agent_android_protocol::build_strokes_touch_plans(&[seg], 20, req.display_id)?;
+                let mut total_steps = 0usize;
+                let mut last_transport = String::new();
+                for plan in &plans {
+                    total_steps += plan.steps.len();
+                    let resp = self.backend.inject_touch_plan(plan, serial_opt).await?;
+                    if let Some(t) = resp.get("transport").and_then(Value::as_str) {
+                        last_transport = t.to_string();
+                    }
+                }
+                Ok(json!({
+                    "transport": last_transport,
+                    "point_count": pts.len(),
+                    "step_count": total_steps,
+                    "duration_ms": dur_ms,
+                    "display_id": req.display_id.unwrap_or(0),
+                }))
+            }
+            "strokes" | "svg_path" => {
+                let geom = self
+                    .backend
+                    .get_geometry(serial_opt, req.display_id)
+                    .await?;
+                let space = CoordinateSpace::parse(req.coord_space.as_deref().unwrap_or("pixel"))?;
+                let gap_ms = req.gap_ms.unwrap_or(20).clamp(5, 2000) as u32;
+                let default_dur_s = req.duration.unwrap_or(0.25).clamp(0.03, 15.0);
+
+                let segments: Vec<agent_android_protocol::StrokeSegment> = if act_name == "svg_path"
+                {
+                    let d = req.svg_path.as_deref().ok_or_else(|| {
+                        CoreError::coded("INVALID_PARAMS", "svg_path requires `svg_path` string.")
+                    })?;
+                    let fit_box = match (req.width, req.height) {
+                        (Some(w), Some(h)) => Some((
+                            req.x.unwrap_or(0.0),
+                            req.y.unwrap_or(0.0),
+                            f64::from(w),
+                            f64::from(h),
+                        )),
+                        _ => None,
+                    };
+                    let transform = agent_android_protocol::SvgPathTransform {
+                        scale: req.scale,
+                        offset_x: req.x.unwrap_or(0.0),
+                        offset_y: req.y.unwrap_or(0.0),
+                        fit_box,
+                        curve_steps: req.steps,
+                    };
+                    let subpaths = agent_android_protocol::flatten_svg_path(d, transform)?;
+                    let mut segs = Vec::with_capacity(subpaths.len());
+                    for sub in subpaths {
+                        let mut px_pts = Vec::with_capacity(sub.len());
+                        for (rx, ry) in sub {
+                            let (resolved, _) = resolve_rotated_point(rx, ry, space, geom)?;
+                            px_pts.push(resolved);
+                        }
+                        segs.push(agent_android_protocol::StrokeSegment {
+                            points: px_pts,
+                            duration_ms: (default_dur_s * 1000.0).round() as u32,
+                            steps: None,
+                        });
+                    }
+                    segs
+                } else {
+                    let specs = req.strokes.as_ref().ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "strokes requires non-empty `strokes` array.",
+                        )
+                    })?;
+                    let mut segs = Vec::with_capacity(specs.len());
+                    for spec in specs {
+                        let mut px_pts = Vec::with_capacity(spec.points.len());
+                        for pt in &spec.points {
+                            let (rx, ry) = pt.xy();
+                            let (resolved, _) = resolve_rotated_point(rx, ry, space, geom)?;
+                            px_pts.push(resolved);
+                        }
+                        let d_ms = (spec.duration.unwrap_or(default_dur_s).clamp(0.03, 15.0)
+                            * 1000.0)
+                            .round() as u32;
+                        segs.push(agent_android_protocol::StrokeSegment {
+                            points: px_pts,
+                            duration_ms: d_ms,
+                            steps: spec.steps.or(req.steps),
+                        });
+                    }
+                    segs
+                };
+
+                let stroke_count = segments.len();
+                let total_points: usize = segments.iter().map(|s| s.points.len()).sum();
+                let plans = agent_android_protocol::build_strokes_touch_plans(
+                    &segments,
+                    gap_ms,
+                    req.display_id,
+                )?;
+                let mut total_steps = 0usize;
+                let mut total_duration_ms = 0u64;
+                let mut last_transport = String::new();
+                for plan in &plans {
+                    total_steps += plan.steps.len();
+                    total_duration_ms += u64::from(plan.duration_ms());
+                    let resp = self.backend.inject_touch_plan(plan, serial_opt).await?;
+                    if let Some(t) = resp.get("transport").and_then(Value::as_str) {
+                        last_transport = t.to_string();
+                    }
+                }
+                Ok(json!({
+                    "transport": last_transport,
+                    "stroke_count": stroke_count,
+                    "point_count": total_points,
+                    "batch_count": plans.len(),
+                    "step_count": total_steps,
+                    "duration_ms": total_duration_ms,
+                    "gap_ms": gap_ms,
+                    "display_id": req.display_id.unwrap_or(0),
+                }))
+            }
             "set_slider" => {
                 let target_pct = if let Some(p) = req.percent {
                     if !p.is_finite() {

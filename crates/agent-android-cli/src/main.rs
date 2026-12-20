@@ -630,6 +630,46 @@ enum Commands {
         #[arg(long)]
         control_epoch: Option<u64>,
     },
+    /// Draw a continuous multi-point freehand stroke (`--points`) or W3C SVG path (`--svg-path`) via batched Helper DEX TouchPlan (--allow-control).
+    Stroke {
+        /// JSON array of waypoints: `[[x1,y1],[x2,y2],...]` or `[{"x":...,"y":...},...]`.
+        #[arg(long)]
+        points: Option<String>,
+        /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn as batched strokes.
+        #[arg(long)]
+        svg_path: Option<String>,
+        /// X origin / offset for `--svg-path`.
+        #[arg(long)]
+        x: Option<f64>,
+        /// Y origin / offset for `--svg-path`.
+        #[arg(long)]
+        y: Option<f64>,
+        /// Target bounding-box width for `--svg-path` (aspect-preserving fit with `--x`, `--y`, `--height`).
+        #[arg(long)]
+        width: Option<u32>,
+        /// Target bounding-box height for `--svg-path` (aspect-preserving fit with `--x`, `--y`, `--width`).
+        #[arg(long)]
+        height: Option<u32>,
+        /// Uniform scale factor for `--svg-path` when `--width`/`--height` are omitted.
+        #[arg(long)]
+        scale: Option<f64>,
+        /// Pause between consecutive strokes in milliseconds when drawing multi-subpath `--svg-path` (default: 20).
+        #[arg(long)]
+        gap_ms: Option<u64>,
+        #[arg(long, default_value = "pixel")]
+        coord_space: String,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long)]
+        steps: Option<usize>,
+        #[arg(long)]
+        display_id: Option<u32>,
+        #[arg(long)]
+        observe_after: bool,
+        /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
+        #[arg(long)]
+        control_epoch: Option<u64>,
+    },
     /// Scroll up/down/left/right, optionally `--until <selector>` (--allow-control).
     Scroll {
         #[arg(default_value = "down")]
@@ -1391,6 +1431,7 @@ fn human_command_name(cmd: &Commands) -> &'static str {
         Commands::Act { .. }
         | Commands::Tap { .. }
         | Commands::Swipe { .. }
+        | Commands::Stroke { .. }
         | Commands::Scroll { .. }
         | Commands::Pinch { .. }
         | Commands::Type { .. }
@@ -2241,6 +2282,7 @@ fn enforce_cli_local_control(cli: &Cli) -> CoreResult<()> {
         | Commands::Act { .. }
         | Commands::Tap { .. }
         | Commands::Swipe { .. }
+        | Commands::Stroke { .. }
         | Commands::Scroll { .. }
         | Commands::Pinch { .. }
         | Commands::Type { .. }
@@ -2818,6 +2860,81 @@ fn cli_to_daemon_rpc(
             } else {
                 act.direction = Some(swipe_args[0].clone());
             }
+            Some(
+                serde_json::to_value(act)
+                    .map(|v| ("act", v))
+                    .map_err(Into::into),
+            )
+        }
+        Commands::Stroke {
+            points,
+            svg_path,
+            x,
+            y,
+            width,
+            height,
+            scale,
+            gap_ms,
+            coord_space,
+            duration,
+            steps,
+            display_id,
+            observe_after,
+            control_epoch,
+        } => {
+            let act = if let Some(svg) = svg_path {
+                AndroidAction {
+                    action: "svg_path".into(),
+                    serial: cli.serial.clone(),
+                    svg_path: Some(svg.clone()),
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                    scale: *scale,
+                    gap_ms: *gap_ms,
+                    coord_space: Some(coord_space.clone()),
+                    duration: *duration,
+                    steps: *steps,
+                    display_id: *display_id,
+                    observe_after: *observe_after,
+                    control_epoch: *control_epoch,
+                    session_key: sk,
+                    ..Default::default()
+                }
+            } else {
+                let raw = match points.as_deref() {
+                    Some(p) => p,
+                    None => {
+                        return Some(Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "stroke requires either --points <JSON> or --svg-path <SVG d>",
+                        )));
+                    }
+                };
+                let parsed: Vec<agent_android_core::StrokePoint> = match serde_json::from_str(raw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some(Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("invalid --points JSON array: {e}"),
+                        )));
+                    }
+                };
+                AndroidAction {
+                    action: "stroke".into(),
+                    serial: cli.serial.clone(),
+                    points: Some(parsed),
+                    coord_space: Some(coord_space.clone()),
+                    duration: *duration,
+                    steps: *steps,
+                    display_id: *display_id,
+                    observe_after: *observe_after,
+                    control_epoch: *control_epoch,
+                    session_key: sk,
+                    ..Default::default()
+                }
+            };
             Some(
                 serde_json::to_value(act)
                     .map(|v| ("act", v))
@@ -4241,6 +4358,72 @@ async fn dispatch_command(
             } else {
                 act.direction = Some(swipe_args[0].clone());
             }
+            run_cli_act(&client, cli, act).await
+        }
+        Commands::Stroke {
+            points,
+            svg_path,
+            x,
+            y,
+            width,
+            height,
+            scale,
+            gap_ms,
+            coord_space,
+            duration,
+            steps,
+            display_id,
+            observe_after,
+            control_epoch,
+        } => {
+            let act = if let Some(svg) = svg_path {
+                AndroidAction {
+                    action: "svg_path".into(),
+                    serial: cli.serial.clone(),
+                    svg_path: Some(svg.clone()),
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                    scale: *scale,
+                    gap_ms: *gap_ms,
+                    coord_space: Some(coord_space.clone()),
+                    duration: *duration,
+                    steps: *steps,
+                    display_id: *display_id,
+                    observe_after: *observe_after,
+                    control_epoch: *control_epoch,
+                    session_key: session_key.map(ToString::to_string),
+                    ..Default::default()
+                }
+            } else {
+                let raw = points.as_deref().ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "stroke requires either --points <JSON> or --svg-path <SVG d>",
+                    )
+                })?;
+                let parsed: Vec<agent_android_core::StrokePoint> = serde_json::from_str(raw)
+                    .map_err(|e| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("invalid --points JSON array: {e}"),
+                        )
+                    })?;
+                AndroidAction {
+                    action: "stroke".into(),
+                    serial: cli.serial.clone(),
+                    points: Some(parsed),
+                    coord_space: Some(coord_space.clone()),
+                    duration: *duration,
+                    steps: *steps,
+                    display_id: *display_id,
+                    observe_after: *observe_after,
+                    control_epoch: *control_epoch,
+                    session_key: session_key.map(ToString::to_string),
+                    ..Default::default()
+                }
+            };
             run_cli_act(&client, cli, act).await
         }
         Commands::Scroll {

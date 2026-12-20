@@ -480,6 +480,9 @@ pub(super) fn normalize_action_name(raw: &str) -> String {
         "push" => "push_file".into(),
         "slider" => "set_slider".into(),
         "multitouch" => "multi_touch".into(),
+        "draw_path" | "polyline" => "stroke".into(),
+        "draw_paths" | "polylines" => "strokes".into(),
+        "draw_svg" => "svg_path".into(),
         "uhid_keyboard" => "uhid_key".into(),
         other => other.to_string(),
     }

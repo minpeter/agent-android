@@ -493,6 +493,14 @@ pub struct ActParams {
     pub buttons: Option<u8>,
     /// Multi-finger gesture plan JSON for `action="multi_touch"` (`{"steps":[{"t_ms":0,"pointer_id":0,"action":"down","x":100,"y":200},...]}`).
     pub touch_plan: Option<Value>,
+    /// Continuous multi-point waypoints (`[[x, y], ...]` or `[{"x", "y"}, ...]`) for `action="stroke"`.
+    pub points: Option<Vec<Value>>,
+    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.25, "steps": 24}, ...]`) for `action="strokes"`.
+    pub strokes: Option<Vec<Value>>,
+    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn for `action="svg_path"`.
+    pub svg_path: Option<String>,
+    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
+    pub gap_ms: Option<u64>,
     /// Local source file path for `action="push_file"` (strictly confined inside `<runtime_dir>/uploads/`).
     pub local_path: Option<String>,
     /// Remote destination path for `action="push_file"`.

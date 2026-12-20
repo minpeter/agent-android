@@ -22,6 +22,7 @@ pub mod scrcpy;
 pub mod scrcpy_cache;
 pub mod slider;
 pub mod stream;
+pub mod svg_path;
 pub mod types;
 pub mod uhid;
 pub mod video_decode;
@@ -173,6 +174,10 @@ pub use slider::{
     compute_next_drag_target,
 };
 pub use stream::{AdbStream, BoxedAdbStream};
+pub use svg_path::{
+    MAX_HELPER_TOUCH_PLAN_STEPS, StrokeSegment, SvgPathTransform, build_strokes_touch_plans,
+    flatten_svg_path, resample_stroke_path_with_corners,
+};
 pub use types::{
     AdbDevice, AppInfo, AuthState, AxBounds, AxDumpResult, AxNode, BannerState, CallState,
     DeviceStatus, DisplayState, FlagSecureState, ForegroundState, HelperAxDump, KeyStroke,

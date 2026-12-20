@@ -137,6 +137,32 @@ pub struct FindVisualOptions {
     pub result_index: usize,
 }
 
+/// Single waypoint accepted by `action="stroke"` / `action="strokes"` (`[x, y]` or `{"x": ..., "y": ...}`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StrokePoint {
+    Tuple(f64, f64),
+    Obj { x: f64, y: f64 },
+}
+
+impl StrokePoint {
+    pub fn xy(self) -> (f64, f64) {
+        match self {
+            Self::Tuple(x, y) | Self::Obj { x, y } => (x, y),
+        }
+    }
+}
+
+/// One stroke specification inside `action="strokes"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrokeSpec {
+    pub points: Vec<StrokePoint>,
+    #[serde(default)]
+    pub duration: Option<f64>,
+    #[serde(default)]
+    pub steps: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AndroidAction {
     pub action: String,
@@ -217,6 +243,18 @@ pub struct AndroidAction {
     /// Explicit multi-finger touch plan (`multi_touch`).
     #[serde(default)]
     pub touch_plan: Option<agent_android_protocol::TouchPlan>,
+    /// Multi-point waypoints (`[[x, y], ...]` or `[{"x", "y"}, ...]`) for continuous `action="stroke"`.
+    #[serde(default)]
+    pub points: Option<Vec<StrokePoint>>,
+    /// Batched multi-stroke list for `action="strokes"` executed on persistent Helper DEX `TouchPlan` stream(s).
+    #[serde(default)]
+    pub strokes: Option<Vec<StrokeSpec>>,
+    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn for `action="svg_path"`.
+    #[serde(default)]
+    pub svg_path: Option<String>,
+    /// Pause between consecutive strokes in milliseconds for `strokes` / `svg_path` (default: 20).
+    #[serde(default)]
+    pub gap_ms: Option<u64>,
     /// Relative mouse X delta (`uhid_mouse`, `-127..=127`).
     #[serde(default)]
     pub dx: Option<i32>,
@@ -300,6 +338,10 @@ impl Default for AndroidAction {
             value: None,
             percent: None,
             touch_plan: None,
+            points: None,
+            strokes: None,
+            svg_path: None,
+            gap_ms: None,
             dx: None,
             dy: None,
             wheel: None,
