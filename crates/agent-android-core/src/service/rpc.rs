@@ -42,11 +42,77 @@ impl RpcDispatcher for AndroidClient {
         peer: Option<crate::ipc::PeerCredentials>,
     ) -> CoreResult<Value> {
         let mcp_meta = crate::trajectory::take_mcp_meta(&mut params);
+        let process_bound = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_process_bound"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let claimed_owner_pid = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_pid"))
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok());
+        let claimed_start_ticks = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_start_ticks"))
+            .and_then(|v| v.as_u64());
+        let requested_lock_policy = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_lock_policy"))
+            .and_then(|v| v.as_str().and_then(LockPolicy::parse));
+        let client_allow_auto_acquire = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_allow_auto_acquire"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| peer.is_none() && self.policy.allow_control);
+        let owner_process = if process_bound {
+            if let Some(peer_pid) = peer.and_then(|p| p.pid) {
+                // Trust ONLY the kernel-verified peer PID + daemon-side `/proc/<pid>/stat` ticks
+                // so a client cannot spoof `_owner_pid` or `_owner_start_ticks`.
+                Some(ProcessIdentity {
+                    pid: peer_pid,
+                    start_ticks: process_start_ticks(peer_pid),
+                })
+            } else if peer.is_none() {
+                claimed_owner_pid.map(|pid| ProcessIdentity {
+                    pid,
+                    start_ticks: claimed_start_ticks.or_else(|| process_start_ticks(pid)),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let raw_lower = method.trim().to_ascii_lowercase();
         let m = raw_lower
             .strip_prefix("android_")
             .or_else(|| raw_lower.strip_prefix("phone_"))
             .unwrap_or(&raw_lower);
+
+        // Enforce E-STOP & adaptive/strict/advisory control-lock admission BEFORE opening a
+        // trajectory step so competing denied callers never pollute an active session and
+        // auto-acquired leases capture Step #1 natively (including screenshots & AX trees).
+        let session_key = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let owner_hint = params
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let admit = self
+            .ensure_admitted_for_call(
+                m,
+                &params,
+                requested_lock_policy,
+                client_allow_auto_acquire,
+                session_key.as_deref(),
+                owner_hint.as_deref(),
+                owner_process,
+                "ipc",
+            )
+            .await?;
 
         let should_record = self.trajectory.is_enabled()
             && !matches!(m, "ping" | "daemon_status" | "trajectory_status");
@@ -92,16 +158,22 @@ impl RpcDispatcher for AndroidClient {
                 .scope(
                     Arc::clone(cm),
                     crate::trajectory::TRAJECTORY_CALL_CONTEXT
-                        .scope(ctx, Box::pin(self.dispatch_inner(m, params))),
+                        .scope(ctx, Box::pin(self.dispatch_inner(m, params, owner_process))),
                 )
                 .await
         } else {
             crate::trajectory::TRAJECTORY_CALL_CONTEXT
-                .scope(ctx, Box::pin(self.dispatch_inner(m, params)))
+                .scope(ctx, Box::pin(self.dispatch_inner(m, params, owner_process)))
                 .await
         };
 
-        if should_record {
+        let rolled_back = if let Err(ref err) = result {
+            self.maybe_rollback_auto_acquire(&admit, session_key.as_deref(), err)
+        } else {
+            false
+        };
+
+        if should_record && !rolled_back {
             let step_input = match &result {
                 Ok(val) => crate::trajectory::StepRecordInput {
                     method: m.to_string(),
@@ -149,7 +221,12 @@ impl RpcDispatcher for AndroidClient {
 }
 
 impl AndroidClient {
-    async fn dispatch_inner(&self, m: &str, params: Value) -> CoreResult<Value> {
+    async fn dispatch_inner(
+        &self,
+        m: &str,
+        params: Value,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<Value> {
         let sk = params.get("session_key").and_then(Value::as_str);
         match m {
             "ping" | "daemon_status" => Ok(json!({
@@ -696,7 +773,7 @@ impl AndroidClient {
                         )
                     })?
                 };
-                self.wait_ready(&opts).await
+                self.wait_ready_with_process(&opts, owner_process).await
             }
             "pause" => {
                 let reason = params
@@ -802,10 +879,13 @@ impl AndroidClient {
                             )
                         })?
                     };
-                    Ok(serde_json::to_value(self.wait_control_lock(&opts).await?)?)
+                    Ok(serde_json::to_value(
+                        self.wait_control_lock_with_process(&opts, owner_process)
+                            .await?,
+                    )?)
                 } else {
                     let resp = self
-                        .control_lock_op(
+                        .control_lock_op_with_process(
                             op,
                             sk,
                             params.get("owner").and_then(Value::as_str),
@@ -815,6 +895,7 @@ impl AndroidClient {
                                 .get("end_keep_awake")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            owner_process,
                         )
                         .await?;
                     Ok(serde_json::to_value(resp)?)
@@ -1282,6 +1363,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(stale_err.code(), "EPOCH_MISMATCH");
+        client
+            .control_lock_op("release", Some("rpc-s"), None, None, None, false)
+            .await
+            .unwrap();
 
         // 3. eval_task merges top-level display_id into spec
         let eval_res = client

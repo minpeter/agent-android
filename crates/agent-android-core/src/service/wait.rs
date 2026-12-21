@@ -646,6 +646,14 @@ impl AndroidClient {
     /// Zero-screenshot readiness wait: waits until control_lock is free, device unlocked,
     /// not paused, and foreground app is neither sensitive nor in `gone_packages`.
     pub async fn wait_ready(&self, opts: &WaitReadyOptions) -> CoreResult<Value> {
+        self.wait_ready_with_process(opts, None).await
+    }
+
+    pub async fn wait_ready_with_process(
+        &self,
+        opts: &WaitReadyOptions,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<Value> {
         if let Some(ep) = opts.control_epoch {
             let st = self
                 .control_lock_op(
@@ -751,13 +759,14 @@ impl AndroidClient {
                 let mut acquired_lock = None;
                 if opts.auto_acquire {
                     let resp = self
-                        .control_lock_op(
+                        .control_lock_op_with_process(
                             "acquire",
                             opts.session_key.as_deref(),
                             opts.owner.as_deref(),
                             opts.reason.as_deref(),
                             opts.ttl,
                             false,
+                            owner_process,
                         )
                         .await?;
                     acquired_lock = resp.control_lock;

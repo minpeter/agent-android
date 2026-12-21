@@ -13,12 +13,13 @@ use agent_android_core::{
     AndroidAction, AndroidClient, ApprovalPolicyMode, BenchCategory, CanvasActRequest,
     CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
     CoreError, CoreResult, FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock,
-    JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions, RegionCrop,
-    ScriptRunOptions, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions,
-    WaitReadyOptions, call_ipc, check_latency_regression, compute_latency_stats,
-    ensure_private_dir, escape_html, find_script, format_latency_gate_json, is_daemon_unreachable,
-    list_scripts, parse_canvas_device_specs, parse_flow_str_with_env, render_junit_xml, run_script,
-    validate_mcp_output_path, write_private_bytes,
+    JunitFailure, JunitSuite, JunitTestCase, LockPolicy, LogcatFilter, ObserveOptions, RegionCrop,
+    SESSION_ENV, ScriptRunOptions, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions,
+    WaitReadyOptions, call_ipc, call_ipc_with_timeout, check_latency_regression,
+    compute_latency_stats, current_process_identity, ensure_private_dir, escape_html, find_script,
+    format_latency_gate_json, is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
+    parse_flow_str_with_env, render_junit_xml, run_script, validate_mcp_output_path,
+    write_private_bytes,
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::MatchOrder;
@@ -62,10 +63,20 @@ tokio::task_local! {
     /// Request-scoped MCP `params._meta` payload (MCP 2025-11-25) forwarded passively
     /// to daemon trajectory capture without adding any parameters to LLM tool schemas.
     static CURRENT_MCP_META: Option<Value>;
+    /// Request-scoped Streamable HTTP `Mcp-Session-Id` (absent for stdio/local callers) so
+    /// concurrent HTTP clients sharing one `McpServer` receive isolated control-lock session keys.
+    static CURRENT_HTTP_SESSION_ID: Option<String>;
 }
 
 fn current_mcp_meta() -> Option<Value> {
     CURRENT_MCP_META.try_with(Clone::clone).ok().flatten()
+}
+
+fn current_http_session_id() -> Option<String> {
+    CURRENT_HTTP_SESSION_ID
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
 }
 /// Protocol revisions negotiated by `initialize` (newest first). Anything else gets the latest.
 pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
@@ -126,7 +137,9 @@ pub const FENCE_UNTRUSTED_ENV: &str = "AGENT_ANDROID_MCP_FENCE_UNTRUSTED";
 
 /// Concise workflow / safety guidance returned in the MCP `initialize` result.
 pub const MCP_INSTRUCTIONS: &str = "\
-agent-android drives a physical Android phone or emulator. Workflow: android_status -> android_observe (screenshot + @eN refs) -> android_act (prefer `ref` / `selector` over raw x,y) -> verify with observe_after or android_wait. \
+agent-android drives a physical Android phone or emulator. Workflow: android_control_lock(operation=\"acquire\", owner=..., reason=...) -> android_status -> android_observe (screenshot + @eN refs) -> android_act (prefer `ref` / `selector` over raw x,y) -> verify -> android_control_lock(operation=\"release\"). \
+Multi-agent adaptive auto-lock (default AGENT_ANDROID_LOCK_POLICY=auto): the first interactive read/action on a free device automatically acquires a short sliding per-session lease (blocking competing threads with CONTROL_LOCKED; `android_fill_secret` requires an explicit active lease first and never cold-auto-acquires) and upgrades seamlessly on explicit `acquire`; it releases automatically on idle, MCP exit/EOF, or (on Linux) owner process crash via `/proc/<pid>/stat` (macOS/Windows rely on MCP teardown and short sliding TTL). \
+If any call returns CONTROL_LOCKED, never busy-poll — wait in the event-driven FIFO queue via android_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...) or android_wait_ready(auto_acquire=true). \
 Refs (@eN) are auto-pinned to the latest observation generation; if an action returns STALE_REF_GENERATION or ELEMENT_NOT_FOUND, observe again. \
 The session is READ-ONLY unless started with --allow-control; mutating calls then fail with CONTROL_DISABLED. \
 Never guess PINs, lock patterns, passwords, OTPs, or biometrics: hand authentication screens to the human via android_wait_auth or android_pause, and require explicit human confirmation before irreversible destructive system actions (e.g. factory reset or account deletion). App-level restrictions are user opt-in via --lock-package or AGENT_ANDROID_BLOCKED_PACKAGES. \
@@ -154,6 +167,8 @@ pub struct McpServer {
     tool_profile: ToolProfile,
     daemon_endpoint: Option<PathBuf>,
     default_session_key: String,
+    ephemeral_session_key: bool,
+    lock_policy: LockPolicy,
     in_flight: Mutex<HashMap<(String, String), InFlightRequest>>,
     next_flight_token: AtomicU64,
     ref_generations: Mutex<RefGenerations>,
@@ -196,6 +211,22 @@ impl McpServer {
         let (notifications_tx, _) = broadcast::channel(64);
         let (sse_tx, _) = broadcast::channel(SSE_REPLAY_CAPACITY);
         let canvas = Arc::new(CanvasOrchestrator::new(Arc::clone(&client)));
+        let (default_session_key, ephemeral_session_key) = match std::env::var(SESSION_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => (explicit, false),
+            None => (
+                format!("mcp-{}-{}", std::process::id(), Uuid::new_v4().simple()),
+                true,
+            ),
+        };
+        let lock_policy = if client.lock_policy() == LockPolicy::Strict {
+            LockPolicy::Strict
+        } else {
+            LockPolicy::from_env_or(LockPolicy::Auto)
+        };
         Self {
             client,
             canvas,
@@ -204,7 +235,9 @@ impl McpServer {
             schema_profile,
             tool_profile: ToolProfile::Full,
             daemon_endpoint: None,
-            default_session_key: format!("mcp-{}", Uuid::new_v4().simple()),
+            default_session_key,
+            ephemeral_session_key,
+            lock_policy,
             in_flight: Mutex::new(HashMap::new()),
             next_flight_token: AtomicU64::new(1),
             ref_generations: Mutex::new(HashMap::new()),
@@ -526,11 +559,66 @@ impl McpServer {
         &self.default_session_key
     }
 
+    /// Override the default per-process `session_key` attached when callers omit `session_key`.
+    pub fn with_default_session_key(mut self, session_key: impl Into<String>) -> Self {
+        self.default_session_key = session_key.into();
+        self
+    }
+
+    /// Configure the unheld control-lock admission policy (`auto`, `strict`, `advisory`).
+    /// Monotonically preserves the stricter policy (`Advisory < Auto < Strict`) so a looser
+    /// server option can never downgrade an underlying `AndroidClient`.
+    pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
+        self.lock_policy = self.client.lock_policy().max_strictness(policy);
+        self
+    }
+
+    pub fn lock_policy(&self) -> LockPolicy {
+        self.lock_policy
+    }
+
+    fn http_derived_session_key(&self, http_sid: &str) -> String {
+        format!("{}:http:{http_sid}", self.default_session_key)
+    }
+
     fn resolve_session_key(&self, explicit: Option<String>) -> Option<String> {
         explicit
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| Some(self.default_session_key.clone()))
+            .or_else(|| {
+                if let Some(http_sid) = current_http_session_id() {
+                    Some(self.http_derived_session_key(&http_sid))
+                } else {
+                    Some(self.default_session_key.clone())
+                }
+            })
+    }
+
+    async fn release_session_key_lock(&self, sk: &str) {
+        if !self.client.policy().allow_control {
+            return;
+        }
+        if let Some(ref endpoint) = self.daemon_endpoint {
+            let _ = call_ipc_with_timeout(
+                endpoint,
+                "control_lock",
+                json!({
+                    "operation": "release",
+                    "session_key": sk,
+                    "end_keep_awake": false,
+                    "_allow_auto_acquire": false,
+                }),
+                Duration::from_secs(2),
+            )
+            .await;
+        }
+        self.client.release_control_lock_if_owned(sk).await;
+    }
+
+    /// Release any control lock held by an evicted or explicitly closed Streamable HTTP session.
+    pub async fn release_http_session_lock(&self, http_sid: &str) {
+        let sk = self.http_derived_session_key(http_sid);
+        self.release_session_key_lock(&sk).await;
     }
 
     pub fn client(&self) -> &Arc<AndroidClient> {
@@ -574,13 +662,35 @@ impl McpServer {
         }
     }
 
-    /// Run the concurrent JSON-RPC 2.0 MCP loop over stdin/stdout until EOF.
+    /// Best-effort bounded teardown invoked on MCP shutdown (stdin EOF or signal): aborts
+    /// in-flight tasks, releases any control lock owned by this process's ephemeral session key
+    /// (both locally and via any connected daemon, skipped for read-only MCP instances), and
+    /// finalizes in-memory trajectory capture.
+    pub async fn teardown_on_shutdown(&self) {
+        self.abort_all_in_flight();
+        tokio::task::yield_now().await;
+        if self.ephemeral_session_key && self.client.policy().allow_control {
+            self.release_session_key_lock(&self.default_session_key)
+                .await;
+        }
+        self.client.finalize_trajectory_on_shutdown();
+    }
+
+    /// Run the concurrent JSON-RPC 2.0 MCP loop over stdin/stdout until EOF or shutdown signal
+    /// (`SIGINT` / `SIGTERM` / `SIGHUP`).
     ///
     /// Every request is dispatched in its own Tokio task so a slow ADB RPC or long-lived
     /// `android_control_lock(wait)` / `android_wait_ready` never blocks `ping`,
     /// `android_capabilities`, `android_control_lock(status/release)`, or `notifications/cancelled`.
     pub async fn run_stdio(self: Arc<Self>) -> std::io::Result<()> {
-        self.run_io(tokio::io::stdin(), tokio::io::stdout()).await
+        let srv_for_io = Arc::clone(&self);
+        tokio::select! {
+            res = srv_for_io.run_io(tokio::io::stdin(), tokio::io::stdout()) => res,
+            _ = wait_for_stdio_shutdown_signal() => {
+                self.teardown_on_shutdown().await;
+                Ok(())
+            }
+        }
     }
 
     /// Run the concurrent JSON-RPC 2.0 MCP loop over arbitrary async streams.
@@ -694,10 +804,8 @@ impl McpServer {
             }
         }
 
-        self.abort_all_in_flight();
-        tokio::task::yield_now().await;
         notif_task.abort();
-        self.client.finalize_trajectory_on_shutdown();
+        self.teardown_on_shutdown().await;
         Ok(())
     }
 
@@ -900,8 +1008,12 @@ impl McpServer {
                     self.create_tool_task(owner, name, args, task, mcp_meta.as_ref())
                         .await
                 } else {
-                    Ok(CURRENT_MCP_META
-                        .scope(mcp_meta, self.call_tool(name, args))
+                    let http_sid = (owner != LOCAL_OWNER).then(|| owner.to_string());
+                    Ok(CURRENT_HTTP_SESSION_ID
+                        .scope(
+                            http_sid,
+                            CURRENT_MCP_META.scope(mcp_meta, self.call_tool(name, args)),
+                        )
                         .await)
                 }
             }
@@ -1052,8 +1164,12 @@ impl McpServer {
                 registry: Arc::clone(&srv.tasks),
                 id: task_id.clone(),
             };
-            let res = CURRENT_MCP_META
-                .scope(meta_for_task, srv.call_tool(&name_s, args))
+            let http_sid = (owner_s != LOCAL_OWNER).then(|| owner_s.clone());
+            let res = CURRENT_HTTP_SESSION_ID
+                .scope(
+                    http_sid,
+                    CURRENT_MCP_META.scope(meta_for_task, srv.call_tool(&name_s, args)),
+                )
                 .await;
             if let Some(done) = srv.tasks.complete(&task_id, res) {
                 srv.publish_task_status(&owner_s, &done);
@@ -1768,44 +1884,40 @@ impl McpServer {
             None => Map::new(),
         };
 
-        // Always strip any caller-supplied `_mcp_meta` before injecting verified protocol `_meta`.
+        // Always strip caller-supplied internal IPC metadata before injecting verified MCP values.
         params.remove(agent_android_core::MCP_META_PARAM_KEY);
+        params.remove("_process_bound");
+        params.remove("_owner_pid");
+        params.remove("_owner_start_ticks");
+        params.remove("_lock_policy");
+        params.remove("_allow_auto_acquire");
         if let Some(meta) = current_mcp_meta() {
             params.insert(agent_android_core::MCP_META_PARAM_KEY.into(), meta);
         }
 
-        // Ensure per-process session isolation across MCP servers talking to the shared daemon.
-        if matches!(
-            base,
-            "control_lock"
-                | "wait_ready"
-                | "observe"
-                | "act"
-                | "batch"
-                | "wait"
-                | "wait_auth"
-                | "push"
-                | "record"
-                | "dnd"
-                | "status"
-                | "fill_secret"
-                | "visual_assert"
-                | "visual_query"
-                | "audio_listen"
-                | "vision_dag"
-                | "otg"
-                | "vdisplay"
-                | "connect"
-                | "estop"
-        ) {
-            let explicit = params
-                .get("session_key")
-                .and_then(Value::as_str)
-                .map(ToString::to_string);
-            if let Some(sk) = self.resolve_session_key(explicit) {
-                params.insert("session_key".into(), Value::String(sk));
-            }
+        // Ensure per-process session isolation, process-bound PID liveness, and adaptive lock
+        // policy propagation across EVERY MCP tool routed to the shared daemon.
+        let explicit = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if let Some(sk) = self.resolve_session_key(explicit) {
+            params.insert("session_key".into(), Value::String(sk));
         }
+        let proc_id = current_process_identity();
+        params.insert("_process_bound".into(), Value::Bool(true));
+        params.insert("_owner_pid".into(), Value::from(proc_id.pid));
+        if let Some(ticks) = proc_id.start_ticks {
+            params.insert("_owner_start_ticks".into(), Value::from(ticks));
+        }
+        params.insert(
+            "_lock_policy".into(),
+            Value::String(self.lock_policy.as_str().to_string()),
+        );
+        params.insert(
+            "_allow_auto_acquire".into(),
+            Value::Bool(self.client.policy().allow_control),
+        );
 
         if base == "observe" {
             if params.get("include_image").is_none_or(Value::is_null) {
@@ -2186,9 +2298,41 @@ impl McpServer {
         suffix: &str,
         args: Value,
     ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        // Enforce local read-only control policy and adaptive/strict/advisory control-lock
+        // admission BEFORE opening a trajectory step so denied competing callers never pollute
+        // another session's trajectory and auto-acquired leases capture Step #1 natively.
+        self.enforce_local_control_policy(suffix, &args)?;
+        let explicit_sk = args
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let resolved_sk = self.resolve_session_key(explicit_sk);
+        let owner_hint = args
+            .get("owner")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let admit = self
+            .client
+            .ensure_admitted_for_call(
+                suffix,
+                &args,
+                Some(self.lock_policy),
+                self.client.policy().allow_control,
+                resolved_sk.as_deref(),
+                owner_hint.as_deref(),
+                Some(current_process_identity()),
+                "mcp_local",
+            )
+            .await?;
+
         let traj = self.client.trajectory();
         if !traj.is_enabled() {
-            return self.dispatch_tool_local_inner(suffix, args).await;
+            let res = self.dispatch_tool_local_inner(suffix, args).await;
+            if let Err(ref err) = res {
+                self.client
+                    .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err);
+            }
+            return res;
         }
         let mcp_meta = current_mcp_meta();
         let started_at = std::time::Instant::now();
@@ -2231,6 +2375,16 @@ impl McpServer {
                     .scope(ctx, Box::pin(self.dispatch_tool_local_inner(suffix, args))),
             )
             .await;
+
+        let rolled_back = if let Err(ref err) = result {
+            self.client
+                .maybe_rollback_auto_acquire(&admit, resolved_sk.as_deref(), err)
+        } else {
+            false
+        };
+        if rolled_back {
+            return result;
+        }
 
         let step_input = match &result {
             Ok((val, _)) => agent_android_core::StepRecordInput {
@@ -2305,27 +2459,31 @@ impl McpServer {
                 if op.eq_ignore_ascii_case("wait") {
                     let res = self
                         .client
-                        .wait_control_lock(&WaitLockOptions {
-                            session_key: p.session_key,
-                            owner: p.owner,
-                            reason: p.reason,
-                            ttl: p.ttl,
-                            auto_acquire: p.auto_acquire.unwrap_or(false),
-                            timeout: p.timeout,
-                            interval: p.interval,
-                        })
+                        .wait_control_lock_with_process(
+                            &WaitLockOptions {
+                                session_key: p.session_key,
+                                owner: p.owner,
+                                reason: p.reason,
+                                ttl: p.ttl,
+                                auto_acquire: p.auto_acquire.unwrap_or(false),
+                                timeout: p.timeout,
+                                interval: p.interval,
+                            },
+                            Some(current_process_identity()),
+                        )
                         .await?;
                     Ok((serde_json::to_value(res)?, None))
                 } else {
                     let res = self
                         .client
-                        .control_lock_op(
+                        .control_lock_op_with_process(
                             op,
                             p.session_key.as_deref(),
                             p.owner.as_deref(),
                             p.reason.as_deref(),
                             p.ttl,
                             p.end_keep_awake.unwrap_or(false),
+                            Some(current_process_identity()),
                         )
                         .await?;
                     Ok((serde_json::to_value(res)?, None))
@@ -2754,7 +2912,12 @@ impl McpServer {
                     interval: p.interval,
                     ..Default::default()
                 };
-                Ok((self.client.wait_ready(&opts).await?, None))
+                Ok((
+                    self.client
+                        .wait_ready_with_process(&opts, Some(current_process_identity()))
+                        .await?,
+                    None,
+                ))
             }
             "doctor" => {
                 let p: DoctorParams = serde_json::from_value(args)?;
@@ -4794,9 +4957,13 @@ async fn serve_http_mcp_on_listener_with_deadline(
             let body =
                 String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
 
-            let drain_closed_sessions = |mgr: &BoundedSessionManager, server: &McpServer| {
+            let drain_closed_sessions = |mgr: &BoundedSessionManager, server: &Arc<McpServer>| {
                 for evicted_sid in mgr.drain_closed() {
                     server.close_owner(&evicted_sid);
+                    let srv_rel = Arc::clone(server);
+                    tokio::spawn(async move {
+                        srv_rel.release_http_session_lock(&evicted_sid).await;
+                    });
                 }
             };
 
@@ -5081,6 +5248,7 @@ async fn serve_http_mcp_on_listener_with_deadline(
                     match del_res {
                         SessionAccess::Ok => {
                             srv.close_owner(sid);
+                            srv.release_http_session_lock(sid).await;
                             let _ = write_http_response(
                                 &mut stream,
                                 200,
@@ -5645,6 +5813,36 @@ async fn write_http_redirect(
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
+}
+
+async fn wait_for_stdio_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sighup = signal(SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -6340,6 +6538,12 @@ mod tests {
         let body: Value =
             serde_json::from_str(wait_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["acquired"], true);
+
+        // Release mcp_b's explicit lock before testing read-only observer calls below.
+        let rel_b = mcp_b
+            .call_tool("android_control_lock", json!({ "operation": "release" }))
+            .await;
+        assert_eq!(rel_b["isError"], false);
 
         // Daemon-proxied MCP MUST still enforce runtime-dir path confinement locally across ALL file-output tools!
         for (tool, args) in [
@@ -9020,7 +9224,8 @@ mod tests {
                     "x": 100.0,
                     "y": 200.0,
                     "label": "Pay Now",
-                    "confirm_risky": true
+                    "confirm_risky": true,
+                    "session_key": "sess-mcp"
                 }),
             )
             .await;
@@ -9063,9 +9268,10 @@ mod tests {
                 None,
             )
             .unwrap();
+        let current_epoch = client.control_lock().current_epoch().unwrap();
         let receipt = client
             .approval_broker()
-            .issue_receipt_for_card(&card.card_id, "com.android.settings", 0)
+            .issue_receipt_for_card(&card.card_id, "com.android.settings", current_epoch)
             .unwrap();
         tokio::time::sleep(Duration::from_millis(65)).await;
         let allowed = srv
@@ -9086,6 +9292,15 @@ mod tests {
             allowed["isError"], false,
             "MCP android_act with valid receipt should succeed: {allowed}"
         );
+
+        // Release `"sess-mcp"` lock before testing an independent read-only proxy server in `tmp`.
+        let rel = srv
+            .call_tool(
+                "android_control_lock",
+                json!({ "operation": "release", "session_key": "sess-mcp" }),
+            )
+            .await;
+        assert_eq!(rel["isError"], false);
 
         // 3. Daemon proxy remaps android_visual_query(ground=true) -> visual_ground RPC
         let ep = tmp.path().join("daemon.sock");
@@ -9997,5 +10212,334 @@ mod tests {
         );
         let err_val: Value = serde_json::from_str(err_text).unwrap();
         assert_eq!(err_val["error"], "CONTROL_DISABLED");
+    }
+
+    #[tokio::test]
+    async fn initialize_instructions_include_control_lock_guidance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = McpServer::new(client, "android_", None, SchemaProfile::default());
+        let resp = srv
+            .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .await
+            .unwrap();
+        let instructions = resp["result"]["instructions"]
+            .as_str()
+            .expect("initialize must include instructions");
+        assert!(instructions.contains("android_control_lock"));
+        assert!(instructions.contains("CONTROL_LOCKED"));
+    }
+
+    #[tokio::test]
+    async fn adaptive_auto_lock_prevents_multi_agent_contention_and_captures_step_one_trajectory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let traj_dir = tmp.path().join("trajectories");
+        let traj_cfg = agent_android_core::TrajectoryConfig {
+            root_dir: traj_dir.clone(),
+            source: agent_android_core::TrajectoryEnableSource::CliFlag,
+        };
+        let shared_client = Arc::new(
+            AndroidClient::mock(true, false, false, None, Some(tmp.path()))
+                .with_trajectory_config(Some(traj_cfg), "mcp_local"),
+        );
+
+        let agent_a = McpServer::new(
+            Arc::clone(&shared_client),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_default_session_key("mcp-android-a");
+        let agent_b = McpServer::new(
+            Arc::clone(&shared_client),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_default_session_key("mcp-android-b");
+
+        // 1. Agent A calls android_observe WITHOUT prior explicit acquire -> auto-acquires
+        //    sliding Auto lease AND opens trajectory session before Step #1.
+        let obs_a = agent_a
+            .call_tool("android_observe", json!({ "include_image": true }))
+            .await;
+        assert_eq!(obs_a["isError"], false);
+        let lock_after_a = shared_client
+            .control_lock()
+            .status(Some("mcp-android-a"))
+            .unwrap()
+            .expect("auto lease must be active");
+        assert!(lock_after_a.mine);
+        assert_eq!(lock_after_a.mode, agent_android_core::LeaseMode::Auto);
+
+        // 2. Competing Agent B is immediately blocked with CONTROL_LOCKED (never interleaves,
+        //    never pollutes Agent A's trajectory session).
+        let obs_b = agent_b.call_tool("android_observe", json!({})).await;
+        assert_eq!(obs_b["isError"], true);
+        let err_b: Value =
+            serde_json::from_str(obs_b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err_b["error"], "CONTROL_LOCKED");
+
+        // 3. Agent A seamlessly upgrades Auto -> Explicit preserving epoch & single trajectory.
+        let acq_a = agent_a
+            .call_tool(
+                "android_control_lock",
+                json!({
+                    "operation": "acquire",
+                    "owner": "android-a",
+                    "reason": "multi-step flow",
+                    "ttl": 120,
+                }),
+            )
+            .await;
+        assert_eq!(acq_a["isError"], false);
+        let lock_upgraded = shared_client
+            .control_lock()
+            .status(Some("mcp-android-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lock_upgraded.mode, agent_android_core::LeaseMode::Explicit);
+
+        // 4. Shutdown teardown releases Agent A's ephemeral lock -> Agent B succeeds immediately.
+        agent_a.teardown_on_shutdown().await;
+        assert!(shared_client.control_lock().status(None).unwrap().is_none());
+        let obs_b_after = agent_b.call_tool("android_observe", json!({})).await;
+        assert_eq!(obs_b_after["isError"], false);
+
+        // 5. Verify trajectory captured Agent A's Step #1 (`observe`) natively with zero
+        //    pollution from Agent B's denied CONTROL_LOCKED call.
+        let sessions = agent_android_core::list_trajectory_sessions(&traj_dir).unwrap();
+        assert!(
+            !sessions.is_empty(),
+            "expected captured trajectory sessions"
+        );
+        let a_session = sessions
+            .iter()
+            .find(|s| s.owner.contains("mcp-pid") || s.owner == "android-a")
+            .expect("Agent A trajectory session must exist");
+        let steps_raw =
+            std::fs::read_to_string(std::path::Path::new(&a_session.path).join("trajectory.jsonl"))
+                .unwrap();
+        let steps: Vec<Value> = steps_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            steps
+                .iter()
+                .any(|s| s["method"] == "observe" && s["ok"] == true),
+            "Step #1 observe must be recorded inside Agent A's auto-locked session: {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s["error_code"] == "CONTROL_LOCKED"),
+            "Denied competing Agent B call must NOT pollute Agent A's trajectory: {steps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_policy_read_only_and_fill_secret_lock_invariants() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Strict policy rejects unheld android_observe with CONTROL_LOCK_NOT_HELD,
+        //    allows passive android_status, and succeeds after explicit acquire.
+        let strict_client = Arc::new(
+            AndroidClient::mock(true, false, false, None, Some(&tmp.path().join("strict")))
+                .with_lock_policy(LockPolicy::Strict),
+        );
+        let strict_mcp = McpServer::new(
+            Arc::clone(&strict_client),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_default_session_key("mcp-strict");
+        assert_eq!(strict_mcp.lock_policy(), LockPolicy::Strict);
+
+        let st = strict_mcp.call_tool("android_status", json!({})).await;
+        assert_eq!(st["isError"], false);
+
+        let obs_denied = strict_mcp.call_tool("android_observe", json!({})).await;
+        assert_eq!(obs_denied["isError"], true);
+        let obs_err: Value =
+            serde_json::from_str(obs_denied["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(obs_err["error"], "CONTROL_LOCK_NOT_HELD");
+
+        // 2. fill_secret NEVER cold-auto-acquires even in Auto mode.
+        let auto_client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(&tmp.path().join("secret")),
+        ));
+        let auto_mcp = McpServer::new(
+            Arc::clone(&auto_client),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_default_session_key("mcp-sec");
+        let sec_denied = auto_mcp
+            .call_tool(
+                "android_fill_secret",
+                json!({
+                    "alias": "example-test-placeholder",
+                    "target_ref": "@e1",
+                }),
+            )
+            .await;
+        assert_eq!(sec_denied["isError"], true);
+        let sec_err: Value =
+            serde_json::from_str(sec_denied["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sec_err["error"], "CONTROL_LOCK_NOT_HELD");
+        assert!(
+            auto_client.control_lock().status(None).unwrap().is_none(),
+            "fill_secret must never cold-auto-acquire lease.json"
+        );
+
+        // 3. Read-only MCP (`allow_control = false`) NEVER auto-acquires a lease.
+        let ro_client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(&tmp.path().join("ro")),
+        ));
+        let ro_mcp = McpServer::new(
+            Arc::clone(&ro_client),
+            "android_",
+            None,
+            SchemaProfile::default(),
+        )
+        .with_default_session_key("mcp-ro");
+        let ro_obs = ro_mcp.call_tool("android_observe", json!({})).await;
+        assert_eq!(ro_obs["isError"], false);
+        assert!(
+            ro_client.control_lock().status(None).unwrap().is_none(),
+            "read-only MCP must never auto-acquire lease.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_mcp_sessions_isolate_control_lock_and_release_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt_dir = tmp.path().join("http-iso");
+        let client = Arc::new(
+            AndroidClient::mock(true, false, false, None, Some(&rt_dir))
+                .with_lock_policy(LockPolicy::Auto),
+        );
+        let (token, _) = ensure_http_bearer_token(&rt_dir).unwrap();
+        let srv = Arc::new(
+            McpServer::new(client, "android_", None, SchemaProfile::default())
+                .with_lock_policy(LockPolicy::Auto),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(serve_http_mcp_on_listener(
+            srv,
+            listener,
+            "127.0.0.1",
+            false,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let init_a = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        )
+        .await;
+        let sid_a = init_a
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Mcp-Session-Id: ")
+                    .or_else(|| l.strip_prefix("mcp-session-id: "))
+            })
+            .expect("session A header")
+            .trim()
+            .to_string();
+
+        let init_b = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{init_body}",
+                init_body.len()
+            ),
+        )
+        .await;
+        let sid_b = init_b
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Mcp-Session-Id: ")
+                    .or_else(|| l.strip_prefix("mcp-session-id: "))
+            })
+            .expect("session B header")
+            .trim()
+            .to_string();
+        assert_ne!(sid_a, sid_b);
+
+        let obs_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"android_observe","arguments":{"include_image":false}}}"#;
+        let obs_a = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{obs_body}",
+                obs_body.len()
+            ),
+        )
+        .await;
+        assert!(obs_a.contains("\"isError\":false"), "obs A failed: {obs_a}");
+
+        // Session B must be isolated and blocked with CONTROL_LOCKED!
+        let obs_b = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{obs_body}",
+                obs_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            obs_b.contains("\"isError\":true") && obs_b.contains("CONTROL_LOCKED"),
+            "obs B must be blocked by Session A's lock: {obs_b}"
+        );
+
+        // DELETE /mcp for Session A releases its lock cleanly.
+        let del_a = send_raw_http(
+            port,
+            &format!(
+                "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid_a}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            del_a.starts_with("HTTP/1.1 200 OK"),
+            "DELETE A failed: {del_a}"
+        );
+
+        // Session B now succeeds!
+        let obs_b2 = send_raw_http(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {sid_b}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{obs_body}",
+                obs_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            obs_b2.contains("\"isError\":false"),
+            "obs B2 failed: {obs_b2}"
+        );
+
+        handle.abort();
     }
 }
