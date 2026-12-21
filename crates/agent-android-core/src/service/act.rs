@@ -79,12 +79,43 @@ impl AndroidClient {
     pub async fn act(&self, req: &AndroidAction) -> CoreResult<Value> {
         let started = Instant::now();
         let act_name = normalize_action_name(&req.action);
+        let direct_step_token = if self.trajectory.is_enabled()
+            && !crate::trajectory::current_call_context().in_outer_step
+        {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let halted = self.trajectory_halted_reason();
+            self.trajectory
+                .check_lease_expiry(lease_snap.as_ref(), halted);
+            if halted.is_none() {
+                self.trajectory
+                    .begin_step("direct", None, lease_snap.as_ref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut res = match self.preflight_mutation_for_serial(
             req.serial.as_deref(),
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req).await,
+            Ok(()) => {
+                if let Some(ref tok) = direct_step_token {
+                    let ctx = crate::trajectory::TrajectoryCallContext {
+                        in_outer_step: true,
+                        source: "direct",
+                        parent_seq: self.trajectory.current_next_seq(),
+                        step_id: Some(tok.step_id()),
+                        suppress_unchanged_screenshots: false,
+                    };
+                    crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                        .scope(ctx, Box::pin(self.act_inner(req)))
+                        .await
+                } else {
+                    Box::pin(self.act_inner(req)).await
+                }
+            }
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {
@@ -138,6 +169,43 @@ impl AndroidClient {
             &res,
             extras,
         );
+        if let Some(tok) = direct_step_token {
+            let req_val = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
+            match &res {
+                Ok(v) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: format!("act:{act_name}"),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            response: Some(v.clone()),
+                        },
+                    );
+                }
+                Err(e) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: format!("act:{act_name}"),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: false,
+                            error_code: Some(e.code().to_string()),
+                            error_message: Some(e.to_string()),
+                            response: None,
+                        },
+                    );
+                }
+            }
+        }
         res
     }
 

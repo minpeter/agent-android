@@ -69,6 +69,7 @@ async fn drain_adb_service_reply(mut stream: agent_android_protocol::BoxedAdbStr
 impl AndroidClient {
     pub fn pause(&self, reason: Option<String>) -> Value {
         self.policy.pause(reason);
+        self.trajectory.on_lock_ended("paused_by_human", "halted");
         let takeover_gen = self.takeover_guard.increment().ok();
         json!({
             "ok": true,
@@ -88,6 +89,7 @@ impl AndroidClient {
     ) -> CoreResult<Value> {
         let eff_reason = reason.or_else(|| Some("stopped by user".to_string()));
         self.policy.pause(eff_reason);
+        self.trajectory.on_lock_ended("paused_by_human", "halted");
         let takeover_gen = self.takeover_guard.increment().ok();
         let release_res = self
             .backend
@@ -260,6 +262,7 @@ impl AndroidClient {
         self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
         let takeover_gen = self.takeover_guard.increment()?;
         let control_epoch = self.control_lock.force_release_on_estop()?;
+        self.trajectory.on_lock_ended("estop", "halted");
         self.clear_observed_epoch(None, None);
         let release_res = self
             .backend
@@ -404,6 +407,13 @@ impl AndroidClient {
             self.estop.check_fast()?;
             self.enforce_control_enabled_and_not_paused(&format!("control_lock:{op}"))?;
         }
+        let pre_op_snap = if matches!(op.as_str(), "acquire" | "preempt" | "renew" | "release")
+            && self.trajectory.is_enabled()
+        {
+            self.control_lock.active_lease_snapshot().ok().flatten()
+        } else {
+            None
+        };
         let mut resp = match op.as_str() {
             "renew" => self.control_lock.renew(session_key, ttl)?,
             "preempt" => self.control_lock.preempt(session_key, owner, reason, ttl)?,
@@ -415,11 +425,42 @@ impl AndroidClient {
             if let Some(ep) = resp.control_epoch {
                 self.record_observed_epoch(session_key, ep);
             }
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = crate::trajectory::current_call_context();
+                let prev_for_renew = if op == "preempt" {
+                    None
+                } else {
+                    pre_op_snap.as_ref()
+                };
+                self.trajectory
+                    .on_lock_acquired_with_prev(&snap, prev_for_renew, ctx.source);
+            }
         } else if op == "release" && resp.ok {
+            if let Some(snap) = pre_op_snap {
+                self.trajectory.on_lock_ended_for(
+                    &snap.owner_hash,
+                    snap.control_epoch,
+                    "released",
+                    "completed",
+                );
+            } else if self.trajectory.is_enabled() {
+                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                self.trajectory
+                    .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
+            }
             self.clear_observed_epoch(session_key, resp.control_epoch);
+        } else if self.trajectory.is_enabled() {
+            let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory
+                .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
         }
         if matches!(op.as_str(), "acquire" | "preempt") && resp.ok {
             if let Ok(serial) = self.backend.resolve_serial(self.serial.as_deref()).await {
+                if self.trajectory.is_enabled() {
+                    self.trajectory.set_device_id(Some(serial.clone()));
+                }
                 let orig_stay = self
                     .backend
                     .get_setting("global", "stay_on_while_plugged_in", Some(&serial))
@@ -458,11 +499,26 @@ impl AndroidClient {
         if opts.auto_acquire {
             self.enforce_control_enabled_and_not_paused("control_lock:wait")?;
         }
+        let pre_wait_snap = if opts.auto_acquire && self.trajectory.is_enabled() {
+            self.control_lock.active_lease_snapshot().ok().flatten()
+        } else {
+            None
+        };
         let resp = self.control_lock.wait(opts).await?;
         if resp.acquired
             && let Some(ep) = resp.control_epoch
         {
             self.record_observed_epoch(opts.session_key.as_deref(), ep);
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = crate::trajectory::current_call_context();
+                self.trajectory.on_lock_acquired_with_prev(
+                    &snap,
+                    pre_wait_snap.as_ref(),
+                    ctx.source,
+                );
+            }
         }
         Ok(resp)
     }
@@ -1055,7 +1111,26 @@ impl AndroidClient {
                 );
                 res
             }
-            "stop" => Ok(self.recorder.stop(false).await?),
+            "stop" => {
+                let res = self.recorder.stop(false).await?;
+                if self.trajectory.is_enabled()
+                    && let Some(path_str) = res
+                        .get("output_path")
+                        .or_else(|| res.get("path"))
+                        .and_then(Value::as_str)
+                {
+                    self.trajectory
+                        .stage_file_copy_artifact_async(
+                            "recording",
+                            "screenrecord",
+                            PathBuf::from(path_str),
+                            "mp4",
+                            "video/mp4",
+                        )
+                        .await;
+                }
+                Ok(res)
+            }
             "status" | "" => Ok(self.recorder.status().await),
             other => Err(CoreError::coded(
                 "INVALID_PARAMS",

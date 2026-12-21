@@ -104,6 +104,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "unicode-normalization",
  "uuid",
  "webpki-roots",

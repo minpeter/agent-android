@@ -57,6 +57,16 @@ use crate::schemas::{
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+tokio::task_local! {
+    /// Request-scoped MCP `params._meta` payload (MCP 2025-11-25) forwarded passively
+    /// to daemon trajectory capture without adding any parameters to LLM tool schemas.
+    static CURRENT_MCP_META: Option<Value>;
+}
+
+fn current_mcp_meta() -> Option<Value> {
+    CURRENT_MCP_META.try_with(Clone::clone).ok().flatten()
+}
 /// Protocol revisions negotiated by `initialize` (newest first). Anything else gets the latest.
 pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -687,6 +697,7 @@ impl McpServer {
         self.abort_all_in_flight();
         tokio::task::yield_now().await;
         notif_task.abort();
+        self.client.finalize_trajectory_on_shutdown();
         Ok(())
     }
 
@@ -884,12 +895,14 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
+                let mcp_meta = params.get("_meta").cloned().filter(|v| !v.is_null());
                 if let Some(task) = params.get("task") {
-                    let meta = params.get("_meta").cloned();
-                    self.create_tool_task(owner, name, args, task, meta.as_ref())
+                    self.create_tool_task(owner, name, args, task, mcp_meta.as_ref())
                         .await
                 } else {
-                    Ok(self.call_tool(name, args).await)
+                    Ok(CURRENT_MCP_META
+                        .scope(mcp_meta, self.call_tool(name, args))
+                        .await)
                 }
             }
             "tasks/get" => match task_id_param(&params) {
@@ -1033,12 +1046,15 @@ impl McpServer {
         let owner_s = owner.to_string();
         let name_s = name.to_string();
         let token_for_task = progress_token;
+        let meta_for_task = meta.cloned();
         let handle = tokio::spawn(async move {
             let _guard = FailOnDrop {
                 registry: Arc::clone(&srv.tasks),
                 id: task_id.clone(),
             };
-            let res = srv.call_tool(&name_s, args).await;
+            let res = CURRENT_MCP_META
+                .scope(meta_for_task, srv.call_tool(&name_s, args))
+                .await;
             if let Some(done) = srv.tasks.complete(&task_id, res) {
                 srv.publish_task_status(&owner_s, &done);
                 if let Some(tok) = token_for_task {
@@ -1752,6 +1768,12 @@ impl McpServer {
             None => Map::new(),
         };
 
+        // Always strip any caller-supplied `_mcp_meta` before injecting verified protocol `_meta`.
+        params.remove(agent_android_core::MCP_META_PARAM_KEY);
+        if let Some(meta) = current_mcp_meta() {
+            params.insert(agent_android_core::MCP_META_PARAM_KEY.into(), meta);
+        }
+
         // Ensure per-process session isolation across MCP servers talking to the shared daemon.
         if matches!(
             base,
@@ -2160,6 +2182,99 @@ impl McpServer {
     }
 
     async fn dispatch_tool_local(
+        &self,
+        suffix: &str,
+        args: Value,
+    ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        let traj = self.client.trajectory();
+        if !traj.is_enabled() {
+            return self.dispatch_tool_local_inner(suffix, args).await;
+        }
+        let mcp_meta = current_mcp_meta();
+        let started_at = std::time::Instant::now();
+        let lease_snap = self
+            .client
+            .control_lock()
+            .active_lease_snapshot()
+            .ok()
+            .flatten();
+        let halted = self.client.trajectory_halted_reason();
+        traj.check_lease_expiry(lease_snap.as_ref(), halted);
+        let step_token = if halted.is_none() {
+            traj.begin_step("mcp_local", None, lease_snap.as_ref())
+        } else {
+            None
+        };
+        let req_snapshot = args.clone();
+        let ctx = agent_android_core::TrajectoryCallContext {
+            in_outer_step: true,
+            source: "mcp_local",
+            parent_seq: traj.current_next_seq(),
+            step_id: step_token
+                .as_ref()
+                .map(agent_android_core::StepToken::step_id),
+            suppress_unchanged_screenshots: false,
+        };
+        let call_meta = Arc::new(agent_android_core::TrajectoryCallMeta::new(
+            suffix.to_string(),
+            "mcp_local",
+            Some(std::process::id()),
+            None,
+            mcp_meta.clone(),
+            req_snapshot.clone(),
+            started_at,
+        ));
+        let result = agent_android_core::TRAJECTORY_CALL_META
+            .scope(
+                Arc::clone(&call_meta),
+                agent_android_core::TRAJECTORY_CALL_CONTEXT
+                    .scope(ctx, Box::pin(self.dispatch_tool_local_inner(suffix, args))),
+            )
+            .await;
+
+        let step_input = match &result {
+            Ok((val, _)) => agent_android_core::StepRecordInput {
+                method: suffix.to_string(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta,
+                request: req_snapshot,
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(val.clone()),
+            },
+            Err(err) => agent_android_core::StepRecordInput {
+                method: suffix.to_string(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta,
+                request: req_snapshot,
+                ok: false,
+                error_code: Some(err.code().to_string()),
+                error_message: Some(err.to_string()),
+                response: None,
+            },
+        };
+        let opened_sid = if result.is_ok() {
+            call_meta.opened_session_id()
+        } else {
+            None
+        };
+        if let Some(tok) = step_token {
+            let recorded = traj.finish_step(Some(tok), step_input.clone());
+            if recorded.is_none()
+                && let Some(ref sid) = opened_sid
+            {
+                traj.record_post_acquire_step("mcp_local", started_at, sid, step_input);
+            }
+        } else if let Some(ref sid) = opened_sid {
+            traj.record_post_acquire_step("mcp_local", started_at, sid, step_input);
+        }
+        result
+    }
+
+    async fn dispatch_tool_local_inner(
         &self,
         suffix: &str,
         args: Value,

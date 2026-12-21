@@ -20,15 +20,17 @@ use agent_android_core::{
     EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions,
     FleetConfig, FlowParseOptions, FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase,
     LogcatFilter, ObserveOptions, Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions,
-    SteeringQueue, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions,
-    call_ipc, check_latency_regression, compute_latency_stats, daemon_is_alive,
-    default_ipc_endpoint, find_script, fleet_report_to_junit_xml, flow_report_to_junit,
-    format_bench_summary_markdown, format_human, format_latency_gate_json,
-    format_latency_gate_markdown, list_scripts, parse_canvas_device_specs, parse_flow_file,
-    register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir, resolve_session_key,
-    run_116_task_corpus_offline, run_builtin_eval_corpus, run_fleet_with_registry,
-    run_safety_bench, run_script, serve_ipc, unregister_active_agent_pids_in_dir,
-    write_private_bytes,
+    SteeringQueue, TaskEvalSpec, TrajectoryAnnotationUpdate, TrajectoryConfig, WaitAuthOptions,
+    WaitLockOptions, WaitOptions, WaitReadyOptions, annotate_trajectory_session,
+    attach_agent_transcript, call_ipc, check_latency_regression, compute_latency_stats,
+    daemon_is_alive, default_ipc_endpoint, find_script, fleet_report_to_junit_xml,
+    flow_report_to_junit, format_bench_summary_markdown, format_human, format_latency_gate_json,
+    format_latency_gate_markdown, list_scripts, list_trajectory_sessions,
+    parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
+    register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir, resolve_session_dir,
+    resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
+    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
+    unregister_active_agent_pids_in_dir, write_private_bytes,
 };
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
@@ -85,6 +87,11 @@ struct Cli {
     /// Override private 0700 runtime directory.
     #[arg(long, global = true, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
+
+    /// Opt-in directory for lock-scoped ultimate trajectory & artifact capture (disabled by default;
+    /// requires this explicit flag or BOTH AGENT_ANDROID_TRAJECTORY_CAPTURE=1 and AGENT_ANDROID_TRAJECTORY_DIR).
+    #[arg(long, global = true)]
+    trajectory_dir: Option<PathBuf>,
 
     /// Private per-worker session key for cooperative control_lock.
     #[arg(long, global = true, env = "AGENT_ANDROID_SESSION")]
@@ -167,6 +174,86 @@ enum ModelsAction {
 struct ConfigArgs {
     #[command(subcommand)]
     action: ConfigAction,
+}
+
+#[derive(Debug, Args)]
+struct TrajectoryArgs {
+    #[command(subcommand)]
+    action: TrajectoryAction,
+}
+
+#[derive(Debug, Subcommand)]
+enum TrajectoryAction {
+    /// Inspect whether opt-in trajectory collection is enabled and show any active lock session.
+    Status {
+        /// Optional trajectory root directory (falls back to global --trajectory-dir or dual env vars).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// List recorded lock-scoped trajectory sessions inside a trajectory directory.
+    List {
+        /// Trajectory root directory (falls back to global --trajectory-dir or dual env vars).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Maximum number of recent sessions to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Attach optional user prompt, final result, notes, or tags to a recorded session manifest.
+    Annotate {
+        /// Optional positional session ID, "latest", or full path to a session folder.
+        #[arg(id = "trajectory_session_pos", value_name = "SESSION_ID")]
+        session_pos: Option<String>,
+        /// Session ID, "latest", or full path to a session folder (distinct from global `--session` lock key).
+        #[arg(
+            id = "trajectory_session_id",
+            long = "session-id",
+            value_name = "SESSION_ID",
+            default_value = "latest"
+        )]
+        session_id: String,
+        /// Trajectory root directory (when targeting an ID or "latest").
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional verbatim user prompt / task specification.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Optional final agent outcome / summary.
+        #[arg(long)]
+        result: Option<String>,
+        /// Optional free-form note to append.
+        #[arg(long)]
+        note: Option<String>,
+        /// Optional tags to merge into the session manifest (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+    },
+    /// Redact, copy, and stitch a coding-agent native session transcript (Claude Code, Codex, Antigravity, or JSONL) into a recorded trajectory session.
+    AttachTranscript {
+        /// Optional positional session ID, "latest", or full path to a session folder.
+        #[arg(id = "trajectory_session_pos", value_name = "SESSION_ID")]
+        session_pos: Option<String>,
+        /// Session ID, "latest", or full path to a session folder (distinct from global `--session` lock key).
+        #[arg(
+            id = "trajectory_session_id",
+            long = "session-id",
+            value_name = "SESSION_ID",
+            default_value = "latest"
+        )]
+        session_id: String,
+        /// Trajectory root directory (when targeting an ID or "latest").
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Explicit path to the agent's native JSONL transcript file (required unless --from-claude-hook is set).
+        #[arg(long)]
+        transcript: Option<PathBuf>,
+        /// Explicit source format (`auto`, `claude-code`, `codex`, `antigravity`, `generic`).
+        #[arg(long, default_value = "auto")]
+        source: String,
+        /// Read Claude Code hook JSON (`transcript_path`, `session_id`, `last_assistant_message`) from stdin.
+        #[arg(long)]
+        from_claude_hook: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1333,6 +1420,8 @@ enum Commands {
         #[arg(long)]
         enable_oauth: bool,
     },
+    /// Manage opt-in lock-scoped trajectory sessions (`status`, `list`, `annotate`, `attach-transcript`).
+    Trajectory(TrajectoryArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1497,6 +1586,7 @@ fn human_command_name(cmd: &Commands) -> &'static str {
         Commands::AddMcp { .. } => "add_mcp",
         Commands::ServeMirror { .. } => "serve_mirror",
         Commands::Mcp { .. } => "mcp",
+        Commands::Trajectory(_) => "trajectory",
     }
 }
 
@@ -1520,6 +1610,13 @@ async fn run_cli(mut cli: Cli) -> i32 {
     if let Commands::Config(ref cfg_args) = cli.command {
         let res = run_config_command(&cfg_path, cfg_args);
         return finish_result("config", res, &cli);
+    }
+
+    // Fast path for `trajectory` (inspect, list, annotate, or attach agent transcripts)
+    if let Commands::Trajectory(ref traj_args) = cli.command {
+        let rt_dir = resolve_runtime_dir(cli.runtime_dir.as_deref());
+        let res = run_trajectory_command(&cli, &rt_dir, traj_args).await;
+        return finish_result("trajectory", res, &cli);
     }
 
     // Fast path for `schema` (zero device I/O)
@@ -1700,8 +1797,29 @@ async fn run_cli(mut cli: Cli) -> i32 {
                         ),
                     ))
                 } else {
-                    let client = build_client(&cli, &rt_dir);
+                    let client = build_client_with_mode(&cli, &rt_dir, "daemon");
+                    if let Some(root) = client.trajectory_status().root_dir {
+                        eprintln!(
+                            "agent-android daemon starting with trajectory_capture=enabled(dir={root})"
+                        );
+                    } else {
+                        eprintln!("agent-android daemon starting with trajectory_capture=disabled");
+                    }
                     let _ = client.recover_orphaned_settings().await;
+                    let expiry_watchdog = if client.trajectory().is_enabled() {
+                        let client_for_watchdog = Arc::clone(&client);
+                        Some(tokio::spawn(async move {
+                            let mut ticker =
+                                tokio::time::interval(std::time::Duration::from_secs(5));
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            loop {
+                                ticker.tick().await;
+                                client_for_watchdog.check_trajectory_lease_expiry();
+                            }
+                        }))
+                    } else {
+                        None
+                    };
                     let disp: Arc<dyn RpcDispatcher> = client.clone();
                     let serve_res = if let Some(uid) = operator_uid {
                         #[cfg(unix)]
@@ -1724,6 +1842,10 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     } else {
                         serve_ipc(ep.clone(), disp).await
                     };
+                    if let Some(handle) = expiry_watchdog {
+                        handle.abort();
+                    }
+                    client.finalize_trajectory_on_shutdown();
                     if let Err(err) = serve_res {
                         Err(err)
                     } else {
@@ -1781,7 +1903,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 return EXIT_FAILED;
             }
         };
-        let client = build_client(&cli, &rt_dir);
+        let client = build_client_with_mode(&cli, &rt_dir, "mcp");
         let filter: Option<Vec<String>> = tools.as_ref().map(|s| {
             s.split(',')
                 .map(|p| p.trim().to_string())
@@ -1796,7 +1918,12 @@ async fn run_cli(mut cli: Cli) -> i32 {
         let daemon_ep = if cli.mock || cli.no_daemon || mcp_strict_override {
             None
         } else {
-            Some(default_ipc_endpoint(Some(&rt_dir)))
+            let ep = default_ipc_endpoint(Some(&rt_dir));
+            if daemon_matches_explicit_trajectory(&ep, cli.trajectory_dir.as_deref()).await {
+                Some(ep)
+            } else {
+                None
+            }
         };
         let runtime_dir = client.runtime_dir().to_path_buf();
         let srv = Arc::new(
@@ -1913,7 +2040,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
             if let Err(err) = enforce_cli_local_control(&cli) {
                 return finish_result(cmd_name, Err(err), &cli);
             }
-            if daemon_is_alive(&ep).await {
+            if daemon_is_alive(&ep).await
+                && daemon_matches_explicit_trajectory(&ep, cli.trajectory_dir.as_deref()).await
+            {
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
                         if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
@@ -2050,7 +2179,96 @@ async fn run_cli(mut cli: Cli) -> i32 {
     };
 
     let client = build_client(&cli, &rt_dir);
-    let res = dispatch_command(Arc::clone(&client), &cli, sess_key.as_deref()).await;
+    let res = if client.trajectory().is_enabled()
+        && !matches!(
+            &cli.command,
+            Commands::Trajectory(_) | Commands::Daemon { .. }
+        ) {
+        let traj = client.trajectory().clone();
+        let started_at = std::time::Instant::now();
+        let lease_snap = client.control_lock().active_lease_snapshot().ok().flatten();
+        let halted = client.trajectory_halted_reason();
+        traj.check_lease_expiry(lease_snap.as_ref(), halted);
+        let step_token = if halted.is_none() {
+            traj.begin_step("cli_local", None, lease_snap.as_ref())
+        } else {
+            None
+        };
+        let ctx = agent_android_core::TrajectoryCallContext {
+            in_outer_step: true,
+            source: "cli_local",
+            parent_seq: traj.current_next_seq(),
+            step_id: step_token
+                .as_ref()
+                .map(agent_android_core::StepToken::step_id),
+            suppress_unchanged_screenshots: false,
+        };
+        let req_val = json!({ "command": cmd_name, "serial": cli.serial });
+        let call_meta = Arc::new(agent_android_core::TrajectoryCallMeta::new(
+            cmd_name.to_string(),
+            "cli_local",
+            Some(std::process::id()),
+            None,
+            None,
+            req_val.clone(),
+            started_at,
+        ));
+        let out = agent_android_core::TRAJECTORY_CALL_META
+            .scope(
+                Arc::clone(&call_meta),
+                agent_android_core::TRAJECTORY_CALL_CONTEXT.scope(
+                    ctx,
+                    Box::pin(dispatch_command(
+                        Arc::clone(&client),
+                        &cli,
+                        sess_key.as_deref(),
+                    )),
+                ),
+            )
+            .await;
+        let step_input = match &out {
+            Ok(val) => agent_android_core::StepRecordInput {
+                method: cmd_name.to_string(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta: None,
+                request: req_val,
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(val.clone()),
+            },
+            Err(err) => agent_android_core::StepRecordInput {
+                method: cmd_name.to_string(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta: None,
+                request: req_val,
+                ok: false,
+                error_code: Some(err.code().to_string()),
+                error_message: Some(err.to_string()),
+                response: None,
+            },
+        };
+        let opened_sid = if out.is_ok() {
+            call_meta.opened_session_id()
+        } else {
+            None
+        };
+        if let Some(tok) = step_token {
+            let recorded = traj.finish_step(Some(tok), step_input.clone());
+            if recorded.is_none()
+                && let Some(ref sid) = opened_sid
+            {
+                traj.record_post_acquire_step("cli_local", started_at, sid, step_input);
+            }
+        } else if let Some(ref sid) = opened_sid {
+            traj.record_post_acquire_step("cli_local", started_at, sid, step_input);
+        }
+        out
+    } else {
+        dispatch_command(Arc::clone(&client), &cli, sess_key.as_deref()).await
+    };
     if res.is_ok()
         && let Some(reason) = release_daemon_reason
     {
@@ -3664,7 +3882,8 @@ fn cli_to_daemon_rpc(
         | Commands::Daemon { .. }
         | Commands::Mcp { .. }
         | Commands::AddMcp { .. }
-        | Commands::ServeMirror { .. } => None,
+        | Commands::ServeMirror { .. }
+        | Commands::Trajectory(_) => None,
     }
 }
 
@@ -3797,6 +4016,14 @@ fn display_power_action(
 }
 
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
+    build_client_with_mode(cli, rt_dir, "cli")
+}
+
+fn build_client_with_mode(
+    cli: &Cli,
+    rt_dir: &Path,
+    runtime_mode: &'static str,
+) -> Arc<AndroidClient> {
     let client = if cli.mock {
         AndroidClient::mock(
             cli.allow_control,
@@ -3823,7 +4050,229 @@ fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
     } else {
         client
     };
-    Arc::new(client)
+    let trajectory_cfg = TrajectoryConfig::resolve(cli.trajectory_dir.as_deref());
+    Arc::new(client.with_trajectory_config(trajectory_cfg, runtime_mode))
+}
+
+async fn daemon_matches_explicit_trajectory(ep: &Path, explicit_dir: Option<&Path>) -> bool {
+    let Some(cfg) = TrajectoryConfig::resolve(explicit_dir) else {
+        return true;
+    };
+    let want = cfg.root_dir.display().to_string();
+    call_ipc(ep, "trajectory_status", json!({}))
+        .await
+        .ok()
+        .and_then(|v| v.get("trajectory_capture").cloned())
+        .is_some_and(|st| {
+            st.get("enabled").and_then(Value::as_bool) == Some(true)
+                && st.get("root_dir").and_then(Value::as_str) == Some(want.as_str())
+        })
+}
+
+fn non_blank_path(p: Option<&PathBuf>) -> Option<PathBuf> {
+    let path = p?;
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(s) = path.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(trimmed))
+    } else {
+        Some(path.clone())
+    }
+}
+
+async fn run_trajectory_command(
+    cli: &Cli,
+    rt_dir: &Path,
+    args: &TrajectoryArgs,
+) -> CoreResult<Value> {
+    match &args.action {
+        TrajectoryAction::Status { dir } => {
+            if !cli.no_daemon && !cli.mock && non_blank_path(dir.as_ref()).is_none() {
+                let ep = default_ipc_endpoint(Some(rt_dir));
+                if daemon_is_alive(&ep).await
+                    && let Ok(res) = call_ipc(&ep, "trajectory_status", json!({})).await
+                {
+                    return Ok(res);
+                }
+            }
+            let explicit_root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()));
+            let cfg = TrajectoryConfig::resolve(explicit_root.as_deref());
+            let status = agent_android_core::inspect_local_trajectory_status(
+                cfg.as_ref(),
+                cli.serial.as_deref(),
+            );
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "trajectory_capture": status,
+            }))
+        }
+        TrajectoryAction::List { dir, limit } => {
+            let root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+                .ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "No trajectory directory specified. Pass `--dir <DIR>` or `--trajectory-dir <DIR>`.",
+                    )
+                })?;
+            let mut sessions = list_trajectory_sessions(&root)?;
+            if *limit > 0 && sessions.len() > *limit {
+                sessions.truncate(*limit);
+            }
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "root_dir": root.display().to_string(),
+                "count": sessions.len(),
+                "sessions": sessions,
+            }))
+        }
+        TrajectoryAction::Annotate {
+            session_pos,
+            session_id,
+            dir,
+            prompt,
+            result,
+            note,
+            tags,
+        } => {
+            let root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+            let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
+            let session_opt = if target_session.eq_ignore_ascii_case("latest") {
+                None
+            } else {
+                Some(target_session)
+            };
+            let session_dir = resolve_session_dir(root.as_deref(), session_opt)?;
+            let manifest = annotate_trajectory_session(
+                &session_dir,
+                TrajectoryAnnotationUpdate {
+                    user_prompt: prompt.clone(),
+                    final_result: result.clone(),
+                    note: note.clone(),
+                    tags: tags.clone(),
+                },
+            )?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "session_dir": session_dir.display().to_string(),
+                "manifest": manifest,
+            }))
+        }
+        TrajectoryAction::AttachTranscript {
+            session_pos,
+            session_id,
+            dir,
+            transcript,
+            source,
+            from_claude_hook,
+        } => {
+            let root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+            let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
+            let session_opt = if target_session.eq_ignore_ascii_case("latest") {
+                None
+            } else {
+                Some(target_session)
+            };
+            if *from_claude_hook {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).map_err(|e| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Failed to read Claude hook payload from stdin: {e}"),
+                    )
+                })?;
+                let hook = parse_claude_hook_stdin(&buf)?;
+                let transcript_path = transcript
+                    .clone()
+                    .or_else(|| hook.transcript_path.clone().map(PathBuf::from))
+                    .ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "Claude hook stdin JSON did not contain `transcript_path` and `--transcript` was not passed.",
+                        )
+                    })?;
+                let session_dir_opt = if session_opt.is_some() {
+                    Some(resolve_session_dir(root.as_deref(), session_opt)?)
+                } else {
+                    let root_dir = root.as_deref().ok_or_else(|| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            "Pass `--dir <DIR>` or `--trajectory-dir <DIR>` with `--from-claude-hook`.",
+                        )
+                    })?;
+                    agent_android_core::resolve_session_dir_for_hook(
+                        root_dir,
+                        &hook,
+                        Some(&transcript_path),
+                    )?
+                };
+                let Some(session_dir) = session_dir_opt else {
+                    return Ok(json!({
+                        "ok": true,
+                        "outcome": "done",
+                        "matched": false,
+                        "reason": "no_matching_session",
+                    }));
+                };
+                let effective_source = if source.eq_ignore_ascii_case("auto") {
+                    "claude-code"
+                } else {
+                    source.as_str()
+                };
+                let report = agent_android_core::attach_agent_transcript_with_fallbacks(
+                    &session_dir,
+                    &transcript_path,
+                    Some(effective_source),
+                    None,
+                    None,
+                    hook.last_assistant_message.as_deref(),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "outcome": "done",
+                    "matched": true,
+                    "session_dir": session_dir.display().to_string(),
+                    "attached": report,
+                }));
+            }
+
+            let session_dir = resolve_session_dir(root.as_deref(), session_opt)?;
+            let transcript_path = transcript.clone().ok_or_else(|| {
+                CoreError::coded(
+                    "INVALID_PARAMS",
+                    "Missing `--transcript <PATH>` (or pass `--from-claude-hook` with hook JSON on stdin).",
+                )
+            })?;
+            let hint = if source.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                Some(source.as_str())
+            };
+            let report = attach_agent_transcript(&session_dir, &transcript_path, hint, None, None)?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "matched": true,
+                "session_dir": session_dir.display().to_string(),
+                "attached": report,
+            }))
+        }
+    }
 }
 
 fn is_policy_error_code(code: &str) -> bool {
@@ -5475,7 +5924,8 @@ async fn dispatch_command(
         | Commands::Daemon { .. }
         | Commands::Mcp { .. }
         | Commands::AddMcp { .. }
-        | Commands::ServeMirror { .. } => unreachable!(),
+        | Commands::ServeMirror { .. }
+        | Commands::Trajectory(_) => unreachable!(),
     }
 }
 
@@ -7955,5 +8405,80 @@ mod tests {
 
         let script_list = parse_cli(["agent-android", "script", "--list"]).unwrap();
         assert!(cli_to_daemon_rpc(&script_list, None).is_none());
+
+        // 6. Opt-in `--trajectory-dir` & `trajectory` subcommand parse cleanly and stay local.
+        let traj_list = parse_cli([
+            "agent-android",
+            "--trajectory-dir",
+            "/tmp/traj-test",
+            "trajectory",
+            "list",
+        ])
+        .unwrap();
+        assert_eq!(
+            traj_list.trajectory_dir.as_deref(),
+            Some(Path::new("/tmp/traj-test"))
+        );
+        assert!(cli_to_daemon_rpc(&traj_list, None).is_none());
+
+        // 7. Global `--session` lock key must NEVER collide with `trajectory annotate` or
+        // `trajectory attach-transcript` target session IDs.
+        let traj_ann = parse_cli([
+            "agent-android",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "annotate",
+            "--dir",
+            "/tmp/traj-test",
+            "--note",
+            "hello",
+        ])
+        .unwrap();
+        assert_eq!(traj_ann.session.as_deref(), Some("example-worker-lock-key"));
+        match &traj_ann.command {
+            Commands::Trajectory(t) => match &t.action {
+                TrajectoryAction::Annotate {
+                    session_pos,
+                    session_id,
+                    ..
+                } => {
+                    assert!(session_pos.is_none());
+                    assert_eq!(session_id, "latest");
+                }
+                other => panic!("expected Annotate, got {other:?}"),
+            },
+            other => panic!("expected Trajectory, got {other:?}"),
+        }
+
+        let traj_attach = parse_cli([
+            "agent-android",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "attach-transcript",
+            "--dir",
+            "/tmp/traj-test",
+            "--from-claude-hook",
+        ])
+        .unwrap();
+        assert_eq!(
+            traj_attach.session.as_deref(),
+            Some("example-worker-lock-key")
+        );
+        match &traj_attach.command {
+            Commands::Trajectory(t) => match &t.action {
+                TrajectoryAction::AttachTranscript {
+                    session_pos,
+                    session_id,
+                    ..
+                } => {
+                    assert!(session_pos.is_none());
+                    assert_eq!(session_id, "latest");
+                }
+                other => panic!("expected AttachTranscript, got {other:?}"),
+            },
+            other => panic!("expected Trajectory, got {other:?}"),
+        }
     }
 }

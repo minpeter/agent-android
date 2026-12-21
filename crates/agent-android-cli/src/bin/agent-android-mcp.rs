@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_android_core::{
-    AndroidClient, ApprovalPolicyMode, default_ipc_endpoint, register_active_agent_pids_in_dir,
-    unregister_active_agent_pids_in_dir,
+    AndroidClient, ApprovalPolicyMode, TrajectoryConfig, default_ipc_endpoint,
+    register_active_agent_pids_in_dir, unregister_active_agent_pids_in_dir,
 };
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, serve_http_mcp_with_options, validate_catalog,
@@ -57,6 +57,11 @@ struct McpCli {
     /// Override private 0700 runtime directory.
     #[arg(long, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
+
+    /// Opt-in directory for lock-scoped ultimate trajectory & artifact capture (disabled by default;
+    /// requires this explicit flag or BOTH AGENT_ANDROID_TRAJECTORY_CAPTURE=1 and AGENT_ANDROID_TRAJECTORY_DIR).
+    #[arg(long)]
+    trajectory_dir: Option<PathBuf>,
 
     /// MCP tool name prefix (default: android_; pass phone_ for single-device parity).
     #[arg(long, default_value = "android_")]
@@ -111,25 +116,29 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    let client = Arc::new(if args.mock || args.print_tools {
-        AndroidClient::mock(
-            args.allow_control,
-            args.strict_block,
-            args.dry_run,
-            args.lock_package,
-            args.runtime_dir.as_deref(),
-        )
-    } else {
-        AndroidClient::adb_with_options(
-            args.serial,
-            args.allow_control,
-            args.strict_block,
-            args.dry_run,
-            args.lock_package,
-            args.runtime_dir.as_deref(),
-            args.direct_adb,
-        )
-    });
+    let trajectory_cfg = TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
+    let client = Arc::new(
+        (if args.mock || args.print_tools {
+            AndroidClient::mock(
+                args.allow_control,
+                args.strict_block,
+                args.dry_run,
+                args.lock_package,
+                args.runtime_dir.as_deref(),
+            )
+        } else {
+            AndroidClient::adb_with_options(
+                args.serial,
+                args.allow_control,
+                args.strict_block,
+                args.dry_run,
+                args.lock_package,
+                args.runtime_dir.as_deref(),
+                args.direct_adb,
+            )
+        })
+        .with_trajectory_config(trajectory_cfg, "mcp"),
+    );
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {
         s.split(',')
@@ -148,7 +157,29 @@ async fn main() -> Result<()> {
     {
         None
     } else {
-        Some(default_ipc_endpoint(args.runtime_dir.as_deref()))
+        let ep = default_ipc_endpoint(args.runtime_dir.as_deref());
+        // If trajectory capture is opted in (via `--trajectory-dir` OR dual env vars) and the
+        // running daemon does not have matching trajectory capture enabled, stay in-process so
+        // capture is never silently dropped.
+        if let Some(wanted_traj) = TrajectoryConfig::resolve(args.trajectory_dir.as_deref()) {
+            let want_norm = wanted_traj.root_dir.display().to_string();
+            let daemon_matches = if agent_android_core::ipc::daemon_is_alive(&ep).await {
+                agent_android_core::ipc::call_ipc(&ep, "trajectory_status", serde_json::json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("trajectory_capture").cloned())
+                    .is_some_and(|st| {
+                        st.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                            && st.get("root_dir").and_then(serde_json::Value::as_str)
+                                == Some(want_norm.as_str())
+                    })
+            } else {
+                false
+            };
+            if daemon_matches { Some(ep) } else { None }
+        } else {
+            Some(ep)
+        }
     };
     let runtime_dir = client.runtime_dir().to_path_buf();
     let server = Arc::new(

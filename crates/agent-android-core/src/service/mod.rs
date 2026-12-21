@@ -613,6 +613,7 @@ pub struct AndroidClient {
     takeover_guard: Arc<TakeoverObservationGuard>,
     approval_broker: Arc<ApprovalBroker>,
     aoa_pool: Arc<Mutex<HashMap<String, AoaHidSessionPool<AnyAoaTransport>>>>,
+    trajectory: crate::trajectory::TrajectoryCollector,
     #[cfg(test)]
     skip_lineage_check_for_test: bool,
 }
@@ -752,6 +753,7 @@ impl AndroidClient {
             takeover_guard,
             approval_broker,
             aoa_pool: Arc::new(Mutex::new(HashMap::new())),
+            trajectory: crate::trajectory::TrajectoryCollector::disabled(),
             #[cfg(test)]
             skip_lineage_check_for_test: false,
         }
@@ -811,6 +813,7 @@ impl AndroidClient {
             takeover_guard: Arc::clone(&self.takeover_guard),
             approval_broker: Arc::clone(&self.approval_broker),
             aoa_pool: Arc::clone(&self.aoa_pool),
+            trajectory: self.trajectory.share_for_canvas(),
             #[cfg(test)]
             skip_lineage_check_for_test: self.skip_lineage_check_for_test,
         }
@@ -861,9 +864,73 @@ impl AndroidClient {
             takeover_guard: Arc::clone(&self.takeover_guard),
             approval_broker: Arc::clone(&self.approval_broker),
             aoa_pool: Arc::clone(&self.aoa_pool),
+            trajectory: self.trajectory.clone(),
             #[cfg(test)]
             skip_lineage_check_for_test: self.skip_lineage_check_for_test,
         })
+    }
+
+    /// Explicitly configure opt-in trajectory & diagnostic collection ("ultimate mode").
+    ///
+    /// Strictly disabled when `config` is `None`.
+    #[must_use]
+    pub fn with_trajectory_config(
+        mut self,
+        config: Option<crate::trajectory::TrajectoryConfig>,
+        runtime_mode: &'static str,
+    ) -> Self {
+        self.trajectory = crate::trajectory::TrajectoryCollector::new(
+            config,
+            "agent-android",
+            env!("CARGO_PKG_VERSION"),
+            "android",
+            self.serial.clone(),
+            runtime_mode,
+            self.policy.allow_control,
+            self.policy.dry_run,
+            self.backend.is_mock(),
+        );
+        self
+    }
+
+    /// Return current opt-in trajectory capture status (safe public snapshot).
+    pub fn trajectory_status(&self) -> crate::trajectory::TrajectoryStatus {
+        self.trajectory.status()
+    }
+
+    /// Access the underlying trajectory collector (no-op when disabled).
+    pub fn trajectory(&self) -> &crate::trajectory::TrajectoryCollector {
+        &self.trajectory
+    }
+
+    /// Access the cooperative control lock (for trajectory/MCP status checks).
+    pub fn control_lock(&self) -> &ControlLock {
+        &self.control_lock
+    }
+
+    /// Determine whether an operator halt (`estop` or `paused_by_human`) is currently active.
+    pub fn trajectory_halted_reason(&self) -> Option<&'static str> {
+        if self.estop.check_fast().is_err() {
+            Some("estop")
+        } else if self.policy.is_paused() {
+            Some("paused_by_human")
+        } else {
+            None
+        }
+    }
+
+    /// Check whether an active trajectory session's lock has expired (called by daemon watchdog).
+    pub fn check_trajectory_lease_expiry(&self) {
+        if self.trajectory.is_enabled() {
+            let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory
+                .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
+        }
+    }
+
+    /// Finalize ONLY an in-memory active trajectory session owned by this long-lived process.
+    pub fn finalize_trajectory_on_shutdown(&self) {
+        self.trajectory.on_process_shutdown();
     }
 
     /// Override the minimum inter-action interval (in milliseconds) for deterministic harnesses

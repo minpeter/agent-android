@@ -208,9 +208,12 @@ pub async fn run_script(
     opts: ScriptRunOptions,
 ) -> CoreResult<ScriptRunResult> {
     let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || run_script_blocking(client, &code, opts, handle))
-        .await
-        .map_err(|e| CoreError::coded("SCRIPT_PANIC", format!("script task failed: {e}")))?
+    let parent_ctx = crate::trajectory::current_call_context();
+    tokio::task::spawn_blocking(move || {
+        run_script_blocking(client, &code, opts, handle, parent_ctx)
+    })
+    .await
+    .map_err(|e| CoreError::coded("SCRIPT_PANIC", format!("script task failed: {e}")))?
 }
 
 #[cfg(feature = "scripting")]
@@ -237,9 +240,22 @@ fn collect_observed_refs(val: &Value, refs: &mut HashSet<String>) {
 }
 
 #[cfg(feature = "scripting")]
+fn block_on_scoped<F, T>(
+    handle: &tokio::runtime::Handle,
+    parent_ctx: crate::trajectory::TrajectoryCallContext,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    handle.block_on(crate::trajectory::TRAJECTORY_CALL_CONTEXT.scope(parent_ctx, fut))
+}
+
+#[cfg(feature = "scripting")]
 #[allow(clippy::too_many_arguments)]
 fn block_on_with_script_guards<F, T>(
     handle: &tokio::runtime::Handle,
+    parent_ctx: crate::trajectory::TrajectoryCallContext,
     deadline: Instant,
     taint: &Option<Arc<AtomicBool>>,
     pause: &Option<Arc<AtomicBool>>,
@@ -254,7 +270,7 @@ fn block_on_with_script_guards<F, T>(
 where
     F: std::future::Future<Output = CoreResult<T>>,
 {
-    handle.block_on(async move {
+    block_on_scoped(handle, parent_ctx, async move {
         let mut fut = Box::pin(fut);
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -302,6 +318,7 @@ fn run_script_blocking(
     code: &str,
     mut opts: ScriptRunOptions,
     handle: tokio::runtime::Handle,
+    parent_ctx: crate::trajectory::TrajectoryCallContext,
 ) -> CoreResult<ScriptRunResult> {
     use rquickjs::{Context, Function, Object, Runtime};
     use std::sync::Mutex;
@@ -608,6 +625,7 @@ fn run_script_blocking(
                         w.timeout = Some(w.timeout.map_or(rem_s, |t| t.min(rem_s)));
                         block_on_with_script_guards(
                             &handle_cb,
+                            parent_ctx,
                             deadline,
                             &taint_cb,
                             &pause_cb,
@@ -642,6 +660,7 @@ fn run_script_blocking(
                         w.timeout = Some(w.timeout.map_or(rem_s, |t| t.min(rem_s)));
                         block_on_with_script_guards(
                             &handle_cb,
+                            parent_ctx,
                             deadline,
                             &taint_cb,
                             &pause_cb,
@@ -660,7 +679,7 @@ fn run_script_blocking(
                         .get("serial")
                         .and_then(Value::as_str)
                         .or(serial_cb.as_deref());
-                    handle_cb.block_on(client_cb.status(eff_serial, sk_cb.as_deref()))
+                    block_on_scoped(&handle_cb, parent_ctx, client_cb.status(eff_serial, sk_cb.as_deref()))
                 }
                 "observe" => {
                     let mut o: ObserveOptions = serde_json::from_value(parsed).unwrap_or_default();
@@ -671,8 +690,7 @@ fn run_script_blocking(
                     if restrict_out {
                         o.restrict_output_to_runtime = true;
                     }
-                    let r = handle_cb
-                        .block_on(client_cb.observe(&o))
+                    let r = block_on_scoped(&handle_cb, parent_ctx, client_cb.observe(&o))
                         .map(|(obs, _)| obs);
                     if let Ok(ref val) = r {
                         let mut guard = refs_cb.lock().unwrap();
@@ -692,15 +710,19 @@ fn run_script_blocking(
                         .get("display_id")
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
-                    let r = handle_cb.block_on(client_cb.read(
-                        eff_serial,
-                        app_only,
-                        inter,
-                        false,
-                        false,
-                        Some(1500),
-                        display_id,
-                    ));
+                    let r = block_on_scoped(
+                        &handle_cb,
+                        parent_ctx,
+                        client_cb.read(
+                            eff_serial,
+                            app_only,
+                            inter,
+                            false,
+                            false,
+                            Some(1500),
+                            display_id,
+                        ),
+                    );
                     if let Ok(ref val) = r {
                         let mut guard = refs_cb.lock().unwrap();
                         collect_observed_refs(val, &mut guard);
@@ -717,14 +739,18 @@ fn run_script_blocking(
                         .get("display_id")
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
-                    let r = handle_cb.block_on(client_cb.find(
-                        sel,
-                        eff_serial,
-                        false,
-                        None,
-                        false,
-                        display_id,
-                    ));
+                    let r = block_on_scoped(
+                        &handle_cb,
+                        parent_ctx,
+                        client_cb.find(
+                            sel,
+                            eff_serial,
+                            false,
+                            None,
+                            false,
+                            display_id,
+                        ),
+                    );
                     if let Ok(ref val) = r {
                         let mut guard = refs_cb.lock().unwrap();
                         collect_observed_refs(val, &mut guard);
@@ -756,17 +782,21 @@ fn run_script_blocking(
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
                     let method = parsed.get("method").and_then(Value::as_str);
-                    let r = handle_cb.block_on(client_cb.find_visual(
-                        eff_serial,
-                        tmpl,
-                        color,
-                        tol,
-                        min_score,
-                        max_matches,
-                        display_id,
-                        restrict_out,
-                        method,
-                    ));
+                    let r = block_on_scoped(
+                        &handle_cb,
+                        parent_ctx,
+                        client_cb.find_visual(
+                            eff_serial,
+                            tmpl,
+                            color,
+                            tol,
+                            min_score,
+                            max_matches,
+                            display_id,
+                            restrict_out,
+                            method,
+                        ),
+                    );
                     if let Ok(ref val) = r {
                         let mut guard = refs_cb.lock().unwrap();
                         collect_observed_refs(val, &mut guard);
@@ -786,7 +816,11 @@ fn run_script_blocking(
                                 .to_string();
                         }
                     };
-                    handle_cb.block_on(client_cb.eval_task(&spec, eff_serial.as_deref()))
+                    block_on_scoped(
+                        &handle_cb,
+                        parent_ctx,
+                        client_cb.eval_task(&spec, eff_serial.as_deref()),
+                    )
                 }
                 "act" => {
                     let mut act: AndroidAction = match serde_json::from_value(parsed) {
@@ -824,7 +858,7 @@ fn run_script_blocking(
                     if restrict_out || is_push {
                         act.restrict_output_to_runtime = true;
                     }
-                    handle_cb.block_on(client_cb.act(&act))
+                    block_on_scoped(&handle_cb, parent_ctx, client_cb.act(&act))
                 }
                 "fill_secret" => {
                     let mut req: FillSecretRequest = match serde_json::from_value(parsed) {
@@ -858,7 +892,7 @@ fn run_script_blocking(
                     if req.session_key.is_none() {
                         req.session_key = sk_cb.clone();
                     }
-                    handle_cb.block_on(client_cb.fill_secret(req))
+                    block_on_scoped(&handle_cb, parent_ctx, client_cb.fill_secret(req))
                 }
                 "control_lock" => {
                     let op = parsed
@@ -888,6 +922,7 @@ fn run_script_blocking(
                             w.timeout = Some(w.timeout.map_or(rem_s, |t| t.min(rem_s)));
                             block_on_with_script_guards(
                                 &handle_cb,
+                                parent_ctx,
                                 deadline,
                                 &taint_cb,
                                 &pause_cb,
@@ -902,8 +937,10 @@ fn run_script_blocking(
                             .and_then(|r| Ok(serde_json::to_value(r)?))
                         }
                     } else {
-                        handle_cb
-                            .block_on(client_cb.control_lock_op(
+                        block_on_scoped(
+                            &handle_cb,
+                            parent_ctx,
+                            client_cb.control_lock_op(
                                 op,
                                 eff_sk,
                                 parsed.get("owner").and_then(Value::as_str),
@@ -913,8 +950,9 @@ fn run_script_blocking(
                                     .get("end_keep_awake")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
-                            ))
-                            .and_then(|r| Ok(serde_json::to_value(r)?))
+                            ),
+                        )
+                        .and_then(|r| Ok(serde_json::to_value(r)?))
                     }
                 }
                 other => Err(CoreError::coded(
