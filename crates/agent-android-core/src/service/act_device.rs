@@ -400,6 +400,29 @@ impl AndroidClient {
         ttl: Option<u64>,
         end_keep_awake: bool,
     ) -> CoreResult<ControlLockResponse> {
+        self.control_lock_op_with_process(
+            operation,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            end_keep_awake,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn control_lock_op_with_process(
+        &self,
+        operation: &str,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        end_keep_awake: bool,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
         let is_mutating = matches!(op.as_str(), "acquire" | "preempt" | "renew")
             || (op == "release" && end_keep_awake);
@@ -416,10 +439,21 @@ impl AndroidClient {
         };
         let mut resp = match op.as_str() {
             "renew" => self.control_lock.renew(session_key, ttl)?,
-            "preempt" => self.control_lock.preempt(session_key, owner, reason, ttl)?,
-            _ => self
-                .control_lock
-                .change(operation, session_key, owner, reason, ttl)?,
+            "preempt" => self.control_lock.preempt_with_process(
+                session_key,
+                owner,
+                reason,
+                ttl,
+                owner_process,
+            )?,
+            _ => self.control_lock.change_with_process(
+                operation,
+                session_key,
+                owner,
+                reason,
+                ttl,
+                owner_process,
+            )?,
         };
         if matches!(op.as_str(), "acquire" | "preempt" | "renew") && resp.ok {
             if let Some(ep) = resp.control_epoch {
@@ -496,6 +530,14 @@ impl AndroidClient {
         &self,
         opts: &WaitLockOptions,
     ) -> CoreResult<ControlLockWaitResponse> {
+        self.wait_control_lock_with_process(opts, None).await
+    }
+
+    pub async fn wait_control_lock_with_process(
+        &self,
+        opts: &WaitLockOptions,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockWaitResponse> {
         if opts.auto_acquire {
             self.enforce_control_enabled_and_not_paused("control_lock:wait")?;
         }
@@ -504,7 +546,10 @@ impl AndroidClient {
         } else {
             None
         };
-        let resp = self.control_lock.wait(opts).await?;
+        let resp = self
+            .control_lock
+            .wait_with_process(opts, owner_process)
+            .await?;
         if resp.acquired
             && let Some(ep) = resp.control_epoch
         {

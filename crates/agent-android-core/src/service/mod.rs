@@ -37,7 +37,10 @@ use serde_json::Value;
 
 use crate::approval::{APPROVALS_FILENAME, ApprovalBroker};
 use crate::backend::{AdbBackend, AndroidBackend, MockAndroidBackend};
-use crate::control_lock::{ControlLock, KeepAwakeManager};
+use crate::control_lock::{
+    AdmitOutcome, AutoAdmitRequest, ControlLock, KeepAwakeManager, LockOpClass, LockPolicy,
+    ProcessIdentity, process_start_ticks,
+};
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::estop::EstopController;
 use crate::eval::Postcondition;
@@ -587,6 +590,7 @@ impl AoaControlTransport for AnyAoaTransport {
 pub struct AndroidClient {
     backend: Arc<dyn AndroidBackend>,
     policy: ControlPolicy,
+    lock_policy: LockPolicy,
     runtime_dir: PathBuf,
     serial: Option<String>,
     control_lock: ControlLock,
@@ -725,6 +729,7 @@ impl AndroidClient {
         Self {
             backend,
             policy,
+            lock_policy: LockPolicy::from_env_or(LockPolicy::Advisory),
             runtime_dir,
             serial,
             control_lock,
@@ -787,6 +792,7 @@ impl AndroidClient {
         Self {
             backend: Arc::clone(&self.backend),
             policy: self.policy.fork_for_device(),
+            lock_policy: self.lock_policy,
             runtime_dir: self.runtime_dir.clone(),
             serial: Some(serial.to_string()),
             control_lock: ControlLock::new(&self.runtime_dir, is_mock),
@@ -833,6 +839,7 @@ impl AndroidClient {
         Arc::new(Self {
             backend: Arc::clone(&self.backend),
             policy,
+            lock_policy: self.lock_policy,
             runtime_dir: self.runtime_dir.clone(),
             serial: self.serial.clone(),
             control_lock: ControlLock::new(&self.runtime_dir, is_mock),
@@ -906,6 +913,306 @@ impl AndroidClient {
     /// Access the cooperative control lock (for trajectory/MCP status checks).
     pub fn control_lock(&self) -> &ControlLock {
         &self.control_lock
+    }
+
+    /// Configure the unheld control-lock admission policy (`auto`, `strict`, `advisory`).
+    #[must_use]
+    pub fn with_lock_policy(mut self, policy: LockPolicy) -> Self {
+        self.lock_policy = policy;
+        self
+    }
+
+    /// Active unheld control-lock admission policy for this client.
+    pub fn lock_policy(&self) -> LockPolicy {
+        self.lock_policy
+    }
+
+    /// Resolve effective lock policy with monotonic clamping so a looser caller can never
+    /// downgrade a stricter server (`Advisory < Auto < Strict`).
+    pub fn effective_lock_policy(&self, requested: Option<LockPolicy>) -> LockPolicy {
+        match requested {
+            Some(req) => self.lock_policy.max_strictness(req),
+            None => self.lock_policy,
+        }
+    }
+
+    /// Classify an Android RPC/tool call for adaptive control-lock admission.
+    pub fn classify_lock_op(method: &str, params: &Value) -> LockOpClass {
+        let lower = method.trim().to_ascii_lowercase();
+        let m = lower
+            .strip_prefix("android_")
+            .or_else(|| lower.strip_prefix("phone_"))
+            .unwrap_or(&lower);
+        let action_str = params
+            .get("action")
+            .or_else(|| params.get("operation"))
+            .or_else(|| params.get("op"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let execute_flag = params
+            .get("execute")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match m {
+            "control_lock" | "wait_ready" => LockOpClass::LockControl,
+            "fill_secret" => LockOpClass::Secret,
+            "ping"
+            | "daemon_status"
+            | "trajectory_status"
+            | "sleep"
+            | "daemon_sleep"
+            | "shutdown"
+            | "daemon_stop"
+            | "devices"
+            | "capabilities"
+            | "doctor"
+            | "status"
+            | "apps"
+            | "qa"
+            | "pause"
+            | "resume"
+            | "estop"
+            | "estop_trigger"
+            | "estop_status"
+            | "estop_clear"
+            | "estop_clear_local"
+            | "quarantine_status"
+            | "quarantine_clear"
+            | "quarantine_clear_local"
+            | "approvals_list"
+            | "approvals_decide"
+            | "approval_decide"
+            | "steering_push"
+            | "steer"
+            | "steering_peek"
+            | "steering"
+            | "list_cameras"
+            | "cameras"
+            | "diagnose"
+            | "manage_workflows" => LockOpClass::PassiveRead,
+            "logcat" => {
+                if matches!(action_str.as_str(), "start" | "stop" | "clear") {
+                    LockOpClass::Mutating
+                } else {
+                    LockOpClass::PassiveRead
+                }
+            }
+            "canvas" => {
+                if action_str == "act" {
+                    LockOpClass::Mutating
+                } else if action_str == "observe" {
+                    LockOpClass::InteractiveRead
+                } else {
+                    LockOpClass::PassiveRead
+                }
+            }
+            "dnd" | "record" | "display_power" => {
+                if action_str.is_empty() || action_str == "status" {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "connect" => {
+                if action_str.is_empty()
+                    || matches!(action_str.as_str(), "status" | "list" | "devices")
+                {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "vdisplay" => {
+                // Empty `vdisplay` action defaults to `"create"` in RPC dispatch.
+                if matches!(action_str.as_str(), "status" | "list") {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "otg" => {
+                if action_str.is_empty()
+                    || matches!(
+                        action_str.as_str(),
+                        "status" | "list" | "devices" | "check" | "probe"
+                    )
+                {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "script" => {
+                let list_only = params
+                    .get("list_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let has_show = params
+                    .get("show")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if list_only || has_show {
+                    LockOpClass::PassiveRead
+                } else {
+                    LockOpClass::Mutating
+                }
+            }
+            "visual_query" | "visual_ground" | "vision_dag" | "run_vision_dag" => {
+                if execute_flag {
+                    LockOpClass::Mutating
+                } else {
+                    LockOpClass::InteractiveRead
+                }
+            }
+            "observe" | "read" | "read_fast" | "ax" | "find" | "find_visual" | "icons" | "wait"
+            | "wait_auth" | "pull" | "pull_file" | "screenshot_fast" | "visual_assert"
+            | "audio_listen" | "eval" | "eval_task" => LockOpClass::InteractiveRead,
+            _ => LockOpClass::Mutating,
+        }
+    }
+
+    /// Enforce E-STOP + adaptive/strict/advisory control-lock admission **before** opening a
+    /// trajectory step or dispatching an interactive/mutating device call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_admitted_for_call(
+        &self,
+        method: &str,
+        params: &Value,
+        policy_override: Option<LockPolicy>,
+        client_allow_auto_acquire: bool,
+        session_key: Option<&str>,
+        owner_hint: Option<&str>,
+        owner_process: Option<ProcessIdentity>,
+        trajectory_source: &'static str,
+    ) -> CoreResult<AdmitOutcome> {
+        let op_class = Self::classify_lock_op(method, params);
+        if matches!(
+            op_class,
+            LockOpClass::PassiveRead | LockOpClass::LockControl
+        ) {
+            return Ok(AdmitOutcome::UnheldAdmitted);
+        }
+        // Reconcile on-disk active trajectory session against external E-STOP/pause/expiry
+        // BEFORE early-returning on admission errors so halted sessions always finalize cleanly.
+        if self.trajectory.is_enabled() {
+            let halted = self.trajectory_halted_reason();
+            if halted.is_some() {
+                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                self.trajectory.check_lease_expiry(snap.as_ref(), halted);
+            }
+        }
+        self.estop.check_fast()?;
+        let effective_policy = self.effective_lock_policy(policy_override);
+        let allow_auto_acquire =
+            self.policy.allow_control && client_allow_auto_acquire && !self.policy.is_paused();
+        let outcome = self.control_lock.admit_or_auto_acquire(&AutoAdmitRequest {
+            policy: effective_policy,
+            op_class,
+            allow_auto_acquire,
+            session_key,
+            owner_hint,
+            reason_hint: method,
+            owner_process,
+            ttl_override: None,
+        })?;
+        if let AdmitOutcome::AutoAcquired {
+            ref snapshot,
+            ref previous,
+            control_epoch,
+        } = outcome
+        {
+            self.record_observed_epoch(session_key, control_epoch);
+            if self.trajectory.is_enabled() {
+                self.trajectory.on_lock_acquired_with_prev(
+                    snapshot,
+                    previous.as_ref(),
+                    trajectory_source,
+                );
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Release the control lock if and only if it is currently held by `session_key`.
+    pub async fn release_control_lock_if_owned(&self, session_key: &str) {
+        let trimmed = session_key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(Some(st)) = self.control_lock.status(Some(trimmed))
+            && st.mine
+        {
+            let _ = self
+                .control_lock_op("release", Some(trimmed), None, None, None, false)
+                .await;
+        }
+    }
+
+    /// Returns `true` when `code` represents a pre-execution validation, policy, or approval
+    /// rejection (no action was sent to the device).
+    pub fn is_preflight_rejection_code(code: &str) -> bool {
+        matches!(
+            code,
+            "INVALID_PARAMS"
+                | "UNSAFE_OUTPUT_PATH"
+                | "PATH_CONFINEMENT"
+                | "UNSAFE_PATH"
+                | "UNSAFE_REMOTE_PATH"
+                | "UNSUPPORTED"
+                | "UNKNOWN_TOOL"
+                | "CONTROL_DISABLED"
+                | "READ_ONLY"
+                | "PAUSED_BY_HUMAN"
+                | "ESTOP_ACTIVE"
+                | "BLOCKED_SENSITIVE_APP"
+                | "APPROVAL_BINDING_MISMATCH"
+                | "APPROVAL_ALREADY_CONSUMED"
+                | "APPROVAL_EXPIRED"
+                | "PIN_ENTRY_BLOCKED"
+                | "SCRIPT_NOT_FOUND"
+                | "SCRIPT_ASYNC_UNSUPPORTED"
+                | "SCRIPT_READ_ONLY"
+        )
+    }
+
+    /// Roll back a freshly `AutoAcquired` lease when the very call that created it fails with a
+    /// pre-execution validation/policy/approval rejection before touching the device.
+    /// Returns `true` when the lease was rolled back (so callers skip recording an empty step).
+    pub fn maybe_rollback_auto_acquire(
+        &self,
+        admit: &AdmitOutcome,
+        session_key: Option<&str>,
+        err: &CoreError,
+    ) -> bool {
+        if !Self::is_preflight_rejection_code(err.code()) {
+            return false;
+        }
+        let AdmitOutcome::AutoAcquired {
+            snapshot,
+            control_epoch,
+            ..
+        } = admit
+        else {
+            return false;
+        };
+        let Some(sk) = session_key else {
+            return false;
+        };
+        if let Ok(true) = self.control_lock.rollback_auto_lease(sk, *control_epoch) {
+            self.clear_observed_epoch(Some(sk), Some(*control_epoch));
+            if self.trajectory.is_enabled() {
+                self.trajectory.discard_empty_or_end_for(
+                    &snapshot.owner_hash,
+                    snapshot.control_epoch,
+                    "preflight_rollback",
+                    "completed",
+                );
+            }
+            return true;
+        }
+        false
     }
 
     /// Determine whether an operator halt (`estop` or `paused_by_human`) is currently active.

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_android_core::{
-    AndroidClient, ApprovalPolicyMode, TrajectoryConfig, default_ipc_endpoint,
-    register_active_agent_pids_in_dir, unregister_active_agent_pids_in_dir,
+    AndroidClient, ApprovalPolicyMode, LOCK_POLICY_ENV, LockPolicy, TrajectoryConfig,
+    default_ipc_endpoint, register_active_agent_pids_in_dir, unregister_active_agent_pids_in_dir,
 };
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, serve_http_mcp_with_options, validate_catalog,
@@ -57,6 +57,10 @@ struct McpCli {
     /// Override private 0700 runtime directory.
     #[arg(long, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
+
+    /// Unheld control-lock admission policy: `auto` (default sliding lease), `strict` (require explicit lock), or `advisory`.
+    #[arg(long, env = LOCK_POLICY_ENV)]
+    lock_policy: Option<String>,
 
     /// Opt-in directory for lock-scoped ultimate trajectory & artifact capture (disabled by default;
     /// requires this explicit flag or BOTH AGENT_ANDROID_TRAJECTORY_CAPTURE=1 and AGENT_ANDROID_TRAJECTORY_DIR).
@@ -116,6 +120,20 @@ async fn main() -> Result<()> {
         )
     })?;
 
+    let lock_policy = match args.lock_policy.as_deref() {
+        Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown --lock-policy {:?} (expected auto|strict|advisory)",
+                raw
+            )
+        })?,
+        None => LockPolicy::from_env_or(LockPolicy::Auto),
+    };
+    if tool_profile == ToolProfile::Compact && lock_policy == LockPolicy::Strict {
+        anyhow::bail!(
+            "--profile compact omits android_control_lock and cannot be combined with --lock-policy strict; use --lock-policy auto or --profile full"
+        );
+    }
     let trajectory_cfg = TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
     let client = Arc::new(
         (if args.mock || args.print_tools {
@@ -137,6 +155,7 @@ async fn main() -> Result<()> {
                 args.direct_adb,
             )
         })
+        .with_lock_policy(lock_policy)
         .with_trajectory_config(trajectory_cfg, "mcp"),
     );
 
@@ -184,6 +203,7 @@ async fn main() -> Result<()> {
     let runtime_dir = client.runtime_dir().to_path_buf();
     let server = Arc::new(
         McpServer::new(client, args.tool_prefix, filter.as_deref(), profile)
+            .with_lock_policy(lock_policy)
             .with_tool_profile(tool_profile)
             .with_optional_daemon_endpoint(daemon_ep),
     );

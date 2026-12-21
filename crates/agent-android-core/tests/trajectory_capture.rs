@@ -36,7 +36,13 @@ async fn default_disabled_client_writes_zero_trajectory_files() {
     assert_eq!(acq["ok"], json!(true));
 
     let obs = client
-        .dispatch("observe", json!({ "include_image": true }))
+        .dispatch(
+            "observe",
+            json!({
+                "include_image": true,
+                "session_key": "example-session-key-android-1"
+            }),
+        )
         .await
         .unwrap();
     assert_eq!(obs["ok"], json!(true));
@@ -115,6 +121,7 @@ async fn enabled_lock_scoped_ultimate_capture_records_artifacts_meta_and_stitche
             "observe",
             json!({
                 "include_image": true,
+                "session_key": "example-session-placeholder-android",
                 MCP_META_PARAM_KEY: {
                     "progressToken": "tok-99",
                     "trace_id": "trace-android-001"
@@ -967,7 +974,13 @@ async fn concurrent_multi_collector_writes_preserve_manifest_counters_and_annota
             let c = AndroidClient::mock(true, false, false, None, Some(&rt_path))
                 .with_trajectory_config(Some(cfg_clone), "cli");
             let res = c
-                .dispatch("observe", json!({ "include_image": true }))
+                .dispatch(
+                    "observe",
+                    json!({
+                        "include_image": true,
+                        "session_key": "example-concurrent-key"
+                    }),
+                )
                 .await
                 .unwrap();
             assert_eq!(res["ok"], json!(true));

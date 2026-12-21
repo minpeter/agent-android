@@ -88,6 +88,10 @@ struct Cli {
     #[arg(long, global = true, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
+    /// Unheld control-lock admission policy: `auto` (default for daemon/mcp), `strict` (require explicit lock), or `advisory` (default for CLI).
+    #[arg(long, global = true, env = agent_android_core::LOCK_POLICY_ENV)]
+    lock_policy: Option<String>,
+
     /// Opt-in directory for lock-scoped ultimate trajectory & artifact capture (disabled by default;
     /// requires this explicit flag or BOTH AGENT_ANDROID_TRAJECTORY_CAPTURE=1 and AGENT_ANDROID_TRAJECTORY_DIR).
     #[arg(long, global = true)]
@@ -1592,6 +1596,15 @@ fn human_command_name(cmd: &Commands) -> &'static str {
 
 async fn run_cli(mut cli: Cli) -> i32 {
     let cmd_name = human_command_name(&cli.command);
+    if let Some(ref raw_policy) = cli.lock_policy
+        && agent_android_core::LockPolicy::parse(raw_policy).is_none()
+    {
+        let err = CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Unsupported --lock-policy {raw_policy:?} (expected auto|strict|advisory)"),
+        );
+        return finish_result(cmd_name, Err(err), &cli);
+    }
 
     // Apply persistent `config.toml` defaults (explicit CLI flags / env vars always win).
     let cfg_path = config_file::default_config_path();
@@ -1926,8 +1939,28 @@ async fn run_cli(mut cli: Cli) -> i32 {
             }
         };
         let runtime_dir = client.runtime_dir().to_path_buf();
+        let mcp_lock_policy = cli
+            .lock_policy
+            .as_deref()
+            .and_then(agent_android_core::LockPolicy::parse)
+            .unwrap_or_else(|| {
+                agent_android_core::LockPolicy::from_env_or(agent_android_core::LockPolicy::Auto)
+            });
+        if tool_profile == ToolProfile::Compact
+            && mcp_lock_policy == agent_android_core::LockPolicy::Strict
+        {
+            return finish_result(
+                cmd_name,
+                Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    "--profile compact omits android_control_lock and cannot be combined with --lock-policy strict; use --lock-policy auto or --profile full.",
+                )),
+                &cli,
+            );
+        }
         let srv = Arc::new(
             McpServer::new(client, tool_prefix.clone(), filter.as_deref(), profile)
+                .with_lock_policy(mcp_lock_policy)
                 .with_tool_profile(tool_profile)
                 .with_optional_daemon_endpoint(daemon_ep),
         );
@@ -2043,8 +2076,27 @@ async fn run_cli(mut cli: Cli) -> i32 {
             if daemon_is_alive(&ep).await
                 && daemon_matches_explicit_trajectory(&ep, cli.trajectory_dir.as_deref()).await
             {
+                let cli_lock_policy = cli
+                    .lock_policy
+                    .as_deref()
+                    .and_then(agent_android_core::LockPolicy::parse)
+                    .unwrap_or_else(|| {
+                        agent_android_core::LockPolicy::from_env_or(
+                            agent_android_core::LockPolicy::Advisory,
+                        )
+                    });
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
+                        if let Some(obj) = params.as_object_mut() {
+                            obj.insert(
+                                "_allow_auto_acquire".into(),
+                                Value::Bool(cli.allow_control),
+                            );
+                            obj.insert(
+                                "_lock_policy".into(),
+                                Value::String(cli_lock_policy.as_str().to_string()),
+                            );
+                        }
                         if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
                             if let Some(obj) = params.as_object_mut() {
                                 if let Some(ref tok) = cli.approval_token {
@@ -2103,7 +2155,19 @@ async fn run_cli(mut cli: Cli) -> i32 {
                                     }
                                 }
                                 let launch = match serde_json::to_value(act) {
-                                    Ok(p) => call_ipc(&ep, "act", p).await,
+                                    Ok(mut p) => {
+                                        if let Some(obj) = p.as_object_mut() {
+                                            obj.insert(
+                                                "_allow_auto_acquire".into(),
+                                                Value::Bool(cli.allow_control),
+                                            );
+                                            obj.insert(
+                                                "_lock_policy".into(),
+                                                Value::String(cli_lock_policy.as_str().to_string()),
+                                            );
+                                        }
+                                        call_ipc(&ep, "act", p).await
+                                    }
                                     Err(e) => Err(e.into()),
                                 };
                                 let launch_failed = match &launch {
@@ -2118,6 +2182,8 @@ async fn run_cli(mut cli: Cli) -> i32 {
                                         "serial": cli.serial,
                                         "session_key": sess_key.as_deref(),
                                         "control_epoch": *control_epoch,
+                                        "_allow_auto_acquire": cli.allow_control,
+                                        "_lock_policy": cli_lock_policy.as_str(),
                                     });
                                     let cleaned =
                                         call_ipc(&ep, "vdisplay", cleanup_params).await.is_ok();
@@ -2179,6 +2245,38 @@ async fn run_cli(mut cli: Cli) -> i32 {
     };
 
     let client = build_client(&cli, &rt_dir);
+    let local_admit = if client.lock_policy() != agent_android_core::LockPolicy::Advisory
+        && !matches!(
+            &cli.command,
+            Commands::Trajectory(_) | Commands::Daemon { .. }
+        ) {
+        let (lock_method, lock_params) = match cli_to_daemon_rpc(&cli, sess_key.as_deref()) {
+            Some(Ok((m, p))) => (m, p),
+            _ => (cmd_name, json!({})),
+        };
+        match client
+            .ensure_admitted_for_call(
+                lock_method,
+                &lock_params,
+                None,
+                cli.allow_control,
+                sess_key.as_deref(),
+                Some("cli"),
+                None,
+                "cli_local",
+            )
+            .await
+        {
+            Ok(admit) => Some(admit),
+            Err(err) => {
+                client.sleep_session().await;
+                return finish_result(cmd_name, Err(err), &cli);
+            }
+        }
+    } else {
+        None
+    };
+
     let res = if client.trajectory().is_enabled()
         && !matches!(
             &cli.command,
@@ -2226,48 +2324,59 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 ),
             )
             .await;
-        let step_input = match &out {
-            Ok(val) => agent_android_core::StepRecordInput {
-                method: cmd_name.to_string(),
-                peer_pid: Some(std::process::id()),
-                peer_uid: None,
-                mcp_meta: None,
-                request: req_val,
-                ok: true,
-                error_code: None,
-                error_message: None,
-                response: Some(val.clone()),
-            },
-            Err(err) => agent_android_core::StepRecordInput {
-                method: cmd_name.to_string(),
-                peer_pid: Some(std::process::id()),
-                peer_uid: None,
-                mcp_meta: None,
-                request: req_val,
-                ok: false,
-                error_code: Some(err.code().to_string()),
-                error_message: Some(err.to_string()),
-                response: None,
-            },
-        };
-        let opened_sid = if out.is_ok() {
-            call_meta.opened_session_id()
+        let rolled_back = if let (Some(admit), Err(err)) = (local_admit.as_ref(), out.as_ref()) {
+            client.maybe_rollback_auto_acquire(admit, sess_key.as_deref(), err)
         } else {
-            None
+            false
         };
-        if let Some(tok) = step_token {
-            let recorded = traj.finish_step(Some(tok), step_input.clone());
-            if recorded.is_none()
-                && let Some(ref sid) = opened_sid
-            {
+        if !rolled_back {
+            let step_input = match &out {
+                Ok(val) => agent_android_core::StepRecordInput {
+                    method: cmd_name.to_string(),
+                    peer_pid: Some(std::process::id()),
+                    peer_uid: None,
+                    mcp_meta: None,
+                    request: req_val,
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: Some(val.clone()),
+                },
+                Err(err) => agent_android_core::StepRecordInput {
+                    method: cmd_name.to_string(),
+                    peer_pid: Some(std::process::id()),
+                    peer_uid: None,
+                    mcp_meta: None,
+                    request: req_val,
+                    ok: false,
+                    error_code: Some(err.code().to_string()),
+                    error_message: Some(err.to_string()),
+                    response: None,
+                },
+            };
+            let opened_sid = if out.is_ok() {
+                call_meta.opened_session_id()
+            } else {
+                None
+            };
+            if let Some(tok) = step_token {
+                let recorded = traj.finish_step(Some(tok), step_input.clone());
+                if recorded.is_none()
+                    && let Some(ref sid) = opened_sid
+                {
+                    traj.record_post_acquire_step("cli_local", started_at, sid, step_input);
+                }
+            } else if let Some(ref sid) = opened_sid {
                 traj.record_post_acquire_step("cli_local", started_at, sid, step_input);
             }
-        } else if let Some(ref sid) = opened_sid {
-            traj.record_post_acquire_step("cli_local", started_at, sid, step_input);
         }
         out
     } else {
-        dispatch_command(Arc::clone(&client), &cli, sess_key.as_deref()).await
+        let out = dispatch_command(Arc::clone(&client), &cli, sess_key.as_deref()).await;
+        if let (Some(admit), Err(err)) = (local_admit.as_ref(), out.as_ref()) {
+            let _ = client.maybe_rollback_auto_acquire(admit, sess_key.as_deref(), err);
+        }
+        out
     };
     if res.is_ok()
         && let Some(reason) = release_daemon_reason
@@ -4050,6 +4159,16 @@ fn build_client_with_mode(
     } else {
         client
     };
+    let default_lock_policy = match runtime_mode {
+        "daemon" | "mcp" => agent_android_core::LockPolicy::Auto,
+        _ => agent_android_core::LockPolicy::Advisory,
+    };
+    let effective_lock_policy = cli
+        .lock_policy
+        .as_deref()
+        .and_then(agent_android_core::LockPolicy::parse)
+        .unwrap_or_else(|| agent_android_core::LockPolicy::from_env_or(default_lock_policy));
+    let client = client.with_lock_policy(effective_lock_policy);
     let trajectory_cfg = TrajectoryConfig::resolve(cli.trajectory_dir.as_deref());
     Arc::new(client.with_trajectory_config(trajectory_cfg, runtime_mode))
 }
