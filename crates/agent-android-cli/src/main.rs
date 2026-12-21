@@ -185,7 +185,11 @@ struct TrajectoryArgs {
 #[derive(Debug, Subcommand)]
 enum TrajectoryAction {
     /// Inspect whether opt-in trajectory collection is enabled and show any active lock session.
-    Status,
+    Status {
+        /// Optional trajectory root directory (falls back to global --trajectory-dir or dual env vars).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// List recorded lock-scoped trajectory sessions inside a trajectory directory.
     List {
         /// Trajectory root directory (falls back to global --trajectory-dir or dual env vars).
@@ -197,10 +201,18 @@ enum TrajectoryAction {
     },
     /// Attach optional user prompt, final result, notes, or tags to a recorded session manifest.
     Annotate {
-        /// Session ID, "latest", or full path to a session folder.
-        #[arg(long, default_value = "latest")]
-        session: String,
-        /// Trajectory root directory (when --session is an ID or "latest").
+        /// Optional positional session ID, "latest", or full path to a session folder.
+        #[arg(id = "trajectory_session_pos", value_name = "SESSION_ID")]
+        session_pos: Option<String>,
+        /// Session ID, "latest", or full path to a session folder (distinct from global `--session` lock key).
+        #[arg(
+            id = "trajectory_session_id",
+            long = "session-id",
+            value_name = "SESSION_ID",
+            default_value = "latest"
+        )]
+        session_id: String,
+        /// Trajectory root directory (when targeting an ID or "latest").
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Optional verbatim user prompt / task specification.
@@ -218,10 +230,18 @@ enum TrajectoryAction {
     },
     /// Redact, copy, and stitch a coding-agent native session transcript (Claude Code, Codex, Antigravity, or JSONL) into a recorded trajectory session.
     AttachTranscript {
-        /// Session ID, "latest", or full path to a session folder.
-        #[arg(long, default_value = "latest")]
-        session: String,
-        /// Trajectory root directory (when --session is an ID or "latest").
+        /// Optional positional session ID, "latest", or full path to a session folder.
+        #[arg(id = "trajectory_session_pos", value_name = "SESSION_ID")]
+        session_pos: Option<String>,
+        /// Session ID, "latest", or full path to a session folder (distinct from global `--session` lock key).
+        #[arg(
+            id = "trajectory_session_id",
+            long = "session-id",
+            value_name = "SESSION_ID",
+            default_value = "latest"
+        )]
+        session_id: String,
+        /// Trajectory root directory (when targeting an ID or "latest").
         #[arg(long)]
         dir: Option<PathBuf>,
         /// Explicit path to the agent's native JSONL transcript file (required unless --from-claude-hook is set).
@@ -4071,8 +4091,8 @@ async fn run_trajectory_command(
     args: &TrajectoryArgs,
 ) -> CoreResult<Value> {
     match &args.action {
-        TrajectoryAction::Status => {
-            if !cli.no_daemon && !cli.mock {
+        TrajectoryAction::Status { dir } => {
+            if !cli.no_daemon && !cli.mock && non_blank_path(dir.as_ref()).is_none() {
                 let ep = default_ipc_endpoint(Some(rt_dir));
                 if daemon_is_alive(&ep).await
                     && let Ok(res) = call_ipc(&ep, "trajectory_status", json!({})).await
@@ -4080,7 +4100,9 @@ async fn run_trajectory_command(
                     return Ok(res);
                 }
             }
-            let cfg = TrajectoryConfig::resolve(cli.trajectory_dir.as_deref());
+            let explicit_root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()));
+            let cfg = TrajectoryConfig::resolve(explicit_root.as_deref());
             let status = agent_android_core::inspect_local_trajectory_status(
                 cfg.as_ref(),
                 cli.serial.as_deref(),
@@ -4114,7 +4136,8 @@ async fn run_trajectory_command(
             }))
         }
         TrajectoryAction::Annotate {
-            session,
+            session_pos,
+            session_id,
             dir,
             prompt,
             result,
@@ -4124,10 +4147,11 @@ async fn run_trajectory_command(
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
                 .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
-            let session_opt = if session.eq_ignore_ascii_case("latest") {
+            let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
+            let session_opt = if target_session.eq_ignore_ascii_case("latest") {
                 None
             } else {
-                Some(session.as_str())
+                Some(target_session)
             };
             let session_dir = resolve_session_dir(root.as_deref(), session_opt)?;
             let manifest = annotate_trajectory_session(
@@ -4147,7 +4171,8 @@ async fn run_trajectory_command(
             }))
         }
         TrajectoryAction::AttachTranscript {
-            session,
+            session_pos,
+            session_id,
             dir,
             transcript,
             source,
@@ -4156,10 +4181,11 @@ async fn run_trajectory_command(
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
                 .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
-            let session_opt = if session.eq_ignore_ascii_case("latest") {
+            let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
+            let session_opt = if target_session.eq_ignore_ascii_case("latest") {
                 None
             } else {
-                Some(session.as_str())
+                Some(target_session)
             };
             if *from_claude_hook {
                 use std::io::Read;
@@ -8394,5 +8420,65 @@ mod tests {
             Some(Path::new("/tmp/traj-test"))
         );
         assert!(cli_to_daemon_rpc(&traj_list, None).is_none());
+
+        // 7. Global `--session` lock key must NEVER collide with `trajectory annotate` or
+        // `trajectory attach-transcript` target session IDs.
+        let traj_ann = parse_cli([
+            "agent-android",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "annotate",
+            "--dir",
+            "/tmp/traj-test",
+            "--note",
+            "hello",
+        ])
+        .unwrap();
+        assert_eq!(traj_ann.session.as_deref(), Some("example-worker-lock-key"));
+        match &traj_ann.command {
+            Commands::Trajectory(t) => match &t.action {
+                TrajectoryAction::Annotate {
+                    session_pos,
+                    session_id,
+                    ..
+                } => {
+                    assert!(session_pos.is_none());
+                    assert_eq!(session_id, "latest");
+                }
+                other => panic!("expected Annotate, got {other:?}"),
+            },
+            other => panic!("expected Trajectory, got {other:?}"),
+        }
+
+        let traj_attach = parse_cli([
+            "agent-android",
+            "--session",
+            "example-worker-lock-key",
+            "trajectory",
+            "attach-transcript",
+            "--dir",
+            "/tmp/traj-test",
+            "--from-claude-hook",
+        ])
+        .unwrap();
+        assert_eq!(
+            traj_attach.session.as_deref(),
+            Some("example-worker-lock-key")
+        );
+        match &traj_attach.command {
+            Commands::Trajectory(t) => match &t.action {
+                TrajectoryAction::AttachTranscript {
+                    session_pos,
+                    session_id,
+                    ..
+                } => {
+                    assert!(session_pos.is_none());
+                    assert_eq!(session_id, "latest");
+                }
+                other => panic!("expected AttachTranscript, got {other:?}"),
+            },
+            other => panic!("expected Trajectory, got {other:?}"),
+        }
     }
 }

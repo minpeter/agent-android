@@ -516,6 +516,8 @@ struct ActiveSession {
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
     last_ax_sha256: Option<String>,
+    pending_dedup_screenshot: u64,
+    pending_dedup_ax: u64,
 }
 
 struct CollectorState {
@@ -658,11 +660,15 @@ impl TrajectoryCollector {
         if let Some(active) = guard.active.as_mut() {
             let mut changed = false;
             if active.manifest.device_id.is_none() {
-                active.manifest.device_id = Some(clean);
-                changed = true;
-            }
-            if changed {
-                let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+                let _file_lock = acquire_session_file_lock(&active.session_dir);
+                refresh_manifest_from_disk_locked(active);
+                if active.manifest.device_id.is_none() {
+                    active.manifest.device_id = Some(clean);
+                    changed = true;
+                }
+                if changed {
+                    let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+                }
             }
             if should_update && old_dev != new_dev {
                 let _ = write_active_pointer(&root_dir, &new_dev, active);
@@ -750,30 +756,34 @@ impl TrajectoryCollector {
                 || renewal_prev_epoch == Some(active.manifest.lock.control_epoch);
             let not_expired = now_ms <= active.manifest.lock.expires_at_ms.saturating_add(1_000);
             if same_owner && same_or_renewed_epoch && not_expired {
-                active.manifest.lock.control_epoch = lease.control_epoch;
-                active.manifest.lock.expires_at_ms = lease.expires_at_ms;
-                active.manifest.lock.renew_count =
-                    active.manifest.lock.renew_count.saturating_add(1);
-                if !lease.reason.trim().is_empty() {
-                    active.manifest.lock.reason = redact_trajectory_text(&lease.reason);
+                {
+                    let _file_lock = acquire_session_file_lock(&active.session_dir);
+                    refresh_manifest_from_disk_locked(active);
+                    active.manifest.lock.control_epoch = lease.control_epoch;
+                    active.manifest.lock.expires_at_ms = lease.expires_at_ms;
+                    active.manifest.lock.renew_count =
+                        active.manifest.lock.renew_count.saturating_add(1);
+                    if !lease.reason.trim().is_empty() {
+                        active.manifest.lock.reason = redact_trajectory_text(&lease.reason);
+                    }
+                    let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+                    let _ = write_active_pointer(&root_dir, &device_id, active);
+                    if !in_outer_rpc {
+                        append_lifecycle_event_locked(
+                            active,
+                            source,
+                            "control_lock_renew",
+                            json!({
+                                "owner": redact_trajectory_text(&lease.owner),
+                                "control_epoch": lease.control_epoch,
+                                "expires_at_ms": lease.expires_at_ms,
+                            }),
+                            None,
+                        );
+                    }
                 }
-                let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
-                let _ = write_active_pointer(&root_dir, &device_id, active);
                 if let Some(ref cm) = call_meta {
                     cm.set_opened_session_id(active.manifest.session_id.clone());
-                }
-                if !in_outer_rpc {
-                    append_lifecycle_event(
-                        active,
-                        source,
-                        "control_lock_renew",
-                        json!({
-                            "owner": redact_trajectory_text(&lease.owner),
-                            "control_epoch": lease.control_epoch,
-                            "expires_at_ms": lease.expires_at_ms,
-                        }),
-                        None,
-                    );
                 }
                 return;
             }
@@ -1025,22 +1035,14 @@ impl TrajectoryCollector {
                 && suppress_unchanged_screenshots
                 && active.last_screenshot_sha256.as_deref() == Some(sha256.as_str())
             {
-                active.manifest.summary.deduplicated_screenshot_count = active
-                    .manifest
-                    .summary
-                    .deduplicated_screenshot_count
-                    .saturating_add(1);
+                active.pending_dedup_screenshot = active.pending_dedup_screenshot.saturating_add(1);
                 return;
             }
             if is_ax
                 && suppress_unchanged_screenshots
                 && active.last_ax_sha256.as_deref() == Some(ax_dedup_hash)
             {
-                active.manifest.summary.deduplicated_ax_count = active
-                    .manifest
-                    .summary
-                    .deduplicated_ax_count
-                    .saturating_add(1);
+                active.pending_dedup_ax = active.pending_dedup_ax.saturating_add(1);
                 return;
             }
             let bytes_len = bytes.len() as u64;
@@ -1491,6 +1493,12 @@ fn commit_step_locked(
         return Some(seq);
     }
 
+    // Re-read fresh manifest.json under the exclusive session flock so concurrent multi-process
+    // `--no-daemon` invocations and concurrent `annotate`/`attach-transcript` updates are never lost.
+    refresh_manifest_from_disk_locked(active);
+    let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
+    let dedup_ax = std::mem::take(&mut active.pending_dedup_ax);
+
     active.manifest.summary.step_count = active
         .manifest
         .summary
@@ -1515,6 +1523,16 @@ fn commit_step_locked(
         .summary
         .ax_snapshot_count
         .saturating_add(ax_added);
+    active.manifest.summary.deduplicated_screenshot_count = active
+        .manifest
+        .summary
+        .deduplicated_screenshot_count
+        .saturating_add(dedup_ss);
+    active.manifest.summary.deduplicated_ax_count = active
+        .manifest
+        .summary
+        .deduplicated_ax_count
+        .saturating_add(dedup_ax);
     active.manifest.summary.total_duration_ms = active
         .manifest
         .summary
@@ -2315,6 +2333,8 @@ fn open_new_session(
         total_artifact_bytes: 0,
         last_screenshot_sha256: None,
         last_ax_sha256: None,
+        pending_dedup_screenshot: 0,
+        pending_dedup_ax: 0,
     };
     if emit_synthetic_step {
         append_lifecycle_event(
@@ -2373,6 +2393,19 @@ fn finalize_active_session(
         ),
     };
     let _file_lock = acquire_session_file_lock(&active.session_dir);
+    refresh_manifest_from_disk_locked(&mut active);
+    let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
+    let dedup_ax = std::mem::take(&mut active.pending_dedup_ax);
+    active.manifest.summary.deduplicated_screenshot_count = active
+        .manifest
+        .summary
+        .deduplicated_screenshot_count
+        .saturating_add(dedup_ss);
+    active.manifest.summary.deduplicated_ax_count = active
+        .manifest
+        .summary
+        .deduplicated_ax_count
+        .saturating_add(dedup_ax);
     append_lifecycle_event_locked(&mut active, src, "control_lock_end", details, meta_for_step);
     active.manifest.status = status.to_string();
     active.manifest.lock.ended_at_ms = Some(now_ms);
@@ -2380,6 +2413,45 @@ fn finalize_active_session(
     active.manifest.lock.end_reason = Some(end_reason.to_string());
     let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
     let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
+}
+
+fn refresh_manifest_from_disk_locked(active: &mut ActiveSession) {
+    let manifest_path = active.session_dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let Ok(disk) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
+        return;
+    };
+    if disk.session_id != active.manifest.session_id {
+        return;
+    }
+    active.manifest.annotations = disk.annotations;
+    active.manifest.attached_transcripts = disk.attached_transcripts;
+    active.manifest.summary.step_count = disk.summary.step_count;
+    active.manifest.summary.error_count = disk.summary.error_count;
+    active.manifest.summary.artifact_count = disk.summary.artifact_count;
+    active.manifest.summary.screenshot_count = disk.summary.screenshot_count;
+    active.manifest.summary.ax_snapshot_count = disk.summary.ax_snapshot_count;
+    active.manifest.summary.deduplicated_screenshot_count =
+        disk.summary.deduplicated_screenshot_count;
+    active.manifest.summary.deduplicated_ax_count = disk.summary.deduplicated_ax_count;
+    active.manifest.summary.total_duration_ms = disk.summary.total_duration_ms;
+    active.manifest.summary.budget_exceeded |= disk.summary.budget_exceeded;
+    active.manifest.lock.renew_count = active.manifest.lock.renew_count.max(disk.lock.renew_count);
+    active.manifest.lock.control_epoch = active
+        .manifest
+        .lock
+        .control_epoch
+        .max(disk.lock.control_epoch);
+    active.manifest.lock.expires_at_ms = active
+        .manifest
+        .lock
+        .expires_at_ms
+        .max(disk.lock.expires_at_ms);
+    if active.manifest.device_id.is_none() {
+        active.manifest.device_id = disk.device_id;
+    }
 }
 
 fn append_lifecycle_event(
@@ -2390,6 +2462,7 @@ fn append_lifecycle_event(
     call_meta: Option<&TrajectoryCallMeta>,
 ) {
     let _file_lock = acquire_session_file_lock(&active.session_dir);
+    refresh_manifest_from_disk_locked(active);
     append_lifecycle_event_locked(active, source, method, details, call_meta);
 }
 
@@ -2689,6 +2762,8 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         total_artifact_bytes,
         last_screenshot_sha256: None,
         last_ax_sha256: None,
+        pending_dedup_screenshot: 0,
+        pending_dedup_ax: 0,
     });
 }
 
