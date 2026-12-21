@@ -57,6 +57,16 @@ use crate::schemas::{
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+tokio::task_local! {
+    /// Request-scoped MCP `params._meta` payload (MCP 2025-11-25) forwarded passively
+    /// to daemon trajectory capture without adding any parameters to LLM tool schemas.
+    static CURRENT_MCP_META: Option<Value>;
+}
+
+fn current_mcp_meta() -> Option<Value> {
+    CURRENT_MCP_META.try_with(Clone::clone).ok().flatten()
+}
 /// Protocol revisions negotiated by `initialize` (newest first). Anything else gets the latest.
 pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -884,12 +894,14 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| Value::Object(Map::new()));
+                let mcp_meta = params.get("_meta").cloned().filter(|v| !v.is_null());
                 if let Some(task) = params.get("task") {
-                    let meta = params.get("_meta").cloned();
-                    self.create_tool_task(owner, name, args, task, meta.as_ref())
+                    self.create_tool_task(owner, name, args, task, mcp_meta.as_ref())
                         .await
                 } else {
-                    Ok(self.call_tool(name, args).await)
+                    Ok(CURRENT_MCP_META
+                        .scope(mcp_meta, self.call_tool(name, args))
+                        .await)
                 }
             }
             "tasks/get" => match task_id_param(&params) {
@@ -1033,12 +1045,15 @@ impl McpServer {
         let owner_s = owner.to_string();
         let name_s = name.to_string();
         let token_for_task = progress_token;
+        let meta_for_task = meta.cloned();
         let handle = tokio::spawn(async move {
             let _guard = FailOnDrop {
                 registry: Arc::clone(&srv.tasks),
                 id: task_id.clone(),
             };
-            let res = srv.call_tool(&name_s, args).await;
+            let res = CURRENT_MCP_META
+                .scope(meta_for_task, srv.call_tool(&name_s, args))
+                .await;
             if let Some(done) = srv.tasks.complete(&task_id, res) {
                 srv.publish_task_status(&owner_s, &done);
                 if let Some(tok) = token_for_task {
@@ -1751,6 +1766,10 @@ impl McpServer {
             Some(map) => map.clone(),
             None => Map::new(),
         };
+
+        if let Some(meta) = current_mcp_meta() {
+            params.insert(agent_android_core::MCP_META_PARAM_KEY.into(), meta);
+        }
 
         // Ensure per-process session isolation across MCP servers talking to the shared daemon.
         if matches!(

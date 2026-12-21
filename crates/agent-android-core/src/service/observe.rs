@@ -352,6 +352,14 @@ impl AndroidClient {
                 "keep_awake_active".into(),
                 Value::Bool(self.keep_awake.is_active()),
             );
+            let traj = self.trajectory.status();
+            map.insert(
+                "trajectory_capture_enabled".into(),
+                Value::Bool(traj.enabled),
+            );
+            if let Some(sid) = traj.active_session_id {
+                map.insert("trajectory_session_id".into(), Value::String(sid));
+            }
             map.insert("last_observation_id".into(), json!(last_obs_id));
             map.insert("taint".into(), serde_json::to_value(self.taint.state())?);
             map.insert("estop".into(), serde_json::to_value(estop_rec)?);
@@ -640,6 +648,12 @@ impl AndroidClient {
             } else {
                 out["raw_xml"] = json!(ax.raw_xml);
             }
+        }
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            self.trajectory
+                .stage_json_artifact("ax_tree", "read_ax", &out);
         }
         Ok(out)
     }
@@ -1962,6 +1976,15 @@ impl AndroidClient {
         opts: &ObserveOptions,
         drain_steering: bool,
     ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
+        let direct_step_token = if self.trajectory.is_enabled()
+            && !crate::trajectory::current_call_context().in_outer_step
+        {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory
+                .begin_step("direct", None, lease_snap.as_ref())
+        } else {
+            None
+        };
         let observe_started = Instant::now();
         let takeover_gen = self.takeover_guard.current_generation();
         let scrcpy_opts = build_scrcpy_stream_options(opts)?;
@@ -2910,6 +2933,39 @@ impl AndroidClient {
         } else {
             None
         };
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            if !final_png.is_empty() && !capture.capture_blocked {
+                let (ext, mime) = if final_png.starts_with(&[0xFF, 0xD8]) {
+                    ("jpg", "image/jpeg")
+                } else {
+                    ("png", "image/png")
+                };
+                self.trajectory.stage_artifact(
+                    "screenshot",
+                    "observe",
+                    ext,
+                    mime,
+                    &final_png,
+                    Some(disp_w),
+                    Some(disp_h),
+                );
+            }
+            let ax_payload = json!({
+                "observation_id": obs_id,
+                "width": disp_w,
+                "height": disp_h,
+                "foreground_package": capture.foreground_package,
+                "flag_secure": capture.flag_secure,
+                "elements_source": elements_source,
+                "elements": elements,
+                "ax_nodes": raw_ax_nodes,
+                "toasts": toasts,
+            });
+            self.trajectory
+                .stage_json_artifact("ax_tree", "observe_ax", &ax_payload);
+        }
 
         let diff_val = if opts.include_diff {
             self.last_obs.lock().unwrap().as_ref().map(|prev| {
@@ -3082,6 +3138,23 @@ impl AndroidClient {
             if !human_msgs.is_empty() {
                 payload["human_said"] = serde_json::to_value(&human_msgs)?;
             }
+        }
+        if let Some(tok) = direct_step_token {
+            let req_val = serde_json::to_value(opts).unwrap_or(Value::Null);
+            self.trajectory.finish_step(
+                Some(tok),
+                crate::trajectory::StepRecordInput {
+                    method: "observe".to_string(),
+                    peer_pid: None,
+                    peer_uid: None,
+                    mcp_meta: None,
+                    request: req_val,
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: Some(payload.clone()),
+                },
+            );
         }
 
         Ok((payload, inline_block))
@@ -3276,6 +3349,12 @@ impl AndroidClient {
                 write_private_bytes(&ot_path, &otel_bytes)?;
                 result["otel_path"] = Value::String(ot_path.display().to_string());
             }
+        }
+        if self.trajectory.is_enabled() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.sync_with_lease(lease_snap.as_ref());
+            self.trajectory
+                .stage_json_artifact("diagnose", "diagnose_report", &result);
         }
         Ok(result)
     }

@@ -32,11 +32,89 @@ fn parse_optional_approval_receipt(params: &Value) -> CoreResult<Option<Approval
 #[async_trait::async_trait]
 impl RpcDispatcher for AndroidClient {
     async fn dispatch(&self, method: &str, params: Value) -> CoreResult<Value> {
+        self.dispatch_with_peer(method, params, None).await
+    }
+
+    async fn dispatch_with_peer(
+        &self,
+        method: &str,
+        mut params: Value,
+        peer: Option<crate::ipc::PeerCredentials>,
+    ) -> CoreResult<Value> {
+        let mcp_meta = crate::trajectory::take_mcp_meta(&mut params);
         let raw_lower = method.trim().to_ascii_lowercase();
         let m = raw_lower
             .strip_prefix("android_")
             .or_else(|| raw_lower.strip_prefix("phone_"))
             .unwrap_or(&raw_lower);
+
+        let should_record = self.trajectory.is_enabled()
+            && !matches!(m, "ping" | "daemon_status" | "trajectory_status");
+        let (step_token, req_snapshot) = if should_record {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.check_lease_expiry(lease_snap.as_ref());
+            let tok = self.trajectory.begin_step("ipc", None, lease_snap.as_ref());
+            let snap = if tok.is_some() {
+                Some(params.clone())
+            } else {
+                None
+            };
+            (tok, snap)
+        } else {
+            (None, None)
+        };
+
+        let ctx = crate::trajectory::TrajectoryCallContext {
+            in_outer_step: true,
+            source: "ipc",
+            parent_seq: self.trajectory.current_next_seq(),
+        };
+        let result = crate::trajectory::TRAJECTORY_CALL_CONTEXT
+            .scope(ctx, self.dispatch_inner(m, params))
+            .await;
+
+        if let Some(tok) = step_token {
+            match &result {
+                Ok(val) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: m.to_string(),
+                            peer_pid: peer.and_then(|p| p.pid),
+                            peer_uid: peer.and_then(|p| p.uid),
+                            mcp_meta,
+                            request: req_snapshot.unwrap_or(Value::Null),
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            response: Some(val.clone()),
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: m.to_string(),
+                            peer_pid: peer.and_then(|p| p.pid),
+                            peer_uid: peer.and_then(|p| p.uid),
+                            mcp_meta,
+                            request: req_snapshot.unwrap_or(Value::Null),
+                            ok: false,
+                            error_code: Some(err.code().to_string()),
+                            error_message: Some(err.to_string()),
+                            response: None,
+                        },
+                    );
+                }
+            }
+        }
+        result
+    }
+}
+
+impl AndroidClient {
+    async fn dispatch_inner(&self, m: &str, params: Value) -> CoreResult<Value> {
         let sk = params.get("session_key").and_then(Value::as_str);
         match m {
             "ping" | "daemon_status" => Ok(json!({
@@ -47,9 +125,15 @@ impl RpcDispatcher for AndroidClient {
                 "control_enabled": self.policy.allow_control,
                 "paused": self.policy.is_paused(),
                 "keep_awake_active": self.keep_awake.is_active(),
+                "trajectory_capture": self.trajectory.status(),
+            })),
+            "trajectory_status" => Ok(json!({
+                "ok": true,
+                "trajectory_capture": self.trajectory.status(),
             })),
             "sleep" | "daemon_sleep" => Ok(self.sleep_session().await),
             "shutdown" | "daemon_stop" => {
+                self.finalize_trajectory_on_shutdown();
                 let _ = self.sleep_session().await;
                 Ok(json!({ "ok": true, "stopped": true }))
             }

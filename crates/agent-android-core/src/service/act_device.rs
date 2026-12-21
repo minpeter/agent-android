@@ -260,6 +260,7 @@ impl AndroidClient {
         self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
         let takeover_gen = self.takeover_guard.increment()?;
         let control_epoch = self.control_lock.force_release_on_estop()?;
+        self.trajectory.on_lock_ended("estop", "halted");
         self.clear_observed_epoch(None, None);
         let release_res = self
             .backend
@@ -415,8 +416,18 @@ impl AndroidClient {
             if let Some(ep) = resp.control_epoch {
                 self.record_observed_epoch(session_key, ep);
             }
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = crate::trajectory::current_call_context();
+                self.trajectory.on_lock_acquired(&snap, ctx.source);
+            }
         } else if op == "release" && resp.ok {
+            self.trajectory.on_lock_ended("released", "completed");
             self.clear_observed_epoch(session_key, resp.control_epoch);
+        } else if self.trajectory.is_enabled() {
+            let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory.check_lease_expiry(snap.as_ref());
         }
         if matches!(op.as_str(), "acquire" | "preempt") && resp.ok {
             if let Ok(serial) = self.backend.resolve_serial(self.serial.as_deref()).await {
@@ -463,6 +474,12 @@ impl AndroidClient {
             && let Some(ep) = resp.control_epoch
         {
             self.record_observed_epoch(opts.session_key.as_deref(), ep);
+            if self.trajectory.is_enabled()
+                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+            {
+                let ctx = crate::trajectory::current_call_context();
+                self.trajectory.on_lock_acquired(&snap, ctx.source);
+            }
         }
         Ok(resp)
     }
@@ -1055,7 +1072,24 @@ impl AndroidClient {
                 );
                 res
             }
-            "stop" => Ok(self.recorder.stop(false).await?),
+            "stop" => {
+                let res = self.recorder.stop(false).await?;
+                if self.trajectory.is_enabled()
+                    && let Some(path_str) = res
+                        .get("output_path")
+                        .or_else(|| res.get("path"))
+                        .and_then(Value::as_str)
+                {
+                    self.trajectory.stage_file_copy_artifact(
+                        "recording",
+                        "screenrecord",
+                        Path::new(path_str),
+                        "mp4",
+                        "video/mp4",
+                    );
+                }
+                Ok(res)
+            }
             "status" | "" => Ok(self.recorder.status().await),
             other => Err(CoreError::coded(
                 "INVALID_PARAMS",

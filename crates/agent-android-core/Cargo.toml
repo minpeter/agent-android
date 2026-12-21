@@ -31,6 +31,7 @@ base64.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 dirs.workspace = true
 fs2.workspace = true
 tempfile.workspace = true
