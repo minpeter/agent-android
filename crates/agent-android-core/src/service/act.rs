@@ -83,9 +83,15 @@ impl AndroidClient {
             && !crate::trajectory::current_call_context().in_outer_step
         {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.check_lease_expiry(lease_snap.as_ref());
+            let halted = self.trajectory_halted_reason();
             self.trajectory
-                .begin_step("direct", None, lease_snap.as_ref())
+                .check_lease_expiry(lease_snap.as_ref(), halted);
+            if halted.is_none() {
+                self.trajectory
+                    .begin_step("direct", None, lease_snap.as_ref())
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -94,7 +100,22 @@ impl AndroidClient {
             req.control_epoch,
             req.session_key.as_deref(),
         ) {
-            Ok(()) => self.act_inner(req).await,
+            Ok(()) => {
+                if let Some(ref tok) = direct_step_token {
+                    let ctx = crate::trajectory::TrajectoryCallContext {
+                        in_outer_step: true,
+                        source: "direct",
+                        parent_seq: self.trajectory.current_next_seq(),
+                        step_id: Some(tok.step_id()),
+                        suppress_unchanged_screenshots: false,
+                    };
+                    crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                        .scope(ctx, Box::pin(self.act_inner(req)))
+                        .await
+                } else {
+                    Box::pin(self.act_inner(req)).await
+                }
+            }
             Err(err) => Err(err),
         };
         if let Ok(ref mut val) = res {

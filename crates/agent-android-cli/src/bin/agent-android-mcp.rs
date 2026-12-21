@@ -157,7 +157,29 @@ async fn main() -> Result<()> {
     {
         None
     } else {
-        Some(default_ipc_endpoint(args.runtime_dir.as_deref()))
+        let ep = default_ipc_endpoint(args.runtime_dir.as_deref());
+        // If trajectory capture is opted in (via `--trajectory-dir` OR dual env vars) and the
+        // running daemon does not have matching trajectory capture enabled, stay in-process so
+        // capture is never silently dropped.
+        if let Some(wanted_traj) = TrajectoryConfig::resolve(args.trajectory_dir.as_deref()) {
+            let want_norm = wanted_traj.root_dir.display().to_string();
+            let daemon_matches = if agent_android_core::ipc::daemon_is_alive(&ep).await {
+                agent_android_core::ipc::call_ipc(&ep, "trajectory_status", serde_json::json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("trajectory_capture").cloned())
+                    .is_some_and(|st| {
+                        st.get("enabled").and_then(serde_json::Value::as_bool) == Some(true)
+                            && st.get("root_dir").and_then(serde_json::Value::as_str)
+                                == Some(want_norm.as_str())
+                    })
+            } else {
+                false
+            };
+            if daemon_matches { Some(ep) } else { None }
+        } else {
+            Some(ep)
+        }
     };
     let runtime_dir = client.runtime_dir().to_path_buf();
     let server = Arc::new(

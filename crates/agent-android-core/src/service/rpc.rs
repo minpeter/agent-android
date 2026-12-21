@@ -50,15 +50,18 @@ impl RpcDispatcher for AndroidClient {
 
         let should_record = self.trajectory.is_enabled()
             && !matches!(m, "ping" | "daemon_status" | "trajectory_status");
+        let started_at = Instant::now();
         let (step_token, req_snapshot) = if should_record {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.check_lease_expiry(lease_snap.as_ref());
-            let tok = self.trajectory.begin_step("ipc", None, lease_snap.as_ref());
-            let snap = if tok.is_some() {
-                Some(params.clone())
+            let halted = self.trajectory_halted_reason();
+            self.trajectory
+                .check_lease_expiry(lease_snap.as_ref(), halted);
+            let tok = if halted.is_none() {
+                self.trajectory.begin_step("ipc", None, lease_snap.as_ref())
             } else {
                 None
             };
+            let snap = Some(params.clone());
             (tok, snap)
         } else {
             (None, None)
@@ -68,45 +71,77 @@ impl RpcDispatcher for AndroidClient {
             in_outer_step: true,
             source: "ipc",
             parent_seq: self.trajectory.current_next_seq(),
+            step_id: step_token
+                .as_ref()
+                .map(crate::trajectory::StepToken::step_id),
+            suppress_unchanged_screenshots: false,
         };
-        let result = crate::trajectory::TRAJECTORY_CALL_CONTEXT
-            .scope(ctx, self.dispatch_inner(m, params))
-            .await;
+        let call_meta = should_record.then(|| {
+            Arc::new(crate::trajectory::TrajectoryCallMeta::new(
+                m.to_string(),
+                "ipc",
+                peer.and_then(|p| p.pid),
+                peer.and_then(|p| p.uid),
+                mcp_meta.clone(),
+                req_snapshot.clone().unwrap_or(Value::Null),
+                started_at,
+            ))
+        });
+        let result = if let Some(ref cm) = call_meta {
+            crate::trajectory::TRAJECTORY_CALL_META
+                .scope(
+                    Arc::clone(cm),
+                    crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                        .scope(ctx, Box::pin(self.dispatch_inner(m, params))),
+                )
+                .await
+        } else {
+            crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                .scope(ctx, Box::pin(self.dispatch_inner(m, params)))
+                .await
+        };
 
-        if let Some(tok) = step_token {
-            match &result {
-                Ok(val) => {
-                    self.trajectory.finish_step(
-                        Some(tok),
-                        crate::trajectory::StepRecordInput {
-                            method: m.to_string(),
-                            peer_pid: peer.and_then(|p| p.pid),
-                            peer_uid: peer.and_then(|p| p.uid),
-                            mcp_meta,
-                            request: req_snapshot.unwrap_or(Value::Null),
-                            ok: true,
-                            error_code: None,
-                            error_message: None,
-                            response: Some(val.clone()),
-                        },
-                    );
+        if should_record {
+            let step_input = match &result {
+                Ok(val) => crate::trajectory::StepRecordInput {
+                    method: m.to_string(),
+                    peer_pid: peer.and_then(|p| p.pid),
+                    peer_uid: peer.and_then(|p| p.uid),
+                    mcp_meta,
+                    request: req_snapshot.unwrap_or(Value::Null),
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: Some(val.clone()),
+                },
+                Err(err) => crate::trajectory::StepRecordInput {
+                    method: m.to_string(),
+                    peer_pid: peer.and_then(|p| p.pid),
+                    peer_uid: peer.and_then(|p| p.uid),
+                    mcp_meta,
+                    request: req_snapshot.unwrap_or(Value::Null),
+                    ok: false,
+                    error_code: Some(err.code().to_string()),
+                    error_message: Some(err.to_string()),
+                    response: None,
+                },
+            };
+            let opened_sid = if result.is_ok() {
+                call_meta.as_ref().and_then(|cm| cm.opened_session_id())
+            } else {
+                None
+            };
+            if let Some(tok) = step_token {
+                let recorded = self.trajectory.finish_step(Some(tok), step_input.clone());
+                if recorded.is_none()
+                    && let Some(ref sid) = opened_sid
+                {
+                    self.trajectory
+                        .record_post_acquire_step("ipc", started_at, sid, step_input);
                 }
-                Err(err) => {
-                    self.trajectory.finish_step(
-                        Some(tok),
-                        crate::trajectory::StepRecordInput {
-                            method: m.to_string(),
-                            peer_pid: peer.and_then(|p| p.pid),
-                            peer_uid: peer.and_then(|p| p.uid),
-                            mcp_meta,
-                            request: req_snapshot.unwrap_or(Value::Null),
-                            ok: false,
-                            error_code: Some(err.code().to_string()),
-                            error_message: Some(err.to_string()),
-                            response: None,
-                        },
-                    );
-                }
+            } else if let Some(ref sid) = opened_sid {
+                self.trajectory
+                    .record_post_acquire_step("ipc", started_at, sid, step_input);
             }
         }
         result

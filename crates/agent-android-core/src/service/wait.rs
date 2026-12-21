@@ -400,13 +400,22 @@ impl AndroidClient {
             let mut matched = true;
 
             // Single shared `observe()` per poll across condition + text/selector + screen_changed.
-            let (obs, _) = self
-                .observe(&ObserveOptions {
-                    serial: opts.serial.clone(),
-                    elements_mode: Some(if need_elements { "auto" } else { "none" }.into()),
-                    display_id: opts.display_id,
-                    ..Default::default()
-                })
+            // Suppress unchanged poll screenshots in trajectory capture so long `wait()` loops
+            // keep first/changed frames without flooding disk.
+            let mut poll_ctx = crate::trajectory::current_call_context();
+            if polls > 1 {
+                poll_ctx.suppress_unchanged_screenshots = true;
+            }
+            let (obs, _) = crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                .scope(
+                    poll_ctx,
+                    self.observe(&ObserveOptions {
+                        serial: opts.serial.clone(),
+                        elements_mode: Some(if need_elements { "auto" } else { "none" }.into()),
+                        display_id: opts.display_id,
+                        ..Default::default()
+                    }),
+                )
                 .await?;
             let cur_sha = obs["sha256"].as_str().map(ToString::to_string);
             let cur_obs_id = obs["observation_id"].as_str().map(ToString::to_string);

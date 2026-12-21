@@ -60,7 +60,8 @@ use crate::ner::detect_ner_spans_hybrid;
 use crate::policy::sensitive_packages_by_area;
 use crate::privacy::{
     RedactionMode, detect_pii_spans, is_credential_context, privacy_mode_env_enabled,
-    redact_ax_nodes, redact_elements_and_collect_bounds, redact_toasts,
+    redact_ax_nodes, redact_ax_nodes_fast, redact_elements_and_collect_bounds,
+    redact_elements_and_collect_bounds_fast, redact_toasts, redact_toasts_fast,
 };
 use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{
@@ -499,6 +500,20 @@ impl AndroidClient {
         } else {
             None
         };
+        if self.trajectory.is_enabled() && !jpeg_bytes.is_empty() {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            self.trajectory
+                .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
+            self.trajectory.stage_artifact(
+                "screenshot",
+                "screenshot_fast",
+                "jpg",
+                &mime_type,
+                &jpeg_bytes,
+                Some(fw),
+                Some(fh),
+            );
+        }
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(json!({
             "ok": true,
@@ -651,9 +666,26 @@ impl AndroidClient {
         }
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.sync_with_lease(lease_snap.as_ref());
             self.trajectory
-                .stage_json_artifact("ax_tree", "read_ax", &out);
+                .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
+            let traj_out = if privacy_active {
+                out.clone()
+            } else {
+                let mut traj_nodes = nodes.clone();
+                let mut traj_toasts = toasts.clone();
+                let _ = redact_ax_nodes_fast(&mut traj_nodes);
+                let _ = redact_toasts_fast(&mut traj_toasts);
+                let mut redacted_out = out.clone();
+                redacted_out["elements"] = json!(traj_nodes);
+                redacted_out["toasts"] = json!(traj_toasts);
+                redacted_out["privacy_redacted"] = Value::Bool(true);
+                if include_raw {
+                    redacted_out["raw_xml"] = Value::String("<REDACTED_IN_TRAJECTORY>".into());
+                }
+                redacted_out
+            };
+            self.trajectory
+                .stage_json_artifact("ax_tree", "read_ax", &traj_out);
         }
         Ok(out)
     }
@@ -1968,7 +2000,74 @@ impl AndroidClient {
         &self,
         opts: &ObserveOptions,
     ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
-        self.observe_inner(opts, true).await
+        let direct_step_token = if self.trajectory.is_enabled()
+            && !crate::trajectory::current_call_context().in_outer_step
+        {
+            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let halted = self.trajectory_halted_reason();
+            self.trajectory
+                .check_lease_expiry(lease_snap.as_ref(), halted);
+            if halted.is_none() {
+                self.trajectory
+                    .begin_step("direct", None, lease_snap.as_ref())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let res = if let Some(ref tok) = direct_step_token {
+            let ctx = crate::trajectory::TrajectoryCallContext {
+                in_outer_step: true,
+                source: "direct",
+                parent_seq: self.trajectory.current_next_seq(),
+                step_id: Some(tok.step_id()),
+                suppress_unchanged_screenshots: false,
+            };
+            crate::trajectory::TRAJECTORY_CALL_CONTEXT
+                .scope(ctx, Box::pin(self.observe_inner(opts, true)))
+                .await
+        } else {
+            Box::pin(self.observe_inner(opts, true)).await
+        };
+        if let Some(tok) = direct_step_token {
+            let req_val = serde_json::to_value(opts).unwrap_or(Value::Null);
+            match &res {
+                Ok((payload, _)) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: "observe".to_string(),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: true,
+                            error_code: None,
+                            error_message: None,
+                            response: Some(payload.clone()),
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.trajectory.finish_step(
+                        Some(tok),
+                        crate::trajectory::StepRecordInput {
+                            method: "observe".to_string(),
+                            peer_pid: None,
+                            peer_uid: None,
+                            mcp_meta: None,
+                            request: req_val,
+                            ok: false,
+                            error_code: Some(err.code().to_string()),
+                            error_message: Some(err.to_string()),
+                            response: None,
+                        },
+                    );
+                }
+            }
+        }
+        res
     }
 
     pub(super) async fn observe_inner(
@@ -1976,15 +2075,6 @@ impl AndroidClient {
         opts: &ObserveOptions,
         drain_steering: bool,
     ) -> CoreResult<(Value, Option<InlineImageBlock>)> {
-        let direct_step_token = if self.trajectory.is_enabled()
-            && !crate::trajectory::current_call_context().in_outer_step
-        {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory
-                .begin_step("direct", None, lease_snap.as_ref())
-        } else {
-            None
-        };
         let observe_started = Instant::now();
         let takeover_gen = self.takeover_guard.current_generation();
         let scrcpy_opts = build_scrcpy_stream_options(opts)?;
@@ -2935,22 +3025,108 @@ impl AndroidClient {
         };
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.sync_with_lease(lease_snap.as_ref());
-            if !final_png.is_empty() && !capture.capture_blocked {
-                let (ext, mime) = if final_png.starts_with(&[0xFF, 0xD8]) {
-                    ("jpg", "image/jpeg")
-                } else {
-                    ("png", "image/png")
-                };
-                self.trajectory.stage_artifact(
-                    "screenshot",
-                    "observe",
-                    ext,
-                    mime,
-                    &final_png,
-                    Some(disp_w),
-                    Some(disp_h),
-                );
+            self.trajectory
+                .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
+
+            // Always redact trajectory copies via fast zero-ONNX PII/password masking when
+            // privacy mode was not already applied to the main observation.
+            let (traj_elements, traj_ax_nodes, traj_toasts, traj_mask_boxes) = if privacy_active {
+                (
+                    elements.clone(),
+                    raw_ax_nodes.clone(),
+                    toasts.clone(),
+                    Vec::new(),
+                )
+            } else {
+                let mut t_elems = elements.clone();
+                let mut t_ax = raw_ax_nodes.clone();
+                let mut t_toasts = toasts.clone();
+                let mut boxes = redact_elements_and_collect_bounds_fast(&mut t_elems);
+                for b in redact_ax_nodes_fast(&mut t_ax) {
+                    if !boxes.contains(&b) {
+                        boxes.push(b);
+                    }
+                }
+                let _ = redact_toasts_fast(&mut t_toasts);
+                for n in &raw_ax_nodes {
+                    if n.password && n.bounds.width > 0 && n.bounds.height > 0 {
+                        let b = BBox::new(n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height);
+                        if !boxes.contains(&b) {
+                            boxes.push(b);
+                        }
+                    }
+                }
+                (t_elems, t_ax, t_toasts, boxes)
+            };
+
+            if !final_png.is_empty()
+                && !capture.capture_blocked
+                && !capture.flag_secure
+                && !any_sensitive_pkg
+            {
+                let (actual_w, actual_h) =
+                    crate::trajectory::image_dimensions_from_bytes(&final_png)
+                        .unwrap_or((disp_w, disp_h));
+                let traj_png_opt =
+                    if !privacy_active && !wireframe_synthesized && !traj_mask_boxes.is_empty() {
+                        let scaled_masks: Vec<BBox> = traj_mask_boxes
+                            .iter()
+                            .filter_map(|&b| {
+                                if let Some(r) = opts.region {
+                                    // Translate logical mask bbox into cropped region coordinates.
+                                    let r_x = r.x as i32;
+                                    let r_y = r.y as i32;
+                                    let r_x2 = r.x.saturating_add(r.width) as i32;
+                                    let r_y2 = r.y.saturating_add(r.height) as i32;
+                                    let rx1 = b.x.max(r_x);
+                                    let ry1 = b.y.max(r_y);
+                                    let rx2 = (b.x + b.width).min(r_x2);
+                                    let ry2 = (b.y + b.height).min(r_y2);
+                                    if rx2 <= rx1 || ry2 <= ry1 {
+                                        return None;
+                                    }
+                                    let rel = BBox::new(rx1 - r_x, ry1 - r_y, rx2 - rx1, ry2 - ry1);
+                                    Some(scale_bbox_between(
+                                        rel, crop_src_w, crop_src_h, actual_w, actual_h,
+                                    ))
+                                } else {
+                                    Some(scale_bbox_between(b, disp_w, disp_h, actual_w, actual_h))
+                                }
+                            })
+                            .collect();
+                        if scaled_masks.is_empty() {
+                            Some(final_png.clone())
+                        } else {
+                            let raw_png = final_png.clone();
+                            let masks_owned = scaled_masks;
+                            tokio::task::spawn_blocking(move || {
+                                mask_png_regions(&raw_png, &masks_owned)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        }
+                    } else {
+                        Some(final_png.clone())
+                    };
+                if let Some(traj_png) = traj_png_opt {
+                    let (ext, mime) = if traj_png.starts_with(&[0xFF, 0xD8]) {
+                        ("jpg", "image/jpeg")
+                    } else {
+                        ("png", "image/png")
+                    };
+                    let (st_w, st_h) = crate::trajectory::image_dimensions_from_bytes(&traj_png)
+                        .unwrap_or((actual_w, actual_h));
+                    self.trajectory.stage_artifact(
+                        "screenshot",
+                        "observe",
+                        ext,
+                        mime,
+                        &traj_png,
+                        Some(st_w),
+                        Some(st_h),
+                    );
+                }
             }
             let ax_payload = json!({
                 "observation_id": obs_id,
@@ -2959,9 +3135,9 @@ impl AndroidClient {
                 "foreground_package": capture.foreground_package,
                 "flag_secure": capture.flag_secure,
                 "elements_source": elements_source,
-                "elements": elements,
-                "ax_nodes": raw_ax_nodes,
-                "toasts": toasts,
+                "elements": traj_elements,
+                "ax_nodes": traj_ax_nodes,
+                "toasts": traj_toasts,
             });
             self.trajectory
                 .stage_json_artifact("ax_tree", "observe_ax", &ax_payload);
@@ -3138,23 +3314,6 @@ impl AndroidClient {
             if !human_msgs.is_empty() {
                 payload["human_said"] = serde_json::to_value(&human_msgs)?;
             }
-        }
-        if let Some(tok) = direct_step_token {
-            let req_val = serde_json::to_value(opts).unwrap_or(Value::Null);
-            self.trajectory.finish_step(
-                Some(tok),
-                crate::trajectory::StepRecordInput {
-                    method: "observe".to_string(),
-                    peer_pid: None,
-                    peer_uid: None,
-                    mcp_meta: None,
-                    request: req_val,
-                    ok: true,
-                    error_code: None,
-                    error_message: None,
-                    response: Some(payload.clone()),
-                },
-            );
         }
 
         Ok((payload, inline_block))
@@ -3352,9 +3511,10 @@ impl AndroidClient {
         }
         if self.trajectory.is_enabled() {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.sync_with_lease(lease_snap.as_ref());
             self.trajectory
-                .stage_json_artifact("diagnose", "diagnose_report", &result);
+                .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
+            self.trajectory
+                .stage_json_artifact("diagnose", "diagnose_report", &bundle);
         }
         Ok(result)
     }

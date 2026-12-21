@@ -387,7 +387,9 @@ pub fn is_credential_context(hint_or_id: &str) -> bool {
 
 /// Detect all deterministic PII spans in `text` (after NFKC + zero-width stripping) and merge
 /// overlapping spans by priority & length, returning exact UTF-8 byte spans into `text`.
-pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan> {
+/// Fast deterministic regex+structural PII/secret span detector (ZERO ONNX NER inference).
+/// Safe to call on hot logging/trajectory paths without stalling Tokio workers.
+pub fn detect_pii_spans_fast(text: &str, structural_credential: bool) -> Vec<PiiSpan> {
     if text.trim().is_empty() {
         return Vec::new();
     }
@@ -502,8 +504,23 @@ pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan>
         }
     }
 
-    spans.extend(crate::ner::detect_ner_spans_hybrid(text, None));
+    merge_overlaps(spans)
+}
 
+pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    if structural_credential {
+        return vec![PiiSpan {
+            start: 0,
+            end: text.len(),
+            category: PiiCategory::Credentials,
+            priority: 3,
+        }];
+    }
+    let mut spans = detect_pii_spans_fast(text, false);
+    spans.extend(crate::ner::detect_ner_spans_hybrid(text, None));
     merge_overlaps(spans)
 }
 
@@ -657,6 +674,132 @@ fn encode_base36_5(mut n: u32) -> String {
         n /= 36;
     }
     String::from_utf8_lossy(&buf).to_string()
+}
+
+/// Fast deterministic regex+structural PII/secret redactor (zero ONNX NER overhead).
+pub fn redact_text_fast(text: &str, structural_credential: bool) -> (String, bool) {
+    let spans = detect_pii_spans_fast(text, structural_credential);
+    if spans.is_empty() {
+        return (text.to_string(), false);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for s in spans {
+        out.push_str(&text[last..s.start]);
+        out.push_str(&format!("[REDACTED:{}]", s.category.token()));
+        last = s.end;
+    }
+    out.push_str(&text[last..]);
+    let changed = out != text;
+    (out, changed)
+}
+
+/// Fast deterministic toast redaction (zero ONNX NER overhead).
+pub fn redact_toasts_fast(toasts: &mut [String]) -> usize {
+    let mut changed = 0usize;
+    for t in toasts.iter_mut() {
+        let (red, ch) = redact_text_fast(t, false);
+        if ch {
+            *t = red;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Fast deterministic `UiElement` redaction + bounding box collection (zero ONNX NER overhead).
+pub fn redact_elements_and_collect_bounds_fast(elements: &mut [UiElement]) -> Vec<BBox> {
+    let mut flagged = Vec::new();
+    let sibling_cred: Vec<bool> = elements
+        .iter()
+        .enumerate()
+        .map(|(i, el)| {
+            if el.role != "input" {
+                return false;
+            }
+            if el.resource_id.as_deref().is_some_and(is_credential_context) {
+                return true;
+            }
+            if i > 0 && is_credential_context(&elements[i - 1].label) {
+                let prev_b = elements[i - 1].bounds;
+                let dy = (el.bounds.y - prev_b.y).abs();
+                if dy <= 220 {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect();
+
+    for (i, el) in elements.iter_mut().enumerate() {
+        let structural = sibling_cred[i];
+        let (redacted, changed) = redact_text_fast(&el.label, structural);
+        if changed {
+            el.label = redacted;
+        }
+        if changed || structural {
+            flagged.push(el.bounds);
+        }
+    }
+    flagged
+}
+
+/// Fast deterministic `AxNode` redaction + bounding box collection (zero ONNX NER overhead).
+pub fn redact_ax_nodes_fast(nodes: &mut [AxNode]) -> Vec<BBox> {
+    let mut flagged = Vec::new();
+    let structural_flags: Vec<bool> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            if n.password {
+                return true;
+            }
+            if n.role == "input" {
+                if is_credential_context(&n.resource_id)
+                    || is_credential_context(&n.hint)
+                    || is_credential_context(&n.content_desc)
+                    || (!n.labeled_by.is_empty() && is_credential_context(&n.labeled_by))
+                {
+                    return true;
+                }
+                if i > 0 && is_credential_context(&nodes[i - 1].label) {
+                    let dy = (n.bounds.y - nodes[i - 1].bounds.y).abs();
+                    if dy <= 220 {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .collect();
+
+    for (i, n) in nodes.iter_mut().enumerate() {
+        let structural = structural_flags[i];
+        let mut any_changed = false;
+        for field in [&mut n.text, &mut n.label, &mut n.content_desc] {
+            let (red, ch) = redact_text_fast(field, structural);
+            if ch {
+                *field = red;
+                any_changed = true;
+            }
+        }
+        for field in [&mut n.hint, &mut n.state_desc, &mut n.error] {
+            if !field.is_empty() {
+                let (red, ch) = redact_text_fast(field, false);
+                if ch {
+                    *field = red;
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed || n.password || structural {
+            let b = n.bounds;
+            if b.width > 0 && b.height > 0 {
+                flagged.push(BBox::new(b.x, b.y, b.width, b.height));
+            }
+        }
+    }
+    flagged
 }
 
 /// Redact PII in `text`, returning `(redacted_text, changed)`.

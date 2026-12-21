@@ -813,7 +813,7 @@ impl AndroidClient {
             takeover_guard: Arc::clone(&self.takeover_guard),
             approval_broker: Arc::clone(&self.approval_broker),
             aoa_pool: Arc::clone(&self.aoa_pool),
-            trajectory: self.trajectory.for_device(Some(serial.to_string())),
+            trajectory: self.trajectory.share_for_canvas(),
             #[cfg(test)]
             skip_lineage_check_for_test: self.skip_lineage_check_for_test,
         }
@@ -903,17 +903,34 @@ impl AndroidClient {
         &self.trajectory
     }
 
+    /// Access the cooperative control lock (for trajectory/MCP status checks).
+    pub fn control_lock(&self) -> &ControlLock {
+        &self.control_lock
+    }
+
+    /// Determine whether an operator halt (`estop` or `paused_by_human`) is currently active.
+    pub fn trajectory_halted_reason(&self) -> Option<&'static str> {
+        if self.estop.check_fast().is_err() {
+            Some("estop")
+        } else if self.policy.is_paused() {
+            Some("paused_by_human")
+        } else {
+            None
+        }
+    }
+
     /// Check whether an active trajectory session's lock has expired (called by daemon watchdog).
     pub fn check_trajectory_lease_expiry(&self) {
         if self.trajectory.is_enabled() {
             let snap = self.control_lock.active_lease_snapshot().ok().flatten();
-            self.trajectory.check_lease_expiry(snap.as_ref());
+            self.trajectory
+                .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
         }
     }
 
-    /// Finalize any active trajectory session on daemon/process shutdown.
+    /// Finalize ONLY an in-memory active trajectory session owned by this long-lived process.
     pub fn finalize_trajectory_on_shutdown(&self) {
-        self.trajectory.on_lock_ended("shutdown", "interrupted");
+        self.trajectory.on_process_shutdown();
     }
 
     /// Override the minimum inter-action interval (in milliseconds) for deterministic harnesses

@@ -6,32 +6,36 @@
 //!   `AGENT_ANDROID_TRAJECTORY_CAPTURE=1` (strict `"1"` or `"true"`) **and**
 //!   `AGENT_ANDROID_TRAJECTORY_DIR=<DIR>`.
 //! - **Lock-scoped**: Recording begins only when an agent acquires `control_lock` and ends cleanly
-//!   when the lock is released, preempted, halted (`estop`), expired, or the process shuts down.
+//!   when the lock is released, preempted, halted (`estop`/`paused_by_human`), expired, or the
+//!   session-owning process shuts down.
 //! - **Fail-open on disk I/O**: Trajectory write failures are logged via `tracing::warn!` and
 //!   never fail, interrupt, or taint device actions.
-//! - **Redacted & private**: All request/response JSON is scrubbed of secrets/credentials/raw
-//!   `session_key`, giant base64 blobs are stripped from JSONL (full post-redaction images live
-//!   in `artifacts/`), `FLAG_SECURE` is never bypassed, and all directories/files use `0700`/`0600`
-//!   permissions with symlink refusal.
+//! - **Redacted & private**: All request/response JSON is scrubbed of secrets/credentials/typed
+//!   text/raw `session_key` using deterministic zero-ONNX redaction, giant base64 blobs and data
+//!   URIs are stripped before regex scanning (full post-redaction images live in `artifacts/`),
+//!   `FLAG_SECURE` is never bypassed, and all directories/files use `0700`/`0600` permissions
+//!   with symlink & path-traversal refusal.
 //! - **Zero-overhead agent thought/prompt preservation**: Never adds required reasoning fields to
 //!   MCP tool schemas. Instead passively captures MCP `_meta` (0 LLM tokens) and supports explicit
 //!   opt-in host transcript attachment (`attach_agent_transcript`) for Claude Code, Codex CLI,
 //!   Antigravity, or generic JSONL logs.
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
-use crate::privacy::{RedactionMode, redact_text};
+use crate::privacy::redact_text_fast;
 
 pub const TRAJECTORY_SCHEMA_VERSION: &str = "agent-trajectory/v1";
 pub const STITCHED_SCHEMA_VERSION: &str = "agent-trajectory-stitched/v1";
@@ -41,27 +45,106 @@ pub const TRAJECTORY_TRACE_ID_ENV: &str = "AGENT_ANDROID_TRAJECTORY_TRACE_ID";
 pub const MCP_META_PARAM_KEY: &str = "_mcp_meta";
 const ACTIVE_SESSIONS_DIR: &str = ".active_sessions";
 const MAX_COPIED_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SESSION_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SESSION_ARTIFACT_COUNT: u64 = 2000;
+const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INLINE_BASE64_LEN: usize = 4096;
+const TRANSCRIPT_WINDOW_SLACK_MS: u64 = 60_000;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrajectoryCallContext {
     pub in_outer_step: bool,
     pub source: &'static str,
     pub parent_seq: Option<u64>,
+    pub step_id: Option<u64>,
+    pub suppress_unchanged_screenshots: bool,
+}
+
+impl Default for TrajectoryCallContext {
+    fn default() -> Self {
+        Self {
+            in_outer_step: false,
+            source: "direct",
+            parent_seq: None,
+            step_id: None,
+            suppress_unchanged_screenshots: false,
+        }
+    }
+}
+
+/// Optional metadata for the enclosing RPC/MCP/CLI step so lifecycle transitions (such as
+/// `control_lock` acquire/release) can preserve peer identity, `_meta`, opened session ownership,
+/// and request timing.
+#[derive(Debug)]
+pub struct TrajectoryCallMeta {
+    pub method: String,
+    pub source: &'static str,
+    pub peer_pid: Option<u32>,
+    pub peer_uid: Option<u32>,
+    pub mcp_meta: Option<Value>,
+    pub request: Value,
+    pub started_at: Instant,
+    opened_session_id: Mutex<Option<String>>,
+}
+
+impl TrajectoryCallMeta {
+    pub fn new(
+        method: String,
+        source: &'static str,
+        peer_pid: Option<u32>,
+        peer_uid: Option<u32>,
+        mcp_meta: Option<Value>,
+        request: Value,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            method,
+            source,
+            peer_pid,
+            peer_uid,
+            mcp_meta,
+            request,
+            started_at,
+            opened_session_id: Mutex::new(None),
+        }
+    }
+
+    pub fn set_opened_session_id(&self, session_id: String) {
+        *self
+            .opened_session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(session_id);
+    }
+
+    pub fn opened_session_id(&self) -> Option<String> {
+        self.opened_session_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 tokio::task_local! {
     pub static TRAJECTORY_CALL_CONTEXT: TrajectoryCallContext;
+    pub static TRAJECTORY_CALL_META: Arc<TrajectoryCallMeta>;
 }
 
 pub fn current_call_context() -> TrajectoryCallContext {
     TRAJECTORY_CALL_CONTEXT
         .try_with(|ctx| *ctx)
-        .unwrap_or(TrajectoryCallContext {
-            in_outer_step: false,
-            source: "direct",
-            parent_seq: None,
-        })
+        .unwrap_or_default()
+}
+
+pub fn current_call_meta() -> Option<Arc<TrajectoryCallMeta>> {
+    TRAJECTORY_CALL_META.try_with(Arc::clone).ok()
 }
 
 /// How trajectory capture was explicitly enabled.
@@ -81,12 +164,27 @@ pub struct TrajectoryConfig {
 
 impl TrajectoryConfig {
     /// Resolve trajectory capture config strictly fail-closed:
-    /// 1. Explicit CLI `--trajectory-dir <PATH>` (non-empty) enables capture.
+    /// 1. Explicit CLI `--trajectory-dir <PATH>` (non-empty) enables capture (preserving non-UTF-8).
     /// 2. Otherwise BOTH `AGENT_ANDROID_TRAJECTORY_CAPTURE` (`"1"` or `"true"`) AND
     ///    non-empty `AGENT_ANDROID_TRAJECTORY_DIR` MUST be set.
     /// 3. In every other case returns `None` (strictly disabled).
     pub fn resolve(cli_dir: Option<&Path>) -> Option<Self> {
-        Self::resolve_with_env(cli_dir, |k| std::env::var(k).ok())
+        if let Some(dir) = cli_dir {
+            return normalize_cli_path(dir).map(|root_dir| Self {
+                root_dir,
+                source: TrajectoryEnableSource::CliFlag,
+            });
+        }
+        let flag_raw = std::env::var(TRAJECTORY_CAPTURE_ENV).ok()?;
+        if !is_strict_true(&flag_raw) {
+            return None;
+        }
+        let dir_os = std::env::var_os(TRAJECTORY_DIR_ENV)?;
+        let dir_path = normalize_cli_path(Path::new(&dir_os))?;
+        Some(Self {
+            root_dir: dir_path,
+            source: TrajectoryEnableSource::EnvVars,
+        })
     }
 
     pub fn from_env() -> Option<Self> {
@@ -94,7 +192,10 @@ impl TrajectoryConfig {
     }
 
     pub fn explicit_dir(dir: PathBuf) -> Option<Self> {
-        Self::resolve_with_env(Some(dir.as_path()), |_| None)
+        normalize_cli_path(&dir).map(|root_dir| Self {
+            root_dir,
+            source: TrajectoryEnableSource::CliFlag,
+        })
     }
 
     pub fn resolve_with_env<F>(cli_dir: Option<&Path>, env_get: F) -> Option<Self>
@@ -102,15 +203,10 @@ impl TrajectoryConfig {
         F: Fn(&str) -> Option<String>,
     {
         if let Some(dir) = cli_dir {
-            let s = dir.to_string_lossy();
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(Self {
-                    root_dir: PathBuf::from(trimmed),
-                    source: TrajectoryEnableSource::CliFlag,
-                });
-            }
-            return None;
+            return normalize_cli_path(dir).map(|root_dir| Self {
+                root_dir,
+                source: TrajectoryEnableSource::CliFlag,
+            });
         }
 
         let flag_raw = env_get(TRAJECTORY_CAPTURE_ENV)?;
@@ -118,14 +214,50 @@ impl TrajectoryConfig {
             return None;
         }
         let dir_raw = env_get(TRAJECTORY_DIR_ENV)?;
-        let dir_trimmed = dir_raw.trim();
-        if dir_trimmed.is_empty() {
-            return None;
-        }
+        let root_dir = normalize_cli_path(Path::new(&dir_raw))?;
         Some(Self {
-            root_dir: PathBuf::from(dir_trimmed),
+            root_dir,
             source: TrajectoryEnableSource::EnvVars,
         })
+    }
+}
+
+fn normalize_cli_path(dir: &Path) -> Option<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return None;
+    }
+    let trimmed_path = if let Some(s) = dir.to_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        PathBuf::from(trimmed)
+    } else {
+        // Preserve non-UTF-8 Unix paths verbatim.
+        dir.to_path_buf()
+    };
+    Some(absolutize_lexical(&trimmed_path))
+}
+
+fn absolutize_lexical(path: &Path) -> PathBuf {
+    let base = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        base
+    } else {
+        normalized
     }
 }
 
@@ -179,6 +311,12 @@ pub struct TrajectorySummary {
     pub screenshot_count: u64,
     pub ax_snapshot_count: u64,
     pub total_duration_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deduplicated_screenshot_count: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deduplicated_ax_count: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub budget_exceeded: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -309,12 +447,51 @@ struct ActivePointer {
     expires_at_ms: u64,
 }
 
-#[derive(Debug, Clone)]
 pub struct StepToken {
     started_at: Instant,
     parent_seq: Option<u64>,
-    artifact_cursor: usize,
+    step_id: u64,
+    session_id: String,
     source: String,
+    collector: Option<Arc<Mutex<CollectorState>>>,
+    finished: bool,
+}
+
+impl std::fmt::Debug for StepToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepToken")
+            .field("step_id", &self.step_id)
+            .field("session_id", &self.session_id)
+            .field("source", &self.source)
+            .field("parent_seq", &self.parent_seq)
+            .finish()
+    }
+}
+
+impl StepToken {
+    pub fn step_id(&self) -> u64 {
+        self.step_id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+impl Drop for StepToken {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(ref inner) = self.collector {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = guard.active.as_mut()
+                && active.manifest.session_id == self.session_id
+            {
+                active.pending_artifacts.remove(&self.step_id);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -335,7 +512,10 @@ struct ActiveSession {
     manifest: TrajectoryManifest,
     next_seq: u64,
     next_artifact_seq: u64,
-    pending_artifacts: Vec<TrajectoryArtifactRef>,
+    pending_artifacts: HashMap<u64, Vec<TrajectoryArtifactRef>>,
+    total_artifact_bytes: u64,
+    last_screenshot_sha256: Option<String>,
+    last_ax_sha256: Option<String>,
 }
 
 struct CollectorState {
@@ -348,6 +528,7 @@ struct CollectorState {
     allow_control: bool,
     dry_run: bool,
     mock: bool,
+    next_step_id: u64,
     active: Option<ActiveSession>,
 }
 
@@ -398,12 +579,13 @@ impl TrajectoryCollector {
                 allow_control,
                 dry_run,
                 mock,
+                next_step_id: 1,
                 active: None,
             }))),
         }
     }
 
-    /// Derive a per-device collector sharing the same opt-in config (used by `--canvas` / fleet).
+    /// Derive a per-device collector sharing the same opt-in config (never inheriting parent `device_id`).
     pub fn for_device(&self, device_id: Option<String>) -> Self {
         let Some(inner) = &self.inner else {
             return Self::disabled();
@@ -414,7 +596,7 @@ impl TrajectoryCollector {
             guard.tool,
             guard.tool_version,
             guard.platform,
-            device_id.or_else(|| guard.device_id.clone()),
+            device_id,
             guard.runtime_mode,
             guard.allow_control,
             guard.dry_run,
@@ -422,9 +604,37 @@ impl TrajectoryCollector {
         )
     }
 
+    /// Share the parent collector state directly (used for canvas sub-views sharing one `ControlLock`).
+    pub fn share_for_canvas(&self) -> Self {
+        self.clone()
+    }
+
     #[inline]
     pub fn is_enabled(&self) -> bool {
         self.inner.is_some()
+    }
+
+    pub fn is_active(&self) -> bool {
+        let Some(inner) = &self.inner else {
+            return false;
+        };
+        inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .is_some()
+    }
+
+    pub fn root_dir(&self) -> Option<PathBuf> {
+        let inner = self.inner.as_ref()?;
+        Some(
+            inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .root_dir
+                .clone(),
+        )
     }
 
     pub fn set_device_id(&self, device_id: Option<String>) {
@@ -432,15 +642,31 @@ impl TrajectoryCollector {
             return;
         };
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(clean) = sanitize_opt_str(device_id) {
-            if guard.device_id.is_none() {
-                guard.device_id = Some(clean.clone());
-            }
-            if let Some(active) = guard.active.as_mut()
-                && active.manifest.device_id.is_none()
-            {
+        let Some(clean) = sanitize_opt_str(device_id) else {
+            return;
+        };
+        let old_dev = guard.device_id.clone();
+        if old_dev.as_deref() == Some(clean.as_str()) {
+            return;
+        }
+        let should_update = old_dev.is_none();
+        if should_update {
+            guard.device_id = Some(clean.clone());
+        }
+        let root_dir = guard.config.root_dir.clone();
+        let new_dev = guard.device_id.clone();
+        if let Some(active) = guard.active.as_mut() {
+            let mut changed = false;
+            if active.manifest.device_id.is_none() {
                 active.manifest.device_id = Some(clean);
+                changed = true;
+            }
+            if changed {
                 let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
+            }
+            if should_update && old_dev != new_dev {
+                let _ = write_active_pointer(&root_dir, &new_dev, active);
+                let _ = remove_active_pointer(&root_dir, &old_dev);
             }
         }
     }
@@ -477,17 +703,42 @@ impl TrajectoryCollector {
         }
     }
 
-    /// Start a new lock-scoped trajectory session (or renew if the same owner already has an active
-    /// session). Fail-open on any I/O error.
+    /// Start a new lock-scoped trajectory session (or renew if the same owner already holds the
+    /// active session). Fail-open on any I/O error.
     pub fn on_lock_acquired(&self, lease: &TrajectoryLockSnapshot, source: &str) {
+        self.on_lock_acquired_with_prev(lease, None, source);
+    }
+
+    /// Start a new lock-scoped trajectory session or renew an active same-owner session, supporting
+    /// both same-epoch renewals and epoch-bumping renewals (`prev_lease.control_epoch + 1`).
+    pub fn on_lock_acquired_with_prev(
+        &self,
+        lease: &TrajectoryLockSnapshot,
+        prev_lease: Option<&TrajectoryLockSnapshot>,
+        source: &str,
+    ) {
         let Some(inner) = &self.inner else {
             return;
         };
+        let call_meta = current_call_meta();
+        let in_outer_rpc = call_meta.is_some();
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         let now_ms = now_epoch_ms();
 
+        let renewal_prev_epoch = prev_lease
+            .filter(|prev| {
+                prev.owner_hash == lease.owner_hash
+                    && lease.control_epoch <= prev.control_epoch.saturating_add(1)
+            })
+            .map(|prev| prev.control_epoch);
+
         if guard.active.is_none() {
             try_reattach_from_pointer(&mut guard, Some(lease));
+            if guard.active.is_none()
+                && let Some(prev_ep) = renewal_prev_epoch
+            {
+                try_reattach_from_pointer_exact(&mut guard, &lease.owner_hash, prev_ep);
+            }
         }
 
         let root_dir = guard.config.root_dir.clone();
@@ -495,10 +746,12 @@ impl TrajectoryCollector {
 
         if let Some(active) = guard.active.as_mut() {
             let same_owner = active.manifest.lock.owner_hash == lease.owner_hash;
+            let same_or_renewed_epoch = active.manifest.lock.control_epoch == lease.control_epoch
+                || renewal_prev_epoch == Some(active.manifest.lock.control_epoch);
             let not_expired = now_ms <= active.manifest.lock.expires_at_ms.saturating_add(1_000);
-            if same_owner && not_expired {
-                active.manifest.lock.expires_at_ms = lease.expires_at_ms;
+            if same_owner && same_or_renewed_epoch && not_expired {
                 active.manifest.lock.control_epoch = lease.control_epoch;
+                active.manifest.lock.expires_at_ms = lease.expires_at_ms;
                 active.manifest.lock.renew_count =
                     active.manifest.lock.renew_count.saturating_add(1);
                 if !lease.reason.trim().is_empty() {
@@ -506,95 +759,137 @@ impl TrajectoryCollector {
                 }
                 let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
                 let _ = write_active_pointer(&root_dir, &device_id, active);
-                append_lifecycle_event(
-                    active,
-                    source,
-                    "control_lock_renew",
-                    json!({
-                        "owner": lease.owner,
-                        "control_epoch": lease.control_epoch,
-                        "expires_at_ms": lease.expires_at_ms,
-                    }),
-                );
+                if let Some(ref cm) = call_meta {
+                    cm.set_opened_session_id(active.manifest.session_id.clone());
+                }
+                if !in_outer_rpc {
+                    append_lifecycle_event(
+                        active,
+                        source,
+                        "control_lock_renew",
+                        json!({
+                            "owner": redact_trajectory_text(&lease.owner),
+                            "control_epoch": lease.control_epoch,
+                            "expires_at_ms": lease.expires_at_ms,
+                        }),
+                        None,
+                    );
+                }
                 return;
             }
-            finalize_active_session(&mut guard, "preempted", "completed");
+            finalize_active_session(&mut guard, "preempted", "completed", None);
         }
 
-        if let Err(err) = open_new_session(&mut guard, lease, source) {
-            tracing::warn!(
-                error = %err,
-                "trajectory collector failed to open session directory (continuing fail-open)"
-            );
+        match open_new_session(&mut guard, lease, source, !in_outer_rpc) {
+            Ok(()) => {
+                if let Some(ref cm) = call_meta
+                    && let Some(ref active) = guard.active
+                {
+                    cm.set_opened_session_id(active.manifest.session_id.clone());
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "trajectory collector failed to open session directory (continuing fail-open)"
+                );
+            }
         }
     }
 
-    /// Finalize the active trajectory session when the lock ends.
+    /// Finalize the active trajectory session unconditionally (e.g. E-STOP or operator force).
     pub fn on_lock_ended(&self, end_reason: &str, status: &str) {
         let Some(inner) = &self.inner else {
             return;
         };
+        let call_meta = current_call_meta();
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active.is_none() {
-            try_reattach_from_pointer(&mut guard, None);
-        }
-        finalize_active_session(&mut guard, end_reason, status);
-    }
-
-    /// Check whether an active trajectory session's lock has expired.
-    pub fn check_lease_expiry(&self, current_lease: Option<&TrajectoryLockSnapshot>) {
-        let Some(inner) = &self.inner else {
-            return;
-        };
-        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active.is_none() {
-            if let Some(lease) = current_lease {
-                try_reattach_from_pointer(&mut guard, Some(lease));
-            } else if let Some(ptr) = read_active_pointer(&guard.config.root_dir, &guard.device_id)
-                && now_epoch_ms() > ptr.expires_at_ms.saturating_add(500)
-            {
-                try_reattach_from_pointer(&mut guard, None);
-                finalize_active_session(&mut guard, "lease_expired", "expired");
+        if guard.active.is_some() {
+            finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
+            if guard.device_id.is_some() {
+                return;
             }
-            return;
         }
-
-        let now_ms = now_epoch_ms();
-        let should_expire = match (&guard.active, current_lease) {
-            (Some(active), None) => now_ms > active.manifest.lock.expires_at_ms.saturating_add(500),
-            (Some(active), Some(cur)) => {
-                cur.owner_hash != active.manifest.lock.owner_hash
-                    && cur.control_epoch != active.manifest.lock.control_epoch
-            }
-            (None, _) => false,
-        };
-        if should_expire {
-            finalize_active_session(&mut guard, "lease_expired", "expired");
-        }
-    }
-
-    pub fn sync_with_lease(&self, current_lease: Option<&TrajectoryLockSnapshot>) {
-        let Some(inner) = &self.inner else {
-            return;
-        };
-        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.active.is_none() {
-            if let Some(lease) = current_lease {
-                try_reattach_from_pointer(&mut guard, Some(lease));
-            }
-        } else if let Some(active) = &guard.active {
-            let now_ms = now_epoch_ms();
-            let expired = match current_lease {
-                None => now_ms > active.manifest.lock.expires_at_ms.saturating_add(500),
-                Some(cur) => {
-                    cur.owner_hash != active.manifest.lock.owner_hash
-                        && cur.control_epoch != active.manifest.lock.control_epoch
+        if guard.device_id.is_none() {
+            for ptr in scan_all_active_pointers(&guard.config.root_dir) {
+                reattach_from_validated_pointer(&mut guard, &ptr);
+                if guard.active.is_some() {
+                    finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
                 }
-            };
-            if expired {
-                finalize_active_session(&mut guard, "lease_expired", "expired");
+                guard.device_id = None;
+            }
+        } else {
+            try_reattach_from_pointer(&mut guard, None);
+            if guard.active.is_some() {
+                finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
             }
         }
+    }
+
+    /// Race-safe lock finalization for release/force-release: only finalizes if the active session
+    /// matches `expected_owner_hash` and `control_epoch <= expected_epoch`, preventing a FIFO lock
+    /// handoff from killing an incoming waiter's newly opened session.
+    pub fn on_lock_ended_for(
+        &self,
+        expected_owner_hash: &str,
+        expected_epoch: u64,
+        end_reason: &str,
+        status: &str,
+    ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let call_meta = current_call_meta();
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.is_none() {
+            try_reattach_from_pointer_matching(&mut guard, expected_owner_hash, expected_epoch);
+        }
+        let matches = guard.active.as_ref().is_some_and(|a| {
+            a.manifest.lock.owner_hash == expected_owner_hash
+                && a.manifest.lock.control_epoch <= expected_epoch
+        });
+        if matches {
+            finalize_active_session(&mut guard, end_reason, status, call_meta.as_deref());
+        }
+    }
+
+    /// Finalize ONLY an in-memory active session owned by this long-lived process on shutdown.
+    /// Never reattaches from `.active_sessions` on disk so short-lived or external processes
+    /// cannot hijack another process's active session.
+    pub fn on_process_shutdown(&self) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active.is_some() {
+            finalize_active_session(&mut guard, "shutdown", "interrupted", None);
+        }
+    }
+
+    /// Check whether an active trajectory session's lock has expired, been released externally,
+    /// been preempted, or been halted (`estop` / `paused_by_human`).
+    pub fn check_lease_expiry(
+        &self,
+        current_lease: Option<&TrajectoryLockSnapshot>,
+        halted_reason: Option<&str>,
+    ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        sync_state_locked(&mut guard, current_lease, halted_reason, true);
+    }
+
+    pub fn sync_with_lease(
+        &self,
+        current_lease: Option<&TrajectoryLockSnapshot>,
+        halted_reason: Option<&str>,
+    ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        sync_state_locked(&mut guard, current_lease, halted_reason, false);
     }
 
     pub fn current_next_seq(&self) -> Option<u64> {
@@ -616,12 +911,17 @@ impl TrajectoryCollector {
         {
             try_reattach_from_pointer(&mut guard, Some(lease));
         }
-        let active = guard.active.as_ref()?;
+        let session_id = guard.active.as_ref()?.manifest.session_id.clone();
+        let step_id = guard.next_step_id;
+        guard.next_step_id = guard.next_step_id.saturating_add(1);
         Some(StepToken {
             started_at: Instant::now(),
             parent_seq,
-            artifact_cursor: active.pending_artifacts.len(),
+            step_id,
+            session_id,
             source: source.to_string(),
+            collector: Some(Arc::clone(inner)),
+            finished: false,
         })
     }
 
@@ -636,37 +936,244 @@ impl TrajectoryCollector {
         width: Option<u32>,
         height: Option<u32>,
     ) {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        self.stage_artifact_for_step(
+            step_id,
+            ctx.suppress_unchanged_screenshots,
+            kind,
+            label,
+            ext,
+            mime_type,
+            bytes,
+            width,
+            height,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_artifact_for_step(
+        &self,
+        step_id: u64,
+        suppress_unchanged_screenshots: bool,
+        kind: &str,
+        label: &str,
+        ext: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        width: Option<u32>,
+        height: Option<u32>,
+    ) {
+        self.stage_artifact_for_step_with_dedup_key(
+            step_id,
+            suppress_unchanged_screenshots,
+            kind,
+            label,
+            ext,
+            mime_type,
+            bytes,
+            width,
+            height,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_artifact_for_step_with_dedup_key(
+        &self,
+        step_id: u64,
+        suppress_unchanged_screenshots: bool,
+        kind: &str,
+        label: &str,
+        ext: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        width: Option<u32>,
+        height: Option<u32>,
+        dedup_sha256: Option<&str>,
+    ) {
         if bytes.is_empty() {
             return;
         }
         let Some(inner) = &self.inner else {
             return;
         };
+
+        // Compute SHA-256 and image dimensions OUTSIDE `Mutex<CollectorState>`.
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let sha256 = hex_lower(&hasher.finalize());
+        let ax_dedup_hash = dedup_sha256.unwrap_or(sha256.as_str());
+        let (eff_w, eff_h) = match (width, height) {
+            (Some(w), Some(h)) => (Some(w), Some(h)),
+            _ => match image_dimensions_from_bytes(bytes) {
+                Some((w, h)) => (Some(w), Some(h)),
+                None => (width, height),
+            },
+        };
+        let is_screenshot = matches!(kind, "screenshot" | "canvas");
+        let is_ax = matches!(kind, "ax_tree" | "elements");
+
+        let reservation = {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = guard.active.as_mut() else {
+                return;
+            };
+            if is_screenshot
+                && suppress_unchanged_screenshots
+                && active.last_screenshot_sha256.as_deref() == Some(sha256.as_str())
+            {
+                active.manifest.summary.deduplicated_screenshot_count = active
+                    .manifest
+                    .summary
+                    .deduplicated_screenshot_count
+                    .saturating_add(1);
+                return;
+            }
+            if is_ax
+                && suppress_unchanged_screenshots
+                && active.last_ax_sha256.as_deref() == Some(ax_dedup_hash)
+            {
+                active.manifest.summary.deduplicated_ax_count = active
+                    .manifest
+                    .summary
+                    .deduplicated_ax_count
+                    .saturating_add(1);
+                return;
+            }
+            let bytes_len = bytes.len() as u64;
+            if active.total_artifact_bytes.saturating_add(bytes_len) > MAX_SESSION_ARTIFACT_BYTES
+                || active.next_artifact_seq > MAX_SESSION_ARTIFACT_COUNT
+                || active.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+            {
+                if !active.manifest.summary.budget_exceeded {
+                    active.manifest.summary.budget_exceeded = true;
+                    tracing::warn!(
+                        session_id = %active.manifest.session_id,
+                        "trajectory session artifact budget reached; suppressing further heavy artifacts"
+                    );
+                }
+                return;
+            }
+            let art_seq = active.next_artifact_seq;
+            active.next_artifact_seq = active.next_artifact_seq.saturating_add(1);
+            let safe_label = sanitize_filename_token(label, 24);
+            let safe_ext = sanitize_filename_token(ext, 8);
+            let rand_tag = &uuid::Uuid::new_v4().simple().to_string()[..4];
+            let rel_path = format!("artifacts/art-{art_seq:04}-{rand_tag}-{safe_label}.{safe_ext}");
+            let session_dir = active.session_dir.clone();
+            let session_id = active.manifest.session_id.clone();
+            (session_id, session_dir, rel_path, bytes_len)
+        };
+
+        let (session_id, session_dir, rel_path, bytes_len) = reservation;
+        let artifacts_dir = session_dir.join("artifacts");
+        let full_path = session_dir.join(&rel_path);
+        if let Err(err) =
+            ensure_private_dir(&artifacts_dir).and_then(|()| write_private_bytes(&full_path, bytes))
+        {
+            tracing::warn!(error = %err, kind, "failed to write trajectory artifact");
+            return;
+        }
+
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.active.as_mut() else {
             return;
         };
-        if let Err(err) =
-            stage_artifact_locked(active, kind, label, ext, mime_type, bytes, width, height)
-        {
-            tracing::warn!(error = %err, kind, "failed to write trajectory artifact");
+        if active.manifest.session_id != session_id {
+            return;
         }
+        active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
+        if is_screenshot {
+            active.last_screenshot_sha256 = Some(sha256.clone());
+        }
+        if is_ax {
+            active.last_ax_sha256 = Some(ax_dedup_hash.to_string());
+        }
+        active
+            .pending_artifacts
+            .entry(step_id)
+            .or_default()
+            .push(TrajectoryArtifactRef {
+                kind: kind.to_string(),
+                path: rel_path,
+                mime_type: mime_type.to_string(),
+                sha256,
+                bytes: bytes_len,
+                width: eff_w,
+                height: eff_h,
+            });
     }
 
     pub fn stage_json_artifact(&self, kind: &str, label: &str, value: &Value) {
-        let Some(inner) = &self.inner else {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
             return;
         };
-        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = guard.active.as_mut() else {
+        self.stage_json_artifact_inner(
+            step_id,
+            ctx.suppress_unchanged_screenshots,
+            kind,
+            label,
+            value,
+        );
+    }
+
+    pub fn stage_json_artifact_for_step(
+        &self,
+        step_id: u64,
+        kind: &str,
+        label: &str,
+        value: &Value,
+    ) {
+        self.stage_json_artifact_inner(step_id, false, kind, label, value);
+    }
+
+    fn stage_json_artifact_inner(
+        &self,
+        step_id: u64,
+        suppress_unchanged: bool,
+        kind: &str,
+        label: &str,
+        value: &Value,
+    ) {
+        if self.inner.is_none() || !self.is_active() {
             return;
-        };
+        }
+        // Redact and serialize OUTSIDE `Mutex<CollectorState>`.
         let redacted = redact_trajectory_value(value);
         let Ok(bytes) = serde_json::to_vec_pretty(&redacted) else {
             return;
         };
-        if let Err(err) = stage_artifact_locked(
-            active,
+        // Strip volatile per-poll metadata (e.g. `observation_id`) when computing the AX dedup
+        // digest so unchanged `wait()` polls deduplicate even when each observe gets a fresh ID,
+        // while still preserving the full payload and exact file SHA-256 on disk.
+        let dedup_sha256 = if matches!(kind, "ax_tree" | "elements") {
+            let mut normalized = redacted;
+            if let Value::Object(ref mut map) = normalized {
+                for volatile in [
+                    "observation_id",
+                    "ts_ms",
+                    "timestamp_ms",
+                    "captured_at_ms",
+                    "elapsed_ms",
+                ] {
+                    map.remove(volatile);
+                }
+            }
+            serde_json::to_vec(&normalized).ok().map(|b| {
+                let mut hasher = Sha256::new();
+                hasher.update(&b);
+                hex_lower(&hasher.finalize())
+            })
+        } else {
+            None
+        };
+        self.stage_artifact_for_step_with_dedup_key(
+            step_id,
+            suppress_unchanged,
             kind,
             label,
             "json",
@@ -674,11 +1181,12 @@ impl TrajectoryCollector {
             &bytes,
             None,
             None,
-        ) {
-            tracing::warn!(error = %err, kind, "failed to write trajectory JSON artifact");
-        }
+            dedup_sha256.as_deref(),
+        );
     }
 
+    /// Stream-copy a file artifact (e.g. MP4 screen recording) without loading it into RAM and
+    /// outside `Mutex<CollectorState>`.
     pub fn stage_file_copy_artifact(
         &self,
         kind: &str,
@@ -687,148 +1195,503 @@ impl TrajectoryCollector {
         ext: &str,
         mime_type: &str,
     ) {
-        if self.inner.is_none() {
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        self.stage_file_copy_artifact_for_step(step_id, kind, label, src_path, ext, mime_type);
+    }
+
+    /// Async wrapper running streaming file copy + SHA-256 on `spawn_blocking`.
+    pub async fn stage_file_copy_artifact_async(
+        &self,
+        kind: &'static str,
+        label: &'static str,
+        src_path: PathBuf,
+        ext: &'static str,
+        mime_type: &'static str,
+    ) {
+        if self.inner.is_none() || !self.is_active() {
             return;
         }
+        let ctx = current_call_context();
+        let Some(step_id) = ctx.step_id else {
+            return;
+        };
+        let collector = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            collector
+                .stage_file_copy_artifact_for_step(step_id, kind, label, &src_path, ext, mime_type);
+        })
+        .await;
+    }
+
+    fn stage_file_copy_artifact_for_step(
+        &self,
+        step_id: u64,
+        kind: &str,
+        label: &str,
+        src_path: &Path,
+        ext: &str,
+        mime_type: &str,
+    ) {
+        let Some(inner) = &self.inner else {
+            return;
+        };
         let Ok(meta) = fs::symlink_metadata(src_path) else {
             return;
         };
         if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_COPIED_MEDIA_BYTES {
             return;
         }
-        let Ok(bytes) = fs::read(src_path) else {
+        let file_len = meta.len();
+
+        let reservation = {
+            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(active) = guard.active.as_mut() else {
+                return;
+            };
+            if active.total_artifact_bytes.saturating_add(file_len) > MAX_SESSION_ARTIFACT_BYTES
+                || active.next_artifact_seq > MAX_SESSION_ARTIFACT_COUNT
+                || active.manifest.summary.artifact_count >= MAX_SESSION_ARTIFACT_COUNT
+            {
+                active.manifest.summary.budget_exceeded = true;
+                return;
+            }
+            let art_seq = active.next_artifact_seq;
+            active.next_artifact_seq = active.next_artifact_seq.saturating_add(1);
+            let safe_label = sanitize_filename_token(label, 24);
+            let safe_ext = sanitize_filename_token(ext, 8);
+            let rand_tag = &uuid::Uuid::new_v4().simple().to_string()[..4];
+            let rel_path = format!("artifacts/art-{art_seq:04}-{rand_tag}-{safe_label}.{safe_ext}");
+            (
+                active.manifest.session_id.clone(),
+                active.session_dir.clone(),
+                rel_path,
+            )
+        };
+
+        let (session_id, session_dir, rel_path) = reservation;
+        let artifacts_dir = session_dir.join("artifacts");
+        let full_path = session_dir.join(&rel_path);
+        let copy_res = ensure_private_dir(&artifacts_dir).and_then(|()| {
+            stream_copy_private_and_hash(src_path, &full_path, MAX_COPIED_MEDIA_BYTES)
+        });
+        let Ok((sha256, copied_bytes)) = copy_res else {
+            let _ = fs::remove_file(&full_path);
             return;
         };
-        self.stage_artifact(kind, label, ext, mime_type, &bytes, None, None);
+
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.active.as_mut() else {
+            return;
+        };
+        if active.manifest.session_id != session_id {
+            return;
+        }
+        active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(copied_bytes);
+        active
+            .pending_artifacts
+            .entry(step_id)
+            .or_default()
+            .push(TrajectoryArtifactRef {
+                kind: kind.to_string(),
+                path: rel_path,
+                mime_type: mime_type.to_string(),
+                sha256,
+                bytes: copied_bytes,
+                width: None,
+                height: None,
+            });
     }
 
-    pub fn finish_step(&self, token: Option<StepToken>, input: StepRecordInput) -> Option<u64> {
+    pub fn finish_step(&self, mut token: Option<StepToken>, input: StepRecordInput) -> Option<u64> {
         let inner = self.inner.as_ref()?;
-        let tok = token?;
-        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.active.as_mut()?;
-
+        let mut tok = token.take()?;
+        tok.finished = true;
         let duration_ms = u64::try_from(tok.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let cursor = tok.artifact_cursor.min(active.pending_artifacts.len());
-        let artifacts: Vec<TrajectoryArtifactRef> =
-            active.pending_artifacts.drain(cursor..).collect();
 
-        let seq = active.next_seq;
-        active.next_seq = active.next_seq.saturating_add(1);
-
-        let now_ms = now_epoch_ms();
-        let request_id = input
-            .request
-            .get("request_id")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let outcome = input
-            .response
-            .as_ref()
-            .and_then(|v| v.get("outcome"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let observation_id = input
-            .response
-            .as_ref()
-            .and_then(|v| {
-                v.get("observation_id")
-                    .or_else(|| v.get("observation").and_then(|o| o.get("observation_id")))
-            })
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let foreground_app = input
-            .response
-            .as_ref()
-            .and_then(|v| {
-                v.get("foreground_package")
-                    .or_else(|| v.get("foreground_app"))
-                    .or_else(|| v.get("package"))
-            })
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let flag_secure = input
-            .response
-            .as_ref()
-            .and_then(|v| v.get("flag_secure").or_else(|| v.get("capture_blocked")))
-            .and_then(Value::as_bool);
-
-        let redacted_request = redact_trajectory_value(&input.request);
+        // Prepare redacted fields OUTSIDE `Mutex<CollectorState>`.
+        let sanitized_req = sanitize_request_for_trajectory(&input.method, &input.request);
+        let redacted_request = redact_trajectory_value(&sanitized_req);
         let redacted_response = input.response.as_ref().map(redact_trajectory_value);
         let redacted_meta = input.mcp_meta.as_ref().map(redact_trajectory_value);
         let redacted_error_msg = input.error_message.as_deref().map(redact_trajectory_text);
 
-        let screenshot_added = artifacts
-            .iter()
-            .filter(|a| a.kind == "screenshot" || a.kind == "canvas")
-            .count() as u64;
-        let ax_added = artifacts
-            .iter()
-            .filter(|a| a.kind == "ax_tree" || a.kind == "elements")
-            .count() as u64;
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.active.as_mut()?;
 
-        let step = TrajectoryStep {
-            seq,
-            ts_ms: now_ms,
-            ts_utc: format_utc_ms(now_ms),
+        // Never cross-post a StepToken from Session A into Session B after preemption!
+        if active.manifest.session_id != tok.session_id {
+            return None;
+        }
+
+        let artifacts = active
+            .pending_artifacts
+            .remove(&tok.step_id)
+            .unwrap_or_default();
+
+        commit_step_locked(
+            active,
+            tok.source.clone(),
+            tok.parent_seq,
             duration_ms,
-            source: tok.source,
-            method: input.method,
-            parent_seq: tok.parent_seq,
-            control_epoch: active.manifest.lock.control_epoch,
-            owner: active.manifest.lock.owner.clone(),
-            owner_hash: active.manifest.lock.owner_hash.clone(),
-            peer_pid: input.peer_pid,
-            peer_uid: input.peer_uid,
-            request_id,
-            mcp_meta: redacted_meta,
-            request: redacted_request,
-            ok: input.ok,
-            outcome,
-            error_code: input.error_code,
-            error_message: redacted_error_msg,
-            observation_id,
-            foreground_app,
-            flag_secure,
-            response: redacted_response,
+            input,
+            redacted_request,
+            redacted_response,
+            redacted_meta,
+            redacted_error_msg,
             artifacts,
+        )
+    }
+
+    /// Record a step when `begin_step` ran before a lock was acquired (e.g. `control_lock(acquire)`,
+    /// `control_lock(preempt)` into a new session, or `wait_ready(auto_acquire)`).
+    /// Requires `expected_session_id` (stamped on `TrajectoryCallMeta` by `on_lock_acquired*`)
+    /// so concurrent/FIFO-handover calls can never pollute another agent's newly opened session.
+    pub fn record_post_acquire_step(
+        &self,
+        source: &str,
+        started_at: Instant,
+        expected_session_id: &str,
+        input: StepRecordInput,
+    ) -> Option<u64> {
+        let inner = self.inner.as_ref()?;
+        if !self.is_active() {
+            return None;
+        }
+        let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let sanitized_req = sanitize_request_for_trajectory(&input.method, &input.request);
+        let redacted_request = redact_trajectory_value(&sanitized_req);
+        let redacted_response = input.response.as_ref().map(redact_trajectory_value);
+        let redacted_meta = input.mcp_meta.as_ref().map(redact_trajectory_value);
+        let redacted_error_msg = input.error_message.as_deref().map(redact_trajectory_text);
+
+        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.active.as_mut()?;
+        if active.manifest.session_id != expected_session_id {
+            return None;
+        }
+        commit_step_locked(
+            active,
+            source.to_string(),
+            None,
+            duration_ms,
+            input,
+            redacted_request,
+            redacted_response,
+            redacted_meta,
+            redacted_error_msg,
+            Vec::new(),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_step_locked(
+    active: &mut ActiveSession,
+    source: String,
+    parent_seq: Option<u64>,
+    duration_ms: u64,
+    input: StepRecordInput,
+    redacted_request: Value,
+    redacted_response: Option<Value>,
+    redacted_meta: Option<Value>,
+    redacted_error_msg: Option<String>,
+    artifacts: Vec<TrajectoryArtifactRef>,
+) -> Option<u64> {
+    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let existing_steps = count_jsonl_lines(&active.session_dir.join("trajectory.jsonl"));
+    if existing_steps >= active.next_seq {
+        active.next_seq = existing_steps.saturating_add(1);
+    }
+    let seq = active.next_seq;
+    active.next_seq = active.next_seq.saturating_add(1);
+
+    let now_ms = now_epoch_ms();
+    let request_id = input
+        .request
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let outcome = input
+        .response
+        .as_ref()
+        .and_then(|v| v.get("outcome"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let observation_id = input
+        .response
+        .as_ref()
+        .and_then(|v| {
+            v.get("observation_id")
+                .or_else(|| v.get("observation").and_then(|o| o.get("observation_id")))
+        })
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let foreground_app = input
+        .response
+        .as_ref()
+        .and_then(|v| {
+            v.get("foreground_package")
+                .or_else(|| v.get("foreground_app"))
+                .or_else(|| v.get("package"))
+        })
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let flag_secure = input.response.as_ref().and_then(|v| {
+        let fs = v.get("flag_secure").and_then(Value::as_bool);
+        let cb = v.get("capture_blocked").and_then(Value::as_bool);
+        match (fs, cb) {
+            (Some(a), Some(b)) => Some(a || b),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    });
+
+    let screenshot_added = artifacts
+        .iter()
+        .filter(|a| a.kind == "screenshot" || a.kind == "canvas")
+        .count() as u64;
+    let ax_added = artifacts
+        .iter()
+        .filter(|a| a.kind == "ax_tree" || a.kind == "elements")
+        .count() as u64;
+
+    let step = TrajectoryStep {
+        seq,
+        ts_ms: now_ms,
+        ts_utc: format_utc_ms(now_ms),
+        duration_ms,
+        source,
+        method: input.method,
+        parent_seq,
+        control_epoch: active.manifest.lock.control_epoch,
+        owner: active.manifest.lock.owner.clone(),
+        owner_hash: active.manifest.lock.owner_hash.clone(),
+        peer_pid: input.peer_pid,
+        peer_uid: input.peer_uid,
+        request_id,
+        mcp_meta: redacted_meta,
+        request: redacted_request,
+        ok: input.ok,
+        outcome,
+        error_code: input.error_code,
+        error_message: redacted_error_msg,
+        observation_id,
+        foreground_app,
+        flag_secure,
+        response: redacted_response,
+        artifacts,
+    };
+
+    if let Err(err) = append_step_jsonl(&active.session_dir, &step) {
+        tracing::warn!(error = %err, seq, "failed to append trajectory step");
+        return Some(seq);
+    }
+
+    active.manifest.summary.step_count = active
+        .manifest
+        .summary
+        .step_count
+        .saturating_add(1)
+        .max(seq);
+    if !step.ok {
+        active.manifest.summary.error_count = active.manifest.summary.error_count.saturating_add(1);
+    }
+    active.manifest.summary.artifact_count = active
+        .manifest
+        .summary
+        .artifact_count
+        .saturating_add(step.artifacts.len() as u64);
+    active.manifest.summary.screenshot_count = active
+        .manifest
+        .summary
+        .screenshot_count
+        .saturating_add(screenshot_added);
+    active.manifest.summary.ax_snapshot_count = active
+        .manifest
+        .summary
+        .ax_snapshot_count
+        .saturating_add(ax_added);
+    active.manifest.summary.total_duration_ms = active
+        .manifest
+        .summary
+        .total_duration_ms
+        .saturating_add(duration_ms);
+
+    if let Err(err) = write_manifest_atomic(&active.session_dir, &active.manifest) {
+        tracing::warn!(error = %err, "failed to update trajectory manifest");
+    }
+    Some(seq)
+}
+
+fn sync_state_locked(
+    guard: &mut CollectorState,
+    current_lease: Option<&TrajectoryLockSnapshot>,
+    halted_reason: Option<&str>,
+    cleanup_stale_pointer: bool,
+) {
+    if let Some(reason) = halted_reason {
+        if guard.active.is_some() {
+            finalize_active_session(guard, reason, "halted", None);
+            if guard.device_id.is_some() {
+                return;
+            }
+        }
+        if guard.device_id.is_none() {
+            for ptr in scan_all_active_pointers(&guard.config.root_dir) {
+                reattach_from_validated_pointer(guard, &ptr);
+                if guard.active.is_some() {
+                    finalize_active_session(guard, reason, "halted", None);
+                }
+                guard.device_id = None;
+            }
+        } else {
+            try_reattach_from_pointer(guard, current_lease);
+            if guard.active.is_none() {
+                try_reattach_from_pointer(guard, None);
+            }
+            if guard.active.is_some() {
+                finalize_active_session(guard, reason, "halted", None);
+            }
+        }
+        return;
+    }
+
+    if guard.active.is_none() {
+        if let Some(lease) = current_lease {
+            try_reattach_from_pointer(guard, Some(lease));
+        } else if cleanup_stale_pointer {
+            let now_ms = now_epoch_ms();
+            if guard.device_id.is_none() {
+                for ptr in scan_all_active_pointers(&guard.config.root_dir) {
+                    if now_ms > ptr.expires_at_ms.saturating_add(500) {
+                        reattach_from_validated_pointer(guard, &ptr);
+                        if guard.active.is_some() {
+                            finalize_active_session(guard, "lease_expired", "expired", None);
+                        }
+                        guard.device_id = None;
+                    }
+                }
+            } else if let Some(ptr) = read_active_pointer(&guard.config.root_dir, &guard.device_id)
+                && now_ms > ptr.expires_at_ms.saturating_add(500)
+            {
+                try_reattach_from_pointer_matching(guard, &ptr.owner_hash, ptr.control_epoch);
+                finalize_active_session(guard, "lease_expired", "expired", None);
+            }
+        }
+        return;
+    }
+
+    let now_ms = now_epoch_ms();
+    let end_info = match (&guard.active, current_lease) {
+        (Some(active), None) => {
+            if now_ms > active.manifest.lock.expires_at_ms {
+                Some(("lease_expired", "expired"))
+            } else {
+                Some(("released_externally", "completed"))
+            }
+        }
+        (Some(active), Some(cur)) => {
+            if cur.owner_hash != active.manifest.lock.owner_hash
+                || cur.control_epoch != active.manifest.lock.control_epoch
+            {
+                Some(("preempted", "completed"))
+            } else {
+                None
+            }
+        }
+        (None, _) => None,
+    };
+    if let Some((reason, status)) = end_info {
+        finalize_active_session(guard, reason, status, None);
+    }
+}
+
+/// Inspect `.active_sessions` on disk to report local status uniformly with daemon `trajectory_status`.
+pub fn inspect_local_trajectory_status(
+    config: Option<&TrajectoryConfig>,
+    device_id: Option<&str>,
+) -> TrajectoryStatus {
+    let Some(cfg) = config else {
+        return TrajectoryStatus {
+            enabled: false,
+            source: None,
+            root_dir: None,
+            active: false,
+            active_session_id: None,
+            active_session_dir: None,
+            step_count: None,
+            artifact_count: None,
         };
-
-        if let Err(err) = append_step_jsonl(&active.session_dir, &step) {
-            tracing::warn!(error = %err, seq, "failed to append trajectory step");
-            return Some(seq);
+    };
+    let dev_opt = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let try_pointer = |ptr: &ActivePointer| -> Option<TrajectoryStatus> {
+        let session_dir = validated_pointer_session_dir(&cfg.root_dir, &ptr.session_id)?;
+        let raw = fs::read_to_string(session_dir.join("manifest.json")).ok()?;
+        let manifest: TrajectoryManifest = serde_json::from_str(&raw).ok()?;
+        if manifest.status != "active" {
+            return None;
         }
-
-        active.manifest.summary.step_count = active.manifest.summary.step_count.saturating_add(1);
-        if !step.ok {
-            active.manifest.summary.error_count =
-                active.manifest.summary.error_count.saturating_add(1);
+        Some(TrajectoryStatus {
+            enabled: true,
+            source: Some(cfg.source),
+            root_dir: Some(cfg.root_dir.display().to_string()),
+            active: true,
+            active_session_id: Some(manifest.session_id),
+            active_session_dir: Some(session_dir.display().to_string()),
+            step_count: Some(manifest.summary.step_count),
+            artifact_count: Some(manifest.summary.artifact_count),
+        })
+    };
+    if let Some(ptr) = read_active_pointer(&cfg.root_dir, &dev_opt)
+        && let Some(status) = try_pointer(&ptr)
+    {
+        return status;
+    }
+    if dev_opt.is_none()
+        && let Ok(entries) = fs::read_dir(cfg.root_dir.join(".active_sessions"))
+    {
+        let mut candidates: Vec<(SystemTime, ActivePointer)> = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(ptr) = serde_json::from_str::<ActivePointer>(&raw)
+            {
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                candidates.push((mtime, ptr));
+            }
         }
-        active.manifest.summary.artifact_count = active
-            .manifest
-            .summary
-            .artifact_count
-            .saturating_add(step.artifacts.len() as u64);
-        active.manifest.summary.screenshot_count = active
-            .manifest
-            .summary
-            .screenshot_count
-            .saturating_add(screenshot_added);
-        active.manifest.summary.ax_snapshot_count = active
-            .manifest
-            .summary
-            .ax_snapshot_count
-            .saturating_add(ax_added);
-        active.manifest.summary.total_duration_ms = active
-            .manifest
-            .summary
-            .total_duration_ms
-            .saturating_add(duration_ms);
-
-        if let Err(err) = write_manifest_atomic(&active.session_dir, &active.manifest) {
-            tracing::warn!(error = %err, "failed to update trajectory manifest");
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, ptr) in candidates {
+            if let Some(status) = try_pointer(&ptr) {
+                return status;
+            }
         }
-        Some(seq)
+    }
+    TrajectoryStatus {
+        enabled: true,
+        source: Some(cfg.source),
+        root_dir: Some(cfg.root_dir.display().to_string()),
+        active: false,
+        active_session_id: None,
+        active_session_dir: None,
+        step_count: None,
+        artifact_count: None,
     }
 }
 
@@ -840,43 +1703,274 @@ pub fn take_mcp_meta(params: &mut Value) -> Option<Value> {
         .filter(|v| !v.is_null())
 }
 
+/// Sanitize typed text and raw secrets on action requests BEFORE recording in `trajectory.jsonl`
+/// or storing external agent transcripts.
+pub fn sanitize_request_for_trajectory(method: &str, request: &Value) -> Value {
+    let base = normalize_tool_method(method);
+    let mut cloned = request.clone();
+    if matches!(
+        base.as_str(),
+        "act" | "type" | "clipboard" | "batch" | "canvas" | "flow" | "run_flow"
+    ) {
+        sanitize_action_object(&mut cloned);
+    } else if base == "otg" {
+        if let Some(obj) = cloned.as_object_mut() {
+            for key in ["text", "text_or_key"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let len = s.chars().count();
+                    obj.insert(key.into(), Value::String("<redacted:text>".into()));
+                    obj.insert(format!("{key}_len"), Value::Number(len.into()));
+                }
+            }
+        }
+    } else if base == "fill_secret" {
+        sanitize_fill_secret_object(&mut cloned);
+    }
+    cloned
+}
+
+fn sanitize_tool_call_arguments(name: &str, raw: &Value) -> Value {
+    if let Some(s) = raw.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+        && (parsed.is_object() || parsed.is_array())
+    {
+        return redact_trajectory_value(&sanitize_request_for_trajectory(name, &parsed));
+    }
+    redact_trajectory_value(&sanitize_request_for_trajectory(name, raw))
+}
+
+fn sanitize_fill_secret_object(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for key in ["value", "secret", "text", "clipboard"] {
+        if obj.contains_key(key) {
+            obj.insert(key.into(), Value::String("<redacted:secret>".into()));
+        }
+    }
+}
+
+fn sanitize_action_object(val: &mut Value) {
+    if let Value::Array(items) = val {
+        for item in items {
+            sanitize_action_object(item);
+        }
+        return;
+    }
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let is_fill_secret = ["action", "op", "kind"].iter().any(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("fill_secret"))
+    });
+    if is_fill_secret {
+        for key in ["value", "secret", "text", "clipboard"] {
+            if obj.contains_key(key) {
+                obj.insert(key.into(), Value::String("<redacted:secret>".into()));
+            }
+        }
+    } else {
+        if let Some(s) = obj.get("text").and_then(Value::as_str) {
+            let len = s.chars().count();
+            obj.insert("text".into(), Value::String("<redacted:text>".into()));
+            obj.insert("text_len".into(), Value::Number(len.into()));
+        }
+        if let Some(s) = obj.get("clipboard").and_then(Value::as_str) {
+            let len = s.chars().count();
+            obj.insert("clipboard".into(), Value::String("<redacted:text>".into()));
+            obj.insert("clipboard_len".into(), Value::Number(len.into()));
+        }
+    }
+    for nested_key in [
+        "steps",
+        "batch_steps",
+        "actions",
+        "then",
+        "else",
+        "else_steps",
+        "when",
+        "spec",
+        "macro_recording",
+        "params",
+        "args",
+        "input",
+    ] {
+        if let Some(child) = obj.get_mut(nested_key)
+            && (child.is_array() || child.is_object())
+        {
+            sanitize_action_object(child);
+        }
+    }
+    if let Some(action_val) = obj.get_mut("action")
+        && action_val.is_object()
+    {
+        sanitize_action_object(action_val);
+    }
+}
+
+/// Fast deterministic text redaction (ZERO ONNX NER calls) + multi-match bearer/token scrubbing.
 pub fn redact_trajectory_text(input: &str) -> String {
-    let (pii_scrubbed, _) = redact_text(input, false, RedactionMode::Irreversible, None);
+    if input.is_empty() {
+        return String::new();
+    }
+    let (pii_scrubbed, _) = redact_text_fast(input, false);
     scrub_bearer_and_kv(&pii_scrubbed)
 }
 
 fn scrub_bearer_and_kv(input: &str) -> String {
-    // Lightweight secret-token scrubber complementing `privacy::redact_text`.
     let mut out = input.to_string();
-    for marker in ["Bearer ", "bearer "] {
-        if let Some(idx) = out.find(marker) {
-            let start = idx + marker.len();
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}'))
-                .map(|off| start + off)
-                .unwrap_or(out.len());
-            if end > start {
-                out.replace_range(start..end, "<redacted:bearer>");
-            }
+
+    // Multi-match case-insensitive "Bearer <token>" scrubbing.
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let slice = &out[search_from..];
+        let lower = slice.to_ascii_lowercase();
+        let Some(rel) = lower.find("bearer ") else {
+            break;
+        };
+        let start = search_from + rel + "bearer ".len();
+        if out[start..].starts_with("<redacted:") {
+            search_from = start + "<redacted:".len();
+            continue;
+        }
+        let end = out[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']'))
+            .map(|off| start + off)
+            .unwrap_or(out.len());
+        if end > start {
+            out.replace_range(start..end, "<redacted:bearer>");
+            search_from = start + "<redacted:bearer>".len();
+        } else {
+            search_from = start;
+        }
+    }
+
+    // Multi-match case-insensitive key=value / "key":"value" scrubbing for session/auth tokens.
+    for key in [
+        "session_key",
+        "approval_token",
+        "resume_token",
+        "pairing_code",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "x-api-key",
+    ] {
+        out = scrub_inline_kv_token(&out, key);
+    }
+    out
+}
+
+fn scrub_inline_kv_token(input: &str, key: &str) -> String {
+    let mut out = input.to_string();
+    let mut search_from = 0usize;
+    while search_from < out.len() {
+        let lower = out[search_from..].to_ascii_lowercase();
+        let Some(rel) = lower.find(key) else {
+            break;
+        };
+        let key_end = search_from + rel + key.len();
+        let rest = &out[key_end..];
+        // Skip optional closing quote and whitespace, then require `=` or `:`.
+        let mut idx = 0usize;
+        let bytes = rest.as_bytes();
+        if idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'') {
+            idx += 1;
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || !matches!(bytes[idx], b'=' | b':') {
+            search_from = key_end;
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let quote = if idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'') {
+            let q = bytes[idx];
+            idx += 1;
+            Some(q)
+        } else {
+            None
+        };
+        let val_start = key_end + idx;
+        if val_start >= out.len() || out[val_start..].starts_with("<redacted:") {
+            search_from = val_start.min(out.len());
+            continue;
+        }
+        let val_end = if let Some(q) = quote {
+            out[val_start..]
+                .find(q as char)
+                .map(|off| val_start + off)
+                .unwrap_or(out.len())
+        } else {
+            out[val_start..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | '}' | ']' | '&' | ';')
+                })
+                .map(|off| val_start + off)
+                .unwrap_or(out.len())
+        };
+        if val_end > val_start {
+            let replacement = format!("<redacted:{key}>");
+            out.replace_range(val_start..val_end, &replacement);
+            search_from = val_start + replacement.len();
+        } else {
+            search_from = val_start;
         }
     }
     out
 }
 
-/// Redact secrets, credentials, raw `session_key`, and giant inline base64 blobs from JSON values.
+/// Single-pass recursive scrubber: strips base64/data-URI blobs BEFORE regex scanning, preserves
+/// boolean `"password"` metadata while redacting sibling credential-field text, and recursively
+/// scrubs JSON-encoded `"arguments"` strings (e.g. Codex transcripts).
 pub fn redact_trajectory_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
+            let is_cred_node = is_credential_ui_object(map);
+            let sibling_tool_name = map
+                .get("name")
+                .or_else(|| map.get("tool"))
+                .or_else(|| map.get("tool_name"))
+                .and_then(Value::as_str);
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
+                // Preserve boolean `"password": true/false` on UI/AX nodes rather than corrupting type.
+                if lower == "password" && v.is_boolean() {
+                    out.insert(k.clone(), v.clone());
+                    continue;
+                }
                 if is_sensitive_trajectory_key(&lower) {
                     out.insert(k.clone(), Value::String(format!("<redacted:{k}>")));
                     continue;
                 }
+                if is_cred_node
+                    && matches!(
+                        lower.as_str(),
+                        "text" | "value" | "label" | "content_desc" | "content-desc" | "raw"
+                    )
+                    && !v.is_null()
+                {
+                    let non_empty = v.as_str().map(|s| !s.is_empty()).unwrap_or(true);
+                    if non_empty {
+                        out.insert(
+                            k.clone(),
+                            Value::String("<redacted:credential_field>".into()),
+                        );
+                    } else {
+                        out.insert(k.clone(), v.clone());
+                    }
+                    continue;
+                }
                 if is_base64_image_key(&lower)
                     && let Some(s) = v.as_str()
-                    && s.len() > 256
+                    && s.len() > 128
                 {
                     out.insert(
                         k.clone(),
@@ -884,7 +1978,7 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
                     );
                     continue;
                 }
-                if lower == "inline_image"
+                if matches!(lower.as_str(), "inline_image" | "_inline_image")
                     && let Some(img_obj) = v.as_object()
                 {
                     let mut slim = Map::new();
@@ -903,13 +1997,39 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
                     out.insert(k.clone(), Value::Object(slim));
                     continue;
                 }
+                if matches!(lower.as_str(), "input" | "args" | "arguments") {
+                    if let Some(tn) = sibling_tool_name
+                        && v.is_object()
+                    {
+                        let sanitized = sanitize_request_for_trajectory(tn, v);
+                        out.insert(k.clone(), redact_trajectory_value(&sanitized));
+                        continue;
+                    }
+                    // Codex CLI stores tool call arguments as JSON-in-string; parse & scrub recursively.
+                    if lower == "arguments"
+                        && let Some(s) = v.as_str()
+                    {
+                        let trimmed = s.trim();
+                        let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+                        if looks_json && let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                            let method_hint = sibling_tool_name.unwrap_or("act");
+                            let sanitized = sanitize_request_for_trajectory(method_hint, &parsed);
+                            let scrubbed = redact_trajectory_value(&sanitized);
+                            if let Ok(compact) = serde_json::to_string(&scrubbed) {
+                                out.insert(k.clone(), Value::String(compact));
+                                continue;
+                            }
+                        }
+                    }
+                }
                 out.insert(k.clone(), redact_trajectory_value(v));
             }
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_trajectory_value).collect()),
         Value::String(s) => {
-            if s.len() > MAX_INLINE_BASE64_LEN && looks_like_base64(s) {
+            if is_data_uri_base64(s) || (s.len() > MAX_INLINE_BASE64_LEN && looks_like_base64(s)) {
                 Value::String(format!("[omitted_base64 len={}]", s.len()))
             } else {
                 Value::String(redact_trajectory_text(s))
@@ -917,6 +2037,75 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+fn normalize_ui_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_credential_ui_object(map: &Map<String, Value>) -> bool {
+    if map.get("password").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    for key in ["role", "type", "class", "class_name"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str) {
+            let norm = normalize_ui_token(s);
+            if norm.contains("securetextfield") || norm.contains("password") {
+                return true;
+            }
+        }
+    }
+    if let Some(traits) = map.get("traits").and_then(Value::as_array)
+        && traits.iter().filter_map(Value::as_str).any(|t| {
+            let norm = normalize_ui_token(t);
+            norm.contains("securetext") || norm.contains("password")
+        })
+    {
+        return true;
+    }
+    // Check hint / label / resource_id / placeholder / identifier / labeled_by on input-like nodes.
+    let is_editable = map.get("editable").and_then(Value::as_bool) == Some(true)
+        || ["class", "class_name", "role", "type"].iter().any(|k| {
+            map.get(*k).and_then(Value::as_str).is_some_and(|s| {
+                let norm = normalize_ui_token(s);
+                norm == "input"
+                    || norm.contains("edittext")
+                    || norm.contains("textfield")
+                    || norm.contains("searchfield")
+                    || norm.contains("input")
+            })
+        });
+    if is_editable {
+        for key in [
+            "hint",
+            "label",
+            "resource_id",
+            "identifier",
+            "placeholder",
+            "labeled_by",
+        ] {
+            if let Some(s) = map.get(key).and_then(Value::as_str) {
+                let l = s.to_ascii_lowercase();
+                if l.contains("password")
+                    || l.contains("passwd")
+                    || l.contains("passcode")
+                    || l.contains("pin")
+                    || l.contains("otp")
+                    || l.contains("verification")
+                    || l.contains("security_code")
+                    || l.contains("security code")
+                    || l.contains("비밀번호")
+                    || l.contains("인증번호")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_sensitive_trajectory_key(lower: &str) -> bool {
@@ -928,16 +2117,40 @@ fn is_sensitive_trajectory_key(lower: &str) -> bool {
             | "passwd"
             | "pwd"
             | "passcode"
+            | "passphrase"
             | "pin"
             | "otp"
+            | "otp_code"
+            | "totp"
+            | "mfa_code"
+            | "verification_code"
+            | "cvv"
+            | "cvc"
             | "secret"
+            | "secret_key"
+            | "secret_value"
             | "client_secret"
             | "private_key"
             | "api_key"
+            | "apikey"
+            | "x-api-key"
+            | "x_api_key"
+            | "x-auth-token"
+            | "x_auth_token"
             | "token"
             | "bearer_token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "auth_token"
+            | "session_token"
+            | "csrf_token"
+            | "resume_token"
+            | "oauth_consent_token"
             | "authorization"
             | "cookie"
+            | "set-cookie"
+            | "set_cookie"
             | "approval_token"
             | "approval_receipt"
             | "receipt"
@@ -947,6 +2160,7 @@ fn is_sensitive_trajectory_key(lower: &str) -> bool {
             | "signature_b64url"
             | "authenticator_data_b64url"
             | "client_data_json_b64url"
+            | "raw_xml"
     )
 }
 
@@ -963,6 +2177,10 @@ fn is_base64_image_key(lower: &str) -> bool {
     )
 }
 
+fn is_data_uri_base64(s: &str) -> bool {
+    s.len() > 256 && s.starts_with("data:") && s[..s.len().min(128)].contains(";base64,")
+}
+
 fn looks_like_base64(s: &str) -> bool {
     let sample = &s[..s.len().min(256)];
     !sample.contains(' ')
@@ -970,6 +2188,58 @@ fn looks_like_base64(s: &str) -> bool {
         && sample
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
+/// Extract actual encoded `(width, height)` from PNG IHDR or JPEG SOF headers without full decode.
+pub fn image_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG: SOI (FF D8) followed by markers until SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            if bytes[i] != 0xFF {
+                break;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += seg_len;
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +2250,7 @@ fn open_new_session(
     state: &mut CollectorState,
     lease: &TrajectoryLockSnapshot,
     source: &str,
+    emit_synthetic_step: bool,
 ) -> CoreResult<()> {
     ensure_private_dir(&state.config.root_dir)?;
     let now_ms = now_epoch_ms();
@@ -994,6 +2265,9 @@ fn open_new_session(
     ensure_private_dir(&session_dir)?;
     ensure_private_dir(&session_dir.join("artifacts"))?;
 
+    let safe_owner = redact_trajectory_text(&lease.owner);
+    let safe_reason = redact_trajectory_text(&lease.reason);
+
     let manifest = TrajectoryManifest {
         schema_version: TRAJECTORY_SCHEMA_VERSION.to_string(),
         session_id: session_id.clone(),
@@ -1006,9 +2280,9 @@ fn open_new_session(
         mode: "ultimate".to_string(),
         status: "active".to_string(),
         lock: TrajectoryLockInfo {
-            owner: lease.owner.clone(),
+            owner: safe_owner.clone(),
             owner_hash: lease.owner_hash.clone(),
-            reason: redact_trajectory_text(&lease.reason),
+            reason: safe_reason.clone(),
             control_epoch: lease.control_epoch,
             acquired_at_ms: now_ms,
             acquired_at_utc: format_utc_ms(now_ms),
@@ -1037,39 +2311,69 @@ fn open_new_session(
         manifest,
         next_seq: 1,
         next_artifact_seq: 1,
-        pending_artifacts: Vec::new(),
+        pending_artifacts: HashMap::new(),
+        total_artifact_bytes: 0,
+        last_screenshot_sha256: None,
+        last_ax_sha256: None,
     };
-    append_lifecycle_event(
-        &mut active,
-        source,
-        "control_lock_acquire",
-        json!({
-            "owner": lease.owner,
-            "reason": redact_trajectory_text(&lease.reason),
-            "control_epoch": lease.control_epoch,
-            "expires_at_ms": lease.expires_at_ms,
-        }),
-    );
+    if emit_synthetic_step {
+        append_lifecycle_event(
+            &mut active,
+            source,
+            "control_lock_acquire",
+            json!({
+                "owner": safe_owner,
+                "reason": safe_reason,
+                "control_epoch": lease.control_epoch,
+                "expires_at_ms": lease.expires_at_ms,
+            }),
+            None,
+        );
+    }
     let _ = write_active_pointer(&state.config.root_dir, &state.device_id, &active);
     state.active = Some(active);
     Ok(())
 }
 
-fn finalize_active_session(state: &mut CollectorState, end_reason: &str, status: &str) {
+fn finalize_active_session(
+    state: &mut CollectorState,
+    end_reason: &str,
+    status: &str,
+    call_meta: Option<&TrajectoryCallMeta>,
+) {
     let Some(mut active) = state.active.take() else {
         let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
         return;
     };
     let now_ms = now_epoch_ms();
-    append_lifecycle_event(
-        &mut active,
-        "lifecycle",
-        "control_lock_end",
-        json!({
-            "end_reason": end_reason,
-            "status": status,
-        }),
-    );
+    let (src, details, meta_for_step) = match call_meta {
+        Some(cm)
+            if matches!(
+                cm.method.as_str(),
+                "control_lock" | "android_control_lock" | "lock"
+            ) =>
+        {
+            (
+                cm.source,
+                json!({
+                    "end_reason": end_reason,
+                    "status": status,
+                    "request": redact_trajectory_value(&sanitize_request_for_trajectory(&cm.method, &cm.request)),
+                }),
+                Some(cm),
+            )
+        }
+        _ => (
+            "lifecycle",
+            json!({
+                "end_reason": end_reason,
+                "status": status,
+            }),
+            None,
+        ),
+    };
+    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    append_lifecycle_event_locked(&mut active, src, "control_lock_end", details, meta_for_step);
     active.manifest.status = status.to_string();
     active.manifest.lock.ended_at_ms = Some(now_ms);
     active.manifest.lock.ended_at_utc = Some(format_utc_ms(now_ms));
@@ -1078,25 +2382,54 @@ fn finalize_active_session(state: &mut CollectorState, end_reason: &str, status:
     let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
 }
 
-fn append_lifecycle_event(active: &mut ActiveSession, source: &str, method: &str, details: Value) {
+fn append_lifecycle_event(
+    active: &mut ActiveSession,
+    source: &str,
+    method: &str,
+    details: Value,
+    call_meta: Option<&TrajectoryCallMeta>,
+) {
+    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    append_lifecycle_event_locked(active, source, method, details, call_meta);
+}
+
+fn append_lifecycle_event_locked(
+    active: &mut ActiveSession,
+    source: &str,
+    method: &str,
+    details: Value,
+    call_meta: Option<&TrajectoryCallMeta>,
+) {
+    let existing_steps = count_jsonl_lines(&active.session_dir.join("trajectory.jsonl"));
+    if existing_steps >= active.next_seq {
+        active.next_seq = existing_steps.saturating_add(1);
+    }
     let seq = active.next_seq;
     active.next_seq = active.next_seq.saturating_add(1);
     let now_ms = now_epoch_ms();
+    let duration_ms = call_meta
+        .map(|cm| u64::try_from(cm.started_at.elapsed().as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
     let step = TrajectoryStep {
         seq,
         ts_ms: now_ms,
         ts_utc: format_utc_ms(now_ms),
-        duration_ms: 0,
+        duration_ms,
         source: source.to_string(),
         method: method.to_string(),
         parent_seq: None,
         control_epoch: active.manifest.lock.control_epoch,
         owner: active.manifest.lock.owner.clone(),
         owner_hash: active.manifest.lock.owner_hash.clone(),
-        peer_pid: None,
-        peer_uid: None,
-        request_id: None,
-        mcp_meta: None,
+        peer_pid: call_meta.and_then(|cm| cm.peer_pid),
+        peer_uid: call_meta.and_then(|cm| cm.peer_uid),
+        request_id: call_meta
+            .and_then(|cm| cm.request.get("request_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        mcp_meta: call_meta
+            .and_then(|cm| cm.mcp_meta.as_ref())
+            .map(redact_trajectory_value),
         request: details,
         ok: true,
         outcome: Some("done".to_string()),
@@ -1109,46 +2442,19 @@ fn append_lifecycle_event(active: &mut ActiveSession, source: &str, method: &str
         artifacts: Vec::new(),
     };
     if append_step_jsonl(&active.session_dir, &step).is_ok() {
-        active.manifest.summary.step_count = active.manifest.summary.step_count.saturating_add(1);
+        active.manifest.summary.step_count = active
+            .manifest
+            .summary
+            .step_count
+            .saturating_add(1)
+            .max(seq);
+        active.manifest.summary.total_duration_ms = active
+            .manifest
+            .summary
+            .total_duration_ms
+            .saturating_add(duration_ms);
         let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stage_artifact_locked(
-    active: &mut ActiveSession,
-    kind: &str,
-    label: &str,
-    ext: &str,
-    mime_type: &str,
-    bytes: &[u8],
-    width: Option<u32>,
-    height: Option<u32>,
-) -> CoreResult<()> {
-    let art_seq = active.next_artifact_seq;
-    active.next_artifact_seq = active.next_artifact_seq.saturating_add(1);
-
-    let safe_label = sanitize_filename_token(label, 24);
-    let safe_ext = sanitize_filename_token(ext, 8);
-    let rel_path = format!("artifacts/art-{art_seq:04}-{safe_label}.{safe_ext}");
-    let full_path = active.session_dir.join(&rel_path);
-    ensure_private_dir(&active.session_dir.join("artifacts"))?;
-    write_private_bytes(&full_path, bytes)?;
-
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let sha256 = hex_lower(&hasher.finalize());
-
-    active.pending_artifacts.push(TrajectoryArtifactRef {
-        kind: kind.to_string(),
-        path: rel_path,
-        mime_type: mime_type.to_string(),
-        sha256,
-        bytes: bytes.len() as u64,
-        width,
-        height,
-    });
-    Ok(())
 }
 
 fn pointer_path(root_dir: &Path, device_id: &Option<String>) -> PathBuf {
@@ -1189,25 +2495,169 @@ fn read_active_pointer(root_dir: &Path, device_id: &Option<String>) -> Option<Ac
 
 fn remove_active_pointer(root_dir: &Path, device_id: &Option<String>) -> std::io::Result<()> {
     let path = pointer_path(root_dir, device_id);
-    if path.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_file()
+    {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn is_single_normal_component(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('/') || raw.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(raw).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
+fn validated_pointer_session_dir(root_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if !is_single_normal_component(session_id) || session_id.starts_with('.') {
+        return None;
+    }
+    let candidate = root_dir.join(session_id);
+    let dir_meta = fs::symlink_metadata(&candidate).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return None;
+    }
+    let manifest_meta = fs::symlink_metadata(candidate.join("manifest.json")).ok()?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn scan_all_active_pointers(root_dir: &Path) -> Vec<ActivePointer> {
+    let Ok(entries) = fs::read_dir(root_dir.join(".active_sessions")) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<(SystemTime, ActivePointer)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(ptr) = serde_json::from_str::<ActivePointer>(&raw)
+        {
+            candidates.push((meta.modified().unwrap_or(UNIX_EPOCH), ptr));
+        }
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    candidates.into_iter().map(|(_, ptr)| ptr).collect()
+}
+
+fn scan_active_pointers_by_lease(
+    root_dir: &Path,
+    owner_hash: &str,
+    max_epoch: u64,
+    exact_epoch: bool,
+) -> Option<ActivePointer> {
+    scan_all_active_pointers(root_dir).into_iter().find(|ptr| {
+        ptr.owner_hash == owner_hash
+            && (if exact_epoch {
+                ptr.control_epoch == max_epoch
+            } else {
+                ptr.control_epoch <= max_epoch
+            })
+    })
 }
 
 fn try_reattach_from_pointer(
     state: &mut CollectorState,
     expected_lease: Option<&TrajectoryLockSnapshot>,
 ) {
-    let Some(ptr) = read_active_pointer(&state.config.root_dir, &state.device_id) else {
+    let ptr_opt = read_active_pointer(&state.config.root_dir, &state.device_id)
+        .filter(|ptr| {
+            expected_lease.is_none_or(|lease| {
+                ptr.owner_hash == lease.owner_hash && ptr.control_epoch == lease.control_epoch
+            })
+        })
+        .or_else(|| {
+            if state.device_id.is_none() {
+                if let Some(lease) = expected_lease {
+                    scan_active_pointers_by_lease(
+                        &state.config.root_dir,
+                        &lease.owner_hash,
+                        lease.control_epoch,
+                        true,
+                    )
+                } else {
+                    scan_all_active_pointers(&state.config.root_dir)
+                        .into_iter()
+                        .next()
+                }
+            } else {
+                None
+            }
+        });
+    let Some(ptr) = ptr_opt else {
         return;
     };
-    if let Some(lease) = expected_lease
-        && (ptr.owner_hash != lease.owner_hash || ptr.control_epoch != lease.control_epoch)
-    {
+    reattach_from_validated_pointer(state, &ptr);
+}
+
+fn try_reattach_from_pointer_exact(
+    state: &mut CollectorState,
+    expected_owner_hash: &str,
+    expected_epoch: u64,
+) {
+    let ptr_opt = read_active_pointer(&state.config.root_dir, &state.device_id)
+        .filter(|ptr| ptr.owner_hash == expected_owner_hash && ptr.control_epoch == expected_epoch)
+        .or_else(|| {
+            if state.device_id.is_none() {
+                scan_active_pointers_by_lease(
+                    &state.config.root_dir,
+                    expected_owner_hash,
+                    expected_epoch,
+                    true,
+                )
+            } else {
+                None
+            }
+        });
+    let Some(ptr) = ptr_opt else {
         return;
-    }
-    let session_dir = PathBuf::from(&ptr.session_dir);
+    };
+    reattach_from_validated_pointer(state, &ptr);
+}
+
+fn try_reattach_from_pointer_matching(
+    state: &mut CollectorState,
+    expected_owner_hash: &str,
+    expected_epoch: u64,
+) {
+    let ptr_opt = read_active_pointer(&state.config.root_dir, &state.device_id)
+        .filter(|ptr| ptr.owner_hash == expected_owner_hash && ptr.control_epoch <= expected_epoch)
+        .or_else(|| {
+            if state.device_id.is_none() {
+                scan_active_pointers_by_lease(
+                    &state.config.root_dir,
+                    expected_owner_hash,
+                    expected_epoch,
+                    false,
+                )
+            } else {
+                None
+            }
+        });
+    let Some(ptr) = ptr_opt else {
+        return;
+    };
+    reattach_from_validated_pointer(state, &ptr);
+}
+
+fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePointer) {
+    let Some(session_dir) = validated_pointer_session_dir(&state.config.root_dir, &ptr.session_id)
+    else {
+        return;
+    };
     let manifest_path = session_dir.join("manifest.json");
     let Ok(raw) = fs::read_to_string(&manifest_path) else {
         return;
@@ -1215,17 +2665,30 @@ fn try_reattach_from_pointer(
     let Ok(manifest) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
         return;
     };
-    if manifest.status != "active" {
+    if manifest.status != "active" || manifest.session_id != ptr.session_id {
         return;
+    }
+    if state.device_id.is_none()
+        && let Some(dev_id) = manifest
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        state.device_id = Some(dev_id.to_string());
     }
     let existing_steps = count_jsonl_lines(&session_dir.join("trajectory.jsonl"));
     let existing_artifacts = count_files_in_dir(&session_dir.join("artifacts"));
+    let total_artifact_bytes = sum_dir_bytes(&session_dir.join("artifacts"));
     state.active = Some(ActiveSession {
         session_dir,
         manifest,
         next_seq: existing_steps.saturating_add(1),
         next_artifact_seq: existing_artifacts.saturating_add(1),
-        pending_artifacts: Vec::new(),
+        pending_artifacts: HashMap::new(),
+        total_artifact_bytes,
+        last_screenshot_sha256: None,
+        last_ax_sha256: None,
     });
 }
 
@@ -1245,6 +2708,23 @@ fn collect_correlation_hints() -> BTreeMap<String, String> {
         }
     }
     hints
+}
+
+fn acquire_session_file_lock(session_dir: &Path) -> Option<File> {
+    let lock_path = session_dir.join(".trajectory.lock");
+    if reject_symlink(&lock_path).is_err() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).ok()?;
+    file.lock_exclusive().ok()?;
+    Some(file)
 }
 
 fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> CoreResult<()> {
@@ -1269,8 +2749,44 @@ fn append_step_jsonl(session_dir: &Path, step: &TrajectoryStep) -> CoreResult<()
     Ok(())
 }
 
+/// Create `path` and any missing parent components with `0700` permissions while rejecting symlinks
+/// along created/traversed segments.
 fn ensure_private_dir(path: &Path) -> CoreResult<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+    if path.as_os_str().is_empty() {
+        return Err(CoreError::coded("INVALID_PATH", "Empty trajectory path"));
+    }
+
+    // Walk up until we find the deepest existing ancestor, collecting missing components.
+    let mut missing: Vec<&OsStr> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        // Also check symlink_metadata so a dangling symlink is caught immediately!
+        if let Ok(meta) = fs::symlink_metadata(cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::coded(
+                "UNSAFE_PATH",
+                format!(
+                    "Refusing to write trajectory through symlink: {}",
+                    cur.display()
+                ),
+            ));
+        }
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing.push(name);
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+
+    // Validate deepest existing ancestor (if not root) is not a symlink (unless it's a system
+    // symlink like `/var` -> `/private/var` on macOS when `missing` is non-empty and we only
+    // refuse symlinks on the leaf or newly created subdirs, OR wait: check leaf symlink strictly!).
+    if missing.is_empty() {
+        let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
             return Err(CoreError::coded(
                 "UNSAFE_PATH",
@@ -1289,13 +2805,71 @@ fn ensure_private_dir(path: &Path) -> CoreResult<()> {
                 ),
             ));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
         return Ok(());
     }
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
+
+    // If the immediate existing parent is itself a symlink and not a root system dir like `/tmp`,
+    // reject symlinks on user-controlled ancestors. Specifically, reject if `cur` is a symlink and
+    // is NOT `/tmp` or `/var`.
+    if let Ok(meta) = fs::symlink_metadata(cur)
+        && meta.file_type().is_symlink()
+        && cur != Path::new("/tmp")
+        && cur != Path::new("/var")
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Refusing to create trajectory directory beneath symlink: {}",
+                cur.display()
+            ),
+        ));
+    }
+
+    let mut built = cur.to_path_buf();
+    for seg in missing.into_iter().rev() {
+        built.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&built) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CoreError::coded(
+                    "UNSAFE_PATH",
+                    format!(
+                        "Refusing to write trajectory through non-directory/symlink: {}",
+                        built.display()
+                    ),
+                ));
+            }
+            continue;
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if let Err(err) = builder.create(&built) {
+            // Handle concurrent directory creation race safely.
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                let meta = fs::symlink_metadata(&built)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(CoreError::coded(
+                        "UNSAFE_PATH",
+                        format!("Unsafe path created concurrently: {}", built.display()),
+                    ));
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&built, fs::Permissions::from_mode(0o700));
+        }
     }
     Ok(())
 }
@@ -1330,6 +2904,20 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
+fn write_private_new_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    Ok(())
+}
+
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     reject_symlink(path)?;
     let parent = path.parent().ok_or_else(|| {
@@ -1347,9 +2935,50 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = parent.join(tmp_name);
-    write_private_bytes(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, path)?;
+    write_private_new_bytes(&tmp_path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn stream_copy_private_and_hash(
+    src_path: &Path,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> CoreResult<(String, u64)> {
+    reject_symlink(src_path)?;
+    reject_symlink(dest_path)?;
+    let mut reader = BufReader::new(File::open(src_path)?);
+    let mut opts = OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = BufWriter::new(opts.open(dest_path)?);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(CoreError::coded(
+                "ARTIFACT_TOO_LARGE",
+                "Media artifact exceeds maximum copy budget.",
+            ));
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    writer.flush()?;
+    Ok((hex_lower(&hasher.finalize()), total))
 }
 
 // ---------------------------------------------------------------------------
@@ -1393,6 +3022,8 @@ pub struct TranscriptToolCall {
     pub id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_step_seqs: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1434,6 +3065,7 @@ pub struct AttachTranscriptReport {
     pub turn_count: usize,
     pub thinking_count: usize,
     pub tool_call_count: usize,
+    pub aligned_tool_call_count: usize,
     pub device_step_count: usize,
     pub has_user_prompt: bool,
     pub has_final_response: bool,
@@ -1444,6 +3076,7 @@ pub struct ClaudeHookPayload {
     pub session_id: Option<String>,
     pub transcript_path: Option<String>,
     pub cwd: Option<String>,
+    pub last_assistant_message: Option<String>,
 }
 
 pub fn parse_claude_hook_stdin(raw: &str) -> CoreResult<ClaudeHookPayload> {
@@ -1459,17 +3092,36 @@ pub fn list_trajectory_sessions(root_dir: &Path) -> CoreResult<Vec<TrajectorySes
     if !root_dir.exists() {
         return Ok(Vec::new());
     }
+    let root_meta = fs::symlink_metadata(root_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Trajectory root is not a real directory: {}",
+                root_dir.display()
+            ),
+        ));
+    }
     let mut sessions = Vec::new();
     for entry in fs::read_dir(root_dir)? {
         let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
             continue;
         }
         if entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
+        let path = entry.path();
         let manifest_path = path.join("manifest.json");
+        let Ok(m_meta) = fs::symlink_metadata(&manifest_path) else {
+            continue;
+        };
+        if !m_meta.file_type().is_file() || m_meta.file_type().is_symlink() {
+            continue;
+        }
         let Ok(raw) = fs::read_to_string(&manifest_path) else {
             continue;
         };
@@ -1501,18 +3153,57 @@ pub fn list_trajectory_sessions(root_dir: &Path) -> CoreResult<Vec<TrajectorySes
     Ok(sessions)
 }
 
+fn validate_session_dir_non_symlink(dir: &Path) -> CoreResult<()> {
+    let dir_meta = fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Refusing symlink or non-directory session path: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let manifest_path = dir.join("manifest.json");
+    let m_meta = fs::symlink_metadata(&manifest_path)?;
+    if m_meta.file_type().is_symlink() || !m_meta.file_type().is_file() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!("Refusing symlink manifest.json in {}", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
 pub fn resolve_session_dir(
     root_dir: Option<&Path>,
     session_id_or_path: Option<&str>,
 ) -> CoreResult<PathBuf> {
     if let Some(target) = session_id_or_path.map(str::trim).filter(|s| !s.is_empty()) {
         let direct = PathBuf::from(target);
-        if direct.join("manifest.json").is_file() {
+        if direct
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(CoreError::coded(
+                "UNSAFE_PATH",
+                format!("Refusing path traversal in session target: {target}"),
+            ));
+        }
+        if direct.join("manifest.json").exists() {
+            validate_session_dir_non_symlink(&direct)?;
             return Ok(direct);
         }
         if let Some(root) = root_dir {
+            if !is_single_normal_component(target) {
+                return Err(CoreError::coded(
+                    "UNSAFE_PATH",
+                    format!("Invalid session ID '{target}'"),
+                ));
+            }
             let nested = root.join(target);
-            if nested.join("manifest.json").is_file() {
+            if nested.join("manifest.json").exists() {
+                validate_session_dir_non_symlink(&nested)?;
                 return Ok(nested);
             }
         }
@@ -1535,13 +3226,158 @@ pub fn resolve_session_dir(
             format!("No trajectory sessions found in {}", root.display()),
         )
     })?;
-    Ok(PathBuf::from(&latest.path))
+    let p = PathBuf::from(&latest.path);
+    validate_session_dir_non_symlink(&p)?;
+    Ok(p)
+}
+
+/// Correlate a Claude Code hook payload (`session_id` / transcript timestamp) against recorded
+/// sessions in `root_dir`. Returns `Ok(None)` when no session matches so hooks exit 0 gracefully
+/// on non-device coding turns.
+pub fn resolve_session_dir_for_hook(
+    root_dir: &Path,
+    hook: &ClaudeHookPayload,
+    transcript_path: Option<&Path>,
+) -> CoreResult<Option<PathBuf>> {
+    let sessions = list_trajectory_sessions(root_dir)?;
+    if sessions.is_empty() {
+        return Ok(None);
+    }
+    let hook_sid = hook
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let session_mcp_session_ids = |dir: &Path| -> Vec<String> {
+        let mut ids = Vec::new();
+        let Ok(file) = fs::File::open(dir.join("trajectory.jsonl")) else {
+            return ids;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().take(500).flatten() {
+            let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(meta) = val.get("mcp_meta").and_then(Value::as_object) {
+                for key in ["session_id", "claude_session_id", "sessionId"] {
+                    if let Some(s) = meta.get(key).and_then(Value::as_str).map(str::trim)
+                        && !s.is_empty()
+                        && !ids.iter().any(|existing| existing == s)
+                    {
+                        ids.push(s.to_string());
+                    }
+                }
+            }
+        }
+        ids
+    };
+
+    // 1. Exact correlation via `manifest.environment.correlation_hints["claude_session_id"]`
+    //    or `mcp_meta` inside `trajectory.jsonl`.
+    if let Some(sid) = hook_sid {
+        for s in &sessions {
+            let dir = PathBuf::from(&s.path);
+            let Ok(raw) = fs::read_to_string(dir.join("manifest.json")) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
+                continue;
+            };
+            if manifest
+                .environment
+                .correlation_hints
+                .get("claude_session_id")
+                .is_some_and(|v| v == sid)
+            {
+                return Ok(Some(dir));
+            }
+            if session_mcp_session_ids(&dir).iter().any(|v| v == sid) {
+                return Ok(Some(dir));
+            }
+        }
+    }
+
+    // Before falling back to time-window overlap, verify the transcript is a safe regular file
+    // within size bounds and actually references this tool (`agent-android` / `android_`) so
+    // unrelated coding-only agent sessions never attach.
+    if let Some(tp) = transcript_path {
+        let Ok(t_meta) = fs::symlink_metadata(tp) else {
+            return Ok(None);
+        };
+        if t_meta.file_type().is_symlink()
+            || !t_meta.file_type().is_file()
+            || t_meta.len() > MAX_TRANSCRIPT_BYTES
+        {
+            return Ok(None);
+        }
+        if let Ok(file) = fs::File::open(tp) {
+            let reader = BufReader::new(file);
+            let mut mentions_tool = false;
+            for line in reader.lines().take(20_000).flatten() {
+                if line.contains("agent-android") || line.contains("android_") {
+                    mentions_tool = true;
+                    break;
+                }
+            }
+            if !mentions_tool {
+                return Ok(None);
+            }
+        }
+    }
+
+    // 2. Fallback: match most recent session overlapping transcript mtime (or currently active)
+    //    within a 10-minute window. If nothing overlaps, return `Ok(None)` instead of attaching
+    //    to an unrelated old session!
+    let ref_ms = transcript_path
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_else(now_epoch_ms);
+
+    const OVERLAP_WINDOW_MS: u64 = 10 * 60 * 1000;
+    for s in &sessions {
+        let dir = PathBuf::from(&s.path);
+        let Ok(raw) = fs::read_to_string(dir.join("manifest.json")) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
+            continue;
+        };
+        // Never hijack a trajectory already explicitly bound to a different Claude session ID.
+        if let Some(sid) = hook_sid {
+            if manifest
+                .environment
+                .correlation_hints
+                .get("claude_session_id")
+                .is_some_and(|v| !v.is_empty() && v != sid)
+            {
+                continue;
+            }
+            let recorded_ids = session_mcp_session_ids(&dir);
+            if !recorded_ids.is_empty() && !recorded_ids.iter().any(|v| v == sid) {
+                continue;
+            }
+        }
+        let end_ms = manifest.lock.ended_at_ms.unwrap_or(ref_ms);
+        let acq_ms = manifest.lock.acquired_at_ms;
+        if manifest.status == "active"
+            || (ref_ms >= acq_ms.saturating_sub(OVERLAP_WINDOW_MS)
+                && ref_ms <= end_ms.saturating_add(OVERLAP_WINDOW_MS))
+        {
+            return Ok(Some(dir));
+        }
+    }
+    Ok(None)
 }
 
 pub fn annotate_trajectory_session(
     session_dir: &Path,
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
+    validate_session_dir_non_symlink(session_dir)?;
+    let _file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
@@ -1584,6 +3420,8 @@ pub fn annotate_trajectory_session(
 
 /// Explicitly attach an external coding-agent transcript (Claude Code, Codex CLI, Antigravity,
 /// or generic JSONL) to a recorded trajectory session with zero runtime overhead on the model.
+/// Streams line-by-line to stay memory-safe on large transcripts and aligns tool calls to
+/// recorded `device_steps`.
 pub fn attach_agent_transcript(
     session_dir: &Path,
     transcript_path: &Path,
@@ -1591,63 +3429,233 @@ pub fn attach_agent_transcript(
     user_prompt_override: Option<&str>,
     final_result_override: Option<&str>,
 ) -> CoreResult<AttachTranscriptReport> {
-    let manifest_path = session_dir.join("manifest.json");
-    let raw_manifest = fs::read_to_string(&manifest_path)?;
-    let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
+    attach_agent_transcript_with_fallbacks(
+        session_dir,
+        transcript_path,
+        agent_hint,
+        user_prompt_override,
+        final_result_override,
+        None,
+    )
+}
 
-    let raw_transcript = fs::read_to_string(transcript_path).map_err(|err| {
+/// Like [`attach_agent_transcript`], with an optional low-precedence `final_result_fallback`
+/// (e.g., Claude Code hook `last_assistant_message`) that never overwrites existing manual
+/// `manifest.annotations.final_result` entries.
+pub fn attach_agent_transcript_with_fallbacks(
+    session_dir: &Path,
+    transcript_path: &Path,
+    agent_hint: Option<&str>,
+    user_prompt_override: Option<&str>,
+    final_result_override: Option<&str>,
+    final_result_fallback: Option<&str>,
+) -> CoreResult<AttachTranscriptReport> {
+    validate_session_dir_non_symlink(session_dir)?;
+    let t_meta = fs::symlink_metadata(transcript_path).map_err(|err| {
         CoreError::coded(
             "IO_ERROR",
             format!(
-                "Failed to read transcript {}: {err}",
+                "Failed to inspect transcript {}: {err}",
                 transcript_path.display()
             ),
         )
     })?;
+    if t_meta.file_type().is_symlink() || !t_meta.file_type().is_file() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Refusing non-regular or symlink transcript file: {}",
+                transcript_path.display()
+            ),
+        ));
+    }
+    if t_meta.len() > MAX_TRANSCRIPT_BYTES {
+        return Err(CoreError::coded(
+            "TRANSCRIPT_TOO_LARGE",
+            format!(
+                "Transcript file ({} bytes) exceeds 128 MiB limit.",
+                t_meta.len()
+            ),
+        ));
+    }
 
-    let (detected_agent, turns, extracted_prompt, extracted_final) =
-        parse_agent_transcript(&raw_transcript, agent_hint);
+    let manifest_path = session_dir.join("manifest.json");
+    let raw_manifest = fs::read_to_string(&manifest_path)?;
+    let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
 
     let transcripts_dir = session_dir.join("transcripts");
     ensure_private_dir(&transcripts_dir)?;
-    let ts_compact = format_compact_utc(now_epoch_ms());
-    let safe_agent = sanitize_filename_token(&detected_agent, 20);
-    let stored_rel = format!("transcripts/{safe_agent}_{ts_compact}.jsonl");
-    let stored_full = session_dir.join(&stored_rel);
 
-    let mut redacted_lines = String::with_capacity(raw_transcript.len());
-    for line in raw_transcript.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            let safe_val = redact_trajectory_value(&val);
-            if let Ok(serialized) = serde_json::to_string(&safe_val) {
-                redacted_lines.push_str(&serialized);
-                redacted_lines.push('\n');
+    let explicit_agent = agent_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| s.to_ascii_lowercase());
+
+    // Stream transcript once: detect agent, parse turns, and write redacted JSONL directly to a temp file.
+    let tmp_name = format!(".transcript.{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = transcripts_dir.join(tmp_name);
+    let mut tmp_opts = OpenOptions::new();
+    tmp_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600);
+    }
+    let mut writer = BufWriter::new(tmp_opts.open(&tmp_path)?);
+    let reader = BufReader::new(File::open(transcript_path)?);
+
+    let mut detected_agent: Option<String> = explicit_agent;
+    let mut parsed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = Vec::new();
+    let mut line_buf = String::new();
+    let mut reader = reader;
+    let mut line_idx = 0usize;
+
+    let stream_res: CoreResult<()> = (|| {
+        loop {
+            line_buf.clear();
+            let n = reader.read_line(&mut line_buf)?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line_buf.trim();
+            if trimmed.is_empty() {
                 continue;
             }
+            line_idx += 1;
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if detected_agent.is_none() && line_idx <= 100 {
+                    detected_agent = detect_transcript_agent_line(&val);
+                }
+                if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
+                    parsed_turns.push((ts_ms, turn));
+                }
+                let safe_val = redact_trajectory_value(&val);
+                if let Ok(serialized) = serde_json::to_string(&safe_val) {
+                    writeln!(writer, "{serialized}")?;
+                    continue;
+                }
+            }
+            writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
         }
-        redacted_lines.push_str(&redact_trajectory_text(trimmed));
-        redacted_lines.push('\n');
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if let Err(err) = stream_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    write_private_bytes(&stored_full, redacted_lines.as_bytes())?;
+    drop(writer);
+
+    let detected_agent = detected_agent.unwrap_or_else(|| "generic".to_string());
+    let ts_compact = format_compact_utc(now_epoch_ms());
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let safe_agent = sanitize_filename_token(&detected_agent, 20);
+    let stored_rel = format!("transcripts/{safe_agent}_{ts_compact}_{short_id}.jsonl");
+    let stored_full = session_dir.join(&stored_rel);
+    if let Err(err) = fs::rename(&tmp_path, &stored_full) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
 
     let device_steps = load_trajectory_steps(session_dir)?;
 
+    // Scope turns to the lock window `[acquired_at_ms - 60s, ended_at_ms + 60s]` when timestamps
+    // overlap, keeping the nearest preceding user prompt as task context.
+    let win_start = manifest
+        .lock
+        .acquired_at_ms
+        .saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS);
+    let win_end = manifest
+        .lock
+        .ended_at_ms
+        .unwrap_or_else(now_epoch_ms)
+        .saturating_add(TRANSCRIPT_WINDOW_SLACK_MS);
+
+    let has_in_window = parsed_turns
+        .iter()
+        .any(|(ts, _)| ts.is_some_and(|t| t >= win_start && t <= win_end));
+
+    let mut windowed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = if has_in_window {
+        let mut out = Vec::new();
+        // Find the nearest non-boilerplate user prompt immediately before `win_start` in case the
+        // user prompt arrived before the agent acquired control_lock.
+        let preceding_user = parsed_turns
+            .iter()
+            .rev()
+            .find(|(ts, turn)| {
+                ts.is_some_and(|t| t < win_start)
+                    && matches!(turn.role.as_str(), "user" | "human")
+                    && turn.text.is_some()
+            })
+            .cloned();
+        let has_user_in_window = parsed_turns.iter().any(|(ts, turn)| {
+            ts.is_some_and(|t| t >= win_start && t <= win_end)
+                && matches!(turn.role.as_str(), "user" | "human")
+                && turn.text.is_some()
+        });
+        if !has_user_in_window && let Some(u) = preceding_user {
+            out.push(u);
+        }
+        for item in parsed_turns {
+            if item.0.is_some_and(|t| t >= win_start && t <= win_end) {
+                out.push(item);
+            }
+        }
+        out
+    } else {
+        parsed_turns
+    };
+
+    // Align transcript tool calls to recorded `device_steps` by method name + timestamp proximity.
+    let aligned_tool_call_count = align_tool_calls_with_steps(&mut windowed_turns, &device_steps);
+
+    let mut extracted_prompt: Option<String> = None;
+    let mut extracted_final: Option<String> = None;
+    let mut turns: Vec<AgentTranscriptTurn> = Vec::with_capacity(windowed_turns.len());
+    for (idx, (_, mut turn)) in windowed_turns.into_iter().enumerate() {
+        turn.turn_index = idx + 1;
+        if matches!(turn.role.as_str(), "user" | "human")
+            && extracted_prompt.is_none()
+            && turn.text.is_some()
+        {
+            extracted_prompt = turn.text.clone();
+        }
+        if matches!(turn.role.as_str(), "assistant" | "model") && turn.text.is_some() {
+            extracted_final = turn.text.clone();
+        }
+        turns.push(turn);
+    }
+
+    // Re-read manifest.json under the session file lock so concurrent finalization or
+    // annotation updates cannot be clobbered during streaming transcript processing.
+    let _file_lock = acquire_session_file_lock(session_dir);
+    if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
+        && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
+    {
+        manifest = fresh_manifest;
+    }
+
+    // Preserve explicit overrides first, then existing manual annotations, then hook fallback,
+    // then auto-extracted transcript text.
     let user_prompt = user_prompt_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(redact_trajectory_text)
-        .or(extracted_prompt)
-        .or_else(|| manifest.annotations.user_prompt.clone());
+        .or_else(|| manifest.annotations.user_prompt.clone())
+        .or(extracted_prompt);
     let final_response = final_result_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(redact_trajectory_text)
-        .or(extracted_final)
-        .or_else(|| manifest.annotations.final_result.clone());
+        .or_else(|| manifest.annotations.final_result.clone())
+        .or_else(|| {
+            final_result_fallback
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_trajectory_text)
+        })
+        .or(extracted_final);
 
     if user_prompt.is_some() {
         manifest.annotations.user_prompt = user_prompt.clone();
@@ -1702,6 +3710,7 @@ pub fn attach_agent_transcript(
         turn_count: turns.len(),
         thinking_count,
         tool_call_count,
+        aligned_tool_call_count,
         device_step_count: device_steps.len(),
         has_user_prompt: user_prompt.is_some(),
         has_final_response: final_response.is_some(),
@@ -1710,12 +3719,15 @@ pub fn attach_agent_transcript(
 
 fn load_trajectory_steps(session_dir: &Path) -> CoreResult<Vec<TrajectoryStep>> {
     let path = session_dir.join("trajectory.jsonl");
-    if !path.is_file() {
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(Vec::new());
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(&path)?;
+    let reader = BufReader::new(File::open(&path)?);
     let mut steps = Vec::new();
-    for line in raw.lines() {
+    for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1727,149 +3739,254 @@ fn load_trajectory_steps(session_dir: &Path) -> CoreResult<Vec<TrajectoryStep>> 
     Ok(steps)
 }
 
-fn parse_agent_transcript(
-    raw: &str,
-    agent_hint: Option<&str>,
-) -> (
-    String,
-    Vec<AgentTranscriptTurn>,
-    Option<String>,
-    Option<String>,
-) {
-    let parsed_lines: Vec<Value> = raw
-        .lines()
-        .filter_map(|l| {
-            let trimmed = l.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                serde_json::from_str::<Value>(trimmed).ok()
+fn normalize_tool_method(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let without_ns = lower
+        .strip_prefix("default_api:")
+        .or_else(|| lower.strip_prefix("functions."))
+        .or_else(|| lower.strip_prefix("functions:"))
+        .unwrap_or(&lower);
+    let stripped = without_ns
+        .rsplit("__")
+        .next()
+        .unwrap_or(without_ns)
+        .trim_start_matches("mcp_");
+    let stripped = stripped
+        .rsplit_once("_android_")
+        .map(|(_, r)| r)
+        .or_else(|| stripped.rsplit_once("_phone_").map(|(_, r)| r))
+        .unwrap_or(stripped);
+    let without_tool = stripped
+        .strip_prefix("android_")
+        .or_else(|| stripped.strip_prefix("phone_"))
+        .unwrap_or(stripped);
+    without_tool
+        .split(':')
+        .next()
+        .unwrap_or(without_tool)
+        .to_string()
+}
+
+fn align_tool_calls_with_steps(
+    turns: &mut [(Option<u64>, AgentTranscriptTurn)],
+    steps: &[TrajectoryStep],
+) -> usize {
+    if steps.is_empty() {
+        return 0;
+    }
+    let mut used_steps = vec![false; steps.len()];
+    let mut aligned = 0usize;
+
+    for (turn_ts, turn) in turns.iter_mut() {
+        for tc in &mut turn.tool_calls {
+            let norm = normalize_tool_method(&tc.name);
+            let mut best_idx: Option<usize> = None;
+            let mut best_dist = u64::MAX;
+
+            for (i, step) in steps.iter().enumerate() {
+                if used_steps[i] {
+                    continue;
+                }
+                let step_norm = normalize_tool_method(&step.method);
+                let method_matches = step_norm == norm
+                    || (norm == "control_lock" && step_norm.starts_with("control_lock"));
+                if !method_matches {
+                    continue;
+                }
+                if let Some(t_ms) = *turn_ts {
+                    let dist = step.ts_ms.abs_diff(t_ms);
+                    if dist <= TRANSCRIPT_WINDOW_SLACK_MS && dist < best_dist {
+                        best_dist = dist;
+                        best_idx = Some(i);
+                    }
+                } else {
+                    best_idx = Some(i);
+                    break;
+                }
             }
-        })
-        .collect();
+            if let Some(i) = best_idx {
+                used_steps[i] = true;
+                tc.matched_step_seqs.push(steps[i].seq);
+                aligned += 1;
+            }
+        }
+    }
+    aligned
+}
 
-    let detected = match agent_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .and_then(|dt| u64::try_from(dt.timestamp_millis()).ok())
+}
+
+fn is_injected_boilerplate_prompt(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("# AGENTS.md")
+        || t.starts_with("<environment_context>")
+        || t.starts_with("<INSTRUCTIONS>")
+        || t.starts_with("<permissions instructions>")
+        || t.starts_with("<collaboration_mode>")
+        || t.starts_with("<local-command-caveat>")
+        || t.starts_with("<command-name>")
+}
+
+fn detect_transcript_agent_line(val: &Value) -> Option<String> {
+    if matches!(
+        val.get("type").and_then(Value::as_str),
+        Some("response_item" | "session_meta" | "event_msg")
+    ) {
+        return Some("codex".to_string());
+    }
+    if val.get("message").is_some()
+        && matches!(
+            val.get("type").and_then(Value::as_str),
+            Some("user" | "assistant" | "system")
+        )
     {
-        Some(explicit) => explicit.to_ascii_lowercase(),
-        None => detect_transcript_agent(&parsed_lines),
-    };
+        return Some("claude-code".to_string());
+    }
+    if val.get("thought").is_some()
+        || val.get("truncated_fields").is_some()
+        || val
+            .get("parts")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|p| p.get("thought").is_some() || p.get("functionCall").is_some())
+            })
+    {
+        return Some("antigravity".to_string());
+    }
+    None
+}
 
-    let mut turns = Vec::new();
-    let mut first_user_prompt: Option<String> = None;
-    let mut last_assistant_text: Option<String> = None;
+fn parse_transcript_line(val: &Value) -> Option<(Option<u64>, AgentTranscriptTurn)> {
+    // Skip Claude Code meta / subagent sidechain rows.
+    if val.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || val.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
 
-    for val in &parsed_lines {
-        let ts_utc = val
-            .get("timestamp")
-            .or_else(|| val.get("ts_utc"))
-            .or_else(|| val.get("created_at"))
+    let ts_utc = val
+        .get("timestamp")
+        .or_else(|| val.get("ts_utc"))
+        .or_else(|| val.get("created_at"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let ts_ms = ts_utc.as_deref().and_then(parse_rfc3339_ms);
+
+    // 1. Claude Code JSONL (`{ type, message: { role, content } }`)
+    if let Some(msg) = val.get("message").and_then(Value::as_object) {
+        let role = msg
+            .get("role")
+            .or_else(|| val.get("type"))
             .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        if let Some(msg) = val.get("message").and_then(Value::as_object) {
-            let role = msg
-                .get("role")
-                .or_else(|| val.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-            let (thinking, text, tool_calls) = extract_content_blocks(msg.get("content"));
-            if thinking.is_some() || text.is_some() || !tool_calls.is_empty() {
-                if role == "user" && first_user_prompt.is_none() {
-                    first_user_prompt = text.clone();
-                }
-                if role == "assistant" && text.is_some() {
-                    last_assistant_text = text.clone();
-                }
-                turns.push(AgentTranscriptTurn {
-                    turn_index: turns.len() + 1,
+            .unwrap_or("unknown")
+            .to_ascii_lowercase();
+        let (thinking, mut text, tool_calls) = extract_content_blocks(msg.get("content"));
+        if role == "user" && text.as_deref().is_some_and(is_injected_boilerplate_prompt) {
+            text = None;
+        }
+        if thinking.is_some() || text.is_some() || !tool_calls.is_empty() {
+            return Some((
+                ts_ms,
+                AgentTranscriptTurn {
+                    turn_index: 0,
                     ts_utc,
                     role,
                     thinking,
                     text,
                     tool_calls,
-                });
-            }
-            continue;
+                },
+            ));
         }
+        return None;
+    }
 
-        if val.get("type").and_then(Value::as_str) == Some("response_item")
-            && let Some(payload) = val.get("payload").and_then(Value::as_object)
-        {
-            let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
-            match ptype {
-                "message" => {
-                    let role = payload
-                        .get("role")
-                        .and_then(Value::as_str)
-                        .unwrap_or("assistant")
-                        .to_string();
-                    let (thinking, text, tool_calls) =
-                        extract_content_blocks(payload.get("content"));
-                    if role == "user" && first_user_prompt.is_none() {
-                        first_user_prompt = text.clone();
-                    }
-                    if role == "assistant" && text.is_some() {
-                        last_assistant_text = text.clone();
-                    }
-                    if thinking.is_some() || text.is_some() || !tool_calls.is_empty() {
-                        turns.push(AgentTranscriptTurn {
-                            turn_index: turns.len() + 1,
+    // 2. Codex CLI `response_item`
+    if val.get("type").and_then(Value::as_str) == Some("response_item")
+        && let Some(payload) = val.get("payload").and_then(Value::as_object)
+    {
+        let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        match ptype {
+            "message" => {
+                let role = payload
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("assistant")
+                    .to_ascii_lowercase();
+                let (thinking, mut text, tool_calls) =
+                    extract_content_blocks(payload.get("content"));
+                if role == "user" && text.as_deref().is_some_and(is_injected_boilerplate_prompt) {
+                    text = None;
+                }
+                if thinking.is_some() || text.is_some() || !tool_calls.is_empty() {
+                    return Some((
+                        ts_ms,
+                        AgentTranscriptTurn {
+                            turn_index: 0,
                             ts_utc,
                             role,
                             thinking,
                             text,
                             tool_calls,
-                        });
+                        },
+                    ));
+                }
+            }
+            "reasoning" => {
+                let mut parts = Vec::new();
+                for field in ["summary", "content"] {
+                    if let Some(arr) = payload.get(field).and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(t) = item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .or_else(|| item.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                parts.push(redact_trajectory_text(t));
+                            }
+                        }
                     }
                 }
-                "reasoning" => {
-                    let thought = payload
-                        .get("summary")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| {
-                                    item.get("text")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| item.as_str())
-                                })
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        })
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| redact_trajectory_text(&s));
-                    if thought.is_some() {
-                        turns.push(AgentTranscriptTurn {
-                            turn_index: turns.len() + 1,
+                if !parts.is_empty() {
+                    return Some((
+                        ts_ms,
+                        AgentTranscriptTurn {
+                            turn_index: 0,
                             ts_utc,
                             role: "assistant".to_string(),
-                            thinking: thought,
+                            thinking: Some(parts.join("\n")),
                             text: None,
                             tool_calls: Vec::new(),
-                        });
-                    }
+                        },
+                    ));
                 }
-                "function_call" => {
-                    let name = payload
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let call_id = payload
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string);
-                    let args = payload.get("arguments").map(|a| {
-                        a.as_str()
-                            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                            .map(|v| redact_trajectory_value(&v))
-                            .unwrap_or_else(|| redact_trajectory_value(a))
-                    });
-                    turns.push(AgentTranscriptTurn {
-                        turn_index: turns.len() + 1,
+            }
+            "function_call" | "custom_tool_call" | "mcp_tool_call" => {
+                let name = payload
+                    .get("name")
+                    .or_else(|| payload.get("tool_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let call_id = payload
+                    .get("call_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let args = payload
+                    .get("arguments")
+                    .or_else(|| payload.get("input"))
+                    .map(|a| sanitize_tool_call_arguments(&name, a));
+                return Some((
+                    ts_ms,
+                    AgentTranscriptTurn {
+                        turn_index: 0,
                         ts_utc,
                         role: "assistant".to_string(),
                         thinking: None,
@@ -1878,114 +3995,181 @@ fn parse_agent_transcript(
                             name,
                             id: call_id,
                             arguments: args,
+                            matched_step_seqs: Vec::new(),
                         }],
-                    });
-                }
-                _ => {}
+                    },
+                ));
             }
-            continue;
+            _ => {}
         }
+        return None;
+    }
 
-        let role = val
-            .get("role")
-            .or_else(|| val.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_ascii_lowercase();
-        let thinking = val
-            .get("thinking")
-            .or_else(|| val.get("thought"))
-            .or_else(|| val.get("reasoning"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(redact_trajectory_text);
-        let (block_thinking, block_text, mut tool_calls) =
-            extract_content_blocks(val.get("content").or_else(|| val.get("parts")));
-        let direct_text = val
-            .get("text")
-            .or_else(|| val.get("prompt"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(redact_trajectory_text);
-        if let Some(arr) = val.get("tool_calls").and_then(Value::as_array) {
-            for tc in arr {
-                if let Some(name) = tc.get("name").and_then(Value::as_str) {
-                    tool_calls.push(TranscriptToolCall {
-                        name: name.to_string(),
-                        id: tc
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        arguments: tc
-                            .get("arguments")
-                            .or_else(|| tc.get("input"))
-                            .map(redact_trajectory_value),
-                    });
+    // 3. Codex CLI `event_msg` (`user_message`, `agent_reasoning`, `agent_message`)
+    if val.get("type").and_then(Value::as_str) == Some("event_msg")
+        && let Some(payload) = val.get("payload").and_then(Value::as_object)
+    {
+        let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+        match ptype {
+            "user_message" => {
+                if let Some(msg) = payload
+                    .get("message")
+                    .or_else(|| payload.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_injected_boilerplate_prompt(s))
+                {
+                    return Some((
+                        ts_ms,
+                        AgentTranscriptTurn {
+                            turn_index: 0,
+                            ts_utc,
+                            role: "user".to_string(),
+                            thinking: None,
+                            text: Some(redact_trajectory_text(msg)),
+                            tool_calls: Vec::new(),
+                        },
+                    ));
                 }
             }
-        }
-        if let Some(name) = val
-            .get("tool_name")
-            .or_else(|| val.get("tool"))
-            .and_then(Value::as_str)
-        {
-            tool_calls.push(TranscriptToolCall {
-                name: name.to_string(),
-                id: val
-                    .get("call_id")
+            "agent_reasoning" => {
+                if let Some(msg) = payload
+                    .get("text")
+                    .or_else(|| payload.get("reasoning"))
                     .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                arguments: val
-                    .get("arguments")
-                    .or_else(|| val.get("input"))
-                    .map(redact_trajectory_value),
-            });
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some((
+                        ts_ms,
+                        AgentTranscriptTurn {
+                            turn_index: 0,
+                            ts_utc,
+                            role: "assistant".to_string(),
+                            thinking: Some(redact_trajectory_text(msg)),
+                            text: None,
+                            tool_calls: Vec::new(),
+                        },
+                    ));
+                }
+            }
+            "agent_message" => {
+                if let Some(msg) = payload
+                    .get("message")
+                    .or_else(|| payload.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some((
+                        ts_ms,
+                        AgentTranscriptTurn {
+                            turn_index: 0,
+                            ts_utc,
+                            role: "assistant".to_string(),
+                            thinking: None,
+                            text: Some(redact_trajectory_text(msg)),
+                            tool_calls: Vec::new(),
+                        },
+                    ));
+                }
+            }
+            _ => {}
         }
-        let final_thinking = thinking.or(block_thinking);
-        let final_text = direct_text.or(block_text);
-        if final_thinking.is_some() || final_text.is_some() || !tool_calls.is_empty() {
-            if matches!(role.as_str(), "user" | "human") && first_user_prompt.is_none() {
-                first_user_prompt = final_text.clone();
+        return None;
+    }
+
+    // 4. Antigravity / Gemini / OpenAI / Generic JSONL
+    let role = val
+        .get("role")
+        .or_else(|| val.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_ascii_lowercase();
+    let thinking = val
+        .get("thinking")
+        .or_else(|| val.get("thought"))
+        .or_else(|| val.get("reasoning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_trajectory_text);
+    let (block_thinking, block_text, mut tool_calls) =
+        extract_content_blocks(val.get("content").or_else(|| val.get("parts")));
+    let direct_text = val
+        .get("text")
+        .or_else(|| val.get("prompt"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(redact_trajectory_text);
+    if let Some(arr) = val.get("tool_calls").and_then(Value::as_array) {
+        for tc in arr {
+            // Support both flat `{ name, arguments }` and OpenAI nested `{ function: { name, arguments } }`.
+            let func = tc.get("function").and_then(Value::as_object);
+            let name_opt = tc
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| func.and_then(|f| f.get("name")).and_then(Value::as_str));
+            if let Some(name) = name_opt {
+                let raw_args = tc
+                    .get("arguments")
+                    .or_else(|| tc.get("input"))
+                    .or_else(|| func.and_then(|f| f.get("arguments")));
+                let parsed_args = raw_args.map(|a| sanitize_tool_call_arguments(name, a));
+                tool_calls.push(TranscriptToolCall {
+                    name: name.to_string(),
+                    id: tc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    arguments: parsed_args,
+                    matched_step_seqs: Vec::new(),
+                });
             }
-            if matches!(role.as_str(), "assistant" | "model") && final_text.is_some() {
-                last_assistant_text = final_text.clone();
-            }
-            turns.push(AgentTranscriptTurn {
-                turn_index: turns.len() + 1,
+        }
+    }
+    if let Some(name) = val
+        .get("tool_name")
+        .or_else(|| val.get("tool"))
+        .and_then(Value::as_str)
+    {
+        tool_calls.push(TranscriptToolCall {
+            name: name.to_string(),
+            id: val
+                .get("call_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string),
+            arguments: val
+                .get("arguments")
+                .or_else(|| val.get("input"))
+                .map(|a| sanitize_tool_call_arguments(name, a)),
+            matched_step_seqs: Vec::new(),
+        });
+    }
+    let final_thinking = thinking.or(block_thinking);
+    let mut final_text = direct_text.or(block_text);
+    if matches!(role.as_str(), "user" | "human")
+        && final_text
+            .as_deref()
+            .is_some_and(is_injected_boilerplate_prompt)
+    {
+        final_text = None;
+    }
+    if final_thinking.is_some() || final_text.is_some() || !tool_calls.is_empty() {
+        return Some((
+            ts_ms,
+            AgentTranscriptTurn {
+                turn_index: 0,
                 ts_utc,
                 role,
                 thinking: final_thinking,
                 text: final_text,
                 tool_calls,
-            });
-        }
+            },
+        ));
     }
-
-    (detected, turns, first_user_prompt, last_assistant_text)
-}
-
-fn detect_transcript_agent(lines: &[Value]) -> String {
-    for val in lines.iter().take(20) {
-        if val.get("type").and_then(Value::as_str) == Some("response_item")
-            || val.get("type").and_then(Value::as_str) == Some("session_meta")
-        {
-            return "codex".to_string();
-        }
-        if val.get("message").is_some()
-            && matches!(
-                val.get("type").and_then(Value::as_str),
-                Some("user" | "assistant" | "system")
-            )
-        {
-            return "claude-code".to_string();
-        }
-        if val.get("thought").is_some() || val.get("truncated_fields").is_some() {
-            return "antigravity".to_string();
-        }
-    }
-    "generic".to_string()
+    None
 }
 
 fn extract_content_blocks(
@@ -2007,6 +4191,38 @@ fn extract_content_blocks(
     let mut tool_calls = Vec::new();
 
     for item in arr {
+        // 1. Gemini / Antigravity thought parts: `{ "thought": true, "text": "..." }` (no `type` field!)
+        if item.get("thought").and_then(Value::as_bool) == Some(true) {
+            if let Some(t) = item
+                .get("text")
+                .or_else(|| item.get("thinking"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                thoughts.push(redact_trajectory_text(t));
+            }
+            continue;
+        }
+        // 2. Gemini / Antigravity functionCall parts: `{ "functionCall": { "name": "...", "args": {...} } }`
+        if let Some(fc) = item.get("functionCall").and_then(Value::as_object) {
+            if let Some(name) = fc.get("name").and_then(Value::as_str) {
+                tool_calls.push(TranscriptToolCall {
+                    name: name.to_string(),
+                    id: fc
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    arguments: fc
+                        .get("args")
+                        .or_else(|| fc.get("arguments"))
+                        .map(|a| sanitize_tool_call_arguments(name, a)),
+                    matched_step_seqs: Vec::new(),
+                });
+            }
+            continue;
+        }
+
         let btype = item.get("type").and_then(Value::as_str).unwrap_or("");
         match btype {
             "thinking" | "thought" | "reasoning" => {
@@ -2043,10 +4259,13 @@ fn extract_content_blocks(
                         arguments: item
                             .get("input")
                             .or_else(|| item.get("arguments"))
-                            .map(redact_trajectory_value),
+                            .map(|a| sanitize_tool_call_arguments(name, a)),
+                        matched_step_seqs: Vec::new(),
                     });
                 }
             }
+            // Skip Claude Code `tool_result` blocks so raw tool outputs do not pollute user_prompt.
+            "tool_result" | "image" | "document" => {}
             _ => {
                 if let Some(t) = item
                     .get("text")
@@ -2117,14 +4336,30 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn count_jsonl_lines(path: &Path) -> u64 {
-    fs::read_to_string(path)
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
-        .unwrap_or(0)
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .filter(|l| !l.trim().is_empty())
+        .count() as u64
 }
 
 fn count_files_in_dir(path: &Path) -> u64 {
     fs::read_dir(path)
         .map(|rd| rd.filter_map(Result::ok).count() as u64)
+        .unwrap_or(0)
+}
+
+fn sum_dir_bytes(path: &Path) -> u64 {
+    fs::read_dir(path)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum()
+        })
         .unwrap_or(0)
 }
 
@@ -2240,8 +4475,11 @@ mod tests {
         let session_dir = PathBuf::from(st.active_session_dir.unwrap());
         assert!(session_dir.join("manifest.json").is_file());
 
-        let tok = collector.begin_step("ipc", None, Some(&lease));
-        collector.stage_artifact(
+        let tok = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+        let step_id = tok.step_id();
+        collector.stage_artifact_for_step(
+            step_id,
+            false,
             "screenshot",
             "observe",
             "png",
@@ -2250,16 +4488,20 @@ mod tests {
             Some(1080),
             Some(2400),
         );
-        collector.stage_json_artifact(
+        collector.stage_json_artifact_for_step(
+            step_id,
             "ax_tree",
             "observe_ax",
             &json!({
-                "nodes": [{"class": "android.widget.Button", "text": "OK"}],
+                "nodes": [
+                    {"class": "android.widget.Button", "text": "OK", "password": false},
+                    {"class": "android.widget.EditText", "text": "abcd1239", "password": true}
+                ],
                 "session_key": "example-test-placeholder"
             }),
         );
         collector.finish_step(
-            tok,
+            Some(tok),
             StepRecordInput {
                 method: "observe".into(),
                 peer_pid: Some(4242),
@@ -2277,14 +4519,17 @@ mod tests {
                     "ok": true,
                     "observation_id": "obs_1_deadbeef",
                     "foreground_package": "com.android.settings",
-                    "inline_image": {
+                    "flag_secure": false,
+                    "capture_blocked": true,
+                    "_inline_image": {
                         "mime_type": "image/png",
-                        "data": "B".repeat(6000)
-                    }
+                        "data": "B".repeat(500)
+                    },
+                    "data_url": format!("data:image/png;base64,{}", "C".repeat(300))
                 })),
             },
         );
-        collector.on_lock_ended("released", "completed");
+        collector.on_lock_ended_for("1122334455667788", 4, "released", "completed");
 
         let manifest: TrajectoryManifest =
             serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
@@ -2296,12 +4541,155 @@ mod tests {
         let jsonl = fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
         assert!(!jsonl.contains("example-test-placeholder"));
         assert!(!jsonl.contains("abcd1239"));
-        assert!(jsonl.contains("[omitted_base64 len=6000]"));
+        assert!(jsonl.contains("[omitted_base64 len=500]"));
+        assert!(jsonl.contains("[omitted_base64 len=322]"));
+        assert!(jsonl.contains("\"flag_secure\":true"));
         assert!(jsonl.contains("traceparent"));
+
+        // Verify password boolean preserved while sibling text redacted in AX artifact.
+        let ax_file = fs::read_dir(session_dir.join("artifacts"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .unwrap();
+        let ax_json: Value =
+            serde_json::from_str(&fs::read_to_string(ax_file.path()).unwrap()).unwrap();
+        assert_eq!(ax_json["nodes"][1]["password"], json!(true));
+        assert_eq!(
+            ax_json["nodes"][1]["text"],
+            json!("<redacted:credential_field>")
+        );
+        assert_eq!(ax_json["nodes"][0]["password"], json!(false));
+        assert_eq!(ax_json["nodes"][0]["text"], json!("OK"));
     }
 
     #[test]
-    fn attach_codex_transcript_preserves_prompt_reasoning_and_final_result() {
+    fn concurrent_steps_cannot_steal_artifacts_and_fifo_handoff_is_safe() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-1".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease_a = TrajectoryLockSnapshot {
+            owner: "agent-a".into(),
+            owner_hash: "aaaa1111".into(),
+            reason: "task-a".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease_a, "ipc");
+
+        // Start step A and step B concurrently.
+        let tok_a = collector.begin_step("ipc", None, Some(&lease_a)).unwrap();
+        let tok_b = collector.begin_step("ipc", None, Some(&lease_a)).unwrap();
+        collector.stage_artifact_for_step(
+            tok_a.step_id(),
+            false,
+            "screenshot",
+            "from_a",
+            "png",
+            "image/png",
+            b"\x89PNG\r\n\x1a\nfrom-a",
+            None,
+            None,
+        );
+        collector.stage_json_artifact_for_step(
+            tok_b.step_id(),
+            "ax_tree",
+            "from_b",
+            &json!({"b": 1}),
+        );
+
+        // B finishes BEFORE A: B must only receive B's artifact, never A's!
+        collector.finish_step(
+            Some(tok_b),
+            StepRecordInput {
+                method: "read".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true})),
+            },
+        );
+        collector.finish_step(
+            Some(tok_a),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true})),
+            },
+        );
+
+        let session_a_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+        let steps_a = load_trajectory_steps(&session_a_dir).unwrap();
+        let read_step = steps_a.iter().find(|s| s.method == "read").unwrap();
+        let obs_step = steps_a.iter().find(|s| s.method == "observe").unwrap();
+        assert_eq!(read_step.artifacts.len(), 1);
+        assert!(read_step.artifacts[0].path.contains("from_b"));
+        assert_eq!(obs_step.artifacts.len(), 1);
+        assert!(obs_step.artifacts[0].path.contains("from_a"));
+
+        // FIFO handoff: Agent B acquires epoch 2 BEFORE Agent A's late `on_lock_ended_for(A, 1)` runs.
+        let lease_b = TrajectoryLockSnapshot {
+            owner: "agent-b".into(),
+            owner_hash: "bbbb2222".into(),
+            reason: "task-b".into(),
+            control_epoch: 2,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease_b, "ipc");
+        collector.on_lock_ended_for("aaaa1111", 1, "released", "completed");
+        assert!(
+            collector.status().active,
+            "late Agent A release must not kill Agent B session"
+        );
+    }
+
+    #[test]
+    fn typed_text_and_multi_bearer_and_codex_arguments_are_redacted() {
+        let req = sanitize_request_for_trajectory(
+            "act",
+            &json!({"action": "type_text", "text": "example-test-placeholder"}),
+        );
+        assert_eq!(req["text"], json!("<redacted:text>"));
+        assert_eq!(req["text_len"], json!(24));
+
+        let multi = redact_trajectory_text(
+            "Authorization: Bearer tokOne123 and BEARER tokTwo456 session_key=abcd1239",
+        );
+        assert!(!multi.contains("tokOne123"));
+        assert!(!multi.contains("tokTwo456"));
+        assert!(!multi.contains("abcd1239"));
+
+        let codex_val = redact_trajectory_value(&json!({
+            "type": "function_call",
+            "arguments": "{\"session_key\":\"abcd1239\",\"text\":\"hello-typed\"}"
+        }));
+        let args_str = codex_val["arguments"].as_str().unwrap();
+        assert!(!args_str.contains("abcd1239"));
+        assert!(!args_str.contains("hello-typed"));
+    }
+
+    #[test]
+    fn attach_codex_and_gemini_transcripts_align_steps_and_skip_boilerplate() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("traj");
         let collector = TrajectoryCollector::new(
@@ -2324,27 +4712,41 @@ mod tests {
         };
         collector.on_lock_acquired(&lease, "ipc");
         let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
-        collector.on_lock_ended("released", "completed");
+        let tok = collector.begin_step("ipc", None, Some(&lease));
+        collector.finish_step(
+            tok,
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"include_image": true}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true})),
+            },
+        );
+        collector.on_lock_ended_for("0011223344556677", 1, "released", "completed");
 
         let transcript_file = tmp.path().join("codex-rollout.jsonl");
-        let codex_jsonl = concat!(
-            r#"{"type":"response_item","timestamp":"2026-12-21T09:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Check Android battery level"}]}}"#,
-            "\n",
-            r#"{"type":"response_item","timestamp":"2026-12-21T09:00:01Z","payload":{"type":"reasoning","summary":[{"text":"I should call android_observe first."}]}}"#,
-            "\n",
-            r#"{"type":"response_item","timestamp":"2026-12-21T09:00:02Z","payload":{"type":"function_call","name":"android_observe","call_id":"fc_1","arguments":"{\"include_image\":true}"}}"#,
-            "\n",
-            r#"{"type":"response_item","timestamp":"2026-12-21T09:00:05Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Battery is at 87%."}]}}"#,
-            "\n"
+        let now_iso = format_utc_ms(now_epoch_ms());
+        let codex_jsonl = format!(
+            concat!(
+                "{{\"type\":\"response_item\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"# AGENTS.md boilerplate\"}}]}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{{\"type\":\"input_text\",\"text\":\"Check Android battery level\"}}]}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"reasoning\",\"summary\":[{{\"text\":\"I should call android_observe first.\"}}]}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"function_call\",\"name\":\"android_observe\",\"call_id\":\"fc_1\",\"arguments\":\"{{\\\"include_image\\\":true,\\\"session_key\\\":\\\"abcd1239\\\"}}\"}}}}\n",
+                "{{\"type\":\"response_item\",\"timestamp\":\"{ts}\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"Battery is at 87%.\"}}]}}}}\n"
+            ),
+            ts = now_iso
         );
         fs::write(&transcript_file, codex_jsonl).unwrap();
 
         let report = attach_agent_transcript(&session_dir, &transcript_file, None, None, None)
             .expect("attach transcript");
         assert_eq!(report.agent, "codex");
-        assert_eq!(report.turn_count, 4);
-        assert_eq!(report.thinking_count, 1);
-        assert_eq!(report.tool_call_count, 1);
+        assert_eq!(report.aligned_tool_call_count, 1);
 
         let stitched: StitchedTrajectory = serde_json::from_str(
             &fs::read_to_string(session_dir.join("stitched_trajectory.json")).unwrap(),
@@ -2358,9 +4760,77 @@ mod tests {
             stitched.final_response.as_deref(),
             Some("Battery is at 87%.")
         );
+        let tc = stitched
+            .agent_turns
+            .iter()
+            .flat_map(|t| t.tool_calls.iter())
+            .next()
+            .unwrap();
+        assert_eq!(tc.matched_step_seqs, vec![2]);
+
+        // Verify stored transcript scrubbed JSON-in-string session_key!
+        let stored_raw = fs::read_to_string(&report.stored_transcript_path).unwrap();
+        assert!(!stored_raw.contains("abcd1239"));
+
+        // Verify Gemini `thought: true` part classifies as thinking (not visible text).
+        let (thought, text, calls) = extract_content_blocks(Some(&json!([
+            {"thought": true, "text": "private chain of thought"},
+            {"functionCall": {"name": "android_observe", "args": {"include_image": true}}},
+            {"text": "Done checking."}
+        ])));
+        assert_eq!(thought.as_deref(), Some("private chain of thought"));
+        assert_eq!(text.as_deref(), Some("Done checking."));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "android_observe");
+    }
+
+    #[test]
+    fn path_traversal_and_process_shutdown_isolation() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj");
+        assert!(resolve_session_dir(Some(&root), Some("../escape")).is_err());
+
+        // Process A owns an active session on disk; Process B calls `on_process_shutdown()` without
+        // holding an active in-memory session -> must NOT hijack Process A's session!
+        let proc_a = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            None,
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let proc_b = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            None,
+            "cli",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent-a".into(),
+            owner_hash: "deadbeef".into(),
+            reason: "long task".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        proc_a.on_lock_acquired(&lease, "ipc");
+        let session_dir = PathBuf::from(proc_a.status().active_session_dir.unwrap());
+
+        proc_b.on_process_shutdown();
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+                .unwrap();
         assert_eq!(
-            stitched.agent_turns[1].thinking.as_deref(),
-            Some("I should call android_observe first.")
+            manifest.status, "active",
+            "unrelated process shutdown must not interrupt active session on disk"
         );
     }
 }
