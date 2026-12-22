@@ -4,11 +4,13 @@
 //! Micro/Macro dedup, and class-agnostic IoU NMS.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use image::RgbImage;
 use image::imageops::FilterType;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{VisionError, VisionResult};
@@ -155,6 +157,212 @@ pub const DEFAULT_YOLO_CONF_THRESHOLD: f32 = 0.25;
 pub const DEFAULT_YOLO_IOU_THRESHOLD: f32 = 0.45;
 
 const LETTERBOX_PAD_VALUE: f32 = 114.0 / 255.0;
+
+/// Default lower confidence floor for pre-fusion raw detector telemetry (`vision_raw`)
+/// used for offline self-augmentation and false-negative mining (never alters live agent output).
+pub const DEFAULT_VISION_RAW_TAIL_CONF: f32 = 0.15;
+/// Maximum number of pre-fusion `aether_boxes` retained in `vision_raw`.
+pub const DEFAULT_VISION_RAW_MAX_BOXES: usize = 150;
+
+/// Single pre-fusion UI detector prediction retained in trajectory `vision_raw`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawAetherBox {
+    pub bounds: BBox,
+    /// Top predicted probability in `[0.0, 1.0]`.
+    pub confidence: f32,
+    pub role: String,
+    /// Probability for `role` in `[0.0, 1.0]`.
+    pub role_confidence: f32,
+    /// Top-2 `(role, prob)` pairs for multi-class (e.g. 10-role Omega) detectors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_probs: Vec<(String, f32)>,
+}
+
+/// Single pre-fusion OCR line prediction retained in trajectory `vision_raw` (PII-scrubbed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawOcrBox {
+    pub bounds: BBox,
+    pub label: String,
+    /// OCR confidence in `[0.0, 1.0]`.
+    pub confidence: f32,
+}
+
+/// Pre-fusion Vision/OCR output and detector metadata recorded in trajectory artifacts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionRawSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector_sha256_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_tail_conf: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_canvas: Option<[u32; 2]>,
+    pub ocr_backend: String,
+    #[serde(default)]
+    pub aether_boxes: Vec<RawAetherBox>,
+    #[serde(default)]
+    pub ocr_boxes: Vec<RawOcrBox>,
+}
+
+/// Classify coarse UI appearance (`"dark" | "light" | "unknown"`) from mean luma (`0..=255`).
+pub fn appearance_from_luma(luma_mean: f32) -> &'static str {
+    if luma_mean < DARK_MODE_LUMA_THRESHOLD {
+        "dark"
+    } else if luma_mean >= 145.0 {
+        "light"
+    } else {
+        "unknown"
+    }
+}
+
+/// Decode D-FINE / AetherUI raw low-confidence tail predictions (`prob >= raw_tail_conf`)
+/// sorted descending by confidence and capped at `max_boxes`, preserving top-2 `role_probs`
+/// for multi-class detectors.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_dfine_raw_tail_xy(
+    logits: &[f32],
+    num_queries: usize,
+    num_classes: usize,
+    pred_boxes: &[f32],
+    input_w: f32,
+    input_h: f32,
+    pad_x: f32,
+    pad_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    orig_w: u32,
+    orig_h: u32,
+    raw_tail_conf: f32,
+    max_boxes: usize,
+) -> Vec<RawAetherBox> {
+    if num_queries == 0
+        || num_classes == 0
+        || !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || max_boxes == 0
+        || logits.len() < num_queries * num_classes
+        || pred_boxes.len() < num_queries * 4
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for q in 0..num_queries {
+        let row = &logits[q * num_classes..(q + 1) * num_classes];
+        let mut best_cls = 0usize;
+        let mut best_prob = 0.0f32;
+        let mut second_cls: Option<usize> = None;
+        let mut second_prob = -1.0f32;
+        for (ci, &v) in row.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let p = sigmoid(v.clamp(-20.0, 20.0));
+            if p > best_prob {
+                if ci > 0 || best_prob > 0.0 {
+                    second_cls = Some(best_cls);
+                    second_prob = best_prob;
+                }
+                best_prob = p;
+                best_cls = ci;
+            } else if p > second_prob {
+                second_cls = Some(ci);
+                second_prob = p;
+            }
+        }
+        if best_prob < raw_tail_conf {
+            continue;
+        }
+        let b = &pred_boxes[q * 4..(q + 1) * 4];
+        if !b.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let cx = b[0] * input_w;
+        let cy = b[1] * input_h;
+        let bw = b[2] * input_w;
+        let bh = b[3] * input_h;
+        let x1 = ((cx - bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y1 = ((cy - bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let x2 = ((cx + bw * 0.5 - pad_x) / scale_x).clamp(0.0, orig_w as f32);
+        let y2 = ((cy + bh * 0.5 - pad_y) / scale_y).clamp(0.0, orig_h as f32);
+        let px_w = (x2 - x1).round() as i32;
+        let px_h = (y2 - y1).round() as i32;
+        if px_w < 8 || px_h < 8 {
+            continue;
+        }
+        let role = semantic_role_for_class(best_cls, num_classes).to_string();
+        let conf_r = (best_prob * 10_000.0).round() / 10_000.0;
+        let mut role_probs = Vec::new();
+        if num_classes > 1 {
+            role_probs.push((role.clone(), conf_r));
+            if let Some(sc) = second_cls
+                && second_prob > 0.0
+            {
+                role_probs.push((
+                    semantic_role_for_class(sc, num_classes).to_string(),
+                    (second_prob * 10_000.0).round() / 10_000.0,
+                ));
+            }
+        }
+        out.push(RawAetherBox {
+            bounds: BBox::new(x1.round() as i32, y1.round() as i32, px_w, px_h),
+            confidence: conf_r,
+            role,
+            role_confidence: conf_r,
+            role_probs,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if out.len() > max_boxes {
+        out.truncate(max_boxes);
+    }
+    out
+}
+
+#[cfg(feature = "onnx")]
+fn cached_detector_identity(path: &Path) -> (String, Option<String>) {
+    type DetectorIdentityCache = HashMap<PathBuf, (u64, String, Option<String>)>;
+    static CACHE: OnceLock<Mutex<DetectorIdentityCache>> = OnceLock::new();
+    let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_len, name, sha)) = guard.get(path)
+        && *cached_len == file_len
+    {
+        return (name.clone(), sha.clone());
+    }
+    let sha_opt = std::fs::read(path).ok().map(|bytes| {
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        hex_lower(h.finalize().as_slice())
+    });
+    let sha_prefix = sha_opt.as_deref().map(|s| s.chars().take(12).collect());
+    let model_name = sha_opt
+        .as_deref()
+        .and_then(AetherModelVariant::identify_by_sha256)
+        .map(|v| v.hf_filename().trim_end_matches(".onnx").to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("onnx-detector")
+                .to_string()
+        });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            path.to_path_buf(),
+            (file_len, model_name.clone(), sha_prefix.clone()),
+        );
+    }
+    (model_name, sha_prefix)
+}
 
 /// Mean Rec.601 luma (`0..=255`) below which a screenshot is treated as dark mode.
 pub const DARK_MODE_LUMA_THRESHOLD: f32 = 85.0;
@@ -1189,6 +1397,27 @@ pub fn detect_onnx_icons_from_rgb_routed(
     conf_override: Option<f32>,
     iou_threshold: f32,
 ) -> VisionResult<Vec<UiElement>> {
+    detect_onnx_icons_from_rgb_routed_with_raw(
+        rgb,
+        model_dir,
+        prefer_semantic_roles,
+        conf_override,
+        iou_threshold,
+        false,
+    )
+    .map(|(els, _)| els)
+}
+
+/// Same as [`detect_onnx_icons_from_rgb_routed`], optionally returning the pre-fusion
+/// [`VisionRawSnapshot`] (`aether_boxes` down to `DEFAULT_VISION_RAW_TAIL_CONF` + model metadata).
+pub fn detect_onnx_icons_from_rgb_routed_with_raw(
+    rgb: &RgbImage,
+    model_dir: Option<&Path>,
+    prefer_semantic_roles: bool,
+    conf_override: Option<f32>,
+    iou_threshold: f32,
+    capture_raw: bool,
+) -> VisionResult<(Vec<UiElement>, Option<VisionRawSnapshot>)> {
     #[cfg(not(feature = "onnx"))]
     {
         let _ = (
@@ -1197,6 +1426,7 @@ pub fn detect_onnx_icons_from_rgb_routed(
             prefer_semantic_roles,
             conf_override,
             iou_threshold,
+            capture_raw,
         );
         Err(VisionError::OcrUnavailable(
             "ONNX vision requires compiling with --features onnx".into(),
@@ -1218,6 +1448,7 @@ pub fn detect_onnx_icons_from_rgb_routed(
             )));
         };
 
+        let meta_opt = capture_raw.then(|| cached_detector_identity(&model_path));
         let session = crate::ort_runtime::cached_ort_session(&model_path)?;
         let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1310,6 +1541,35 @@ pub fn detect_onnx_icons_from_rgb_routed(
                     letterbox.orig_height,
                     min_conf,
                 );
+                let raw_snap = meta_opt.map(|(model_name, sha_prefix)| {
+                    let raw_tail_conf = DEFAULT_VISION_RAW_TAIL_CONF.min(min_conf);
+                    let aether_boxes = decode_dfine_raw_tail_xy(
+                        l_data,
+                        num_queries,
+                        num_classes,
+                        b_data,
+                        target_w as f32,
+                        target_h as f32,
+                        letterbox.pad_x,
+                        letterbox.pad_y,
+                        scale_x,
+                        scale_y,
+                        letterbox.orig_width,
+                        letterbox.orig_height,
+                        raw_tail_conf,
+                        DEFAULT_VISION_RAW_MAX_BOXES,
+                    );
+                    VisionRawSnapshot {
+                        detector_model: Some(model_name),
+                        detector_sha256_prefix: sha_prefix,
+                        conf_threshold: Some(min_conf),
+                        raw_tail_conf: Some(raw_tail_conf),
+                        input_canvas: Some([target_w, target_h]),
+                        ocr_backend: "none".to_string(),
+                        aether_boxes,
+                        ocr_boxes: Vec::new(),
+                    }
+                });
                 let use_semantic = is_omega_slot || num_classes == UI_SEMANTIC_ROLES_10.len();
                 let sanitized = if use_semantic {
                     sanitize_aether_detections_for_frame(
@@ -1320,7 +1580,10 @@ pub fn detect_onnx_icons_from_rgb_routed(
                 } else {
                     dets
                 };
-                return Ok(aether_detections_to_ui_elements(&sanitized, use_semantic));
+                return Ok((
+                    aether_detections_to_ui_elements(&sanitized, use_semantic),
+                    raw_snap,
+                ));
             }
         }
 
@@ -1340,8 +1603,45 @@ pub fn detect_onnx_icons_from_rgb_routed(
 
         let conf = conf_override.unwrap_or(DEFAULT_YOLO_CONF_THRESHOLD);
         let detections = decode_yolo_detections(out_data, &dims, letterbox, conf, iou_threshold)?;
-        Ok(detections_to_ui_elements(&detections))
+        let raw_snap = meta_opt.map(|(model_name, sha_prefix)| VisionRawSnapshot {
+            detector_model: Some(model_name),
+            detector_sha256_prefix: sha_prefix,
+            conf_threshold: Some(conf),
+            raw_tail_conf: Some(conf),
+            input_canvas: Some([target_w, target_h]),
+            ocr_backend: "none".to_string(),
+            aether_boxes: detections
+                .iter()
+                .take(DEFAULT_VISION_RAW_MAX_BOXES)
+                .map(|d| RawAetherBox {
+                    bounds: d.bounds,
+                    confidence: (d.confidence * 10_000.0).round() / 10_000.0,
+                    role: "button".to_string(),
+                    role_confidence: (d.confidence * 10_000.0).round() / 10_000.0,
+                    role_probs: Vec::new(),
+                })
+                .collect(),
+            ocr_boxes: Vec::new(),
+        });
+        Ok((detections_to_ui_elements(&detections), raw_snap))
     }
+}
+
+/// Standalone pre-fusion AetherUI detector pass (zero OCR) for opt-in async dual capture.
+pub fn detect_aether_ui_raw_only_rgb(
+    rgb: &RgbImage,
+    model_dir: Option<&Path>,
+    prefer_semantic_roles: bool,
+) -> VisionResult<Option<VisionRawSnapshot>> {
+    detect_onnx_icons_from_rgb_routed_with_raw(
+        rgb,
+        model_dir,
+        prefer_semantic_roles,
+        None,
+        DEFAULT_YOLO_IOU_THRESHOLD,
+        true,
+    )
+    .map(|(_, raw)| raw)
 }
 
 /// Run ONNX icon/UI detection with AX-aware dual-slot routing on PNG bytes.
@@ -2244,5 +2544,46 @@ mod tests {
         ];
         let kept = sanitize_aether_detections_for_frame(&real_kb, 1080, 2400);
         assert!(kept.iter().all(|(_, _, r)| *r == "keyboard_key"));
+    }
+
+    #[test]
+    fn decode_dfine_raw_tail_xy_and_appearance_from_luma() {
+        let mut logits = vec![-5.0f32; 3 * 10];
+        logits[0] = 2.4;
+        logits[1] = 0.9;
+        logits[10 + 4] = -1.1; // sigmoid ~0.25 >= 0.15
+        logits[10 + 2] = -2.2;
+        for c in 0..10 {
+            logits[20 + c] = -4.5; // sigmoid ~0.011 < 0.15
+        }
+        let boxes = vec![
+            0.5f32, 0.5, 0.2, 0.1, // q0
+            0.3, 0.3, 0.15, 0.1, // q1
+            0.8, 0.8, 0.1, 0.1, // q2
+        ];
+        let raw = decode_dfine_raw_tail_xy(
+            &logits,
+            3,
+            10,
+            &boxes,
+            640.0,
+            640.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1080,
+            2400,
+            DEFAULT_VISION_RAW_TAIL_CONF,
+            10,
+        );
+        assert_eq!(raw.len(), 2, "expected 2 boxes above tail conf: {raw:?}");
+        assert!(raw[0].confidence > raw[1].confidence);
+        assert_eq!(raw[0].role.as_str(), "button");
+        assert_eq!(raw[0].role_probs.len(), 2);
+        assert!(raw[1].confidence >= DEFAULT_VISION_RAW_TAIL_CONF);
+
+        assert_eq!(appearance_from_luma(24.0), "dark");
+        assert_eq!(appearance_from_luma(215.0), "light");
     }
 }

@@ -5706,3 +5706,168 @@ async fn stroke_strokes_and_svg_path_execute_via_touch_plan_and_quickjs() {
     assert_eq!(js["value"]["s1"], 2);
     assert_eq!(js["value"]["s2"], 1);
 }
+
+#[tokio::test]
+async fn aether_trajectory_v1_emits_clean_screenshot_sync_flag_secure_fail_closed_and_action_feedback()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let traj_dir = tmp.path().join("traj");
+    let mock = Arc::new(MockAndroidBackend::new());
+    let traj_cfg = crate::trajectory::TrajectoryConfig::explicit_dir(traj_dir.clone());
+    let client = AndroidClient::with_backend(
+        mock.clone(),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    )
+    .with_skip_lineage_check_for_test(true)
+    .with_trajectory_config(traj_cfg, "test");
+
+    // 0. Acquire control lock to open an active trajectory session.
+    client
+        .control_lock_op(
+            "acquire",
+            Some("sess-v1"),
+            Some("test-agent"),
+            Some("test-aether-v1"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+
+    // 1. status() caches device model / OS version into manifest environment.
+    let _st = client.status(None, Some("sess-v1")).await.unwrap();
+
+    // 2. observe(som=true) writes both primary SoM screenshot and separate clean screenshot.
+    let _obs = client
+        .observe(&ObserveOptions {
+            som: true,
+            elements_mode: Some("ax".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 3. act(tap, observe_after=true) records structured action_feedback.
+    let _act = client
+        .act(&AndroidAction {
+            action: "tap".into(),
+            x: Some(200.0),
+            y: Some(300.0),
+            observe_after: true,
+            observe_delay: Some(0.0),
+            session_key: Some("sess-v1".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 4. FLAG_SECURE screen must fail closed: zero screenshot / screenshot_clean artifacts.
+    mock.state.lock().unwrap().flag_secure = true;
+    let _sec_obs = client
+        .observe(&ObserveOptions {
+            som: true,
+            elements_mode: Some("ax".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    mock.state.lock().unwrap().flag_secure = false;
+
+    let session_dir = std::fs::read_dir(&traj_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("manifest.json").is_file())
+        .expect("trajectory session dir missing");
+
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["environment"]["device_kind"], "mock");
+    assert_eq!(manifest["environment"]["form_factor"], "phone");
+    assert!(manifest["environment"]["device_model"].is_string());
+
+    let jl = std::fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
+    let steps: Vec<Value> = jl
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    let obs_steps: Vec<&Value> = steps.iter().filter(|s| s["method"] == "observe").collect();
+    assert!(
+        obs_steps.len() >= 2,
+        "expected >= 2 observe steps, got {}",
+        obs_steps.len()
+    );
+
+    // Check first observe (som=true, non-FLAG_SECURE).
+    let first_arts = obs_steps[0]["artifacts"].as_array().unwrap();
+    let primary_art = first_arts
+        .iter()
+        .find(|a| a["kind"] == "screenshot")
+        .expect("primary screenshot missing");
+    let clean_art = first_arts
+        .iter()
+        .find(|a| a["kind"] == "screenshot_clean")
+        .expect("screenshot_clean missing for som=true");
+    assert_ne!(primary_art["path"], clean_art["path"]);
+    assert!(
+        session_dir
+            .join(clean_art["path"].as_str().unwrap())
+            .is_file()
+    );
+
+    let ax_art = first_arts
+        .iter()
+        .find(|a| a["kind"] == "ax_tree")
+        .expect("ax_tree artifact missing");
+    let ax_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(session_dir.join(ax_art["path"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ax_json["render_flags"]["som_drawn"], true);
+    assert_eq!(
+        ax_json["render_flags"]["clean_screenshot_artifact"],
+        clean_art["path"]
+    );
+    assert!(ax_json["ax_sync"]["frame_dhash"].is_string());
+    assert!(ax_json["ax_sync"]["screen_moving"].is_boolean());
+    assert!(ax_json["redacted_bboxes_px"].is_array());
+    assert!(ax_json["display"]["pixel_width"].as_u64().unwrap_or(0) > 0);
+    assert!(matches!(
+        ax_json["appearance"].as_str(),
+        Some("dark" | "light" | "unknown")
+    ));
+    assert!(ax_json["keyboard_visible"].is_boolean());
+    assert!(ax_json["ax_nodes"].is_array());
+
+    // Check FLAG_SECURE observe (last observe): zero screenshots saved.
+    let sec_arts = obs_steps.last().unwrap()["artifacts"].as_array().unwrap();
+    assert!(
+        !sec_arts
+            .iter()
+            .any(|a| matches!(a["kind"].as_str(), Some("screenshot" | "screenshot_clean"))),
+        "FLAG_SECURE observe must never emit screenshot or screenshot_clean: {sec_arts:?}"
+    );
+
+    // Check act step action_feedback.
+    let act_step = steps
+        .iter()
+        .find(|s| {
+            s["method"]
+                .as_str()
+                .is_some_and(|m| m == "act" || m.starts_with("act:"))
+        })
+        .expect("act step missing");
+    let fb = &act_step["action_feedback"];
+    assert!(fb["pre_observation_id"].is_string());
+    assert!(fb["post_observation_id"].is_string());
+    assert!(fb["resolved_point_px"].is_array());
+    assert!(fb["screen_changed"].is_boolean());
+}
