@@ -450,10 +450,11 @@ enum Commands {
     },
     /// Inspect active Rust bridge capabilities, transports, vision, and safety state.
     Capabilities,
-    /// Print validated MCP tool schemas (supports 4 provider profiles).
+    /// Print validated MCP tool schemas (supports 6 provider profiles: strict_mcp, openai, anthropic, gemini, deepseek, openapi).
     Schema {
         #[arg(long, default_value = "android_")]
         tool_prefix: String,
+        /// Target JSON Schema profile: strict_mcp, openai, anthropic, gemini (default), deepseek, openapi.
         #[arg(long, default_value = "gemini")]
         schema_profile: String,
     },
@@ -1438,6 +1439,7 @@ enum Commands {
         tool_prefix: String,
         #[arg(long)]
         tools: Option<String>,
+        /// Target JSON Schema profile: strict_mcp, openai, anthropic, gemini (default), deepseek, openapi.
         #[arg(long, default_value = "gemini")]
         schema_profile: String,
         /// MCP tool profile: full (41 tools, default) or compact (5 tools).

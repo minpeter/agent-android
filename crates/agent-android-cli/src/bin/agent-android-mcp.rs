@@ -75,7 +75,7 @@ struct McpCli {
     #[arg(long, env = "AGENT_ANDROID_MCP_TOOLS")]
     tools: Option<String>,
 
-    /// JSON Schema profile for tools/list: strict_mcp, gemini (default), openai, openapi.
+    /// JSON Schema profile for tools/list: strict_mcp, openai, anthropic, gemini (default), deepseek, openapi.
     #[arg(long, default_value = "gemini", env = "AGENT_ANDROID_SCHEMA_PROFILE")]
     schema_profile: String,
 

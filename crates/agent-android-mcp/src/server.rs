@@ -40,7 +40,10 @@ use crate::resources::{
     PrivacyCurtainGate, build_live_mirror_resource_content, list_mcp_resource_templates,
     list_mcp_resources,
 };
-use crate::schema_compat::{SchemaProfile, validate_catalog};
+use crate::schema_compat::{
+    Decoder, SchemaProfile, closest_match, decode_arguments_for_schema, sanitize_error_snippet,
+    validate_arguments_against_source, validate_catalog,
+};
 use crate::schemas::{
     ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams, CanvasParams,
     ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams,
@@ -50,10 +53,10 @@ use crate::schemas::{
     PullParams, PushParams, QaParams, RELATED_TASK_META_KEY, ReadParams, RecordParams,
     ScriptParams, SteeringParams, TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry,
     TaskSnapshot, ToolProfile, VdisplayParams, VisionDagParams, VisualAssertParams,
-    VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams,
+    VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams, build_compiled_tool_catalog,
     build_elicitation_complete_notification, build_form_elicitation_request,
-    build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
-    filter_tools_for_profile, parse_elicitation_result, tool_supports_task,
+    build_url_elicitation_request, filter_tools, filter_tools_for_profile,
+    parse_elicitation_result, tool_supports_task,
 };
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
@@ -163,6 +166,8 @@ pub struct McpServer {
     canvas: Arc<CanvasOrchestrator>,
     prefix: String,
     tools: Vec<McpToolDefinition>,
+    source_schemas: BTreeMap<String, Value>,
+    decoders: BTreeMap<String, Decoder>,
     schema_profile: SchemaProfile,
     tool_profile: ToolProfile,
     daemon_endpoint: Option<PathBuf>,
@@ -196,10 +201,20 @@ impl McpServer {
     ) -> Self {
         let prefix_str = prefix.into();
         let control_enabled = client.policy().allow_control;
-        let defs = filter_tools(
-            build_tool_definitions_for_profile(&prefix_str, control_enabled, schema_profile),
-            tool_filter,
-        );
+        let compiled = build_compiled_tool_catalog(&prefix_str, control_enabled, schema_profile);
+        let defs = filter_tools(compiled.tools, tool_filter);
+        let kept_names: std::collections::BTreeSet<String> =
+            defs.iter().map(|t| t.name.clone()).collect();
+        let source_schemas = compiled
+            .source_schemas
+            .into_iter()
+            .filter(|(k, _)| kept_names.contains(k))
+            .collect();
+        let decoders = compiled
+            .decoders
+            .into_iter()
+            .filter(|(k, _)| kept_names.contains(k))
+            .collect();
         let violations = validate_catalog(&defs, schema_profile);
         if !violations.is_empty() {
             tracing::warn!(
@@ -232,6 +247,8 @@ impl McpServer {
             canvas,
             prefix: prefix_str,
             tools: defs,
+            source_schemas,
+            decoders,
             schema_profile,
             tool_profile: ToolProfile::Full,
             daemon_endpoint: None,
@@ -627,6 +644,19 @@ impl McpServer {
 
     pub fn tools(&self) -> &[McpToolDefinition] {
         &self.tools
+    }
+
+    /// Return the Layer-1 semantic source schema for `tool_name`, if registered.
+    pub fn source_schema(&self, tool_name: &str) -> Option<&Value> {
+        self.source_schemas.get(tool_name)
+    }
+
+    /// Return the Layer-3 transport decoder for `tool_name`.
+    pub fn decoder_for(&self, tool_name: &str) -> Decoder {
+        self.decoders
+            .get(tool_name)
+            .copied()
+            .unwrap_or(Decoder::Identity)
     }
 
     pub const fn schema_profile(&self) -> SchemaProfile {
@@ -1411,24 +1441,60 @@ impl McpServer {
                 "`resume`, `estop_clear`, and `quarantine_clear` are restricted to local terminal operator use and are never exposed over MCP.",
             ));
         }
-        if !self.active_tools().iter().any(|t| t.name == name) {
-            return tool_error_result(&CoreError::coded(
+        let active = self.active_tools();
+        if !active.iter().any(|t| t.name == name) {
+            let active_names: Vec<String> = active.iter().map(|t| t.name.clone()).collect();
+            let safe_name = sanitize_error_snippet(name, 40);
+            let suggestion = closest_match(name, &active_names);
+            let hint = match &suggestion {
+                Some(sug) => {
+                    format!("Did you mean '{sug}'? Call tools/list to inspect enabled tools.")
+                }
+                None => "Call tools/list (or android_manage_workflows) to inspect enabled tools."
+                    .to_string(),
+            };
+            let mut details = json!({ "active_tool_count": active_names.len() });
+            if let Some(ref sug) = suggestion {
+                details["did_you_mean"] = Value::String(sug.clone());
+            }
+            return tool_error_result(&CoreError::with_details(
                 "UNKNOWN_TOOL",
-                format!("Tool {name:?} is not enabled on this server."),
+                format!("Tool '{safe_name}' is not enabled on this server."),
+                Some(hint),
+                details,
             ));
         }
 
-        // Local client-side read-only guard (defense-in-depth, enforced BEFORE both local and daemon paths)
+        // Local client-side safety guards (defense-in-depth, enforced BEFORE schema validation
+        // so OPERATOR_ONLY and CONTROL_DISABLED always fail closed with their policy codes).
         let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
+        if let Err(err) = check_operator_only_action(suffix, &args) {
+            return tool_error_result(&err);
+        }
         if let Err(err) = self.enforce_local_control_policy(suffix, &args) {
             return tool_error_result(&err);
+        }
+
+        // Layer-4 runtime transport decode + semantic source schema validation before execution.
+        let mut args = args;
+        if let Some(src_schema) = self.source_schemas.get(name) {
+            let decoder = self.decoder_for(name);
+            let decoded = decode_arguments_for_schema(src_schema, &args, decoder);
+            if let Err(val_err) = validate_arguments_against_source(name, src_schema, &decoded) {
+                return tool_error_result(&CoreError::with_details(
+                    val_err.code.clone(),
+                    val_err.message.clone(),
+                    Some(val_err.retry_hint.clone()),
+                    val_err.to_details_json(),
+                ));
+            }
+            args = decoded;
         }
 
         if suffix == "pause" {
             self.frame_lease.revoke_all();
         }
 
-        let mut args = args;
         let ref_key = self.ref_generation_key(&args);
         if matches!(suffix, "act" | "batch" | "fill_secret") {
             let latest = self.ref_generations.lock().unwrap().get(&ref_key).copied();
@@ -4257,11 +4323,125 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
     guard.flush().await
 }
 
+/// Enforce `OPERATOR_ONLY` action-level blocks before schema validation so agents attempting
+/// restricted sub-actions (e.g. `estop(clear|trigger)`, `steering(push)`) always receive
+/// `OPERATOR_ONLY` rather than a generic parameter error.
+fn check_operator_only_action(suffix: &str, args: &Value) -> CoreResult<()> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    let action = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    match (suffix, action.as_deref()) {
+        ("estop", Some("clear" | "clear_local")) => Err(CoreError::policy(
+            "OPERATOR_ONLY",
+            "`estop clear` is operator-only and cannot be called over MCP; run `agent-android resume` (or `agent-android stop --clear`) in a local terminal.",
+        )),
+        ("estop", Some("trigger")) => Err(CoreError::policy(
+            "OPERATOR_ONLY",
+            "Triggering a manual stop/E-STOP is operator-only and cannot be called over MCP; run `agent-android stop` in a local terminal.",
+        )),
+        ("steering", Some("push")) => Err(CoreError::policy(
+            "OPERATOR_ONLY",
+            "`steering push` is operator-only (agents cannot spoof human steering); use `action=\"peek\"`.",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Honest retryability classification for MCP tool execution errors (`tool-schema-design` §1.7).
+///
+/// - Never marks `outcome == "unknown"` as retryable (safety invariant: observe first).
+/// - Never marks permanent policy/capability refusals as retryable.
+/// - Marks validation, transient lock/timeout, and stale-ref/observation errors as retryable
+///   after following `retry_hint`.
+fn is_mcp_error_retryable(err: &CoreError) -> bool {
+    if err.outcome() == agent_android_core::Outcome::Unknown {
+        return false;
+    }
+    matches!(
+        err.code(),
+        "INVALID_PARAMS"
+            | "VALIDATION_ERROR"
+            | "UNKNOWN_TOOL"
+            | "CONTROL_LOCKED"
+            | "STALE_REF_GENERATION"
+            | "STALE_OBSERVATION"
+            | "EPOCH_MISMATCH"
+            | "ELEMENT_NOT_FOUND"
+            | "WAIT_TIMEOUT"
+            | "LOCK_WAIT_TIMEOUT"
+            | "RATE_LIMITED"
+            | "SESSION_TAINTED"
+            | "SCRIPT_NOT_FOUND"
+    )
+}
+
+fn default_retry_hint(err: &CoreError) -> &'static str {
+    if err.outcome() == agent_android_core::Outcome::Unknown {
+        return "Do not auto-retry outcome=unknown; call android_status and android_observe to verify device state first.";
+    }
+    match err.code() {
+        "CONTROL_DISABLED" => {
+            "This session is read-only; ask the operator to start the server with --allow-control or use read-only tools."
+        }
+        "OPERATOR_ONLY" => {
+            "Stop and ask the human operator to run the local CLI command (`agent-android stop` / `agent-android resume`)."
+        }
+        "PAUSED_BY_HUMAN" | "ESTOP_ACTIVE" => {
+            "Stop mutating and wait for the human operator to resume via `agent-android resume`."
+        }
+        "CONTROL_LOCKED" => {
+            "Do not busy-poll; wait in FIFO queue with android_control_lock(operation=\"wait\", auto_acquire=true) or android_wait_ready(auto_acquire=true)."
+        }
+        "STALE_REF_GENERATION" | "STALE_OBSERVATION" | "ELEMENT_NOT_FOUND" => {
+            "Call android_observe to refresh @eN refs and observation_id, then retry with the updated ref."
+        }
+        "EPOCH_MISMATCH" => {
+            "Call android_control_lock(operation=\"status\"|\"acquire\") to obtain the current control_epoch."
+        }
+        "FLAG_SECURE_BLOCKED" | "SECURE_WINDOW_ACTIVE" => {
+            "Protected screen cannot be captured; hand off to the human via android_wait_auth."
+        }
+        "INVALID_PARAMS" | "VALIDATION_ERROR" => {
+            "Fix the invalid or missing parameter(s) according to the tool's inputSchema and retry."
+        }
+        "UNKNOWN_TOOL" => "Call tools/list to verify the exact enabled tool name.",
+        "SESSION_TAINTED" => "Run a fresh android_observe to clear session taint before mutating.",
+        "WAIT_TIMEOUT" | "LOCK_WAIT_TIMEOUT" => {
+            "Inspect android_status / android_observe and retry with an adjusted condition or timeout."
+        }
+        _ => {
+            "Inspect the error message and device status via android_status before deciding next steps."
+        }
+    }
+}
+
 fn tool_error_result(err: &CoreError) -> Value {
+    let mut env = err.to_json_envelope();
+    if let Some(map) = env.as_object_mut() {
+        if let Some(Value::String(msg)) = map.get("message").cloned() {
+            // Strip ANSI/control/bidi sequences while keeping full diagnostic readability.
+            let clean = sanitize_error_snippet(&msg, 512);
+            map.insert("message".into(), Value::String(clean));
+        }
+        let retryable = is_mcp_error_retryable(err);
+        let retry_hint = map
+            .get("hint")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| default_retry_hint(err).to_string());
+        map.insert("retryable".into(), Value::Bool(retryable));
+        map.entry("hint")
+            .or_insert_with(|| Value::String(retry_hint.clone()));
+        map.insert("retry_hint".into(), Value::String(retry_hint));
+    }
     json!({
         "content": [{
             "type": "text",
-            "text": serde_json::to_string(&err.to_json_envelope()).unwrap_or_else(|_| "{}".into()),
+            "text": serde_json::to_string(&env).unwrap_or_else(|_| "{}".into()),
         }],
         "isError": true,
     })
@@ -5848,7 +6028,9 @@ async fn wait_for_stdio_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schemas::{ElicitationField, ElicitationFieldKind};
+    use crate::schemas::{
+        ElicitationField, ElicitationFieldKind, build_tool_definitions_for_profile,
+    };
 
     #[tokio::test]
     async fn mcp_enforces_read_only_operator_only_resume_and_inline_jpeg() {
@@ -5982,12 +6164,7 @@ mod tests {
             serde_json::from_str(ok["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(ok_body["power_on"], false);
 
-        for profile in [
-            SchemaProfile::StrictMcp,
-            SchemaProfile::Gemini,
-            SchemaProfile::OpenAi,
-            SchemaProfile::OpenApi,
-        ] {
+        for profile in ALL_PROFILES {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
             assert_eq!(defs.len(), 41);
             assert!(validate_catalog(&defs, profile).is_empty(), "{profile:?}");
@@ -6297,12 +6474,7 @@ mod tests {
             )
             .await;
         assert_eq!(log["isError"], false, "{}", log["content"][0]["text"]);
-        for profile in [
-            SchemaProfile::StrictMcp,
-            SchemaProfile::Gemini,
-            SchemaProfile::OpenAi,
-            SchemaProfile::OpenApi,
-        ] {
+        for profile in ALL_PROFILES {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
             for (tool, field) in [
                 ("android_wait_auth", "expect_text"),
@@ -6677,13 +6849,8 @@ mod tests {
             vd_mcp["content"][0]["text"]
         );
 
-        // Verify all 4 schema profiles remain 41 tools & 0 violations
-        for profile in [
-            SchemaProfile::StrictMcp,
-            SchemaProfile::Gemini,
-            SchemaProfile::OpenAi,
-            SchemaProfile::OpenApi,
-        ] {
+        // Verify all 6 schema profiles remain 41 tools & 0 violations
+        for profile in ALL_PROFILES {
             let defs = build_tool_definitions_for_profile("android_", true, profile);
             assert_eq!(defs.len(), 41);
             assert!(defs.iter().all(|t| !t.name.ends_with("resume")));
@@ -6699,12 +6866,7 @@ mod tests {
         let _ = srv_task.await;
     }
 
-    const ALL_PROFILES: [SchemaProfile; 4] = [
-        SchemaProfile::StrictMcp,
-        SchemaProfile::Gemini,
-        SchemaProfile::OpenAi,
-        SchemaProfile::OpenApi,
-    ];
+    const ALL_PROFILES: [SchemaProfile; 6] = SchemaProfile::ALL;
 
     #[test]
     fn tool_profile_parse_and_default() {
@@ -10391,7 +10553,7 @@ mod tests {
                 "android_fill_secret",
                 json!({
                     "alias": "example-test-placeholder",
-                    "target_ref": "@e1",
+                    "ref": "@e1",
                 }),
             )
             .await;
@@ -10541,5 +10703,278 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn conformance_c34_c35_deterministic_tools_list_and_budgets_across_all_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        for profile in ALL_PROFILES {
+            for (tool_profile, budget) in [
+                (
+                    ToolProfile::Full,
+                    crate::schema_compat::CATALOG_BUDGET_BYTES_FULL,
+                ),
+                (
+                    ToolProfile::Compact,
+                    crate::schema_compat::CATALOG_BUDGET_BYTES_COMPACT,
+                ),
+            ] {
+                let c1 = Arc::new(AndroidClient::mock(
+                    true,
+                    false,
+                    false,
+                    None,
+                    Some(tmp.path()),
+                ));
+                let c2 = Arc::new(AndroidClient::mock(
+                    true,
+                    false,
+                    false,
+                    None,
+                    Some(tmp.path()),
+                ));
+                let s1 =
+                    McpServer::new(c1, "android_", None, profile).with_tool_profile(tool_profile);
+                let s2 =
+                    McpServer::new(c2, "android_", None, profile).with_tool_profile(tool_profile);
+
+                let req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+                let r1 = s1.handle_json_line(req).await.unwrap();
+                let r2 = s2.handle_json_line(req).await.unwrap();
+                let wire1 = serde_json::to_string(&r1).unwrap();
+                let wire2 = serde_json::to_string(&r2).unwrap();
+                assert_eq!(
+                    wire1, wire2,
+                    "C35 violation: tools/list must be byte-identical across runs for {profile:?}/{tool_profile:?}"
+                );
+                let tools_bytes = serde_json::to_string(&r1["result"]["tools"]).unwrap().len();
+                assert!(
+                    tools_bytes <= budget,
+                    "C35 budget violation for {profile:?}/{tool_profile:?}: {tools_bytes} > {budget}"
+                );
+
+                // Every tool's inputSchema must stay under Codex 5,000-byte compaction guard (C34).
+                for tool in r1["result"]["tools"].as_array().unwrap() {
+                    let name = tool["name"].as_str().unwrap();
+                    let schema_bytes = serde_json::to_string(&tool["inputSchema"]).unwrap().len();
+                    assert!(
+                        schema_bytes <= crate::schema_compat::CODEX_COMPACTION_THRESHOLD_BYTES,
+                        "C34 Codex compaction risk for {name} on {profile:?}: {schema_bytes} bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conformance_c32_full_definition_hash_detects_annotation_flips() {
+        let mut a = build_tool_definitions_for_profile("android_", true, SchemaProfile::StrictMcp)
+            .into_iter()
+            .find(|t| t.name == "android_act")
+            .unwrap();
+        let mut b = a.clone();
+        let hash_a = crate::schema_compat::canonical_tool_definition_hash(&a);
+        assert_eq!(
+            hash_a,
+            crate::schema_compat::canonical_tool_definition_hash(&b)
+        );
+        // Flip an annotation without touching name/description/inputSchema -> hash MUST change.
+        let orig = b.annotations.as_mut().unwrap();
+        orig.read_only_hint = !orig.read_only_hint;
+        let hash_b = crate::schema_compat::canonical_tool_definition_hash(&b);
+        assert_ne!(
+            hash_a, hash_b,
+            "C32 violation: flipping readOnlyHint must change canonical_tool_definition_hash"
+        );
+        // Flipping description also changes hash.
+        a.description.push(' ');
+        assert_ne!(
+            hash_a,
+            crate::schema_compat::canonical_tool_definition_hash(&a)
+        );
+    }
+
+    #[tokio::test]
+    async fn conformance_c01_c04_no_arg_capabilities_and_openai_strict_null_sentinel_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. Genuine no-arg android_capabilities accepts {} and rejects extra properties.
+        for profile in ALL_PROFILES {
+            let client = Arc::new(AndroidClient::mock(
+                true,
+                false,
+                false,
+                None,
+                Some(tmp.path()),
+            ));
+            let srv = McpServer::new(client, "android_", None, profile);
+            let cap_def = srv
+                .tools()
+                .iter()
+                .find(|t| t.name == "android_capabilities")
+                .unwrap();
+            let expected_schema = match profile {
+                SchemaProfile::OpenAi | SchemaProfile::Anthropic | SchemaProfile::DeepSeek => {
+                    json!({
+                        "type": "object",
+                        "properties": {},
+                        "required": [],
+                        "additionalProperties": false
+                    })
+                }
+                SchemaProfile::Gemini | SchemaProfile::OpenApi => json!({
+                    "type": "object",
+                    "properties": {}
+                }),
+                SchemaProfile::StrictMcp => {
+                    json!({"type": "object", "additionalProperties": false})
+                }
+            };
+            assert_eq!(
+                cap_def.input_schema, expected_schema,
+                "C01 violation on {profile:?}: android_capabilities must be closed empty object"
+            );
+
+            let ok = srv.call_tool("android_capabilities", json!({})).await;
+            assert_eq!(
+                ok["isError"], false,
+                "android_capabilities {{}} failed on {profile:?}"
+            );
+
+            let bad = srv
+                .call_tool("android_capabilities", json!({"serial": "unexpected"}))
+                .await;
+            assert_eq!(bad["isError"], true);
+            let body: Value =
+                serde_json::from_str(bad["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["error"], "INVALID_PARAMS");
+            assert_eq!(body["retryable"], true);
+            assert!(body["retry_hint"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // 2. OpenAI strict round-trip: null-sentinel optional fields decode to omitted & execute cleanly.
+        let oa_client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let oa_srv = McpServer::new(oa_client, "android_", None, SchemaProfile::OpenAi);
+        let st_ok = oa_srv
+            .call_tool(
+                "android_status",
+                json!({"serial": null, "session_key": null}),
+            )
+            .await;
+        assert_eq!(
+            st_ok["isError"], false,
+            "OpenAI strict null-sentinel optional fields must decode cleanly: {}",
+            st_ok["content"][0]["text"]
+        );
+
+        // Required field set to null must still be rejected on OpenAI strict.
+        let req_null = oa_srv
+            .call_tool("android_act", json!({"action": null}))
+            .await;
+        assert_eq!(req_null["isError"], true);
+        let req_body: Value =
+            serde_json::from_str(req_null["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(req_body["error"], "INVALID_PARAMS");
+        assert_eq!(req_body["retryable"], true);
+
+        // 3. StrictMcp rejects explicit null on optional non-nullable fields.
+        let sm_client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let sm_srv = McpServer::new(sm_client, "android_", None, SchemaProfile::StrictMcp);
+        let sm_null = sm_srv
+            .call_tool("android_status", json!({"serial": null}))
+            .await;
+        assert_eq!(sm_null["isError"], true);
+        let sm_body: Value =
+            serde_json::from_str(sm_null["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(sm_body["error"], "INVALID_PARAMS");
+        assert_eq!(sm_body["retryable"], true);
+    }
+
+    #[tokio::test]
+    async fn conformance_actionable_errors_retryability_did_you_mean_and_sanitization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rw_client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let rw_srv = McpServer::new(rw_client, "android_", None, SchemaProfile::StrictMcp);
+
+        // 1. Typo in tool name -> UNKNOWN_TOOL + retryable: true + did_you_mean
+        let unknown = rw_srv.call_tool("android_statuz", json!({})).await;
+        assert_eq!(unknown["isError"], true);
+        let unknown_text = unknown["content"][0]["text"].as_str().unwrap();
+        assert!(!unknown_text.contains('\n'));
+        let unknown_body: Value = serde_json::from_str(unknown_text).unwrap();
+        assert_eq!(unknown_body["error"], "UNKNOWN_TOOL");
+        assert_eq!(unknown_body["retryable"], true);
+        assert_eq!(unknown_body["details"]["did_you_mean"], "android_status");
+
+        // 2. Bad enum with control/ANSI/bidi sequences -> INVALID_PARAMS + sanitized echo + allowed_values
+        let bad_enum = rw_srv
+            .call_tool(
+                "android_dnd",
+                json!({ "action": "\x1b[31m\u{202e}statuss\n\r\t" }),
+            )
+            .await;
+        assert_eq!(bad_enum["isError"], true);
+        let enum_text = bad_enum["content"][0]["text"].as_str().unwrap();
+        assert!(!enum_text.contains('\n'));
+        assert!(!enum_text.contains('\x1b'));
+        assert!(!enum_text.contains('\u{202e}'));
+        let enum_body: Value = serde_json::from_str(enum_text).unwrap();
+        assert_eq!(enum_body["error"], "INVALID_PARAMS");
+        assert_eq!(enum_body["retryable"], true);
+        assert!(enum_body["details"]["allowed_values"].is_array());
+        assert_eq!(enum_body["details"]["did_you_mean"], "status");
+
+        // 3. Policy refusal (OPERATOR_ONLY and CONTROL_DISABLED) -> retryable: false
+        let op_only = rw_srv
+            .call_tool("android_estop", json!({ "action": "clear" }))
+            .await;
+        assert_eq!(op_only["isError"], true);
+        let op_body: Value =
+            serde_json::from_str(op_only["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(op_body["error"], "OPERATOR_ONLY");
+        assert_eq!(op_body["retryable"], false);
+
+        let ro_client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let ro_srv = McpServer::new(ro_client, "android_", None, SchemaProfile::StrictMcp);
+        let ro_act = ro_srv
+            .call_tool("android_act", json!({ "action": "home" }))
+            .await;
+        let ro_body: Value =
+            serde_json::from_str(ro_act["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ro_body["error"], "CONTROL_DISABLED");
+        assert_eq!(ro_body["retryable"], false);
+
+        // 4. outcome == "unknown" MUST ALWAYS produce retryable: false (safety invariant).
+        let unknown_outcome_err =
+            CoreError::unknown("IO_TIMEOUT", "transport disconnected after tap dispatch");
+        let uo_res = tool_error_result(&unknown_outcome_err);
+        let uo_body: Value =
+            serde_json::from_str(uo_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(uo_body["outcome"], "unknown");
+        assert_eq!(uo_body["retryable"], false);
+        assert!(uo_body["retry_hint"].as_str().unwrap().contains("observe"));
     }
 }
