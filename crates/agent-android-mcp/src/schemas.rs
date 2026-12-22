@@ -12,7 +12,9 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::schema_compat::{Decoder, SchemaProfile, canonicalize_json, compile_schema_for_profile};
+use crate::schema_compat::{
+    Decoder, SchemaDiagnostic, SchemaProfile, canonicalize_json, compile_schema_for_profile,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDefinition {
@@ -462,6 +464,7 @@ pub struct ActParams {
     pub buttons: Option<u8>,
     /// Multi-touch plan object.
     pub touch_plan: Option<Value>,
+    /// Waypoints for stroke: [[x, y], ...] or [{"x": x, "y": y}, ...].
     pub points: Option<Vec<Value>>,
     pub strokes: Option<Vec<Value>>,
     pub svg_path: Option<String>,
@@ -476,9 +479,10 @@ pub struct ActParams {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct BatchStepSchema {
     pub action: String,
+    pub serial: Option<String>,
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
-    pub selector: Option<String>,
+    pub selector: Option<Value>,
     pub label: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
@@ -492,21 +496,78 @@ pub struct BatchStepSchema {
     pub seconds: Option<f64>,
     pub count: Option<u32>,
     pub package: Option<String>,
+    pub component: Option<String>,
     pub uri: Option<String>,
     pub kill_existing: Option<bool>,
     pub clear_task: Option<bool>,
+    pub dismiss_ime: Option<bool>,
+    pub type_method: Option<String>,
     pub key: Option<String>,
     pub button: Option<String>,
     pub clear: Option<bool>,
     pub submit: Option<bool>,
-    pub display_id: Option<u32>,
-    pub local_path: Option<String>,
-    pub remote_path: Option<String>,
-    pub output_path: Option<String>,
+    pub verify: Option<bool>,
+    pub until: Option<Value>,
+    pub max_steps: Option<usize>,
+    pub observation_id: Option<String>,
+    pub confirm_risky: Option<bool>,
+    pub call_guard: Option<bool>,
+    pub banner_guard: Option<bool>,
+    pub observe_after: Option<bool>,
+    pub observe_delay: Option<f64>,
     pub observe_output_path: Option<String>,
     pub som: Option<bool>,
+    pub scale: Option<f64>,
+    pub steps: Option<usize>,
+    pub display_id: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub dpi: Option<u32>,
+    pub request_id: Option<String>,
+    pub local_path: Option<String>,
+    pub remote_path: Option<String>,
+    pub session_key: Option<String>,
+    pub power_on: Option<bool>,
+    pub control_epoch: Option<u64>,
+    pub value: Option<f64>,
+    pub percent: Option<f64>,
+    pub touch_plan: Option<Value>,
+    pub points: Option<Vec<Value>>,
+    pub strokes: Option<Vec<Value>>,
+    pub svg_path: Option<String>,
+    pub gap_ms: Option<u64>,
+    pub dx: Option<i32>,
+    pub dy: Option<i32>,
+    pub wheel: Option<i32>,
+    pub pan: Option<i32>,
+    pub buttons: Option<u8>,
+    pub approval_token: Option<String>,
+    pub approval_receipt: Option<Value>,
+    pub output_path: Option<String>,
+    pub elements_mode: Option<String>,
+    pub ocr_lang: Option<String>,
+    pub max_dim: Option<u32>,
+    pub region: Option<RegionParam>,
     pub grid: Option<bool>,
-    pub confirm_risky: Option<bool>,
+    pub grid_step: Option<u32>,
+    pub wait_stable: Option<bool>,
+    pub stable_timeout: Option<f64>,
+    pub stable_settle: Option<f64>,
+    pub include_diff: Option<bool>,
+    pub include_image: Option<bool>,
+    pub image_format: Option<String>,
+    pub image_quality: Option<u8>,
+    pub point_coords: Option<bool>,
+    pub include_base64: Option<bool>,
+    pub prefer_png: Option<bool>,
+    pub privacy_redact: Option<bool>,
+    pub privacy_pseudonymize: Option<bool>,
+    pub wireframe: Option<bool>,
+    pub include_thumbnail: Option<bool>,
+    pub video_codec: Option<String>,
+    pub decoder_preference: Option<String>,
+    pub camera_facing: Option<String>,
+    pub camera_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -517,7 +578,7 @@ pub struct BatchParams {
     pub observe_after: Option<bool>,
     pub som: Option<bool>,
     pub serial: Option<String>,
-    /// Optional `control_epoch` from `control_lock`; stale epochs fail closed with EPOCH_MISMATCH.
+    /// Optional fencing epoch from control_lock.
     pub control_epoch: Option<u64>,
     pub session_key: Option<String>,
 }
@@ -922,7 +983,7 @@ pub struct CanvasActionSchema {
     /// Namespaced ref (e.g. android:e1).
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
-    pub selector: Option<String>,
+    pub selector: Option<Value>,
     pub label: Option<String>,
     pub text: Option<String>,
     pub x: Option<f64>,
@@ -1141,6 +1202,54 @@ fn attach_enum(schema: &mut Value, prop: &str, values: &[&str]) {
     }
 }
 
+fn stroke_points_source_schema(description: Option<&str>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("type".into(), Value::String("array".into()));
+    if let Some(desc) = description {
+        obj.insert("description".into(), Value::String(desc.to_owned()));
+    }
+    obj.insert(
+        "items".into(),
+        serde_json::json!({
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" }
+                    },
+                    "required": ["x", "y"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "array",
+                    "items": { "type": "number" },
+                    "minItems": 2,
+                    "maxItems": 2
+                }
+            ]
+        }),
+    );
+    Value::Object(obj)
+}
+
+fn string_or_object_schema() -> Value {
+    serde_json::json!({
+        "anyOf": [
+            { "type": "string" },
+            { "type": "object" }
+        ]
+    })
+}
+
+fn set_prop_schema(schema: &mut Value, prop: &str, replacement: Value) {
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        && props.contains_key(prop)
+    {
+        props.insert(prop.to_owned(), replacement);
+    }
+}
+
 /// Build the Layer-1 canonical semantic source schema for tool `suffix`.
 fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
@@ -1206,6 +1315,29 @@ fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
                 "type_method",
                 &["auto", "adb", "clipboard", "uhid"],
             );
+            set_prop_schema(
+                &mut schema,
+                "points",
+                stroke_points_source_schema(Some(
+                    "Waypoints for stroke: [[x, y], ...] or [{\"x\": x, \"y\": y}, ...].",
+                )),
+            );
+        }
+        "batch" => {
+            if let Some(step_schema) = schema
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.get_mut("steps"))
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.get_mut("items"))
+            {
+                set_prop_schema(step_schema, "points", stroke_points_source_schema(None));
+                set_prop_schema(step_schema, "selector", string_or_object_schema());
+                set_prop_schema(step_schema, "until", string_or_object_schema());
+            }
+        }
+        "_canvas_action" => {
+            set_prop_schema(&mut schema, "selector", string_or_object_schema());
         }
         "logcat" => {
             attach_enum(&mut schema, "action", &["start", "read", "stop", "status"]);
@@ -1344,11 +1476,55 @@ fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
     canonicalize_json(&schema)
 }
 
-/// Compiled MCP tool catalog together with Layer-1 semantic source schemas and Layer-3 decoders.
+/// Compiled MCP tool catalog together with Layer-1 semantic source schemas, Layer-3 decoders,
+/// and any tools withheld fail-closed under strict profiles.
 pub struct CompiledToolCatalog {
     pub tools: Vec<McpToolDefinition>,
     pub source_schemas: BTreeMap<String, Value>,
     pub decoders: BTreeMap<String, Decoder>,
+    pub blocked_tools: BTreeMap<String, Vec<SchemaDiagnostic>>,
+}
+
+/// Compile one tool entry into `catalog`, failing closed (withholding the tool and recording
+/// diagnostics in `blocked_tools`) whenever the target profile rejects the schema.
+#[allow(clippy::too_many_arguments)]
+pub fn push_compiled_tool(
+    catalog: &mut CompiledToolCatalog,
+    name: String,
+    title: Option<String>,
+    description: String,
+    source_schema: Value,
+    annotations: Option<McpToolAnnotations>,
+    execution: Option<McpToolExecution>,
+    profile: SchemaProfile,
+) -> bool {
+    let compiled = compile_schema_for_profile(&source_schema, profile);
+    let Some(wire_schema) = compiled.wire_schema else {
+        let codes: Vec<&str> = compiled
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        tracing::warn!(
+            tool = %name,
+            profile = profile.as_str(),
+            diagnostics = ?codes,
+            "Withholding MCP tool whose schema failed closed under strict profile"
+        );
+        catalog.blocked_tools.insert(name, compiled.diagnostics);
+        return false;
+    };
+    catalog.source_schemas.insert(name.clone(), source_schema);
+    catalog.decoders.insert(name.clone(), compiled.decoder);
+    catalog.tools.push(McpToolDefinition {
+        name,
+        title,
+        description,
+        input_schema: wire_schema,
+        annotations,
+        execution,
+    });
+    true
 }
 
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`),
@@ -1364,29 +1540,28 @@ pub fn build_compiled_tool_catalog(
         "Read-only session: mutating calls fail closed with CONTROL_DISABLED."
     };
 
-    let mut tools = Vec::with_capacity(41);
-    let mut source_schemas = BTreeMap::new();
-    let mut decoders = BTreeMap::new();
+    let mut catalog = CompiledToolCatalog {
+        tools: Vec::with_capacity(41),
+        source_schemas: BTreeMap::new(),
+        decoders: BTreeMap::new(),
+        blocked_tools: BTreeMap::new(),
+    };
 
     let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
         let name = format!("{prefix}{suffix}");
         let (title, annotations) = tool_metadata(suffix);
-        let compiled = compile_schema_for_profile(&source_schema, profile);
-        let wire_schema = compiled
-            .wire_schema
-            .unwrap_or_else(|| canonicalize_json(&source_schema));
-        source_schemas.insert(name.clone(), source_schema);
-        decoders.insert(name.clone(), compiled.decoder);
-        tools.push(McpToolDefinition {
+        let _ = push_compiled_tool(
+            &mut catalog,
             name,
-            title: Some(title.to_string()),
-            description: desc,
-            input_schema: wire_schema,
-            annotations: Some(annotations),
-            execution: tool_supports_task(suffix).then(|| McpToolExecution {
+            Some(title.to_string()),
+            desc,
+            source_schema,
+            Some(annotations),
+            tool_supports_task(suffix).then(|| McpToolExecution {
                 task_support: "optional".to_string(),
             }),
-        });
+            profile,
+        );
     };
 
     push_tool(
@@ -1625,11 +1800,7 @@ pub fn build_compiled_tool_catalog(
         semantic_source_schema::<CanvasParams>("canvas"),
     );
 
-    CompiledToolCatalog {
-        tools,
-        source_schemas,
-        decoders,
-    }
+    catalog
 }
 
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).

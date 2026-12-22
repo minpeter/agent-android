@@ -28,8 +28,8 @@ pub use schema_compat::{
     MAX_SCHEMA_DEPTH, SchemaDiagnostic, SchemaProfile, SchemaViolation, TargetProfileSpec,
     canonical_json_string, canonical_tool_definition_hash, canonicalize_json, closest_match,
     compile_schema_for_profile, decode_arguments_for_schema, is_valid_tool_name,
-    normalize_schema_for_profile, sanitize_error_snippet, validate_arguments_against_source,
-    validate_catalog, validate_schema_for_profile,
+    normalize_integer_floats, normalize_schema_for_profile, sanitize_error_snippet,
+    validate_arguments_against_source, validate_catalog, validate_schema_for_profile,
 };
 pub use schemas::{
     AudioListenParams, BenchParams, COMPACT_TOOL_SUFFIXES, CanvasActionSchema,
@@ -42,7 +42,7 @@ pub use schemas::{
     VisualQueryParams, build_compiled_tool_catalog, build_elicitation_complete_notification,
     build_form_elicitation_request, build_tool_definitions_for_profile,
     build_url_elicitation_request, filter_tools, filter_tools_for_profile, iso8601_utc,
-    parse_elicitation_result, tool_supports_task,
+    parse_elicitation_result, push_compiled_tool, tool_supports_task,
 };
 pub use server::{
     BoundedSessionManager, ELICITATION_TIMEOUT_SECS, HTTP_REQUEST_DEADLINE_SECS, HTTP_TOKEN_ENV,
