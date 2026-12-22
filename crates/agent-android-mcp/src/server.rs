@@ -41,8 +41,9 @@ use crate::resources::{
     list_mcp_resources,
 };
 use crate::schema_compat::{
-    Decoder, SchemaProfile, closest_match, decode_arguments_for_schema, sanitize_error_snippet,
-    validate_arguments_against_source, validate_catalog,
+    Decoder, SchemaDiagnostic, SchemaProfile, closest_match, decode_arguments_for_schema,
+    normalize_integer_floats, sanitize_error_snippet, validate_arguments_against_source,
+    validate_catalog,
 };
 use crate::schemas::{
     ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams, CanvasParams,
@@ -168,6 +169,7 @@ pub struct McpServer {
     tools: Vec<McpToolDefinition>,
     source_schemas: BTreeMap<String, Value>,
     decoders: BTreeMap<String, Decoder>,
+    blocked_tools: BTreeMap<String, Vec<SchemaDiagnostic>>,
     schema_profile: SchemaProfile,
     tool_profile: ToolProfile,
     daemon_endpoint: Option<PathBuf>,
@@ -215,6 +217,15 @@ impl McpServer {
             .into_iter()
             .filter(|(k, _)| kept_names.contains(k))
             .collect();
+        let blocked_tools = compiled.blocked_tools;
+        if !blocked_tools.is_empty() {
+            tracing::warn!(
+                profile = schema_profile.as_str(),
+                count = blocked_tools.len(),
+                tools = ?blocked_tools.keys().collect::<Vec<_>>(),
+                "Some MCP tools were withheld fail-closed under strict schema profile"
+            );
+        }
         let violations = validate_catalog(&defs, schema_profile);
         if !violations.is_empty() {
             tracing::warn!(
@@ -249,6 +260,7 @@ impl McpServer {
             tools: defs,
             source_schemas,
             decoders,
+            blocked_tools,
             schema_profile,
             tool_profile: ToolProfile::Full,
             daemon_endpoint: None,
@@ -1441,6 +1453,25 @@ impl McpServer {
                 "`resume`, `estop_clear`, and `quarantine_clear` are restricted to local terminal operator use and are never exposed over MCP.",
             ));
         }
+        if let Some(diags) = self.blocked_tools.get(name) {
+            let safe_name = sanitize_error_snippet(name, 40);
+            let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
+            return tool_error_result(&CoreError::with_details(
+                "SCHEMA_PROFILE_UNSUPPORTED",
+                format!(
+                    "Tool '{safe_name}' is withheld under strict schema profile '{}'.",
+                    self.schema_profile.as_str()
+                ),
+                Some(
+                    "Switch to a compatible schema profile (e.g. strict_mcp or gemini) or inspect tools/list."
+                        .to_string(),
+                ),
+                json!({
+                    "profile": self.schema_profile.as_str(),
+                    "diagnostics": codes,
+                }),
+            ));
+        }
         let active = self.active_tools();
         if !active.iter().any(|t| t.name == name) {
             let active_names: Vec<String> = active.iter().map(|t| t.name.clone()).collect();
@@ -1488,7 +1519,7 @@ impl McpServer {
                     val_err.to_details_json(),
                 ));
             }
-            args = decoded;
+            args = normalize_integer_floats(src_schema, &decoded);
         }
 
         if suffix == "pause" {
@@ -10976,5 +11007,94 @@ mod tests {
         assert_eq!(uo_body["outcome"], "unknown");
         assert_eq!(uo_body["retryable"], false);
         assert!(uo_body["retry_hint"].as_str().unwrap().contains("observe"));
+    }
+
+    #[tokio::test]
+    async fn android_act_stroke_accepts_both_tuple_and_object_points_end_to_end() {
+        for profile in SchemaProfile::ALL {
+            let tmp = tempfile::tempdir().unwrap();
+            let client = Arc::new(AndroidClient::mock(
+                true,
+                false,
+                false,
+                None,
+                Some(tmp.path()),
+            ));
+            let srv = McpServer::new(client, "android_", None, profile);
+            let act_def = srv
+                .tools()
+                .iter()
+                .find(|t| t.name == "android_act")
+                .expect("android_act must be published");
+            let points_schema = &act_def.input_schema["properties"]["points"];
+            assert!(
+                points_schema["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("[[x, y]") && d.contains("\"x\"")),
+                "points description missing on {profile:?}: {points_schema}"
+            );
+            if profile == SchemaProfile::StrictMcp {
+                assert!(
+                    points_schema["items"].get("anyOf").is_some(),
+                    "StrictMcp should keep full anyOf on points.items: {points_schema}"
+                );
+            } else {
+                assert_eq!(
+                    points_schema["items"]["type"], "object",
+                    "strict/Gemini wire profile {profile:?} should publish canonical object form for points.items: {points_schema}"
+                );
+                assert!(points_schema["items"]["properties"].get("x").is_some());
+                assert!(points_schema["items"]["properties"].get("y").is_some());
+            }
+
+            // Tuple form: points: [[100, 200], [300, 400]]
+            let tuple_res = srv
+                .call_tool(
+                    "android_act",
+                    json!({
+                        "action": "stroke",
+                        "points": [[100, 200], [300, 400]]
+                    }),
+                )
+                .await;
+            let tuple_body: Value =
+                serde_json::from_str(tuple_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                tuple_res["isError"], false,
+                "tuple stroke points failed on {profile:?}: {tuple_body}"
+            );
+
+            // Object form: points: [{"x": 100, "y": 200}, {"x": 300, "y": 400}]
+            let obj_res = srv
+                .call_tool(
+                    "android_act",
+                    json!({
+                        "action": "stroke",
+                        "points": [{"x": 100, "y": 200}, {"x": 300, "y": 400}]
+                    }),
+                )
+                .await;
+            let obj_body: Value =
+                serde_json::from_str(obj_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                obj_res["isError"], false,
+                "object stroke points failed on {profile:?}: {obj_body}"
+            );
+
+            // Invalid tuple length (3 elements) rejected cleanly by Layer-4.
+            let bad_res = srv
+                .call_tool(
+                    "android_act",
+                    json!({
+                        "action": "stroke",
+                        "points": [[100, 200, 300]]
+                    }),
+                )
+                .await;
+            assert_eq!(bad_res["isError"], true);
+            let bad_body: Value =
+                serde_json::from_str(bad_res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(bad_body["error"], "INVALID_PARAMS");
+        }
     }
 }

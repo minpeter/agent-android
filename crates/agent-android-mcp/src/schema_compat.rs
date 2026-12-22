@@ -14,11 +14,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::schemas::McpToolDefinition;
+
+/// Compiled regex DFA size limit (bytes) for ReDoS-safe `pattern` checks (C33).
+const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 
 /// Host compaction guard threshold (`openai/codex` progressive compaction default; C34).
 pub const CODEX_COMPACTION_THRESHOLD_BYTES: usize = 5_000;
@@ -435,11 +439,81 @@ pub fn compile_schema_for_profile(source_schema: &Value, profile: SchemaProfile)
         }
     }
 
+    // OpenAI strict mode duplicates every optional property into `required` and wraps its type as
+    // `["T", "null"]`, roughly doubling byte size for wide nested step objects (such as
+    // `android_batch.steps[*]`). If that expansion pushes a tool over the 5KB Codex compaction
+    // budget, compact wide nested array-item objects on the OpenAI wire schema while retaining the
+    // full closed source schema for Layer-4 runtime validation and preserving Decoder null-sentinels.
+    if profile == SchemaProfile::OpenAi
+        && canonical_json_string(&normalized).len() > CODEX_COMPACTION_THRESHOLD_BYTES
+    {
+        compact_oversized_openai_array_items(&mut normalized, "$", &mut diagnostics);
+        normalized = canonicalize_json(&normalized);
+    }
+
     CompileResult {
         target_id,
         wire_schema: Some(normalized),
         decoder,
         diagnostics,
+    }
+}
+
+fn compact_oversized_openai_array_items(
+    node: &mut Value,
+    path: &str,
+    diagnostics: &mut Vec<SchemaDiagnostic>,
+) {
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Object(props)) = obj.get_mut("properties") {
+        for (prop_name, prop_val) in props.iter_mut() {
+            let prop_path = format!("{path}.properties.{prop_name}");
+            if let Some(prop_obj) = prop_val.as_object_mut() {
+                let is_array = match prop_obj.get("type") {
+                    Some(Value::String(t)) => t == "array",
+                    Some(Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some("array")),
+                    _ => false,
+                };
+                if is_array
+                    && let Some(items_obj) = prop_obj.get("items").and_then(Value::as_object)
+                    && items_obj.get("type").and_then(Value::as_str) == Some("object")
+                    && let Some(item_props) = items_obj.get("properties").and_then(Value::as_object)
+                    && item_props.len() >= 32
+                {
+                    let prop_count = item_props.len();
+                    let desc = items_obj
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            "Step object validated against the full closed schema at runtime."
+                                .to_owned()
+                        });
+                    prop_obj.insert(
+                        "items".into(),
+                        json!({
+                            "type": "object",
+                            "description": desc
+                        }),
+                    );
+                    diagnostics.push(SchemaDiagnostic {
+                        path: format!("{prop_path}.items"),
+                        code: "NESTED_OBJECT_COMPACTED_FOR_BUDGET".into(),
+                        fidelity: Fidelity::Lossy,
+                        enforcement: Enforcement::Runtime,
+                        distinction_lost: false,
+                        message: format!(
+                            "Compacted wide OpenAI strict array-item object ({prop_count} properties) to stay under the {CODEX_COMPACTION_THRESHOLD_BYTES}-byte host compaction budget (C34); full closed object is enforced at runtime."
+                        ),
+                        action: "validate_at_runtime".into(),
+                    });
+                    continue;
+                }
+            }
+            compact_oversized_openai_array_items(prop_val, &prop_path, diagnostics);
+        }
     }
 }
 
@@ -596,27 +670,18 @@ fn compile_node(
                         let non_null: Vec<&Value> =
                             variants.iter().filter(|v| !is_null_schema(v)).collect();
                         let had_null = non_null.len() < variants.len();
-                        let multi_branch = non_null.len() > 1;
                         diagnostics.push(SchemaDiagnostic {
                             path: format!("{path}.{combiner}"),
                             code: "COMBINER_COLLAPSED".into(),
                             fidelity: Fidelity::Lossy,
                             enforcement: Enforcement::Runtime,
-                            distinction_lost: multi_branch,
+                            distinction_lost: false,
                             message: format!(
-                                "'{combiner}' is unsupported on {}; lowered to primary branch.",
+                                "'{combiner}' is unsupported on {}; lowered to primary branch while full union is enforced at runtime.",
                                 profile.as_str()
                             ),
-                            action: if multi_branch {
-                                "reject".into()
-                            } else {
-                                "validate_at_runtime".into()
-                            },
+                            action: "validate_at_runtime".into(),
                         });
-                        if multi_branch {
-                            *blocked = true;
-                            return Value::Null;
-                        }
                         let mut chosen = if let Some(first) = non_null.first() {
                             compile_node(
                                 first,
@@ -646,6 +711,48 @@ fn compile_node(
                         return chosen;
                     }
                 }
+            }
+
+            // On strict provider wire profiles (OpenAI/Anthropic/DeepSeek), project encoding-alias
+            // `anyOf` unions pairing a closed object representation with a tuple-array representation
+            // (e.g. `StrokePoint`: `{x, y}` vs `[x, y]`) to the canonical closed object form on the
+            // wire while Layer-4 runtime validation keeps accepting both forms against Layer-1.
+            if matches!(
+                profile,
+                SchemaProfile::OpenAi | SchemaProfile::Anthropic | SchemaProfile::DeepSeek
+            ) && let Some(Value::Array(variants)) = map.get("anyOf")
+                && let Some(obj_branch) = find_canonical_object_for_tuple_union(variants)
+            {
+                diagnostics.push(SchemaDiagnostic {
+                    path: format!("{path}.anyOf"),
+                    code: "ENCODING_UNION_PROJECTED_TO_OBJECT".into(),
+                    fidelity: Fidelity::Lossy,
+                    enforcement: Enforcement::Runtime,
+                    distinction_lost: false,
+                    message: format!(
+                        "Encoding union (object | tuple array) projected to canonical object form for {}; both forms remain accepted at runtime.",
+                        profile.as_str()
+                    ),
+                    action: "validate_at_runtime".into(),
+                });
+                let mut compiled_obj = compile_node(
+                    obj_branch,
+                    path,
+                    defs,
+                    profile,
+                    depth + 1,
+                    is_root,
+                    decoder,
+                    diagnostics,
+                    blocked,
+                );
+                if let Value::Object(ref mut out) = compiled_obj
+                    && let Some(desc) = map.get("description")
+                {
+                    out.entry("description".to_owned())
+                        .or_insert_with(|| desc.clone());
+                }
+                return compiled_obj;
             }
 
             let source_required: BTreeSet<String> = map
@@ -906,6 +1013,63 @@ fn compile_node(
                                 distinction_lost: false,
                                 message: format!(
                                     "Array bound '{k}' omitted for {}; enforced by runtime validator (C12).",
+                                    profile.as_str()
+                                ),
+                                action: "validate_at_runtime".into(),
+                            });
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "pattern" => {
+                        if profile == SchemaProfile::Gemini {
+                            diagnostics.push(SchemaDiagnostic {
+                                path: format!("{path}.pattern"),
+                                code: "CONSTRAINT_DROPPED_FOR_TARGET".into(),
+                                fidelity: Fidelity::Lossy,
+                                enforcement: Enforcement::Runtime,
+                                distinction_lost: false,
+                                message: "String 'pattern' omitted for gemini; enforced by runtime validator.".into(),
+                                action: "validate_at_runtime".into(),
+                            });
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "minProperties" | "maxProperties" | "uniqueItems" => {
+                        let drop_it = matches!(
+                            profile,
+                            SchemaProfile::Gemini
+                                | SchemaProfile::Anthropic
+                                | SchemaProfile::DeepSeek
+                        );
+                        if drop_it {
+                            diagnostics.push(SchemaDiagnostic {
+                                path: format!("{path}.{k}"),
+                                code: "CONSTRAINT_DROPPED_FOR_TARGET".into(),
+                                fidelity: Fidelity::Lossy,
+                                enforcement: Enforcement::Runtime,
+                                distinction_lost: false,
+                                message: format!(
+                                    "Constraint '{k}' omitted for {}; enforced by runtime validator.",
+                                    profile.as_str()
+                                ),
+                                action: "validate_at_runtime".into(),
+                            });
+                        } else {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    }
+                    "const" => {
+                        if matches!(profile, SchemaProfile::Gemini | SchemaProfile::OpenApi) {
+                            diagnostics.push(SchemaDiagnostic {
+                                path: format!("{path}.const"),
+                                code: "CONSTRAINT_DROPPED_FOR_TARGET".into(),
+                                fidelity: Fidelity::Lossy,
+                                enforcement: Enforcement::Runtime,
+                                distinction_lost: false,
+                                message: format!(
+                                    "'const' omitted for {}; enforced by runtime validator.",
                                     profile.as_str()
                                 ),
                                 action: "validate_at_runtime".into(),
@@ -1184,13 +1348,48 @@ fn schema_allows_null(v: &Value) -> bool {
     false
 }
 
+/// Detect an encoding-alias `anyOf` pairing a closed object schema (e.g. `{x, y}`) with a
+/// tuple/array schema (e.g. `[number, number]`), returning the canonical object branch.
+fn find_canonical_object_for_tuple_union(variants: &[Value]) -> Option<&Value> {
+    let mut obj_branch: Option<&Value> = None;
+    let mut has_array_branch = false;
+    for v in variants {
+        let obj = v.as_object()?;
+        match obj.get("type").and_then(Value::as_str) {
+            Some("object")
+                if obj
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.is_empty()) =>
+            {
+                if obj_branch.is_some() {
+                    return None;
+                }
+                obj_branch = Some(v);
+            }
+            Some("array") => {
+                has_array_branch = true;
+            }
+            Some("null") => {}
+            _ => return None,
+        }
+    }
+    if has_array_branch { obj_branch } else { None }
+}
+
 /// Convert a compiled non-nullable schema into an OpenAI-strict nullable sentinel (`T | null`).
 /// Preserves constrained branches (including adding `null` to `enum` when `enum` is present).
 fn make_nullable_for_openai(mut schema: Value) -> Value {
     let Some(obj) = schema.as_object_mut() else {
         return json!({ "anyOf": [schema, { "type": "null" }] });
     };
-    if obj.contains_key("anyOf") || obj.contains_key("$ref") {
+    if let Some(Value::Array(any_of)) = obj.get_mut("anyOf") {
+        if !any_of.iter().any(is_null_schema) {
+            any_of.push(json!({ "type": "null" }));
+        }
+        return schema;
+    }
+    if obj.contains_key("$ref") {
         let desc = obj.remove("description");
         let mut wrapper = Map::new();
         if let Some(d) = desc {
@@ -1285,6 +1484,101 @@ fn decode_null_sentinels(schema: &Value, value: &Value) -> Value {
     }
 }
 
+/// Normalize whole-number JSON floats (e.g. `720.0`) to exact JSON integers where the
+/// Layer-1 semantic source schema expects `"integer"`.
+pub fn normalize_integer_floats(source_schema: &Value, args: &Value) -> Value {
+    let mut out = args.clone();
+    normalize_integer_floats_node(source_schema, &mut out, 0);
+    out
+}
+
+fn schema_expects_integer(schema: &Value, depth: usize) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if let Some(ty) = obj.get("type") {
+        if ty.as_str() == Some("integer") {
+            return true;
+        }
+        if let Some(arr) = ty.as_array()
+            && arr.iter().any(|t| t.as_str() == Some("integer"))
+        {
+            return true;
+        }
+    }
+    for comb in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get(comb).and_then(Value::as_array)
+            && arr.iter().any(|sub| schema_expects_integer(sub, depth + 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn float_to_json_int(n: &serde_json::Number) -> Option<serde_json::Number> {
+    if n.is_i64() || n.is_u64() {
+        return None;
+    }
+    let f = n.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    if f >= 0.0 && f < 18446744073709551616.0 {
+        let u = f as u64;
+        if (u as f64) == f {
+            return Some(serde_json::Number::from(u));
+        }
+    }
+    if f >= (i64::MIN as f64) && f < 9223372036854775808.0 {
+        let i = f as i64;
+        if (i as f64) == f {
+            return Some(serde_json::Number::from(i));
+        }
+    }
+    None
+}
+
+fn normalize_integer_floats_node(schema: &Value, value: &mut Value, depth: usize) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return;
+    }
+    let Some(s_obj) = schema.as_object() else {
+        return;
+    };
+    match value {
+        Value::Number(n) => {
+            if schema_expects_integer(schema, depth)
+                && let Some(int_num) = float_to_json_int(n)
+            {
+                *n = int_num;
+            }
+        }
+        Value::Object(map) => {
+            let props = s_obj.get("properties").and_then(Value::as_object);
+            let addl = s_obj.get("additionalProperties").filter(|v| v.is_object());
+            for (k, v) in map.iter_mut() {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    normalize_integer_floats_node(prop_schema, v, depth + 1);
+                } else if let Some(addl_schema) = addl {
+                    normalize_integer_floats_node(addl_schema, v, depth + 1);
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = s_obj.get("items") {
+                for item in items.iter_mut() {
+                    normalize_integer_floats_node(item_schema, item, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Layer 4b: Validate decoded tool arguments against the semantic source contract before execution.
 pub fn validate_arguments_against_source(
     tool_name: &str,
@@ -1318,28 +1612,69 @@ fn validate_arg_node(
         return Ok(());
     };
 
-    // Handle anyOf / oneOf branches if present in source schema.
-    if let Some(Value::Array(branches)) = s_obj.get("anyOf").or_else(|| s_obj.get("oneOf")) {
+    // Handle allOf / anyOf / oneOf combiners if present in source schema.
+    if let Some(Value::Array(all_branches)) = s_obj.get("allOf") {
+        for b in all_branches {
+            validate_arg_node(tool_name, path, b, value)?;
+        }
+    }
+    if let Some(Value::Array(branches)) = s_obj.get("anyOf") {
+        let mut matched = false;
+        for b in branches {
+            if validate_arg_node(tool_name, path, b, value).is_ok() {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!("Value at '{path}' does not satisfy any allowed schema branch."),
+                retryable: true,
+                retry_hint: format!("Provide a value matching one of the allowed types at '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
+    }
+    if let Some(Value::Array(branches)) = s_obj.get("oneOf") {
         let mut matched = 0usize;
         for b in branches {
             if validate_arg_node(tool_name, path, b, value).is_ok() {
                 matched += 1;
             }
         }
-        if s_obj.contains_key("oneOf") {
-            if matched == 1 {
-                return Ok(());
-            }
-        } else if matched >= 1 {
-            return Ok(());
+        if matched != 1 {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!(
+                    "Value at '{path}' matched {matched} oneOf branch(es); expected exactly 1."
+                ),
+                retryable: true,
+                retry_hint: format!("Provide a value matching exactly one allowed variant at '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
         }
+    }
+
+    // Const check.
+    if let Some(expected_const) = s_obj.get("const")
+        && value != expected_const
+    {
+        let expected_str = match expected_const {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
         return Err(Box::new(ArgumentValidationError {
             code: "INVALID_PARAMS".into(),
             path: path.into(),
-            message: format!("Value at '{path}' does not satisfy any allowed schema branch."),
+            message: format!("Field '{path}' must equal {expected_const}."),
             retryable: true,
-            retry_hint: format!("Provide a value matching one of the allowed types at '{path}'."),
-            allowed_values: None,
+            retry_hint: format!("Set '{path}' to {expected_const}."),
+            allowed_values: Some(vec![expected_str]),
             did_you_mean: None,
         }));
     }
@@ -1438,6 +1773,53 @@ fn validate_arg_node(
                 did_you_mean: None,
             }));
         }
+        if let Some(pattern) = s_obj.get("pattern").and_then(Value::as_str) {
+            let compiled = RegexBuilder::new(pattern)
+                .size_limit(REGEX_SIZE_LIMIT_BYTES)
+                .dfa_size_limit(REGEX_SIZE_LIMIT_BYTES)
+                .build()
+                .map_err(|_| {
+                    Box::new(ArgumentValidationError {
+                        code: "INVALID_PARAMS".into(),
+                        path: path.into(),
+                        message: format!("Schema pattern at '{path}' could not be compiled safely."),
+                        retryable: false,
+                        retry_hint: "Simplify the schema regex pattern.".into(),
+                        allowed_values: None,
+                        did_you_mean: None,
+                    })
+                })?;
+            if !compiled.is_match(s) {
+                let preview = sanitize_error_snippet(s, MAX_ERROR_ECHO_CHARS);
+                return Err(Box::new(ArgumentValidationError {
+                    code: "INVALID_PARAMS".into(),
+                    path: path.into(),
+                    message: format!(
+                        "Field '{path}' value '{preview}' does not match pattern /{pattern}/."
+                    ),
+                    retryable: true,
+                    retry_hint: format!("Provide a value for '{path}' matching /{pattern}/."),
+                    allowed_values: None,
+                    did_you_mean: None,
+                }));
+            }
+        }
+        if let Some(fmt) = s_obj.get("format").and_then(Value::as_str)
+            && !validate_string_format(s, fmt)
+        {
+            let preview = sanitize_error_snippet(s, MAX_ERROR_ECHO_CHARS);
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!(
+                    "Field '{path}' value '{preview}' is not a valid '{fmt}' format."
+                ),
+                retryable: true,
+                retry_hint: format!("Provide a valid '{fmt}' string for '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
     }
 
     // Numeric bounds.
@@ -1481,9 +1863,51 @@ fn validate_arg_node(
                 did_you_mean: None,
             }));
         }
+        if let Some(ex_min) = s_obj.get("exclusiveMinimum").and_then(Value::as_f64)
+            && val <= ex_min
+        {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!("Field '{path}' must be > {ex_min} (got {val})."),
+                retryable: true,
+                retry_hint: format!("Pass a value strictly greater than {ex_min} for '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
+        if let Some(ex_max) = s_obj.get("exclusiveMaximum").and_then(Value::as_f64)
+            && val >= ex_max
+        {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!("Field '{path}' must be < {ex_max} (got {val})."),
+                retryable: true,
+                retry_hint: format!("Pass a value strictly less than {ex_max} for '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
+        if let Some(mult) = s_obj.get("multipleOf").and_then(Value::as_f64)
+            && mult > 0.0
+        {
+            let ratio = val / mult;
+            if (ratio - ratio.round()).abs() > 1e-9 {
+                return Err(Box::new(ArgumentValidationError {
+                    code: "INVALID_PARAMS".into(),
+                    path: path.into(),
+                    message: format!("Field '{path}' must be a multiple of {mult} (got {val})."),
+                    retryable: true,
+                    retry_hint: format!("Pass a multiple of {mult} for '{path}'."),
+                    allowed_values: None,
+                    did_you_mean: None,
+                }));
+            }
+        }
     }
 
-    // Array bounds + item validation.
+    // Array bounds + uniqueness + item validation.
     if let Value::Array(items) = value {
         if let Some(min) = s_obj.get("minItems").and_then(Value::as_u64)
             && (items.len() as u64) < min
@@ -1511,6 +1935,22 @@ fn validate_arg_node(
                 did_you_mean: None,
             }));
         }
+        if s_obj.get("uniqueItems") == Some(&Value::Bool(true)) {
+            let mut seen = BTreeSet::new();
+            for item in items {
+                if !seen.insert(canonical_json_string(item)) {
+                    return Err(Box::new(ArgumentValidationError {
+                        code: "INVALID_PARAMS".into(),
+                        path: path.into(),
+                        message: format!("Field '{path}' must not contain duplicate items."),
+                        retryable: true,
+                        retry_hint: format!("Remove duplicate entries from '{path}'."),
+                        allowed_values: None,
+                        did_you_mean: None,
+                    }));
+                }
+            }
+        }
         if let Some(item_schema) = s_obj.get("items") {
             for (idx, item) in items.iter().enumerate() {
                 validate_arg_node(tool_name, &format!("{path}[{idx}]"), item_schema, item)?;
@@ -1518,8 +1958,40 @@ fn validate_arg_node(
         }
     }
 
-    // Object required fields, additionalProperties: false, and nested property validation.
+    // Object property counts, required fields, additionalProperties: false, and nested property validation.
     if let Value::Object(arg_map) = value {
+        if let Some(min_props) = s_obj.get("minProperties").and_then(Value::as_u64)
+            && (arg_map.len() as u64) < min_props
+        {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!(
+                    "Object '{path}' must have at least {min_props} propert(ies) (got {}).",
+                    arg_map.len()
+                ),
+                retryable: true,
+                retry_hint: format!("Provide at least {min_props} propert(ies) in '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
+        if let Some(max_props) = s_obj.get("maxProperties").and_then(Value::as_u64)
+            && (arg_map.len() as u64) > max_props
+        {
+            return Err(Box::new(ArgumentValidationError {
+                code: "INVALID_PARAMS".into(),
+                path: path.into(),
+                message: format!(
+                    "Object '{path}' exceeds maximum property count {max_props} (got {}).",
+                    arg_map.len()
+                ),
+                retryable: true,
+                retry_hint: format!("Pass at most {max_props} propert(ies) in '{path}'."),
+                allowed_values: None,
+                did_you_mean: None,
+            }));
+        }
         let props = s_obj.get("properties").and_then(Value::as_object);
         let closed = s_obj.get("additionalProperties") == Some(&Value::Bool(false));
 
@@ -1611,6 +2083,124 @@ fn validate_arg_node(
     }
 
     Ok(())
+}
+
+fn validate_string_format(s: &str, fmt: &str) -> bool {
+    match fmt {
+        "date" => {
+            if !s.is_ascii() || s.len() != 10 {
+                return false;
+            }
+            let b = s.as_bytes();
+            b[4] == b'-'
+                && b[7] == b'-'
+                && b[..4].iter().all(u8::is_ascii_digit)
+                && b[5..7].iter().all(u8::is_ascii_digit)
+                && b[8..10].iter().all(u8::is_ascii_digit)
+                && s[5..7].parse::<u8>().is_ok_and(|m| (1..=12).contains(&m))
+                && s[8..10].parse::<u8>().is_ok_and(|d| (1..=31).contains(&d))
+        }
+        "time" => {
+            if !s.is_ascii() || s.len() < 9 {
+                return false;
+            }
+            let b = s.as_bytes();
+            if b[2] != b':' || b[5] != b':' {
+                return false;
+            }
+            if !b[0..2].iter().all(u8::is_ascii_digit)
+                || !b[3..5].iter().all(u8::is_ascii_digit)
+                || !b[6..8].iter().all(u8::is_ascii_digit)
+            {
+                return false;
+            }
+            let hh = s[0..2].parse::<u8>().ok();
+            let mm = s[3..5].parse::<u8>().ok();
+            let ss = s[6..8].parse::<u8>().ok();
+            if !matches!((hh, mm, ss), (Some(h), Some(m), Some(sec)) if h <= 23 && m <= 59 && sec <= 60)
+            {
+                return false;
+            }
+            let mut rest = &s[8..];
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                let frac_digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+                if frac_digits == 0 {
+                    return false;
+                }
+                rest = &after_dot[frac_digits..];
+            }
+            if rest == "Z" || rest == "z" {
+                return true;
+            }
+            let rb = rest.as_bytes();
+            rb.len() == 6
+                && (rb[0] == b'+' || rb[0] == b'-')
+                && rb[3] == b':'
+                && rb[1..3].iter().all(u8::is_ascii_digit)
+                && rb[4..6].iter().all(u8::is_ascii_digit)
+                && rest[1..3].parse::<u8>().is_ok_and(|h| h <= 23)
+                && rest[4..6].parse::<u8>().is_ok_and(|m| m <= 59)
+        }
+        "date-time" => {
+            if !s.is_ascii() || s.len() < 20 {
+                return false;
+            }
+            let b = s.as_bytes();
+            (b[10] == b'T' || b[10] == b't')
+                && validate_string_format(&s[..10], "date")
+                && validate_string_format(&s[11..], "time")
+        }
+        "duration" => {
+            if !s.is_ascii() || s.len() < 2 {
+                return false;
+            }
+            let rest = s.strip_prefix('-').unwrap_or(s);
+            let Some(body) = rest.strip_prefix('P') else {
+                return false;
+            };
+            !body.is_empty()
+                && body.bytes().any(|b| b.is_ascii_digit())
+                && body.bytes().all(|b| {
+                    b.is_ascii_digit()
+                        || matches!(
+                            b,
+                            b'Y' | b'M' | b'W' | b'D' | b'T' | b'H' | b'S' | b'.' | b','
+                        )
+                })
+        }
+        "hostname" => {
+            if !s.is_ascii() || s.is_empty() || s.len() > 253 {
+                return false;
+            }
+            s.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        }
+        "email" => {
+            let mut parts = s.split('@');
+            match (parts.next(), parts.next(), parts.next()) {
+                (Some(local), Some(domain), None) => {
+                    !local.is_empty()
+                        && domain.contains('.')
+                        && !domain.starts_with('.')
+                        && !domain.ends_with('.')
+                        && !s.chars().any(char::is_whitespace)
+                }
+                _ => false,
+            }
+        }
+        "uuid" => uuid::Uuid::parse_str(s).is_ok(),
+        "ipv4" => s.parse::<std::net::Ipv4Addr>().is_ok(),
+        "ipv6" => s.parse::<std::net::Ipv6Addr>().is_ok(),
+        "uri" => s.contains("://") && !s.chars().any(char::is_whitespace),
+        _ => true,
+    }
 }
 
 fn value_matches_type(value: &Value, expected: &str) -> bool {
@@ -2304,5 +2894,238 @@ mod tests {
         )
         .unwrap_err();
         assert!(err3.message.contains("integer"));
+    }
+
+    #[test]
+    fn layer4_enforces_all_runtime_keywords_and_is_utf8_safe() {
+        let src = json!({
+            "type": "object",
+            "properties": {
+                "code": { "type": "string", "pattern": "^[A-Z]{2}-[0-9]{3}$" },
+                "ts": { "type": "string", "format": "date-time" },
+                "day": { "type": "string", "format": "date" },
+                "clock": { "type": "string", "format": "time" },
+                "email": { "type": "string", "format": "email" },
+                "kind": { "type": "string", "const": "v1" },
+                "ratio": { "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0, "multipleOf": 0.25 },
+                "tags": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+                "meta": { "type": "object", "minProperties": 1, "maxProperties": 2 }
+            },
+            "additionalProperties": false
+        });
+
+        // Happy path passes every runtime constraint.
+        assert!(
+            validate_arguments_against_source(
+                "test_tool",
+                &src,
+                &json!({
+                    "code": "AB-123",
+                    "ts": "2026-12-22T15:30:00Z",
+                    "day": "2026-12-22",
+                    "clock": "15:30:00+09:00",
+                    "email": "user@example.com",
+                    "kind": "v1",
+                    "ratio": 0.5,
+                    "tags": ["a", "b"],
+                    "meta": { "k1": 1 }
+                })
+            )
+            .is_ok()
+        );
+
+        // pattern
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "code": "bad" }))
+                .is_err()
+        );
+        // UTF-8 non-ASCII date-time / date / time must error cleanly without panicking!
+        for bad_ts in [
+            "2026-한글-01T00:00:00Z",
+            "2026-한글1234567890T00:00:00Z",
+            "2026-12-22T한글:00:00Z",
+        ] {
+            assert!(
+                validate_arguments_against_source("test_tool", &src, &json!({ "ts": bad_ts }))
+                    .is_err()
+            );
+        }
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "day": "2026-한글" }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "clock": "한글:00:00Z" }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "email": "not-an-email" }))
+                .is_err()
+        );
+        // const
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "kind": "v2" }))
+                .is_err()
+        );
+        // exclusiveMinimum / exclusiveMaximum / multipleOf
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.0 }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 1.0 }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.3 }))
+                .is_err()
+        );
+        // uniqueItems
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "tags": ["a", "a"] }))
+                .is_err()
+        );
+        // minProperties / maxProperties
+        assert!(
+            validate_arguments_against_source("test_tool", &src, &json!({ "meta": {} }))
+                .is_err()
+        );
+        assert!(
+            validate_arguments_against_source(
+                "test_tool",
+                &src,
+                &json!({ "meta": { "a": 1, "b": 2, "c": 3 } })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn strict_profile_withholds_blocked_tool_instead_of_failing_open() {
+        let mut catalog = crate::schemas::CompiledToolCatalog {
+            tools: Vec::new(),
+            source_schemas: BTreeMap::new(),
+            decoders: BTreeMap::new(),
+            blocked_tools: BTreeMap::new(),
+        };
+        let open_map_schema = json!({
+            "type": "object",
+            "properties": {
+                "labels": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                }
+            },
+            "required": ["labels"],
+            "additionalProperties": false
+        });
+        let accepted = crate::schemas::push_compiled_tool(
+            &mut catalog,
+            "android_open_map_test".into(),
+            Some("Test".into()),
+            "Blocked under OpenAI strict".into(),
+            open_map_schema,
+            None,
+            None,
+            SchemaProfile::OpenAi,
+        );
+        assert!(!accepted);
+        assert!(catalog.tools.is_empty());
+        assert!(catalog.blocked_tools.contains_key("android_open_map_test"));
+        assert!(
+            catalog.blocked_tools["android_open_map_test"]
+                .iter()
+                .any(|d| d.code == "OPEN_OBJECT_UNSUPPORTED_IN_STRICT")
+        );
+    }
+
+    #[test]
+    fn batch_step_and_canvas_action_parity_with_core_structs() {
+        let catalog =
+            crate::schemas::build_compiled_tool_catalog("android_", true, SchemaProfile::StrictMcp);
+        assert!(catalog.blocked_tools.is_empty());
+
+        // Verify every caller-facing AndroidAction & ObserveOptions field is accepted in android_batch.
+        let batch_schema = &catalog.source_schemas["android_batch"];
+        let action_json = serde_json::to_value(agent_android_core::AndroidAction {
+            action: "tap".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let observe_json = serde_json::to_value(agent_android_core::ObserveOptions::default()).unwrap();
+        let step_props = batch_schema["properties"]["steps"]["items"]["properties"]
+            .as_object()
+            .unwrap();
+        let internal_only = ["restrict_output_to_runtime", "no_clipboard_no_argv"];
+        for key in action_json.as_object().unwrap().keys() {
+            if internal_only.contains(&key.as_str()) {
+                continue;
+            }
+            assert!(
+                step_props.contains_key(key),
+                "BatchStepSchema missing AndroidAction field '{key}'"
+            );
+        }
+        for key in observe_json.as_object().unwrap().keys() {
+            if internal_only.contains(&key.as_str()) {
+                continue;
+            }
+            assert!(
+                step_props.contains_key(key),
+                "BatchStepSchema missing ObserveOptions field '{key}'"
+            );
+        }
+
+        // Verify Layer-4 accepts a realistic batch with all previously-rejected fields!
+        let rich_batch = json!({
+            "steps": [
+                { "action": "set_slider", "percent": 50.0, "value": 5.0 },
+                { "action": "display_power", "power_on": true },
+                { "action": "pinch", "scale": 1.5 },
+                { "action": "svg_path", "svg_path": "M 0 0 L 10 10", "gap_ms": 20 },
+                { "action": "scroll", "until": "label=Done", "max_steps": 5, "verify": true },
+                { "action": "stroke", "points": [[100, 200], [300, 400]] },
+                { "action": "stroke", "points": [{"x": 100, "y": 200}, {"x": 300, "y": 400}] },
+                { "action": "strokes", "strokes": [{"points": [[1, 2], [3, 4]]}] },
+                { "action": "multi_touch", "touch_plan": { "fingers": [] } },
+                { "action": "type_text", "text": "hi", "type_method": "adb", "dismiss_ime": true },
+                { "action": "launch_app", "package": "com.example", "component": ".Main", "clear_task": true },
+                { "action": "tap", "observation_id": "obs_1", "selector": {"label": "OK"} },
+                { "action": "observe", "wait_stable": true, "elements_mode": "ax", "max_dim": 720, "region": {"x": 0, "y": 0, "width": 100, "height": 100} }
+            ]
+        });
+        assert!(
+            validate_arguments_against_source("android_batch", batch_schema, &rich_batch).is_ok(),
+            "Layer-4 rejected valid rich android_batch payload: {:?}",
+            validate_arguments_against_source("android_batch", batch_schema, &rich_batch)
+        );
+
+        // Verify every CanvasActionItem field is accepted in android_canvas.
+        let canvas_schema = &catalog.source_schemas["android_canvas"];
+        let canvas_item_json =
+            serde_json::to_value(agent_android_core::CanvasActionItem::default()).unwrap();
+        let canvas_props = canvas_schema["properties"]["actions"]["items"]["properties"]
+            .as_object()
+            .unwrap();
+        for key in canvas_item_json.as_object().unwrap().keys() {
+            assert!(
+                canvas_props.contains_key(key),
+                "CanvasActionSchema missing CanvasActionItem field '{key}'"
+            );
+        }
+        assert!(
+            validate_arguments_against_source(
+                "android_canvas",
+                canvas_schema,
+                &json!({
+                    "op": "act",
+                    "actions": [
+                        { "action": "tap", "target": "a", "selector": {"label": "OK"} },
+                        { "action": "tap", "target": "a", "selector": "label=OK" }
+                    ]
+                })
+            )
+            .is_ok()
+        );
     }
 }
