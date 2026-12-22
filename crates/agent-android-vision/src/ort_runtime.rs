@@ -100,9 +100,12 @@ pub fn normalize_ep_name(name: &str) -> Option<&'static str> {
 }
 
 /// Default intra-op thread count when [`ORT_THREADS_ENV`] is unset or unparseable.
+///
+/// Capped at 4 threads by default to match AetherUI v5 / PP-OCRv5 L2/L3 cache-optimal CPU
+/// scaling and avoid thread-pool oversubscription on multi-core hosts.
 pub fn default_ort_intra_threads() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
+        .map(|n| n.get().clamp(1, 4))
         .unwrap_or(4)
 }
 
@@ -345,6 +348,7 @@ mod session_cache {
 
     use ort::ep::ExecutionProviderDispatch;
     use ort::session::Session;
+    use ort::session::builder::GraphOptimizationLevel;
 
     use super::{
         ORT_EP_ENV, ORT_THREADS_ENV, ep_state, execution_provider_cascade,
@@ -386,9 +390,25 @@ mod session_cache {
             }
             let mut builder = Session::builder(env)
                 .map_err(|e| VisionError::Backend(format!("ONNX session builder error: {e}")))?
+                .with_optimization_level(GraphOptimizationLevel::Level3)
+                .map_err(|e| {
+                    VisionError::Backend(format!("ONNX session optimization config error: {e}"))
+                })?
                 .with_intra_threads(intra_threads)
                 .map_err(|e| {
                     VisionError::Backend(format!("ONNX session thread config error: {e}"))
+                })?
+                .with_inter_threads(1)
+                .map_err(|e| {
+                    VisionError::Backend(format!("ONNX session inter-thread config error: {e}"))
+                })?
+                .with_intra_op_spinning(false)
+                .map_err(|e| {
+                    VisionError::Backend(format!("ONNX session spinning config error: {e}"))
+                })?
+                .with_inter_op_spinning(false)
+                .map_err(|e| {
+                    VisionError::Backend(format!("ONNX session spinning config error: {e}"))
                 })?;
             if let Some(dispatch) = dispatch_for(ep)
                 && dispatch.register(&mut builder).is_err()
@@ -499,7 +519,7 @@ mod tests {
     #[test]
     fn resolve_ort_intra_threads_parses_and_clamps() {
         let default = default_ort_intra_threads();
-        assert!((1..=8).contains(&default));
+        assert!((1..=4).contains(&default));
 
         assert_eq!(resolve_ort_intra_threads(None), default);
         assert_eq!(resolve_ort_intra_threads(Some("")), default);
