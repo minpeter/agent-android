@@ -15,21 +15,23 @@ use agent_android_protocol::{
 use agent_android_vision::{
     AxQuality, BBox, DEFAULT_WIREFRAME_BANNER, DEFAULT_YOLO_IOU_THRESHOLD, FeatureMatchOptions,
     ICON_CLS_EMBED_DIM, ICON_CLS_PROTOTYPES_FILENAME, ImageBudgetConfig, InlineImageBlock,
-    PRIVATE_PLACEHOLDER, PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, SomOptions,
-    TemplateMatchOptions, UiElement, VISION_MODEL_MANIFEST, VisionDag, VisionModelTier,
-    active_execution_provider, annotate_switch_states, assess_ax_tree_quality,
-    build_procedural_prototype_crops, check_installed_models, classify_remaining_icons,
-    detect_onnx_icons_from_rgb_routed, detect_onnx_icons_routed, diff_elements_ignoring_chrome,
-    draw_coordinate_grid_on_image, draw_som_markup_on_image, embed_prototype_crops,
-    encode_dynamic_inline_image, encode_inline_image_bytes, encode_inline_image_sized,
-    encode_rgb24_inline_image_bytes, enforce_image_budget, enrich_vision_elements_with_ax,
-    execute_vision_dag, find_tesseract_bin, frame_diff_ratio, fuse_text_and_icons,
-    is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions, match_color_regions_png,
-    match_feature_png, match_features_multi_png, match_template_png_with_options,
-    match_templates_batch_png, onnx_compiled, onnx_model_available, ort_runtime_available,
-    parse_rgb_spec, render_ax_wireframe_png, resolve_model_dir, run_ocr_cached,
-    structural_skeleton_equal_ignoring_chrome, transform_dynamic_image, verify_installed_model,
-    vision_capabilities, vision_models_for_tier, write_prototypes_json_with_encoder,
+    PRIVATE_PLACEHOLDER, PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, RawOcrBox,
+    SomOptions, TemplateMatchOptions, UiElement, VISION_MODEL_MANIFEST, VisionDag, VisionModelTier,
+    VisionRawSnapshot, active_execution_provider, annotate_switch_states, appearance_from_luma,
+    assess_ax_tree_quality, build_procedural_prototype_crops, check_installed_models,
+    classify_remaining_icons, detect_aether_ui_raw_only_rgb,
+    detect_onnx_icons_from_rgb_routed_with_raw, detect_onnx_icons_routed,
+    diff_elements_ignoring_chrome, draw_coordinate_grid_on_image, draw_som_markup_on_image,
+    embed_prototype_crops, encode_dynamic_inline_image, encode_inline_image_bytes,
+    encode_inline_image_sized, encode_rgb24_inline_image_bytes, enforce_image_budget,
+    enrich_vision_elements_with_ax, execute_vision_dag, find_tesseract_bin, frame_diff_ratio,
+    fuse_text_and_icons, is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions,
+    match_color_regions_png, match_feature_png, match_features_multi_png,
+    match_template_png_with_options, match_templates_batch_png, onnx_compiled,
+    onnx_model_available, ort_runtime_available, parse_rgb_spec, render_ax_wireframe_png,
+    resolve_model_dir, run_ocr_cached, structural_skeleton_equal_ignoring_chrome,
+    transform_dynamic_image, verify_installed_model, vision_capabilities, vision_models_for_tier,
+    write_prototypes_json_with_encoder,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -61,7 +63,7 @@ use crate::policy::sensitive_packages_by_area;
 use crate::privacy::{
     RedactionMode, detect_pii_spans, is_credential_context, privacy_mode_env_enabled,
     redact_ax_nodes, redact_ax_nodes_fast, redact_elements_and_collect_bounds,
-    redact_elements_and_collect_bounds_fast, redact_toasts, redact_toasts_fast,
+    redact_elements_and_collect_bounds_fast, redact_text_fast, redact_toasts, redact_toasts_fast,
 };
 use crate::quarantine::HIDInputQuarantine;
 use crate::runtime_paths::{
@@ -76,6 +78,109 @@ use agent_android_vision::{
     DagCommand, DagFrame, DagFrameDriver, DagLoopOptions, IconPrototype, VisionError, VisionResult,
     execute_vision_dag_loop,
 };
+
+fn compute_mean_luma_rgb(rgb: &image::RgbImage) -> f64 {
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let step = (w.max(h) / 128).max(1) as usize;
+    let mut sum = 0.0f64;
+    let mut count = 0u64;
+    let mut y = 0usize;
+    while y < h as usize {
+        let mut x = 0usize;
+        while x < w as usize {
+            let p = rgb.get_pixel(x as u32, y as u32).0;
+            sum += 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+            count += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        ((sum / count as f64) * 10_000.0).round() / 10_000.0
+    }
+}
+
+fn infer_android_device_metadata(
+    is_mock: bool,
+    serial: Option<&str>,
+    geom: &agent_android_protocol::ScreenGeometry,
+    cached_meta: Option<(Option<String>, Option<String>)>,
+) -> crate::trajectory::TrajectoryDeviceMetadata {
+    let device_kind = if is_mock {
+        "mock"
+    } else if serial.is_some_and(|s| s.trim().starts_with("emulator-")) {
+        "emulator"
+    } else {
+        "real_device"
+    };
+    let min_dp = geom.point_width.min(geom.point_height);
+    let form_factor = if min_dp == 0 {
+        "unknown"
+    } else if min_dp >= 600 {
+        "tablet"
+    } else {
+        "phone"
+    };
+    let (device_model, os_version) = cached_meta.unwrap_or((None, None));
+    let locale = std::env::var("LC_ALL")
+        .or_else(|_| std::env::var("LANG"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    crate::trajectory::TrajectoryDeviceMetadata {
+        device_kind: Some(device_kind.to_string()),
+        form_factor: Some(form_factor.to_string()),
+        device_model,
+        os_version,
+        locale,
+    }
+}
+
+fn ocr_elements_to_raw_boxes(ocr: &[UiElement]) -> Vec<RawOcrBox> {
+    ocr.iter()
+        .filter(|e| e.bounds.width > 0 && e.bounds.height > 0 && !e.label.trim().is_empty())
+        .map(|e| {
+            let (label, _) = redact_text_fast(&e.label, false);
+            RawOcrBox {
+                bounds: e.bounds,
+                confidence: e.confidence.unwrap_or(1.0) as f32,
+                label,
+            }
+        })
+        .collect()
+}
+
+fn scale_vision_raw_between(
+    raw: &mut VisionRawSnapshot,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    if src_w != dst_w || src_h != dst_h {
+        for b in &mut raw.aether_boxes {
+            b.bounds = scale_bbox_between(b.bounds, src_w, src_h, dst_w, dst_h);
+        }
+        for o in &mut raw.ocr_boxes {
+            o.bounds = scale_bbox_between(o.bounds, src_w, src_h, dst_w, dst_h);
+        }
+        raw.input_canvas = Some([dst_w, dst_h]);
+    }
+    for o in &mut raw.ocr_boxes {
+        let (red, changed) = redact_text_fast(&o.label, false);
+        if changed {
+            o.label = red;
+        }
+    }
+}
 
 impl AndroidClient {
     pub async fn devices(&self, include_mdns: bool) -> CoreResult<Value> {
@@ -316,6 +421,17 @@ impl AndroidClient {
         session_key: Option<&str>,
     ) -> CoreResult<Value> {
         let st = self.backend.get_status(self.eff_serial(serial)).await?;
+        let cached_meta = (st.model.clone(), st.android_version.clone());
+        *self.last_device_meta.lock().unwrap() = Some(cached_meta.clone());
+        if self.trajectory.is_enabled() {
+            self.trajectory
+                .update_device_environment(infer_android_device_metadata(
+                    self.is_mock(),
+                    Some(&st.serial),
+                    &st.geometry,
+                    Some(cached_meta),
+                ));
+        }
         let lock = self.control_lock.status(session_key)?;
         let last_obs_id = self
             .last_obs
@@ -2116,6 +2232,8 @@ impl AndroidClient {
         > = None;
 
         let cap_t0 = Instant::now();
+        let cap_done_at: Option<Instant>;
+        let mut ax_done_at: Option<Instant> = None;
         let capture = if opts.wait_stable {
             let timeout =
                 Duration::from_secs_f64(opts.stable_timeout.unwrap_or(4.0).clamp(0.3, 30.0));
@@ -2256,28 +2374,44 @@ impl AndroidClient {
                 "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
                 "last_diff_ratio": last_diff,
             }));
+            cap_done_at = Some(Instant::now());
             latest_frame
         } else if want_ax_parallel {
-            let (cap_res, ax_res) = tokio::join!(
-                self.backend.capture_screen_with_options(
-                    target_serial,
-                    !opts.prefer_png,
-                    opts.display_id,
-                    Some(Duration::from_secs(10)),
-                    scrcpy_opts.as_ref(),
-                ),
-                self.backend.dump_ax_tree(
-                    target_serial,
-                    false,
-                    false,
-                    opts.display_id,
-                    Some(Duration::from_secs(10)),
-                ),
+            let ((cap_res, cap_at), (ax_res, ax_at)) = tokio::join!(
+                async {
+                    let r = self
+                        .backend
+                        .capture_screen_with_options(
+                            target_serial,
+                            !opts.prefer_png,
+                            opts.display_id,
+                            Some(Duration::from_secs(10)),
+                            scrcpy_opts.as_ref(),
+                        )
+                        .await;
+                    (r, Instant::now())
+                },
+                async {
+                    let r = self
+                        .backend
+                        .dump_ax_tree(
+                            target_serial,
+                            false,
+                            false,
+                            opts.display_id,
+                            Some(Duration::from_secs(10)),
+                        )
+                        .await;
+                    (r, Instant::now())
+                },
             );
+            cap_done_at = Some(cap_at);
+            ax_done_at = Some(ax_at);
             prefetched_ax = Some(ax_res);
             cap_res?
         } else {
-            self.backend
+            let frame = self
+                .backend
                 .capture_screen_with_options(
                     target_serial,
                     !opts.prefer_png,
@@ -2285,7 +2419,9 @@ impl AndroidClient {
                     Some(Duration::from_secs(10)),
                     scrcpy_opts.as_ref(),
                 )
-                .await?
+                .await?;
+            cap_done_at = Some(Instant::now());
+            frame
         };
         if self.trajectory.is_enabled() {
             self.trajectory.stage_step_timing(
@@ -2344,6 +2480,12 @@ impl AndroidClient {
         };
 
         let mut onnx_vision_error: Option<String> = None;
+        let traj_enabled = self.trajectory.is_enabled();
+        let isolate_host_onnx_cache =
+            self.is_mock() && std::env::var_os(agent_android_vision::MODEL_DIR_ENV).is_none();
+        let mut vision_raw_opt: Option<VisionRawSnapshot> = None;
+        let mut vision_ran_detector = false;
+        let mut cached_rgb: Option<image::RgbImage> = None;
 
         let elements_t0 = Instant::now();
         if !capture.capture_blocked && mode != "none" {
@@ -2351,7 +2493,6 @@ impl AndroidClient {
                 matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down);
             let mut ax_elems = Vec::new();
             let mut ax_src = String::new();
-            let mut cached_rgb: Option<image::RgbImage> = None;
             if ax_cooling_down && mode == "auto" {
                 ax_fallback_reason = Some("AX_BUSY_COOLDOWN".into());
             }
@@ -2359,7 +2500,8 @@ impl AndroidClient {
                 let ax_res = match prefetched_ax {
                     Some(res) => res,
                     None => {
-                        self.backend
+                        let r = self
+                            .backend
                             .dump_ax_tree(
                                 target_serial,
                                 false,
@@ -2367,7 +2509,9 @@ impl AndroidClient {
                                 opts.display_id,
                                 Some(Duration::from_secs(10)),
                             )
-                            .await
+                            .await;
+                        ax_done_at = Some(Instant::now());
+                        r
                     }
                 };
                 match ax_res {
@@ -2466,8 +2610,6 @@ impl AndroidClient {
                 None
             };
 
-            let isolate_host_onnx_cache =
-                self.is_mock() && std::env::var_os(agent_android_vision::MODEL_DIR_ENV).is_none();
             let ocr_roi = opts.region.map_or_else(
                 || BBox::new(0, 0, 0, 0),
                 |r| {
@@ -2513,20 +2655,44 @@ impl AndroidClient {
                     let lang = ocr_lang.to_string();
                     let cap_w = capture.width;
                     let cap_h = capture.height;
-                    elements = tokio::task::spawn_blocking(move || {
+                    let (ocr_fused, ocr_raw) = tokio::task::spawn_blocking(move || {
                         let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
-                        if ocr.is_empty() {
+                        let raw_opt = if traj_enabled && !ocr.is_empty() {
+                            let ocr_backend = ocr
+                                .first()
+                                .map(|e| e.source.clone())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "ocr".to_string());
+                            let mut snap = VisionRawSnapshot {
+                                detector_model: None,
+                                detector_sha256_prefix: None,
+                                conf_threshold: None,
+                                raw_tail_conf: None,
+                                input_canvas: Some([cap_w, cap_h]),
+                                ocr_backend,
+                                aether_boxes: Vec::new(),
+                                ocr_boxes: ocr_elements_to_raw_boxes(&ocr),
+                            };
+                            scale_vision_raw_between(&mut snap, cap_w, cap_h, disp_w, disp_h);
+                            Some(snap)
+                        } else {
+                            None
+                        };
+                        let fused = if ocr.is_empty() {
                             ocr
                         } else {
-                            let mut fused = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
-                            scale_elements_between(&mut fused, cap_w, cap_h, disp_w, disp_h);
-                            fused
-                        }
+                            let mut f = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                            scale_elements_between(&mut f, cap_w, cap_h, disp_w, disp_h);
+                            f
+                        };
+                        (fused, raw_opt)
                     })
                     .await
                     .map_err(|e| {
                         CoreError::coded("OBSERVE_WORKER_FAILED", format!("OCR worker failed: {e}"))
                     })?;
+                    elements = ocr_fused;
+                    vision_raw_opt = ocr_raw;
                     elements_source = "ocr".into();
                 }
                 "vision" => {
@@ -2534,6 +2700,7 @@ impl AndroidClient {
                         && !isolate_host_onnx_cache
                         && onnx_compiled()
                         && onnx_model_available(None);
+                    vision_ran_detector = run_yolo;
                     let prefer_semantic_roles = ax_elems.len() < 3
                         || ax_quality
                             .as_ref()
@@ -2546,7 +2713,7 @@ impl AndroidClient {
                     let cap_h = capture.height;
                     let cached_rgb_owned = cached_rgb.take();
 
-                    let (vision_fused, vision_parts, onnx_err) =
+                    let (vision_fused, vision_parts, onnx_err, raw_snap, rgb_back) =
                         tokio::task::spawn_blocking(move || {
                             let mut rgb_opt = cached_rgb_owned;
                             if rgb_opt.is_none() && !png.is_empty() {
@@ -2558,18 +2725,22 @@ impl AndroidClient {
                                 let rgb_ref = rgb_opt.as_ref();
                                 std::thread::scope(|s| {
                                     let yolo_handle = s.spawn(|| match rgb_ref {
-                                        Some(rgb_img) => detect_onnx_icons_from_rgb_routed(
-                                            rgb_img,
-                                            None,
-                                            prefer_semantic_roles,
-                                            None,
-                                            DEFAULT_YOLO_IOU_THRESHOLD,
-                                        ),
+                                        Some(rgb_img) => {
+                                            detect_onnx_icons_from_rgb_routed_with_raw(
+                                                rgb_img,
+                                                None,
+                                                prefer_semantic_roles,
+                                                None,
+                                                DEFAULT_YOLO_IOU_THRESHOLD,
+                                                traj_enabled,
+                                            )
+                                        }
                                         None => detect_onnx_icons_routed(
                                             &png,
                                             None,
                                             prefer_semantic_roles,
-                                        ),
+                                        )
+                                        .map(|elems| (elems, None)),
                                     });
                                     let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
                                     let onnx_res = match yolo_handle.join() {
@@ -2581,15 +2752,18 @@ impl AndroidClient {
                                     (ocr, onnx_res)
                                 })
                             } else {
-                                (run_ocr_sync(&cache_arc, &sha, &png, &lang), Ok(Vec::new()))
+                                (
+                                    run_ocr_sync(&cache_arc, &sha, &png, &lang),
+                                    Ok((Vec::new(), None)),
+                                )
                             };
-                            let (onnx_elems, onnx_err) = match onnx_res {
-                                Ok(v) => (v, None),
+                            let (onnx_elems, mut raw_opt, onnx_err) = match onnx_res {
+                                Ok((v, raw)) => (v, raw, None),
                                 Err(err) => {
                                     eprintln!(
                                         "[agent-android] warn: ONNX UI/icon detector failed during observe (prefer_semantic_roles={prefer_semantic_roles}): {err}"
                                     );
-                                    (Vec::new(), Some(err.to_string()))
+                                    (Vec::new(), None, Some(err.to_string()))
                                 }
                             };
                             let ocr_label: String = ocr
@@ -2606,6 +2780,29 @@ impl AndroidClient {
                                         }
                                     }
                                 });
+                            if traj_enabled {
+                                let raw_ocr = ocr_elements_to_raw_boxes(&ocr);
+                                if let Some(ref mut snap) = raw_opt {
+                                    snap.ocr_backend = ocr_label.clone();
+                                    snap.ocr_boxes = raw_ocr;
+                                    scale_vision_raw_between(snap, cap_w, cap_h, disp_w, disp_h);
+                                } else if !raw_ocr.is_empty() {
+                                    let mut snap = VisionRawSnapshot {
+                                        detector_model: None,
+                                        detector_sha256_prefix: None,
+                                        conf_threshold: None,
+                                        raw_tail_conf: None,
+                                        input_canvas: Some([cap_w, cap_h]),
+                                        ocr_backend: ocr_label.clone(),
+                                        aether_boxes: Vec::new(),
+                                        ocr_boxes: raw_ocr,
+                                    };
+                                    scale_vision_raw_between(
+                                        &mut snap, cap_w, cap_h, disp_w, disp_h,
+                                    );
+                                    raw_opt = Some(snap);
+                                }
+                            }
                             let mut vision_parts: Vec<String> = Vec::new();
                             if !ocr.is_empty() {
                                 vision_parts.push(ocr_label);
@@ -2626,7 +2823,7 @@ impl AndroidClient {
                             } else {
                                 Vec::new()
                             };
-                            (vision_fused, vision_parts, onnx_err)
+                            (vision_fused, vision_parts, onnx_err, raw_opt, rgb_opt)
                         })
                         .await
                         .map_err(|e| {
@@ -2636,6 +2833,8 @@ impl AndroidClient {
                             )
                         })?;
                     onnx_vision_error = onnx_err;
+                    vision_raw_opt = raw_snap;
+                    cached_rgb = rgb_back;
                     if !ax_elems.is_empty() && !vision_fused.is_empty() {
                         elements = enrich_vision_elements_with_ax(vision_fused, &ax_elems);
                         elements_source = format!("hybrid({ax_src}+{})", vision_parts.join("+"));
@@ -2665,15 +2864,42 @@ impl AndroidClient {
                             let lang = ocr_lang.to_string();
                             let cap_w = capture.width;
                             let cap_h = capture.height;
-                            let fused = tokio::task::spawn_blocking(move || {
+                            let (fused, ocr_raw) = tokio::task::spawn_blocking(move || {
                                 let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
-                                if ocr.is_empty() {
+                                let raw_opt = if traj_enabled && !ocr.is_empty() {
+                                    let ocr_backend = ocr
+                                        .first()
+                                        .map(|e| e.source.clone())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "ocr".to_string());
+                                    let mut snap = VisionRawSnapshot {
+                                        detector_model: None,
+                                        detector_sha256_prefix: None,
+                                        conf_threshold: None,
+                                        raw_tail_conf: None,
+                                        input_canvas: Some([cap_w, cap_h]),
+                                        ocr_backend,
+                                        aether_boxes: Vec::new(),
+                                        ocr_boxes: ocr_elements_to_raw_boxes(&ocr),
+                                    };
+                                    scale_vision_raw_between(
+                                        &mut snap, cap_w, cap_h, disp_w, disp_h,
+                                    );
+                                    Some(snap)
+                                } else {
+                                    None
+                                };
+                                let f = if ocr.is_empty() {
                                     ocr
                                 } else {
-                                    let mut f = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
-                                    scale_elements_between(&mut f, cap_w, cap_h, disp_w, disp_h);
-                                    f
-                                }
+                                    let mut fused =
+                                        fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                                    scale_elements_between(
+                                        &mut fused, cap_w, cap_h, disp_w, disp_h,
+                                    );
+                                    fused
+                                };
+                                (f, raw_opt)
                             })
                             .await
                             .map_err(|e| {
@@ -2682,6 +2908,7 @@ impl AndroidClient {
                                     format!("OCR fusion worker failed: {e}"),
                                 )
                             })?;
+                            vision_raw_opt = ocr_raw;
                             if !fused.is_empty() {
                                 elements = enrich_vision_elements_with_ax(fused, &ax_elems);
                                 elements_source = format!("hybrid({ax_src}+ocr)");
@@ -2700,15 +2927,37 @@ impl AndroidClient {
                         let lang = ocr_lang.to_string();
                         let cap_w = capture.width;
                         let cap_h = capture.height;
-                        elements = tokio::task::spawn_blocking(move || {
+                        let (ocr_fused, ocr_raw) = tokio::task::spawn_blocking(move || {
                             let ocr = run_ocr_sync(&cache_arc, &sha, &png, &lang);
-                            if ocr.is_empty() {
+                            let raw_opt = if traj_enabled && !ocr.is_empty() {
+                                let ocr_backend = ocr
+                                    .first()
+                                    .map(|e| e.source.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "ocr".to_string());
+                                let mut snap = VisionRawSnapshot {
+                                    detector_model: None,
+                                    detector_sha256_prefix: None,
+                                    conf_threshold: None,
+                                    raw_tail_conf: None,
+                                    input_canvas: Some([cap_w, cap_h]),
+                                    ocr_backend,
+                                    aether_boxes: Vec::new(),
+                                    ocr_boxes: ocr_elements_to_raw_boxes(&ocr),
+                                };
+                                scale_vision_raw_between(&mut snap, cap_w, cap_h, disp_w, disp_h);
+                                Some(snap)
+                            } else {
+                                None
+                            };
+                            let f = if ocr.is_empty() {
                                 ocr
                             } else {
-                                let mut f = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
-                                scale_elements_between(&mut f, cap_w, cap_h, disp_w, disp_h);
-                                f
-                            }
+                                let mut fused = fuse_text_and_icons(ocr, Vec::new(), cap_w, cap_h);
+                                scale_elements_between(&mut fused, cap_w, cap_h, disp_w, disp_h);
+                                fused
+                            };
+                            (f, raw_opt)
                         })
                         .await
                         .map_err(|e| {
@@ -2717,6 +2966,8 @@ impl AndroidClient {
                                 format!("OCR fallback worker failed: {e}"),
                             )
                         })?;
+                        elements = ocr_fused;
+                        vision_raw_opt = ocr_raw;
                         elements_source = if elements.is_empty() {
                             "none".into()
                         } else {
@@ -2749,6 +3000,7 @@ impl AndroidClient {
         // drawing SoM/grid, cropping, saving, or returning inline JPEG.
         let privacy_active = opts.privacy_redact.unwrap_or_else(privacy_mode_env_enabled);
         let mut privacy_masked_regions = 0usize;
+        let mut privacy_flagged_logical: Vec<BBox> = Vec::new();
         let mut final_png = capture.png_bytes.clone();
         if privacy_active {
             let mode_red = if opts.privacy_pseudonymize {
@@ -2793,6 +3045,7 @@ impl AndroidClient {
                     .collect();
                 final_png = mask_png_regions(&final_png, &scaled_masks)?;
             }
+            privacy_flagged_logical = flagged;
         }
         let any_sensitive_pkg = capture
             .foreground_package
@@ -2801,6 +3054,18 @@ impl AndroidClient {
             || raw_ax_nodes
                 .iter()
                 .any(|n| self.policy.is_sensitive_package(&n.package));
+        // Preserve post-privacy-masking full-frame capture bytes BEFORE wireframe/SoM/grid/crop/downscale
+        // so opt-in trajectory recording can emit a clean training screenshot (`screenshot_clean`).
+        let pre_render_clean_png = if traj_enabled
+            && !final_png.is_empty()
+            && !capture.capture_blocked
+            && !capture.flag_secure
+            && !any_sensitive_pkg
+        {
+            Some(final_png.clone())
+        } else {
+            None
+        };
         let mut wireframe_synthesized = false;
         if !capture.capture_blocked
             && !capture.flag_secure
@@ -2894,6 +3159,10 @@ impl AndroidClient {
             (0, 0, disp_w, disp_h)
         };
         let budget_cfg = ImageBudgetConfig::default();
+        let som_drawn = !final_png.is_empty() && opts.som && !elements.is_empty();
+        let grid_drawn = !final_png.is_empty() && opts.grid;
+        let region_cropped = !final_png.is_empty() && opts.region.is_some();
+        let downscaled = !final_png.is_empty() && opts.max_dim.is_some();
         let render_t0 = Instant::now();
         let (final_png, sha256, inline_block, inline_image_size) = if !final_png.is_empty() {
             let need_som = opts.som && !elements.is_empty();
@@ -3052,6 +3321,14 @@ impl AndroidClient {
             let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
             self.trajectory
                 .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
+            let cached_meta = self.last_device_meta.lock().unwrap().clone();
+            self.trajectory
+                .update_device_environment(infer_android_device_metadata(
+                    self.is_mock(),
+                    target_serial,
+                    &capture.geometry,
+                    cached_meta,
+                ));
 
             // Always redact trajectory copies via fast zero-ONNX PII/password masking when
             // privacy mode was not already applied to the main observation.
@@ -3083,6 +3360,23 @@ impl AndroidClient {
                 }
                 (t_elems, t_ax, t_toasts, boxes)
             };
+
+            let redacted_bboxes_px: Vec<[i32; 4]> = {
+                let src = if privacy_active {
+                    &privacy_flagged_logical
+                } else {
+                    &traj_mask_boxes
+                };
+                src.iter()
+                    .filter(|b| b.width > 0 && b.height > 0)
+                    .map(|b| [b.x, b.y, b.width, b.height])
+                    .collect()
+            };
+
+            let mut clean_screenshot_rel: Option<String> = None;
+            let mut clean_png_for_dual: Option<Vec<u8>> = None;
+            let mut frame_dhash_hex: Option<String> = None;
+            let mut luma_mean_opt: Option<f64> = None;
 
             if !final_png.is_empty()
                 && !capture.capture_blocked
@@ -3142,7 +3436,7 @@ impl AndroidClient {
                     };
                     let (st_w, st_h) = crate::trajectory::image_dimensions_from_bytes(&traj_png)
                         .unwrap_or((actual_w, actual_h));
-                    self.trajectory.stage_artifact(
+                    let primary_screenshot_rel = self.trajectory.stage_artifact(
                         "screenshot",
                         "observe",
                         ext,
@@ -3151,21 +3445,196 @@ impl AndroidClient {
                         Some(st_w),
                         Some(st_h),
                     );
+                    if let Some(dh) = crate::trajectory::compute_dhash64(&traj_png) {
+                        frame_dhash_hex = Some(format!("{dh:016x}"));
+                    }
+                    if !som_drawn
+                        && !grid_drawn
+                        && !wireframe_synthesized
+                        && !region_cropped
+                        && !downscaled
+                    {
+                        clean_screenshot_rel = primary_screenshot_rel.clone();
+                        clean_png_for_dual = Some(traj_png);
+                    }
+                }
+
+                let need_separate_clean = som_drawn
+                    || grid_drawn
+                    || wireframe_synthesized
+                    || region_cropped
+                    || downscaled;
+                if need_separate_clean {
+                    if let Some(raw_clean) = pre_render_clean_png {
+                        let (cw, ch) = crate::trajectory::image_dimensions_from_bytes(&raw_clean)
+                            .unwrap_or((capture.width.max(1), capture.height.max(1)));
+                        let masked_clean_opt = if !privacy_active && !traj_mask_boxes.is_empty() {
+                            let scaled_masks: Vec<BBox> = traj_mask_boxes
+                                .iter()
+                                .map(|&b| scale_bbox_between(b, disp_w, disp_h, cw, ch))
+                                .collect();
+                            tokio::task::spawn_blocking(move || {
+                                mask_png_regions(&raw_clean, &scaled_masks)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                        } else {
+                            Some(raw_clean)
+                        };
+                        if let Some(clean_bytes) = masked_clean_opt {
+                            let (ext, mime) = if clean_bytes.starts_with(&[0xFF, 0xD8]) {
+                                ("jpg", "image/jpeg")
+                            } else {
+                                ("png", "image/png")
+                            };
+                            clean_screenshot_rel = self.trajectory.stage_artifact(
+                                "screenshot_clean",
+                                "observe_clean",
+                                ext,
+                                mime,
+                                &clean_bytes,
+                                Some(cw),
+                                Some(ch),
+                            );
+                            if let Some(dh) = crate::trajectory::compute_dhash64(&clean_bytes) {
+                                frame_dhash_hex = Some(format!("{dh:016x}"));
+                            }
+                            clean_png_for_dual = Some(clean_bytes);
+                        }
+                    }
+                }
+
+                if let Some(ref rgb_img) = cached_rgb {
+                    luma_mean_opt = Some(compute_mean_luma_rgb(rgb_img));
+                } else if let Some(ref clean_bytes) = clean_png_for_dual {
+                    if let Ok(dyn_img) = image::load_from_memory(clean_bytes) {
+                        let rgb = dyn_img.to_rgb8();
+                        luma_mean_opt = Some(compute_mean_luma_rgb(&rgb));
+                    }
                 }
             }
-            let ax_payload = json!({
+
+            let appearance = match luma_mean_opt {
+                Some(luma) => appearance_from_luma(luma as f32),
+                None => "unknown",
+            };
+            let ax_screenshot_skew_ms: Option<u64> = match (cap_done_at, ax_done_at) {
+                (Some(c), Some(a)) => {
+                    let diff = if a >= c {
+                        a.duration_since(c)
+                    } else {
+                        c.duration_since(a)
+                    };
+                    Some(u64::try_from(diff.as_millis()).unwrap_or(u64::MAX))
+                }
+                _ => None,
+            };
+            let screen_moving = wait_stable_meta
+                .as_ref()
+                .and_then(|ws| ws.get("settled").and_then(Value::as_bool))
+                .is_some_and(|settled| !settled)
+                || ax_screenshot_skew_ms.is_some_and(|ms| ms > 1500);
+
+            let display_val = json!({
+                "pixel_width": disp_w,
+                "pixel_height": disp_h,
+                "point_width": capture.geometry.point_width,
+                "point_height": capture.geometry.point_height,
+                "scale_factor": capture.geometry.scale,
+                "density_dpi": capture.geometry.density_dpi,
+                "orientation": capture.geometry.orientation,
+                "rotation": capture.geometry.rotation,
+            });
+            let render_flags = json!({
+                "som_drawn": som_drawn,
+                "grid_drawn": grid_drawn,
+                "wireframe_synthesized": wireframe_synthesized,
+                "pii_redacted": !redacted_bboxes_px.is_empty(),
+                "pii_redacted_count": redacted_bboxes_px.len(),
+                "region_cropped": region_cropped,
+                "downscaled": downscaled,
+                "clean_screenshot_artifact": clean_screenshot_rel,
+            });
+            let ax_sync = json!({
+                "screen_moving": screen_moving,
+                "ax_screenshot_skew_ms": ax_screenshot_skew_ms,
+                "reused_prev_ax": false,
+                "frame_dhash": frame_dhash_hex,
+                "ax_quality": ax_quality_val,
+            });
+            let mut ax_payload = json!({
                 "observation_id": obs_id,
                 "width": disp_w,
                 "height": disp_h,
                 "foreground_package": capture.foreground_package,
+                "foreground_app": capture.foreground_package,
                 "flag_secure": capture.flag_secure,
                 "elements_source": elements_source,
+                "display": display_val,
+                "appearance": appearance,
+                "luma_mean": luma_mean_opt,
+                "render_flags": render_flags,
+                "redacted_bboxes_px": redacted_bboxes_px,
+                "ax_sync": ax_sync,
+                "ime_bounds": ime_bounds,
+                "keyboard_visible": ime_bounds.is_some(),
+                "permission_dialog": perm_dialog,
                 "elements": traj_elements,
                 "ax_nodes": traj_ax_nodes,
                 "toasts": traj_toasts,
             });
+            if let Some(ref vraw) = vision_raw_opt {
+                ax_payload["vision_raw"] = serde_json::to_value(vraw).unwrap_or(Value::Null);
+            }
             self.trajectory
                 .stage_json_artifact("ax_tree", "observe_ax", &ax_payload);
+
+            // P1 Opt-In Dual Capture: when `observe()` skipped ONNX Vision (e.g. AX-only `auto`)
+            // and `AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE=1` is set, run AetherUI ONNX in a
+            // detached background task on the post-redaction clean frame with zero latency impact.
+            if crate::trajectory::trajectory_dual_capture_enabled()
+                && !vision_ran_detector
+                && !capture.capture_blocked
+                && !capture.flag_secure
+                && !any_sensitive_pkg
+                && !screen_blank
+                && !isolate_host_onnx_cache
+                && onnx_compiled()
+                && onnx_model_available(None)
+            {
+                if let (Some(session_dir), Some(clean_bytes)) =
+                    (self.trajectory.active_session_dir(), clean_png_for_dual)
+                {
+                    let obs_id_bg = obs_id.clone();
+                    let dhash_bg = frame_dhash_hex.clone();
+                    let fg_bg = capture.foreground_package.clone();
+                    tokio::task::spawn_blocking(move || {
+                        if let Ok(dyn_img) = image::load_from_memory(&clean_bytes) {
+                            let rgb = dyn_img.to_rgb8();
+                            let (rw, rh) = rgb.dimensions();
+                            if let Ok(Some(mut snap)) =
+                                detect_aether_ui_raw_only_rgb(&rgb, None, true)
+                            {
+                                scale_vision_raw_between(&mut snap, rw, rh, disp_w, disp_h);
+                                let sidecar = json!({
+                                    "kind": "vision_raw_async",
+                                    "observation_id": obs_id_bg,
+                                    "frame_dhash": dhash_bg,
+                                    "foreground_app": fg_bg,
+                                    "generated_at": Utc::now().to_rfc3339(),
+                                    "vision_raw": snap,
+                                });
+                                let _ = crate::trajectory::TrajectoryCollector::write_sidecar_json_to_session_dir(
+                                    &session_dir,
+                                    &format!("vision_raw_async_{obs_id_bg}"),
+                                    &sidecar,
+                                );
+                            }
+                        }
+                    });
+                }
+            }
         }
 
         let diff_val = if opts.include_diff {
@@ -3201,6 +3670,7 @@ impl AndroidClient {
             sha256: sha256.clone(),
             width: disp_w,
             height: disp_h,
+            foreground_package: capture.foreground_package.clone(),
             elements: elements.clone(),
             ax_nodes: raw_ax_nodes,
             ime_bounds,

@@ -1223,18 +1223,88 @@ impl AndroidClient {
 
         // Stage pre-execution context (pre_observation_id, foreground_app, resolved_target) into
         // the active trajectory step before executing the action.
+        let mut traj_pre_obs_id: Option<String> = None;
+        let mut traj_pre_fg: Option<String> = fg_pkgs.first().cloned();
+        let mut traj_pre_ax_count: Option<usize> = None;
+        let mut traj_resolved_bbox_px: Option<[i32; 4]> = None;
+        let mut traj_resolved_source: Option<String> = None;
+        let mut traj_resolved_role: Option<String> = None;
         if self.trajectory.is_enabled() {
-            if let Some(pre_obs_id) = self
-                .last_obs
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|o| o.observation_id.clone())
-            {
-                self.trajectory.stage_pre_observation_id(pre_obs_id);
+            let last_snap = self.last_obs.lock().unwrap().clone();
+            if let Some(ref prev) = last_snap {
+                traj_pre_obs_id = Some(prev.observation_id.clone());
+                traj_pre_ax_count = Some(prev.ax_nodes.len());
+                if traj_pre_fg.is_none() {
+                    traj_pre_fg = prev.foreground_package.clone();
+                }
+                self.trajectory
+                    .stage_pre_observation_id(prev.observation_id.clone());
             }
-            if let Some(fg) = fg_pkgs.first() {
+            if let Some(ref fg) = traj_pre_fg {
                 self.trajectory.stage_foreground_app(fg.clone());
+            }
+            if let Some(idx) = resolved_target_idx {
+                if let Some(node) = resolved_ax_nodes.get(idx) {
+                    if node.bounds.width > 0 && node.bounds.height > 0 {
+                        traj_resolved_bbox_px = Some([
+                            node.bounds.x,
+                            node.bounds.y,
+                            node.bounds.width,
+                            node.bounds.height,
+                        ]);
+                    }
+                    if !node.role.is_empty() {
+                        traj_resolved_role = Some(node.role.clone());
+                    }
+                    traj_resolved_source = Some("ax".to_string());
+                }
+            }
+            if traj_resolved_bbox_px.is_none() {
+                if let (Some(prev), Some(raw_ref)) = (&last_snap, &req.element_ref) {
+                    let (base_ref, _) = parse_generation_pinned_ref(raw_ref);
+                    if let Some(el) = prev
+                        .elements
+                        .iter()
+                        .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                    {
+                        if el.bounds.width > 0 && el.bounds.height > 0 {
+                            traj_resolved_bbox_px =
+                                Some([el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height]);
+                        }
+                        if !el.role.is_empty() {
+                            traj_resolved_role = Some(el.role.clone());
+                        }
+                        if !el.source.is_empty() {
+                            traj_resolved_source = Some(el.source.clone());
+                        }
+                    }
+                }
+            }
+            if traj_resolved_bbox_px.is_none() {
+                if let (Some((rx, ry)), Some(prev)) = (resolved_xy, &last_snap) {
+                    if let Some(el) = prev
+                        .elements
+                        .iter()
+                        .filter(|e| {
+                            e.bounds.width > 0
+                                && e.bounds.height > 0
+                                && rx >= e.bounds.x
+                                && ry >= e.bounds.y
+                                && rx < e.bounds.x.saturating_add(e.bounds.width)
+                                && ry < e.bounds.y.saturating_add(e.bounds.height)
+                        })
+                        .min_by_key(|e| i64::from(e.bounds.width) * i64::from(e.bounds.height))
+                    {
+                        traj_resolved_bbox_px =
+                            Some([el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height]);
+                        if !el.role.is_empty() {
+                            traj_resolved_role = Some(el.role.clone());
+                        }
+                        if !el.source.is_empty() {
+                            traj_resolved_source = Some(el.source.clone());
+                        }
+                    }
+                }
             }
             if let Some((rx, ry)) = resolved_xy {
                 let kind = if req.element_ref.is_some() {
@@ -1246,6 +1316,9 @@ impl AndroidClient {
                 } else {
                     "coordinates"
                 };
+                if traj_resolved_source.is_none() {
+                    traj_resolved_source = Some(kind.to_string());
+                }
                 self.trajectory.stage_resolved_target(json!({
                     "kind": kind,
                     "ref": req.element_ref,
@@ -1253,6 +1326,9 @@ impl AndroidClient {
                     "label": resolved_label,
                     "x": rx,
                     "y": ry,
+                    "bbox_px": traj_resolved_bbox_px,
+                    "role": traj_resolved_role,
+                    "source": traj_resolved_source,
                 }));
             }
         }
@@ -2242,6 +2318,51 @@ impl AndroidClient {
                             u64::try_from(obs_after_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                         );
                     }
+                }
+                if self.trajectory.is_enabled() {
+                    let post_snap = self.last_obs.lock().unwrap().clone();
+                    let post_obs_id = post_snap
+                        .as_ref()
+                        .map(|o| o.observation_id.clone())
+                        .filter(|id| traj_pre_obs_id.as_deref() != Some(id.as_str()));
+                    let post_fg = post_snap
+                        .as_ref()
+                        .and_then(|o| o.foreground_package.clone());
+                    let foreground_changed = match (&traj_pre_fg, &post_fg) {
+                        (Some(a), Some(b)) if post_obs_id.is_some() => Some(a != b),
+                        _ => None,
+                    };
+                    let post_ax_changed = match (traj_pre_ax_count, post_snap.as_ref()) {
+                        (Some(pre_n), Some(post)) if post_obs_id.is_some() => {
+                            Some(pre_n != post.ax_nodes.len())
+                        }
+                        _ => None,
+                    };
+                    let selector_or_intent = if let Some(ref sel) = req.selector {
+                        sel.clone()
+                    } else if let Some(ref r) = req.element_ref {
+                        Value::String(r.clone())
+                    } else if let Some(ref lbl) = req.label {
+                        Value::String(lbl.clone())
+                    } else {
+                        Value::String(act_name.clone())
+                    };
+                    let mut fb = json!({
+                        "action": act_name,
+                        "pre_observation_id": traj_pre_obs_id,
+                        "post_observation_id": post_obs_id,
+                        "resolved_point_px": resolved_xy.map(|(x, y)| json!([x, y])),
+                        "resolved_bbox_px": traj_resolved_bbox_px,
+                        "resolved_source": traj_resolved_source,
+                        "resolved_role": traj_resolved_role,
+                        "selector_or_intent": selector_or_intent,
+                        "foreground_changed": foreground_changed,
+                        "post_ax_changed": post_ax_changed,
+                    });
+                    if let Some(obj) = fb.as_object_mut() {
+                        obj.retain(|_, v| !v.is_null());
+                    }
+                    self.trajectory.stage_action_feedback(fb);
                 }
                 Ok(data)
             }
