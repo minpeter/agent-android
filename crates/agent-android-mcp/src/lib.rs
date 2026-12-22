@@ -23,19 +23,26 @@ pub use resources::{
     list_mcp_resource_templates, list_mcp_resources, render_live_mirror_resource_html,
 };
 pub use schema_compat::{
-    SchemaProfile, SchemaViolation, normalize_schema_for_profile, validate_catalog,
-    validate_schema_for_profile,
+    ArgumentValidationError, CATALOG_BUDGET_BYTES_COMPACT, CATALOG_BUDGET_BYTES_FULL,
+    CODEX_COMPACTION_THRESHOLD_BYTES, CompileResult, Decoder, Enforcement, Fidelity,
+    MAX_SCHEMA_DEPTH, SchemaDiagnostic, SchemaProfile, SchemaViolation, TargetProfileSpec,
+    canonical_json_string, canonical_tool_definition_hash, canonicalize_json, closest_match,
+    compile_schema_for_profile, decode_arguments_for_schema, is_valid_tool_name,
+    normalize_schema_for_profile, sanitize_error_snippet, validate_arguments_against_source,
+    validate_catalog, validate_schema_for_profile,
 };
 pub use schemas::{
-    AudioListenParams, BenchParams, COMPACT_TOOL_SUFFIXES, ClientElicitationCaps, ElicitationError,
-    ElicitationField, ElicitationFieldKind, ElicitationOutcome, ElicitationSchema, EstopParams,
-    EvalParams, FlowParams, MAX_TASKS, ManageWorkflowsParams, McpToolDefinition, McpToolExecution,
-    OtgParams, QaParams, RELATED_TASK_META_KEY, SteeringParams, TASK_DEFAULT_TTL_MS,
+    AudioListenParams, BenchParams, COMPACT_TOOL_SUFFIXES, CanvasActionSchema,
+    ClientElicitationCaps, CompiledToolCatalog, ElicitationError, ElicitationField,
+    ElicitationFieldKind, ElicitationOutcome, ElicitationSchema, EstopParams, EvalParams,
+    FlowParams, MAX_TASKS, ManageWorkflowsParams, McpToolDefinition, McpToolExecution,
+    NoArgsParams, OtgParams, QaParams, RELATED_TASK_META_KEY, SteeringParams, TASK_DEFAULT_TTL_MS,
     TASK_MAX_TTL_MS, TASK_TOOL_SUFFIXES, TaskError, TaskOutcome, TaskRegistry, TaskSnapshot,
     TaskStatus, ToolProfile, VdisplayParams, VisionDagParams, VisualAssertParams,
-    VisualQueryParams, build_elicitation_complete_notification, build_form_elicitation_request,
-    build_tool_definitions_for_profile, build_url_elicitation_request, filter_tools,
-    filter_tools_for_profile, iso8601_utc, parse_elicitation_result, tool_supports_task,
+    VisualQueryParams, build_compiled_tool_catalog, build_elicitation_complete_notification,
+    build_form_elicitation_request, build_tool_definitions_for_profile,
+    build_url_elicitation_request, filter_tools, filter_tools_for_profile, iso8601_utc,
+    parse_elicitation_result, tool_supports_task,
 };
 pub use server::{
     BoundedSessionManager, ELICITATION_TIMEOUT_SECS, HTTP_REQUEST_DEADLINE_SECS, HTTP_TOKEN_ENV,

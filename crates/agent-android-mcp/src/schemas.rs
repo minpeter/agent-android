@@ -12,7 +12,7 @@ use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::schema_compat::{SchemaProfile, normalize_schema_for_profile};
+use crate::schema_compat::{Decoder, SchemaProfile, canonicalize_json, compile_schema_for_profile};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpToolDefinition {
@@ -193,9 +193,15 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
     }
 }
 
+// Empty parameter contract for genuine no-argument tools (e.g. `android_capabilities`; §1.1, C01).
+// Intentionally uses a non-doc comment so `schemars` emits `{"type":"object","additionalProperties":false}`
+// without a redundant root `description` field.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NoArgsParams {}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EmptySessionParams {
-    /// Optional target Android device serial.
+    /// Target Android device serial (optional when only one device is attached).
     pub serial: Option<String>,
     /// Private per-worker key for cooperative control_lock coordination.
     pub session_key: Option<String>,
@@ -386,128 +392,83 @@ pub struct PullParams {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ActParams {
-    /// Action: tap, double_tap, long_press, fill, swipe, drag, pinch, scroll, set_slider, multi_touch, uhid_key, uhid_mouse, type_text, press_key, press_button, home, back, rotate, vdisplay, display_power, launch_app, terminate_app, push_file. `display_power` turns the physical panel on/off via `power_on` (auto-restored to on at session end).
+    /// tap|double_tap|long_press|fill|swipe|drag|pinch|scroll|set_slider|multi_touch|stroke|strokes|svg_path|uhid_key|uhid_mouse|type_text|press_key|press_button|home|back|rotate|vdisplay|display_power|launch_app|terminate_app|push_file
     pub action: String,
-    /// Target device serial (required when multiple Android devices are attached).
     pub serial: Option<String>,
-    /// Target X coordinate (in `coord_space`; default physical pixels).
     pub x: Option<f64>,
-    /// Target Y coordinate (in `coord_space`; default physical pixels).
     pub y: Option<f64>,
-    /// End X coordinate for `swipe` / `drag`.
     pub x2: Option<f64>,
-    /// End Y coordinate for `swipe` / `drag`.
     pub y2: Option<f64>,
-    /// Coordinate space for `x`/`y`: `pixels` (default), `points` (dp), `normalized` (`0..1`), or `vlm1000` (`0..1000`).
+    /// pixels|points|normalized|vlm1000
     pub coord_space: Option<String>,
-    /// Element ref from the latest `android_observe` (e.g. `@e5` or generation-pinned `@e5#g3`).
+    /// Observe ref (@e5).
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
-    /// Cross-platform AX selector DSL or plain label text (e.g. `"Search settings"` or `role=button label~="Next"`).
+    /// AX selector DSL or label.
     pub selector: Option<String>,
-    /// Optional expected label hint for ref/coordinate safety verification.
+    /// Expected label check.
     pub label: Option<String>,
-    /// Text to input for `type_text` or `fill` (supports full Unicode/Korean via IME-safe clipboard paste with automatic clipboard restore).
+    /// Text for type_text/fill.
     pub text: Option<String>,
-    /// Direction for `swipe` / `scroll` (`up`, `down`, `left`, `right`, `back`, `home_bar`) or `rotate` (`portrait`, `landscape`, `auto`).
+    /// Swipe/scroll/rotate dir.
     pub direction: Option<String>,
-    /// Gesture duration in seconds (for `swipe` / `drag`).
     pub duration: Option<f64>,
-    /// Press hold duration in seconds (for `tap` / `long_press`).
     pub hold: Option<f64>,
-    /// Key name or Android keycode for `press_key` (e.g. `back`, `home`, `enter`, `tab`, `del`, `app_switch`, `volume_up`).
+    /// Key name/keycode.
     pub key: Option<String>,
-    /// Hardware button name for `press_button` (`home`, `back`, `recents`, `power`, `volume_up`, `volume_down`).
+    /// Hardware button.
     pub button: Option<String>,
-    /// Repeat count for `press_key` / `press_button` / `scroll`.
     pub count: Option<u32>,
-    /// Android package name for `launch_app` / `terminate_app` (e.g. `com.android.settings`).
+    /// Android package.
     pub package: Option<String>,
-    /// Optional explicit component (`pkg/.Activity`) for `launch_app`.
     pub component: Option<String>,
-    /// Deep-link or `http(s)` URI to open via `launch_app`.
     pub uri: Option<String>,
-    /// Force-stop the app before launching (`launch_app`).
     pub kill_existing: Option<bool>,
-    /// Start activity with FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK (fresh app home screen).
     pub clear_task: Option<bool>,
-    /// Dismiss soft keyboard via BACK before swipe/scroll when IME is shown (default: true).
     pub dismiss_ime: Option<bool>,
-    /// Typing transport for `type_text`/`fill`: `auto` (default, IME-safe Unicode), `adb`, `clipboard`, or `uhid`.
+    /// auto|adb|clipboard|uhid
     pub type_method: Option<String>,
-    /// Clear existing text in the focused field before typing (`type_text` / `fill`).
     pub clear: Option<bool>,
-    /// Press Enter/submit after typing (`type_text` / `fill`).
     pub submit: Option<bool>,
-    /// Read back the focused AX field after `type_text`/`fill` to confirm text landed.
     pub verify: Option<bool>,
-    /// Target selector to scroll until visible (`action="scroll"`).
+    /// Scroll target selector.
     pub until: Option<String>,
-    /// Maximum scroll iterations when `until` is set.
     pub max_steps: Option<usize>,
-    /// Pin the action to a specific `observation_id` (fails with `STALE_OBSERVATION` if screen changed).
     pub observation_id: Option<String>,
-    /// Explicit confirmation flag for risky actions when required by policy.
     pub confirm_risky: Option<bool>,
     pub call_guard: Option<bool>,
     pub banner_guard: Option<bool>,
-    /// Automatically capture a post-action observation and attach it under `observation`.
+    /// Capture and return a fresh post-action observation when `true`.
     pub observe_after: Option<bool>,
-    /// Delay in seconds before capturing `observe_after`.
     pub observe_delay: Option<f64>,
-    /// Optional PNG path strictly confined inside private runtime dir (for observe_after).
     pub observe_output_path: Option<String>,
-    /// Draw Cobalt `#3A5CFF` Set-of-Mark badges on the `observe_after` screenshot.
     pub som: Option<bool>,
-    /// Scale factor for `pinch` (e.g. 1.5 zoom in, 0.5 zoom out).
     pub scale: Option<f64>,
-    /// Interpolation step count for `drag` / `pinch`.
     pub steps: Option<usize>,
-    /// Optional target display ID (e.g. headless VirtualDisplay).
     pub display_id: Option<u32>,
-    /// VirtualDisplay width in pixels (default 1080, used by `action="vdisplay"`).
     pub width: Option<u32>,
-    /// VirtualDisplay height in pixels (default 1920, used by `action="vdisplay"`).
     pub height: Option<u32>,
-    /// VirtualDisplay density DPI (default 320, used by `action="vdisplay"`).
     pub dpi: Option<u32>,
-    /// Target panel state for `action="display_power"` (true = on, false = off).
+    /// display_power state.
     pub power_on: Option<bool>,
-    /// Optional idempotency key preventing duplicate replay of confirmed risky actions.
     pub request_id: Option<String>,
-    /// Optional `control_epoch` from `control_lock` acquire/renew/preempt; stale epochs fail closed with EPOCH_MISMATCH.
     pub control_epoch: Option<u64>,
-    /// Slider target raw progress value (`action="set_slider"`).
     pub value: Option<f64>,
-    /// Slider target percentage `0..=100` (`action="set_slider"`).
     pub percent: Option<f64>,
-    /// Relative mouse X delta (`action="uhid_mouse"`, `-127..=127`).
     pub dx: Option<i32>,
-    /// Relative mouse Y delta (`action="uhid_mouse"`, `-127..=127`).
     pub dy: Option<i32>,
-    /// Vertical scroll wheel delta (`action="uhid_mouse"`, `-127..=127`).
     pub wheel: Option<i32>,
-    /// Horizontal pan delta (`action="uhid_mouse"`, `-127..=127`).
     pub pan: Option<i32>,
-    /// HID mouse button bitmask (`action="uhid_mouse"`).
     pub buttons: Option<u8>,
-    /// Multi-finger gesture plan JSON for `action="multi_touch"` (`{"steps":[{"t_ms":0,"pointer_id":0,"action":"down","x":100,"y":200},...]}`).
+    /// Multi-touch plan object.
     pub touch_plan: Option<Value>,
-    /// Continuous multi-point waypoints (`[[x, y], ...]` or `[{"x", "y"}, ...]`) for `action="stroke"`.
     pub points: Option<Vec<Value>>,
-    /// Batched multi-stroke list (`[{"points": [[x,y],...], "duration": 0.25, "steps": 24}, ...]`) for `action="strokes"`.
     pub strokes: Option<Vec<Value>>,
-    /// W3C SVG path `d` string (`M/L/H/V/C/S/Q/T/A/Z`) flattened and drawn for `action="svg_path"`.
     pub svg_path: Option<String>,
-    /// Pause between consecutive strokes in milliseconds for `action="strokes"` / `action="svg_path"` (default: `20`, max: `2000`).
     pub gap_ms: Option<u64>,
-    /// Local source file path for `action="push_file"` (strictly confined inside `<runtime_dir>/uploads/`).
     pub local_path: Option<String>,
-    /// Remote destination path for `action="push_file"`.
     pub remote_path: Option<String>,
-    /// Optional single-use human approval token issued by the local operator approval broker.
     pub approval_token: Option<String>,
-    /// Optional cryptographic HMAC-bound single-use `ApprovalReceipt` required under `AGENT_ANDROID_APPROVAL_MODE=broker_required`.
     pub approval_receipt: Option<Value>,
     pub session_key: Option<String>,
 }
@@ -518,14 +479,18 @@ pub struct BatchStepSchema {
     #[serde(rename = "ref")]
     pub element_ref: Option<String>,
     pub selector: Option<String>,
+    pub label: Option<String>,
     pub x: Option<f64>,
     pub y: Option<f64>,
     pub x2: Option<f64>,
     pub y2: Option<f64>,
+    pub coord_space: Option<String>,
     pub text: Option<String>,
     pub direction: Option<String>,
     pub duration: Option<f64>,
+    pub hold: Option<f64>,
     pub seconds: Option<f64>,
+    pub count: Option<u32>,
     pub package: Option<String>,
     pub uri: Option<String>,
     pub kill_existing: Option<bool>,
@@ -535,6 +500,12 @@ pub struct BatchStepSchema {
     pub clear: Option<bool>,
     pub submit: Option<bool>,
     pub display_id: Option<u32>,
+    pub local_path: Option<String>,
+    pub remote_path: Option<String>,
+    pub output_path: Option<String>,
+    pub observe_output_path: Option<String>,
+    pub som: Option<bool>,
+    pub grid: Option<bool>,
     pub confirm_risky: Option<bool>,
 }
 
@@ -907,7 +878,7 @@ pub struct SteeringParams {
 pub struct CanvasParams {
     /// Operation: `observe` (default), `act`, or `status`.
     pub op: Option<String>,
-    /// Target devices (`[alias=][platform:]device_id`, e.g. `pixel=android:emulator-5554`, `iphone=ios:00008140-AAAA`).
+    /// Optional target devices (`[alias=][platform:]device_id`); omit to auto-discover all connected devices.
     pub devices: Option<Vec<String>>,
     /// Auto-tiling layout mode (`auto`, `horizontal`, `vertical`, `grid`).
     pub layout: Option<String>,
@@ -941,10 +912,724 @@ pub struct CanvasParams {
     pub session_key: Option<String>,
 }
 
-fn schema_of<T: JsonSchema>(profile: SchemaProfile) -> Value {
+/// Typed schema for one targeted action inside `android_canvas(op="act")`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CanvasActionSchema {
+    /// Action verb (tap, type_text, swipe, home, back, launch_app, ...).
+    pub action: String,
+    /// Target device alias or serial.
+    pub target: Option<String>,
+    /// Namespaced ref (e.g. android:e1).
+    #[serde(rename = "ref")]
+    pub element_ref: Option<String>,
+    pub selector: Option<String>,
+    pub label: Option<String>,
+    pub text: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    pub direction: Option<String>,
+    pub key: Option<String>,
+    pub button: Option<String>,
+    pub package: Option<String>,
+    pub bundle_id: Option<String>,
+    pub duration: Option<f64>,
+    pub hold: Option<f64>,
+    pub clear: Option<bool>,
+    pub submit: Option<bool>,
+    pub confirm_risky: Option<bool>,
+    pub request_id: Option<String>,
+    pub observation_id: Option<String>,
+    pub session_key: Option<String>,
+    pub control_epoch: Option<u64>,
+}
+
+const RUST_NUMERIC_FORMATS: &[&str] = &[
+    "uint", "uint8", "uint16", "uint32", "uint64", "int", "int8", "int16", "int32", "int64",
+    "double", "float",
+];
+
+fn clean_schemars_node(
+    node: &Value,
+    defs: &BTreeMap<String, Value>,
+    is_optional_prop: bool,
+    depth: usize,
+) -> Value {
+    if depth > 24 || matches!(node, Value::Bool(_)) {
+        return serde_json::json!({ "type": "object" });
+    }
+    let Some(map) = node.as_object() else {
+        return node.clone();
+    };
+
+    // Inline local schemars definitions (`#/definitions/...` or `#/$defs/...`).
+    if let Some(Value::String(ref_str)) = map.get("$ref")
+        && let Some(key) = ref_str
+            .strip_prefix("#/definitions/")
+            .or_else(|| ref_str.strip_prefix("#/$defs/"))
+        && let Some(target) = defs.get(key)
+    {
+        let mut inlined = clean_schemars_node(target, defs, false, depth + 1);
+        if let Value::Object(ref mut obj) = inlined
+            && let Some(desc) = map.get("description")
+        {
+            obj.insert("description".into(), desc.clone());
+        }
+        return inlined;
+    }
+
+    // Schemars emits `anyOf: [T, {"type": "null"}]` for `Option<Struct>`.
+    // In Rust, `Option<T>` on a non-required property means optional non-nullable `T`.
+    if is_optional_prop && let Some(Value::Array(variants)) = map.get("anyOf") {
+        let non_null: Vec<&Value> = variants
+            .iter()
+            .filter(|v| {
+                v.as_object()
+                    .and_then(|o| o.get("type"))
+                    .and_then(Value::as_str)
+                    != Some("null")
+            })
+            .collect();
+        if non_null.len() == 1 && variants.len() == 2 {
+            let mut inner = clean_schemars_node(non_null[0], defs, false, depth + 1);
+            if let Value::Object(ref mut obj) = inner
+                && let Some(desc) = map.get("description")
+            {
+                obj.entry("description").or_insert_with(|| desc.clone());
+            }
+            return inner;
+        }
+    }
+
+    let req_set: std::collections::BTreeSet<String> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = Map::new();
+    for (k, v) in map {
+        match k.as_str() {
+            "$schema" | "title" | "definitions" | "$defs" => continue,
+            "format" => {
+                if let Some(fmt) = v.as_str()
+                    && RUST_NUMERIC_FORMATS.contains(&fmt)
+                {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            "additionalProperties" => {
+                // Eliminate bare boolean `additionalProperties: true` emitted by `Map<String, Value>`.
+                if v == &Value::Bool(true) {
+                    continue;
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            "type" => {
+                if is_optional_prop && let Value::Array(types) = v {
+                    let non_null: Vec<&str> = types
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|t| *t != "null")
+                        .collect();
+                    if non_null.len() == 1 && types.len() == 2 {
+                        out.insert("type".into(), Value::String(non_null[0].to_owned()));
+                        continue;
+                    }
+                }
+                out.insert(k.clone(), v.clone());
+            }
+            "properties" => {
+                if let Value::Object(props) = v {
+                    let mut cleaned_props = Map::new();
+                    for (pk, pv) in props {
+                        let is_opt = !req_set.contains(pk);
+                        let mut cp = clean_schemars_node(pv, defs, is_opt, depth + 1);
+                        // Untyped `serde_json::Value` emits `{}` or `{"description": "..."}` with
+                        // no `type`; every such parameter in agent-android is a JSON object.
+                        if let Value::Object(ref mut pobj) = cp
+                            && !pobj.contains_key("type")
+                            && !pobj.contains_key("anyOf")
+                            && !pobj.contains_key("oneOf")
+                        {
+                            pobj.insert("type".into(), Value::String("object".into()));
+                        }
+                        cleaned_props.insert(pk.clone(), cp);
+                    }
+                    out.insert("properties".into(), Value::Object(cleaned_props));
+                }
+            }
+            "items" => {
+                let mut cleaned_item = match v {
+                    Value::Bool(_) => serde_json::json!({ "type": "object" }),
+                    other => clean_schemars_node(other, defs, false, depth + 1),
+                };
+                if let Value::Object(ref mut iobj) = cleaned_item
+                    && !iobj.contains_key("type")
+                    && !iobj.contains_key("anyOf")
+                    && !iobj.contains_key("oneOf")
+                {
+                    iobj.insert("type".into(), Value::String("object".into()));
+                }
+                out.insert("items".into(), cleaned_item);
+            }
+            "required" => {
+                if let Value::Array(arr) = v
+                    && !arr.is_empty()
+                {
+                    let mut sorted: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    sorted.sort();
+                    sorted.dedup();
+                    out.insert(
+                        "required".into(),
+                        Value::Array(sorted.into_iter().map(Value::String).collect()),
+                    );
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    // Close every object that declares `properties` (and empty root objects like `NoArgsParams`).
+    if out.get("type").and_then(Value::as_str) == Some("object") {
+        let has_props = out
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| !p.is_empty());
+        if has_props {
+            out.entry("additionalProperties")
+                .or_insert(Value::Bool(false));
+        } else if depth == 0 {
+            out.remove("properties");
+            out.remove("required");
+            out.insert("additionalProperties".into(), Value::Bool(false));
+        }
+    }
+
+    Value::Object(out)
+}
+
+fn attach_enum(schema: &mut Value, prop: &str, values: &[&str]) {
+    if let Some(prop_obj) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.get_mut(prop))
+        .and_then(Value::as_object_mut)
+    {
+        prop_obj.insert(
+            "enum".into(),
+            Value::Array(
+                values
+                    .iter()
+                    .map(|s| Value::String((*s).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+/// Build the Layer-1 canonical semantic source schema for tool `suffix`.
+fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
     let raw = serde_json::to_value(schema_for!(T))
-        .unwrap_or_else(|_| serde_json::json!({ "type": "object" }));
-    normalize_schema_for_profile(&raw, profile)
+        .unwrap_or_else(|_| serde_json::json!({ "type": "object", "additionalProperties": false }));
+    let mut defs = BTreeMap::new();
+    if let Some(map) = raw.as_object() {
+        for container in ["$defs", "definitions"] {
+            if let Some(Value::Object(entries)) = map.get(container) {
+                for (k, v) in entries {
+                    defs.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let mut schema = clean_schemars_node(&raw, &defs, false, 0);
+
+    // Attach honest closed-set enums and typed sub-schemas.
+    match suffix {
+        "control_lock" => {
+            attach_enum(
+                &mut schema,
+                "operation",
+                &["status", "acquire", "renew", "preempt", "release", "wait"],
+            );
+        }
+        "observe" => {
+            attach_enum(
+                &mut schema,
+                "elements_mode",
+                &["auto", "ax", "vision", "ocr", "none"],
+            );
+            attach_enum(&mut schema, "camera_facing", &["front", "back", "external"]);
+            attach_enum(&mut schema, "video_codec", &["h264", "h265", "hevc", "av1"]);
+            attach_enum(
+                &mut schema,
+                "decoder_preference",
+                &[
+                    "auto",
+                    "pure_rust_h264",
+                    "ffmpeg_vaapi",
+                    "ffmpeg_video_toolbox",
+                    "ffmpeg_nvdec",
+                    "ffmpeg_software",
+                ],
+            );
+        }
+        "find" => {
+            attach_enum(&mut schema, "method", &["template", "feature", "color"]);
+            attach_enum(
+                &mut schema,
+                "order_by",
+                &["score", "horizontal", "vertical", "area"],
+            );
+        }
+        "act" => {
+            attach_enum(
+                &mut schema,
+                "coord_space",
+                &["pixels", "points", "normalized", "vlm1000"],
+            );
+            attach_enum(
+                &mut schema,
+                "type_method",
+                &["auto", "adb", "clipboard", "uhid"],
+            );
+        }
+        "logcat" => {
+            attach_enum(&mut schema, "action", &["start", "read", "stop", "status"]);
+        }
+        "record" => {
+            attach_enum(&mut schema, "action", &["start", "stop", "status"]);
+        }
+        "dnd" => {
+            attach_enum(
+                &mut schema,
+                "action",
+                &["status", "on", "off", "priority", "alarms", "none"],
+            );
+        }
+        "connect" => {
+            attach_enum(
+                &mut schema,
+                "action",
+                &[
+                    "list",
+                    "connect",
+                    "connect-mdns",
+                    "disconnect",
+                    "remove",
+                    "pair",
+                    "enable-tcpip",
+                    "switch-usb",
+                ],
+            );
+        }
+        "fill_secret" => {
+            attach_enum(
+                &mut schema,
+                "provider",
+                &["in_memory", "env", "keychain", "cli_vault"],
+            );
+        }
+        "audio_listen" => {
+            attach_enum(&mut schema, "source", &["mic", "playback", "auto"]);
+        }
+        "manage_workflows" => {
+            attach_enum(
+                &mut schema,
+                "action",
+                &["list", "enable", "disable", "reset"],
+            );
+            attach_enum(
+                &mut schema,
+                "group",
+                &[
+                    "core",
+                    "input",
+                    "vision",
+                    "safety",
+                    "diagnostics",
+                    "flow_eval",
+                ],
+            );
+        }
+        "otg" => {
+            attach_enum(
+                &mut schema,
+                "action",
+                &[
+                    "probe",
+                    "start_accessory",
+                    "key",
+                    "mouse",
+                    "abs_touch",
+                    "tap",
+                ],
+            );
+        }
+        "vdisplay" => {
+            attach_enum(
+                &mut schema,
+                "action",
+                &[
+                    "create", "capture", "handoff", "park", "unpark", "destroy", "list",
+                ],
+            );
+        }
+        "bench" => {
+            attach_enum(
+                &mut schema,
+                "suite",
+                &["eval", "corpus", "safety", "latency", "all"],
+            );
+            attach_enum(
+                &mut schema,
+                "category",
+                &[
+                    "contacts",
+                    "clock",
+                    "calendar",
+                    "notes",
+                    "files",
+                    "settings",
+                    "messaging",
+                    "finance_ledger",
+                    "recipes",
+                    "media",
+                    "tasks",
+                    "cross_app",
+                ],
+            );
+        }
+        "estop" => {
+            attach_enum(&mut schema, "action", &["status"]);
+        }
+        "steering" => {
+            attach_enum(&mut schema, "action", &["peek"]);
+        }
+        "canvas" => {
+            attach_enum(&mut schema, "op", &["observe", "act", "status"]);
+            attach_enum(
+                &mut schema,
+                "layout",
+                &["auto", "horizontal", "vertical", "grid"],
+            );
+            attach_enum(&mut schema, "elements_mode", &["auto", "ax", "ocr", "none"]);
+            // Replace untyped `Map<String, Value>` array items with typed closed `CanvasActionSchema`.
+            let item_schema = semantic_source_schema::<CanvasActionSchema>("_canvas_action");
+            if let Some(actions_prop) = schema
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+                .and_then(|p| p.get_mut("actions"))
+                .and_then(Value::as_object_mut)
+            {
+                actions_prop.insert("items".into(), item_schema);
+            }
+        }
+        _ => {}
+    }
+
+    canonicalize_json(&schema)
+}
+
+/// Compiled MCP tool catalog together with Layer-1 semantic source schemas and Layer-3 decoders.
+pub struct CompiledToolCatalog {
+    pub tools: Vec<McpToolDefinition>,
+    pub source_schemas: BTreeMap<String, Value>,
+    pub decoders: BTreeMap<String, Decoder>,
+}
+
+/// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`),
+/// returning compiled wire definitions alongside their Layer-1 source schemas and decoders.
+pub fn build_compiled_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    let ctrl_note = if control_enabled {
+        "Control is enabled for this session."
+    } else {
+        "Read-only session: mutating calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut tools = Vec::with_capacity(41);
+    let mut source_schemas = BTreeMap::new();
+    let mut decoders = BTreeMap::new();
+
+    let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
+        let name = format!("{prefix}{suffix}");
+        let (title, annotations) = tool_metadata(suffix);
+        let compiled = compile_schema_for_profile(&source_schema, profile);
+        let wire_schema = compiled
+            .wire_schema
+            .unwrap_or_else(|| canonicalize_json(&source_schema));
+        source_schemas.insert(name.clone(), source_schema);
+        decoders.insert(name.clone(), compiled.decoder);
+        tools.push(McpToolDefinition {
+            name,
+            title: Some(title.to_string()),
+            description: desc,
+            input_schema: wire_schema,
+            annotations: Some(annotations),
+            execution: tool_supports_task(suffix).then(|| McpToolExecution {
+                task_support: "optional".to_string(),
+            }),
+        });
+    };
+
+    push_tool(
+        "devices",
+        "List connected USB and Wireless ADB Android device serials. Use only when you need raw serial strings or mDNS wireless endpoints. Do not use to capture multi-device tiled screenshots (use android_canvas directly, which auto-discovers connected devices) or check foreground app/screen state (use android_status). Returns device serials, connection state, and optional mDNS services. Read-only.".into(),
+        semantic_source_schema::<DevicesParams>("devices"),
+    );
+    push_tool(
+        "capabilities",
+        "Inspect active Rust Android bridge capabilities and policy flags. Use when verifying whether control, helper DEX, scrcpy, OCR/Vision, or safety gates are available in this session. Do not use for live device state or attached serials; use android_status or android_devices instead. Returns bridge feature flags and read-only status. Takes no arguments; read-only.".into(),
+        semantic_source_schema::<NoArgsParams>("capabilities"),
+    );
+    push_tool(
+        "status",
+        "Inspect Android device status, display geometry, foreground package, lock/auth/call/banner state, and FLAG_SECURE. Use before interacting or after an unknown outcome to check screen readiness without taking a screenshot. Do not use to capture UI elements or pixels; use android_observe or android_read instead. Returns device state JSON. Read-only.".into(),
+        semantic_source_schema::<EmptySessionParams>("status"),
+    );
+    push_tool(
+        "control_lock",
+        format!(
+            "Inspect, acquire, renew, preempt, release, or FIFO-wait for exclusive device control lock. Use when coordinating multi-agent access or recovering from CONTROL_LOCKED. Do not use to pause for a human (use android_pause) or wait for UI/unlock readiness (use android_wait_ready). Returns lock holder, TTL, and fencing control_epoch. {ctrl_note}"
+        ),
+        semantic_source_schema::<ControlLockParams>("control_lock"),
+    );
+    push_tool(
+        "apps",
+        "List installed Android packages with optional name/query filter. Use when finding a package name before calling android_act(action=\"launch_app\"). Do not use to inspect icons on the current home screen (use android_icons) or launch an app (use android_act). Returns matching package IDs and labels. Read-only.".into(),
+        semantic_source_schema::<AppsParams>("apps"),
+    );
+    push_tool(
+        "icons",
+        "Read launcher and app icon layout from the foreground Accessibility tree. Use when inspecting home-screen or app-drawer shortcuts and bounds. Do not use to list all installed packages (use android_apps) or capture a full screen with @eN refs (use android_observe). Returns icon labels and bounding boxes. Read-only.".into(),
+        semantic_source_schema::<EmptySessionParams>("icons"),
+    );
+    push_tool(
+        "ax",
+        "Dump raw or compacted Android Accessibility hierarchy nodes (`compact=false` for full raw node tree) without taking a screenshot. Use when you need raw AX tree structure/XML-style hierarchy without pixels. Do not use for simplified screen text reading (use android_read), screenshots/@eN tap refs (use android_observe), or filtered selector search (use android_find). Returns AX node array with bounds and centers. Read-only; passwords redacted.".into(),
+        semantic_source_schema::<AxParams>("ax"),
+    );
+    push_tool(
+        "push",
+        format!(
+            "Push a local file onto the Android device under /data/local/tmp/ or /sdcard/Download/. Use when uploading test fixtures, media, or APKs to the phone. Do not use to download files from the phone; use android_pull instead. Returns transfer status and remote path. local_path must stay inside <runtime_dir>/uploads/. {ctrl_note}"
+        ),
+        semantic_source_schema::<PushParams>("push"),
+    );
+    push_tool(
+        "pull",
+        "Pull a remote file from the Android device to an owner-only 0600 local file. Use when retrieving screenshots, logs, exports, or artifacts stored on the phone. Do not use to upload files to the device; use android_push instead. Returns local file path and byte count. Read-only; local_path is confined to the runtime directory.".into(),
+        semantic_source_schema::<PullParams>("pull"),
+    );
+    push_tool(
+        "observe",
+        "Capture the Android screen image and extract interactive @e1..@eN element refs via Helper DEX AX, Vision, or OCR fallback. Use before tapping or typing so you can pass pinned @eN refs to android_act. Do not use for zero-screenshot state checks (use android_status), AX-only reads (use android_read), or multi-device tiled capture (use android_canvas). Returns observation_id, refs_generation, elements, and optional inline image. Read-only; refuses raw pixels on FLAG_SECURE.".into(),
+        semantic_source_schema::<ObserveParams>("observe"),
+    );
+    push_tool(
+        "act",
+        format!(
+            "Perform one Android UI or device action (tap, double_tap, long_press, fill, type_text, swipe, drag, pinch, scroll, set_slider, press_key, press_button, home, back, rotate, display_power, launch_app, terminate_app, stroke, multi_touch). Use for single interactive steps with pinned @eN refs or selectors. Do not use for typing stored secrets (use android_fill_secret), multi-step sequences (use android_batch or android_script), or raw USB HID (use android_otg). Returns action outcome and optional post-action observation. Never auto-retry outcome=unknown. {ctrl_note}"
+        ),
+        semantic_source_schema::<ActParams>("act"),
+    );
+    push_tool(
+        "batch",
+        format!(
+            "Execute an ordered list of Android actions, sleeps, and observes in one tool call with {{{{arg}}}} template expansion. Use for deterministic multi-step sequences without branching logic. Do not use for single actions (use android_act), conditional logic/loops (use android_script), or Maestro YAML flows (use android_flow). Returns per-step outcomes and optional final observation. Halts immediately on outcome=unknown. {ctrl_note}"
+        ),
+        semantic_source_schema::<BatchParams>("batch"),
+    );
+    push_tool(
+        "pause",
+        "Release active injected touches/keys so the human operator can interact with the phone directly. Use when handing temporary physical control to the user without triggering a hard stop. Do not use for waiting on authentication completion (use android_wait_auth) or inspecting E-STOP state (use android_estop). Returns release confirmation. Does not latch a persistent manual stop.".into(),
+        semantic_source_schema::<PauseParams>("pause"),
+    );
+    push_tool(
+        "wait",
+        "Poll until a UI postcondition matches (text, gone_text, selector, screen_changed, or composable condition AST) or timeout expires. Use after an action when waiting for navigation, loading spinners, or dialogs to settle. Do not use for human login/biometric handoff (use android_wait_auth) or lock/device readiness (use android_wait_ready). Returns matched state and elapsed time. Read-only; supports optional MCP task execution.".into(),
+        semantic_source_schema::<WaitParams>("wait"),
+    );
+    push_tool(
+        "wait_auth",
+        "Hand off Keyguard, BiometricPrompt, OTP, or FLAG_SECURE authentication screens to the human owner and wait until unlocked or expected UI appears. Use whenever an auth/login/biometric wall blocks automation. Do not use for generic UI loading waits (use android_wait) or control-lock waits (use android_wait_ready). Returns handoff completion status. Read-only; never guess credentials.".into(),
+        semantic_source_schema::<WaitAuthParams>("wait_auth"),
+    );
+    push_tool(
+        "wait_ready",
+        "Zero-screenshot readiness wait until control_lock is free, screen is unlocked, unpaused, and outside sensitive/auth screens. Use before starting an automation workflow or when waiting for another worker's lock with optional auto_acquire. Do not use to wait for specific app text/selectors (use android_wait) or manual login handoff (use android_wait_auth). Returns readiness snapshot and optional acquired lock. auto_acquire requires control enabled.".into(),
+        semantic_source_schema::<WaitReadyParams>("wait_ready"),
+    );
+    push_tool(
+        "doctor",
+        "Run host prerequisite checks and optional live Android device readiness diagnostics (ADB, geometry, Helper DEX, UIAUTOMATION_CONFLICT). Use when troubleshooting environment or connection failures. Do not use to export a full redacted diagnostic bundle/timeline (use android_diagnose) or run QA checks (use android_qa). Returns structured check results. Read-only.".into(),
+        semantic_source_schema::<DoctorParams>("doctor"),
+    );
+    push_tool(
+        "read",
+        "Read normalized, human-readable screen text and interactive element summaries (Helper DEX with uiautomator fallback) without capturing pixels. Use for low-token visible copy inspection. Do not use for raw Accessibility hierarchy tree dumps (use android_ax), screenshots/@eN refs (use android_observe), or targeted selector/visual lookup (use android_find). Returns compacted elements with centers. Read-only; password fields redacted.".into(),
+        semantic_source_schema::<ReadParams>("read"),
+    );
+    push_tool(
+        "find",
+        "Find UI targets by Accessibility selector DSL or locate visual targets via pure-Rust NCC template, ORB feature, or RGB color matching. Use when locating specific elements or matching an icon/color template without invoking a VLM. Do not use for natural-language visual reasoning (use android_visual_assert or android_visual_query) or full screen snapshots (use android_observe). Returns ordered matches with bounds and scores. Read-only; template paths confined to runtime dir.".into(),
+        semantic_source_schema::<FindParams>("find"),
+    );
+    push_tool(
+        "logcat",
+        "Start, cursor-read, inspect status, or stop the resident Android logcat ring buffer. Use when debugging app crashes, ANRs, or backend events emitted to Android logs. Do not use for full host/device diagnostic bundles; use android_diagnose instead. Returns log lines with cursor sequence or buffer status. Output text is untrusted data; output_path is confined to runtime dir.".into(),
+        semantic_source_schema::<LogcatParams>("logcat"),
+    );
+    push_tool(
+        "record",
+        format!(
+            "Start, stop, or inspect Android screen recording to an owner-only 0600 MP4 file. Use when capturing video evidence of a UI repro or test run. Do not use for single-frame screenshots; use android_observe instead. Returns recording state and confined MP4 path. start/stop mutate device state. {ctrl_note}"
+        ),
+        semantic_source_schema::<RecordParams>("record"),
+    );
+    push_tool(
+        "script",
+        format!(
+            "Run an embedded QuickJS automation script using the synchronous android.* / phone.* SDK in one call, or list/show saved scripts. Use for loops, branching, or multi-step workflows that would otherwise take many round-trips. Do not use for a single UI action (use android_act) or Maestro YAML flows (use android_flow). Returns script evaluation value and logs. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED). {ctrl_note}"
+        ),
+        semantic_source_schema::<ScriptParams>("script"),
+    );
+    push_tool(
+        "dnd",
+        format!(
+            "Inspect or change Android Do Not Disturb mode (status, on, off, priority, alarms, none). Use when silencing notifications during automated runs or checking current zen mode. Do not use for generic device settings navigation; use android_act instead. Returns current/updated zen_mode. Reports DND_UNSUPPORTED honestly on Android 8-9; mutations require control. {ctrl_note}"
+        ),
+        semantic_source_schema::<DndParams>("dnd"),
+    );
+    push_tool(
+        "connect",
+        format!(
+            "Manage ADB wireless and USB endpoints (list, connect, connect-mdns, disconnect, remove, pair, enable-tcpip, switch-usb). Use when pairing or connecting over Wireless Debugging or switching transports. Do not use just to list currently attached ADB serials; use android_devices instead. Returns endpoint state. Non-list actions require control. {ctrl_note}"
+        ),
+        semantic_source_schema::<ConnectParams>("connect"),
+    );
+    push_tool(
+        "diagnose",
+        "Collect a secret-redacted 0600 diagnostic JSON bundle (with optional HTML report, replay timeline, or OTLP trace export) inside the private runtime directory. Use when gathering shareable incident diagnostics after failures. Do not use for quick prerequisite checks (use android_doctor) or live log streaming (use android_logcat). Returns bundle summary and confined export paths. Read-only.".into(),
+        semantic_source_schema::<DiagnoseParams>("diagnose"),
+    );
+    push_tool(
+        "fill_secret",
+        format!(
+            "Inject a host-stored secret by alias into a target input field without ever exposing the raw value to the model or logs. Use for passwords, API keys, or credentials stored in the local secret provider. Do not use for ordinary non-sensitive text input; use android_act(action=\"type_text\"|\"fill\") instead. Returns injection outcome without echoing the secret. Refuses auth/keyguard/FLAG_SECURE and blocked packages; requires allowed_packages or allow_any_non_sensitive and an active control lease. {ctrl_note}"
+        ),
+        semantic_source_schema::<FillSecretParams>("fill_secret"),
+    );
+    push_tool(
+        "qa",
+        "Run the zero-mutation read-only QA verification matrix against the connected Android device. Use when smoke-testing bridge health, AX, screenshot, and read-only contracts end-to-end. Do not use for custom TaskEval assertions (use android_eval) or offline benchmarks (use android_bench). Returns per-check QA pass/fail report. Read-only; supports optional MCP task execution.".into(),
+        semantic_source_schema::<QaParams>("qa"),
+    );
+    push_tool(
+        "eval",
+        "Evaluate a deterministic TaskEval JSON postcondition spec (foreground package, text, selectors) against live device state. Use when grading task completion with structured assertions. Do not use for polling until a condition becomes true (use android_wait) or running multi-step flows (use android_flow). Returns pass/fail assertion results. Read-only.".into(),
+        semantic_source_schema::<EvalParams>("eval"),
+    );
+    push_tool(
+        "audio_listen",
+        "Capture device audio (mic, playback, or auto), apply an RMS silence gate, and optionally transcribe speech locally via Whisper. Use when verifying spoken TTS output, media playback, or voice prompts on the device. Do not use for visual inspection; use android_observe instead. Returns audio metrics and optional transcript. Read-only; reports AUDIO_UNSUPPORTED honestly on API < 30.".into(),
+        semantic_source_schema::<AudioListenParams>("audio_listen"),
+    );
+    push_tool(
+        "manage_workflows",
+        "List, enable, disable, or reset dynamic MCP workflow tool groups (core, input, vision, safety, diagnostics, flow_eval). Use when scoping or restoring the active MCP tool catalog for a session. Do not use to check device capabilities; use android_capabilities instead. Returns active group list and revision. Emits notifications/tools/list_changed when modified; manage_workflows itself always stays enabled.".into(),
+        semantic_source_schema::<ManageWorkflowsParams>("manage_workflows"),
+    );
+    push_tool(
+        "visual_assert",
+        "Evaluate a yes/no natural-language visual assertion against a PII-redacted screenshot using an opt-in VLM. Use only when deterministic AX/selector/template checks cannot verify visual appearance. Do not use for open-ended Q&A or click grounding (use android_visual_query) or deterministic template matching (use android_find). Returns boolean verdict and rationale. Read-only; requires allow_vlm=true and VLM config; refuses FLAG_SECURE/sensitive apps.".into(),
+        semantic_source_schema::<VisualAssertParams>("visual_assert"),
+    );
+    push_tool(
+        "visual_query",
+        format!(
+            "Run an opt-in PII-redacted VLM visual question, visual click grounding (ground=true), or grounded action execution (execute=true). Use when AX elements are missing (e.g., canvas/WebView/game UI) and VLM reasoning is needed. Do not use for pass/fail visual assertions (use android_visual_assert) or deterministic AX actions (use android_act). Returns answer, grounded target, and optional execution result. Requires allow_vlm=true; refuses FLAG_SECURE/sensitive apps; execute=true requires control. {ctrl_note}"
+        ),
+        semantic_source_schema::<VisualQueryParams>("visual_query"),
+    );
+    push_tool(
+        "vision_dag",
+        format!(
+            "Parse and execute a declarative multi-engine Vision DAG over a privacy-redacted screenshot and UI elements. Use for structured multi-stage visual routing pipelines with optional reactive execution (execute=true). Do not use for single template matches (use android_find) or single VLM queries (use android_visual_query). Returns node traversal trace and optional actions. Refuses FLAG_SECURE/sensitive apps; execute=true requires control. {ctrl_note}"
+        ),
+        semantic_source_schema::<VisionDagParams>("vision_dag"),
+    );
+    push_tool(
+        "otg",
+        format!(
+            "Probe USB AOAv2 OTG hardware (probe) or inject low-level USB HID keyboard/mouse/absolute touch input. Use only when ADB input is unavailable and a physical AOAv2 OTG link is attached. Do not use for normal ADB UI automation; use android_act instead. Returns probe info or HID dispatch status. probe is read-only; HID actions require control. {ctrl_note}"
+        ),
+        semantic_source_schema::<OtgParams>("otg"),
+    );
+    push_tool(
+        "vdisplay",
+        format!(
+            "Manage a headless non-secure Android VirtualDisplay (list, capture, create, handoff, park, unpark, destroy). Use when isolating background app automation onto a virtual display without disturbing the physical screen. Do not use to observe the main physical display; use android_observe instead. Returns display_id and metadata. list/capture are read-only; lifecycle mutations require control. {ctrl_note}"
+        ),
+        semantic_source_schema::<VdisplayParams>("vdisplay"),
+    );
+    push_tool(
+        "cameras",
+        "List device cameras via scrcpy camera enumeration (id, facing, supported sizes, and fps_ranges). Use before calling android_observe with camera_facing or camera_id. Do not use to capture a screen or camera frame; use android_observe instead. Returns camera descriptor array. Read-only.".into(),
+        semantic_source_schema::<EmptySessionParams>("cameras"),
+    );
+    push_tool(
+        "flow",
+        format!(
+            "Parse and execute a declarative Maestro-compatible YAML or JSON flow against live device state with optional {{{{KEY}}}} variable substitution. Use when running reusable end-to-end Maestro flow files. Do not use for single actions (use android_act), QuickJS scripts (use android_script), or simple JSON step batches (use android_batch). Returns flow execution report. Supports optional MCP task execution. {ctrl_note}"
+        ),
+        semantic_source_schema::<FlowParams>("flow"),
+    );
+    push_tool(
+        "bench",
+        "Run deterministic offline benchmark suites (eval, corpus, safety, latency, or all) with optional category filter and JUnit XML export. Use when validating agent-android regressions or measuring latency p95 gates. Do not use for live device health checks (use android_qa) or single TaskEval checks (use android_eval). Returns benchmark summary metrics. Read-only; supports optional MCP task execution.".into(),
+        semantic_source_schema::<BenchParams>("bench"),
+    );
+    push_tool(
+        "estop",
+        "Inspect Emergency Stop (E-STOP) latch status (action=\"status\"). Use to check whether a human operator has halted AI mutations. Do not use to trigger or clear a manual stop (OPERATOR_ONLY; use local CLI `agent-android stop` / `agent-android resume`) or for temporary handoff (use android_pause). Returns active flag, reason, and timestamp. Read-only.".into(),
+        semantic_source_schema::<EstopParams>("estop"),
+    );
+    push_tool(
+        "steering",
+        "Inspect queued human-in-the-loop steering instructions (action=\"peek\"). Use to read guidance left by the human operator during a run. Do not use to push steering messages (OPERATOR_ONLY) or wait for auth handoff (use android_wait_auth). Returns pending steering notes fenced as untrusted text. Read-only.".into(),
+        semantic_source_schema::<SteeringParams>("steering"),
+    );
+    push_tool(
+        "canvas",
+        format!(
+            "Capture a tiled multi-device contact-sheet screenshot (op=\"observe\"), run concurrent multi-device actions (op=\"act\"), or inspect fleet status (op=\"status\") via agent-canvas/v1. Auto-discovers connected devices when `devices` is omitted (call directly without android_devices first). Do not use for single-device observation or actions; use android_observe and android_act instead. Returns composite PNG with namespaced refs (android:<serial>:e1) and per-device timeout isolation. op=\"act\" requires control. {ctrl_note}"
+        ),
+        semantic_source_schema::<CanvasParams>("canvas"),
+    );
+
+    CompiledToolCatalog {
+        tools,
+        source_schemas,
+        decoders,
+    }
 }
 
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
@@ -953,69 +1638,7 @@ pub fn build_tool_definitions_for_profile(
     control_enabled: bool,
     profile: SchemaProfile,
 ) -> Vec<McpToolDefinition> {
-    let ctrl_note = if control_enabled {
-        "Control is ENABLED for this session."
-    } else {
-        "READ-ONLY session: mutating calls fail closed with CONTROL_DISABLED."
-    };
-
-    let t = |suffix: &str, desc: String, schema: Value| {
-        let (title, annotations) = tool_metadata(suffix);
-        McpToolDefinition {
-            name: format!("{prefix}{suffix}"),
-            title: Some(title.to_string()),
-            description: desc,
-            input_schema: schema,
-            annotations: Some(annotations),
-            execution: tool_supports_task(suffix).then(|| McpToolExecution {
-                task_support: "optional".to_string(),
-            }),
-        }
-    };
-
-    vec![
-        t("devices", "List connected USB / Wireless ADB Android devices and optional mDNS services.".into(), schema_of::<DevicesParams>(profile)),
-        t("capabilities", "Inspect active Rust Android bridge capabilities (embedded helper DEX, scrcpy, OCR/Vision, safety gates).".into(), schema_of::<EmptySessionParams>(profile)),
-        t("status", "Inspect Android device status, display geometry, foreground app, auth/call/banner, and FLAG_SECURE state.".into(), schema_of::<EmptySessionParams>(profile)),
-        t("control_lock", "Inspect, acquire, renew, preempt, release, or event-driven FIFO wait for exclusive device control lock (acquire/renew/preempt return a fencing `control_epoch`).".into(), schema_of::<ControlLockParams>(profile)),
-        t("apps", "List installed Android packages (read-only).".into(), schema_of::<AppsParams>(profile)),
-        t("icons", "Read foreground launcher/app icon layout from Accessibility tree.".into(), schema_of::<EmptySessionParams>(profile)),
-        t("ax", "Read Accessibility tree elements of the foreground Android app.".into(), schema_of::<AxParams>(profile)),
-        t("push", format!("Push a local file onto Android under /data/local/tmp/ or /sdcard/Download/. ({ctrl_note})"), schema_of::<PushParams>(profile)),
-        t("pull", "Pull a remote Android file to a local 0600 file (read-only).".into(), schema_of::<PullParams>(profile)),
-        t("observe", "Capture Android screen PNG + @e1..@eN elements (Helper DEX AX / Vision / OCR fallback) with optional Cobalt #3A5CFF SoM badges and inline JPEG.".into(), schema_of::<ObserveParams>(profile)),
-        t("act", format!("Perform an Android input or app action (tap, swipe, scroll, IME-safe Korean type_text, fill, press_key, display_power, launch_app, terminate_app). ({ctrl_note})"), schema_of::<ActParams>(profile)),
-        t("batch", format!("Execute a sequence of Android actions/sleeps/observes with {{{{arg}}}} expansion (halts immediately on outcome=unknown). ({ctrl_note})"), schema_of::<BatchParams>(profile)),
-        t("pause", "Release active injected inputs for human interaction without latching a persistent manual stop (run `agent-android stop` locally to halt AI mutations and `agent-android resume` to restore).".into(), schema_of::<PauseParams>(profile)),
-        t("wait", "Poll until text/selector/screen-change postcondition matches or timeout expires.".into(), schema_of::<WaitParams>(profile)),
-        t("wait_auth", "Hand off Keyguard, BiometricPrompt, or FLAG_SECURE screen to human owner and wait for completion.".into(), schema_of::<WaitAuthParams>(profile)),
-        t("wait_ready", "Zero-screenshot readiness wait: waits until control_lock is free, unlocked, unpaused, and outside user-blocked/auth screens.".into(), schema_of::<WaitReadyParams>(profile)),
-        t("doctor", "Run host prerequisites and optional Android device readiness diagnostics (including UIAUTOMATION_CONFLICT detection).".into(), schema_of::<DoctorParams>(profile)),
-        t("read", "Read normalized Android Accessibility tree (embedded helper DEX -> uiautomator fallback; passwords redacted).".into(), schema_of::<ReadParams>(profile)),
-        t("find", "Find Android Accessibility elements matching a selector DSL query, or locate visual targets via pure-Rust NCC / ORB feature template_path or color_rgb matching (method=template|feature|color).".into(), schema_of::<FindParams>(profile)),
-        t("logcat", "Start, cursor-read, inspect, or stop the resident Android logcat ring buffer.".into(), schema_of::<LogcatParams>(profile)),
-        t("record", "Record the Android screen to an owner-only 0600 MP4 file (start, stop, status).".into(), schema_of::<RecordParams>(profile)),
-        t("script", format!("Run an embedded QuickJS Code Mode automation script (`android.*` / `phone.*` SDK) in one call. ({ctrl_note})"), schema_of::<ScriptParams>(profile)),
-        t("dnd", format!("Inspect or switch Android Do Not Disturb (restores prior zen_mode; reports DND_UNSUPPORTED honestly on Android 8-9). ({ctrl_note})"), schema_of::<DndParams>(profile)),
-        t("connect", "List, connect, connect-mdns, disconnect, remove, pair, enable-tcpip, or switch-usb Android debugging endpoints.".into(), schema_of::<ConnectParams>(profile)),
-        t("diagnose", "Collect a secret-redacted 0600 diagnostic JSON bundle (plus optional HTML/timeline/OTLP exports) inside the private runtime directory.".into(), schema_of::<DiagnoseParams>(profile)),
-        t("fill_secret", format!("Type a stored secret (by alias) into a target field without ever exposing the value; refuses auth/keyguard/FLAG_SECURE and user-blocked packages and requires a package allowlist or allow_any_non_sensitive. ({ctrl_note})"), schema_of::<FillSecretParams>(profile)),
-        t("qa", "Run the zero-mutation read-only QA matrix against the device.".into(), schema_of::<QaParams>(profile)),
-        t("eval", "Evaluate a deterministic TaskEval JSON postcondition spec against live device state (read-only).".into(), schema_of::<EvalParams>(profile)),
-        t("audio_listen", "Capture device audio (honest AUDIO_UNSUPPORTED on API < 30), apply RMS silence gate, and optionally transcribe locally (read-only).".into(), schema_of::<AudioListenParams>(profile)),
-        t("manage_workflows", "List, enable, disable, or reset dynamic MCP workflow tool groups (`core`, `input`, `vision`, `safety`, `diagnostics`, `flow_eval`) and emit `notifications/tools/list_changed`.".into(), schema_of::<ManageWorkflowsParams>(profile)),
-        t("visual_assert", "Strictly opt-in, PII-redacted VLM visual assertion (fails closed with VLM_NOT_CONFIGURED / FLAG_SECURE_BLOCKED / BLOCKED_SENSITIVE_APP).".into(), schema_of::<VisualAssertParams>(profile)),
-        t("visual_query", format!("Strictly opt-in, PII-redacted VLM visual query, action grounding (`ground=true`), or grounded execution (`execute=true`; fails closed with VLM_NOT_CONFIGURED / FLAG_SECURE_BLOCKED / BLOCKED_SENSITIVE_APP). ({ctrl_note})"), schema_of::<VisualQueryParams>(profile)),
-        t("vision_dag", format!("Parse and execute a declarative multi-engine Vision DAG against a privacy-redacted screenshot and UI elements (`execute=true` runs reactive action loop; refuses FLAG_SECURE and sensitive apps). ({ctrl_note})"), schema_of::<VisionDagParams>(profile)),
-        t("otg", format!("Probe USB AOAv2 OTG devices (`probe`, read-only) or inject HID keyboard/mouse input (`key`/`mouse`). ({ctrl_note})"), schema_of::<OtgParams>(profile)),
-        t("vdisplay", format!("Manage headless non-secure VirtualDisplay (`list`/`capture` read-only; `create`/`handoff`/`park`/`unpark`/`destroy` gated by control policy). ({ctrl_note})"), schema_of::<VdisplayParams>(profile)),
-        t("cameras", "List device cameras via scrcpy enumeration (`id`, `facing`, `sizes`, `fps_ranges`; read-only).".into(), schema_of::<EmptySessionParams>(profile)),
-        t("flow", format!("Parse and execute a declarative Maestro-compatible YAML/JSON flow against live device state. ({ctrl_note})"), schema_of::<FlowParams>(profile)),
-        t("bench", "Run offline deterministic benchmark suites (`eval`, `corpus`, `safety`, `latency`, `all`; read-only).".into(), schema_of::<BenchParams>(profile)),
-        t("estop", "Inspect Emergency Stop status (`status`); triggering or clearing a manual stop is OPERATOR_ONLY (use local CLI `agent-android stop` / `agent-android resume`).".into(), schema_of::<EstopParams>(profile)),
-        t("steering", "Inspect queued human-in-the-loop steering guidance (`action=\"peek\"`, read-only; `push` is OPERATOR_ONLY).".into(), schema_of::<SteeringParams>(profile)),
-        t("canvas", format!("Multi-device `--canvas` orchestrator (`agent-canvas/v1`): `op=\"observe\"` captures N devices concurrently into one auto-tiled composite PNG + unified namespaced element tree (`android:<serial>:e1`, `android:e1`, `ios:<udid>:e2`) with per-device timeout isolation; `op=\"act\"` dispatches concurrent multi-device actions ({ctrl_note}); `op=\"status\"` inspects fleet locks/taint/quarantine/estop."), schema_of::<CanvasParams>(profile)),
-    ]
+    build_compiled_tool_catalog(prefix, control_enabled, profile).tools
 }
 
 /// Keep only the tools in `tool_profile` (`prefix` is the active `android_` / `phone_` prefix).
