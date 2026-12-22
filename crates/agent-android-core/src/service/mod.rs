@@ -1117,20 +1117,29 @@ impl AndroidClient {
             owner_process,
             ttl_override: None,
         })?;
-        if let AdmitOutcome::AutoAcquired {
-            ref snapshot,
-            ref previous,
-            control_epoch,
-        } = outcome
-        {
-            self.record_observed_epoch(session_key, control_epoch);
-            if self.trajectory.is_enabled() {
-                self.trajectory.on_lock_acquired_with_prev(
-                    snapshot,
-                    previous.as_ref(),
-                    trajectory_source,
-                );
+        match outcome {
+            AdmitOutcome::AutoAcquired {
+                ref snapshot,
+                ref previous,
+                control_epoch,
+            } => {
+                self.record_observed_epoch(session_key, control_epoch);
+                if self.trajectory.is_enabled() {
+                    self.trajectory.on_lock_acquired_with_prev(
+                        snapshot,
+                        previous.as_ref(),
+                        trajectory_source,
+                    );
+                }
             }
+            AdmitOutcome::AlreadyHeld {
+                renewed: true,
+                snapshot: Some(ref snapshot),
+                ..
+            } if self.trajectory.is_enabled() => {
+                self.trajectory.on_lock_renewed(snapshot);
+            }
+            _ => {}
         }
         Ok(outcome)
     }

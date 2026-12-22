@@ -238,6 +238,7 @@ pub enum AdmitOutcome {
         mode: LeaseMode,
         renewed: bool,
         control_epoch: u64,
+        snapshot: Option<crate::trajectory::TrajectoryLockSnapshot>,
     },
     /// Lock was free and `LockPolicy::Auto` atomically acquired a new short sliding lease.
     AutoAcquired {
@@ -1189,6 +1190,7 @@ impl ControlLock {
                 mode: active.mode,
                 renewed: false,
                 control_epoch: active.epoch,
+                snapshot: None,
             });
         }
 
@@ -1206,6 +1208,7 @@ impl ControlLock {
                         mode: existing.mode,
                         renewed: false,
                         control_epoch: existing.epoch,
+                        snapshot: None,
                     });
                 }
                 // Re-check under status()'s locked reclamation so a freshly acquired lease
@@ -1234,6 +1237,7 @@ impl ControlLock {
                         mode: fresh.mode,
                         renewed: false,
                         control_epoch: fresh.epoch,
+                        snapshot: None,
                     });
                 }
             }
@@ -1294,10 +1298,12 @@ impl ControlLock {
                             ..existing
                         };
                         self.write_lease(&updated)?;
+                        let snapshot = Self::stored_to_trajectory_snapshot(&updated);
                         return Ok(AdmitOutcome::AlreadyHeld {
                             mode: LeaseMode::Auto,
                             renewed: true,
                             control_epoch: updated.epoch,
+                            snapshot: Some(snapshot),
                         });
                     }
                 }
@@ -1305,6 +1311,7 @@ impl ControlLock {
                     mode: existing.mode,
                     renewed: false,
                     control_epoch: existing.epoch,
+                    snapshot: None,
                 });
             }
 
@@ -2090,6 +2097,7 @@ mod tests {
                 mode: LeaseMode::Auto,
                 renewed: true,
                 control_epoch,
+                snapshot: Some(_),
             } if control_epoch == epoch1
         ));
 

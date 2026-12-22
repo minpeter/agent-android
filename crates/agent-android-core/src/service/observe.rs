@@ -2115,6 +2115,7 @@ impl AndroidClient {
             CoreResult<(agent_android_protocol::AxDumpResult, Vec<String>)>,
         > = None;
 
+        let cap_t0 = Instant::now();
         let capture = if opts.wait_stable {
             let timeout =
                 Duration::from_secs_f64(opts.stable_timeout.unwrap_or(4.0).clamp(0.3, 30.0));
@@ -2286,6 +2287,15 @@ impl AndroidClient {
                 )
                 .await?
         };
+        if self.trajectory.is_enabled() {
+            self.trajectory.stage_step_timing(
+                "screencapture",
+                u64::try_from(cap_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            if let Some(ref fg) = capture.foreground_package {
+                self.trajectory.stage_foreground_app(fg.clone());
+            }
+        }
 
         // Physical display dimensions (`capture.geometry`) are the authoritative coordinate space
         // for touch injection and Accessibility bounds. Downscaled live video captures (`scrcpy` /
@@ -2335,6 +2345,7 @@ impl AndroidClient {
 
         let mut onnx_vision_error: Option<String> = None;
 
+        let elements_t0 = Instant::now();
         if !capture.capture_blocked && mode != "none" {
             let need_ax =
                 matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down);
@@ -2716,6 +2727,13 @@ impl AndroidClient {
             }
         }
 
+        if self.trajectory.is_enabled() && !capture.capture_blocked && mode != "none" {
+            self.trajectory.stage_step_timing(
+                "ax_and_vision",
+                u64::try_from(elements_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+        }
+
         // Prune empty structural containers and non-clickable SystemUI status/nav chrome
         // before ref stabilization & SoM rendering so observe payloads stay compact and SoM
         // badges never pile up on invisible wrapper views or status bar icons.
@@ -2876,6 +2894,7 @@ impl AndroidClient {
             (0, 0, disp_w, disp_h)
         };
         let budget_cfg = ImageBudgetConfig::default();
+        let render_t0 = Instant::now();
         let (final_png, sha256, inline_block, inline_image_size) = if !final_png.is_empty() {
             let need_som = opts.som && !elements.is_empty();
             let need_grid = opts.grid;
@@ -3009,6 +3028,12 @@ impl AndroidClient {
 
         let seq = self.obs_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let obs_id = format!("obs_{seq}_{}", &sha256[..8]);
+        if self.trajectory.is_enabled() {
+            self.trajectory.stage_step_timing(
+                "render",
+                u64::try_from(render_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+        }
 
         let saved_path = if !final_png.is_empty() {
             let path = match validated_out {
