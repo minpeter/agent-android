@@ -1527,13 +1527,13 @@ fn float_to_json_int(n: &serde_json::Number) -> Option<serde_json::Number> {
     if !f.is_finite() || f.fract() != 0.0 {
         return None;
     }
-    if f >= 0.0 && f < 18446744073709551616.0 {
+    if (0.0..18446744073709551616.0).contains(&f) {
         let u = f as u64;
         if (u as f64) == f {
             return Some(serde_json::Number::from(u));
         }
     }
-    if f >= (i64::MIN as f64) && f < 9223372036854775808.0 {
+    if ((i64::MIN as f64)..9223372036854775808.0).contains(&f) {
         let i = f as i64;
         if (i as f64) == f {
             return Some(serde_json::Number::from(i));
@@ -1632,7 +1632,9 @@ fn validate_arg_node(
                 path: path.into(),
                 message: format!("Value at '{path}' does not satisfy any allowed schema branch."),
                 retryable: true,
-                retry_hint: format!("Provide a value matching one of the allowed types at '{path}'."),
+                retry_hint: format!(
+                    "Provide a value matching one of the allowed types at '{path}'."
+                ),
                 allowed_values: None,
                 did_you_mean: None,
             }));
@@ -1653,7 +1655,9 @@ fn validate_arg_node(
                     "Value at '{path}' matched {matched} oneOf branch(es); expected exactly 1."
                 ),
                 retryable: true,
-                retry_hint: format!("Provide a value matching exactly one allowed variant at '{path}'."),
+                retry_hint: format!(
+                    "Provide a value matching exactly one allowed variant at '{path}'."
+                ),
                 allowed_values: None,
                 did_you_mean: None,
             }));
@@ -1782,7 +1786,9 @@ fn validate_arg_node(
                     Box::new(ArgumentValidationError {
                         code: "INVALID_PARAMS".into(),
                         path: path.into(),
-                        message: format!("Schema pattern at '{path}' could not be compiled safely."),
+                        message: format!(
+                            "Schema pattern at '{path}' could not be compiled safely."
+                        ),
                         retryable: false,
                         retry_hint: "Simplify the schema regex pattern.".into(),
                         allowed_values: None,
@@ -1811,9 +1817,7 @@ fn validate_arg_node(
             return Err(Box::new(ArgumentValidationError {
                 code: "INVALID_PARAMS".into(),
                 path: path.into(),
-                message: format!(
-                    "Field '{path}' value '{preview}' is not a valid '{fmt}' format."
-                ),
+                message: format!("Field '{path}' value '{preview}' is not a valid '{fmt}' format."),
                 retryable: true,
                 retry_hint: format!("Provide a valid '{fmt}' string for '{path}'."),
                 allowed_values: None,
@@ -2955,30 +2959,34 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "clock": "한글:00:00Z" }))
-                .is_err()
+            validate_arguments_against_source(
+                "test_tool",
+                &src,
+                &json!({ "clock": "한글:00:00Z" })
+            )
+            .is_err()
         );
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "email": "not-an-email" }))
-                .is_err()
+            validate_arguments_against_source(
+                "test_tool",
+                &src,
+                &json!({ "email": "not-an-email" })
+            )
+            .is_err()
         );
         // const
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "kind": "v2" }))
-                .is_err()
+            validate_arguments_against_source("test_tool", &src, &json!({ "kind": "v2" })).is_err()
         );
         // exclusiveMinimum / exclusiveMaximum / multipleOf
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.0 }))
-                .is_err()
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.0 })).is_err()
         );
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 1.0 }))
-                .is_err()
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 1.0 })).is_err()
         );
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.3 }))
-                .is_err()
+            validate_arguments_against_source("test_tool", &src, &json!({ "ratio": 0.3 })).is_err()
         );
         // uniqueItems
         assert!(
@@ -2987,8 +2995,7 @@ mod tests {
         );
         // minProperties / maxProperties
         assert!(
-            validate_arguments_against_source("test_tool", &src, &json!({ "meta": {} }))
-                .is_err()
+            validate_arguments_against_source("test_tool", &src, &json!({ "meta": {} })).is_err()
         );
         assert!(
             validate_arguments_against_source(
@@ -3052,7 +3059,8 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let observe_json = serde_json::to_value(agent_android_core::ObserveOptions::default()).unwrap();
+        let observe_json =
+            serde_json::to_value(agent_android_core::ObserveOptions::default()).unwrap();
         let step_props = batch_schema["properties"]["steps"]["items"]["properties"]
             .as_object()
             .unwrap();

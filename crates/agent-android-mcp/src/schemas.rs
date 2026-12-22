@@ -1487,6 +1487,7 @@ pub struct CompiledToolCatalog {
 
 /// Compile one tool entry into `catalog`, failing closed (withholding the tool and recording
 /// diagnostics in `blocked_tools`) whenever the target profile rejects the schema.
+#[allow(clippy::too_many_arguments)]
 pub fn push_compiled_tool(
     catalog: &mut CompiledToolCatalog,
     name: String,
