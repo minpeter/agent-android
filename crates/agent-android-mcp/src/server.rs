@@ -11065,7 +11065,18 @@ mod tests {
             );
 
             // Object form: points: [{"x": 100, "y": 200}, {"x": 300, "y": 400}]
-            let obj_res = srv
+            // Use a fresh mock client/server so back-to-back stroke calls never trip the
+            // 50ms action rate limiter on fast CI runners.
+            let obj_tmp = tempfile::tempdir().unwrap();
+            let obj_client = Arc::new(AndroidClient::mock(
+                true,
+                false,
+                false,
+                None,
+                Some(obj_tmp.path()),
+            ));
+            let obj_srv = McpServer::new(obj_client, "android_", None, profile);
+            let obj_res = obj_srv
                 .call_tool(
                     "android_act",
                     json!({
