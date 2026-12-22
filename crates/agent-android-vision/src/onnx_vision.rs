@@ -1,4 +1,4 @@
-//! Optional Apache-2.0 `minpeter/aether` (`AetherUI-v3.1`) dual-slot UI detector and MIT
+//! Optional Apache-2.0 `minpeter/aether` (`AetherUI-v5`) dual-slot UI detector and MIT
 //! `OmniParser-v2.0` `icon_detect_v3` ONNX runtime support (SHA-256 verified), plus
 //! always-compiled pure-Rust YOLOv8/v9 & D-FINE letterboxing, tensor decoding, concentric
 //! Micro/Macro dedup, and class-agnostic IoU NMS.
@@ -18,41 +18,47 @@ pub const MODEL_DIR_ENV: &str = "AGENT_ANDROID_MODEL_DIR";
 pub const DEFAULT_ONNX_MODEL_FILENAME: &str = "icon_detect_v3.onnx";
 /// Alternate HuggingFace upstream filename for legacy OmniParser users who cached the raw asset.
 pub const LEGACY_OMNIPARSER_ALT_FILENAME: &str = "icon_detect_v3.model.onnx";
-/// Primary fast 1-class `AetherUI` detector slot (`aether-nano-v1.onnx`, Apache-2.0, 12.3 MB).
+/// Primary fast 1-class `AetherUI` detector slot (`aether-v5-fast.onnx`, Apache-2.0, 21.0 MiB).
 pub const AETHER_UI_DETECT_FILENAME: &str = "aether_ui_detect.onnx";
-/// Secondary 10-role semantic `AetherUI` detector slot (`aether-omega-s-v2.onnx`, Apache-2.0, 31.5 MB).
+/// Secondary 10-role semantic `AetherUI` detector slot (`aether-v5-omega-s.onnx`, Apache-2.0, 38.5 MiB).
 pub const AETHER_UI_OMEGA_FILENAME: &str = "aether_ui_omega_detect.onnx";
 
 /// Commit-pinned `minpeter/aether` HuggingFace revision (Apache-2.0).
-pub const PINNED_AETHER_COMMIT: &str = "5af4a28e674303cd26e97a0d55dfd34fd2d18740";
-pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-nano-v1.onnx";
+pub const PINNED_AETHER_COMMIT: &str = "b14d82f868f020aa9fa2e32333743f4c1ddd8ae1";
+pub const PINNED_AETHER_NANO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-nano.onnx";
 pub const PINNED_AETHER_NANO_SHA256: &str =
-    "74e713034f211ac3ac1f5c57cf57e149169237c1b944c9e6dd6eba6e309aa8d2";
-pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-s-v1.onnx";
+    "86672df8233746a08fc2dcb30ad048af95bf77a298560eef41131849f16561c5";
+pub const PINNED_AETHER_FAST_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-fast.onnx";
+pub const PINNED_AETHER_FAST_SHA256: &str =
+    "5b045a01daeb8588288e78b0db27bfee682539564bca61c6703929fd41e40d02";
+pub const PINNED_AETHER_M_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-m.onnx";
+pub const PINNED_AETHER_M_SHA256: &str =
+    "024ba7e39c92af39fadc72e04b71c8b1148ef9d54f63dd82e5191d8c1600bbf0";
+pub const PINNED_AETHER_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-s.onnx";
 pub const PINNED_AETHER_S_SHA256: &str =
-    "7e98b625eaadb09096294d953d7da434d8f9b7b66dad066f62d1b2443087b323";
-pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-pro-v2.onnx";
+    "8bcff63b1470192e16e1662c4e9cf7763ef7dc49ea2e7a4e104e7e8ca5080e58";
+pub const PINNED_AETHER_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-pro-v2.onnx";
 pub const PINNED_AETHER_PRO_SHA256: &str =
     "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a";
-pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-s-v2.onnx";
+pub const PINNED_AETHER_OMEGA_S_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-v5-omega-s.onnx";
 pub const PINNED_AETHER_OMEGA_S_SHA256: &str =
-    "502a02377023a8429731950b81577ea6533d351341fa4b45741437a1ffa589df";
-pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/5af4a28e674303cd26e97a0d55dfd34fd2d18740/aether-omega-pro-v1.onnx";
+    "b97b77a105436947917dc21322b6d5270fa0ba8caed570148198e207c7f7228a";
+pub const PINNED_AETHER_OMEGA_PRO_URL: &str = "https://huggingface.co/minpeter/aether/resolve/b14d82f868f020aa9fa2e32333743f4c1ddd8ae1/aether-omega-pro-v1.onnx";
 pub const PINNED_AETHER_OMEGA_PRO_SHA256: &str =
     "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967";
 
 /// Environment override for AetherUI minimum detection confidence (`0.05..=0.95`).
 pub const AETHER_UI_CONF_ENV: &str = "AGENT_ANDROID_AETHER_CONF";
-/// Default confidence threshold for 1-class `AetherUI` models (`aether-nano-v1`).
-pub const DEFAULT_AETHER_UI_CONF: f32 = 0.60;
-/// Default confidence threshold for 10-role `AetherUI-Omega` models (`aether-omega-s-v2`).
-pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.48;
+/// Default confidence threshold for 1-class `AetherUI` models (`aether-v5-fast`).
+pub const DEFAULT_AETHER_UI_CONF: f32 = 0.50;
+/// Default confidence threshold for 10-role `AetherUI-Omega` models (`aether-v5-omega-s`).
+pub const DEFAULT_AETHER_UI_OMEGA_CONF: f32 = 0.50;
 /// Default IoU dedup threshold for `AetherUI` detections.
 pub const DEFAULT_AETHER_DEDUP_IOU: f64 = 0.50;
 /// Default concentric nested containment dedup threshold for `AetherUI` Micro/Macro pools.
 pub const DEFAULT_AETHER_DEDUP_NESTED: f64 = 0.82;
 
-/// 10 semantic UI roles trained in `AetherUI-Omega` (`aether-omega-s-v2.onnx`).
+/// 10 semantic UI roles trained in `AetherUI-Omega` (`aether-v5-omega-s.onnx`).
 pub const UI_SEMANTIC_ROLES_10: [&str; 10] = [
     "button",
     "icon_button",
@@ -70,6 +76,8 @@ pub const UI_SEMANTIC_ROLES_10: [&str; 10] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AetherModelVariant {
     NanoV1,
+    FastV5,
+    MV5,
     SV1,
     ProV2,
     OmegaSV2,
@@ -79,17 +87,21 @@ pub enum AetherModelVariant {
 impl AetherModelVariant {
     pub const fn hf_filename(self) -> &'static str {
         match self {
-            Self::NanoV1 => "aether-nano-v1.onnx",
-            Self::SV1 => "aether-s-v1.onnx",
+            Self::NanoV1 => "aether-v5-nano.onnx",
+            Self::FastV5 => "aether-v5-fast.onnx",
+            Self::MV5 => "aether-v5-m.onnx",
+            Self::SV1 => "aether-v5-s.onnx",
             Self::ProV2 => "aether-pro-v2.onnx",
-            Self::OmegaSV2 => "aether-omega-s-v2.onnx",
+            Self::OmegaSV2 => "aether-v5-omega-s.onnx",
             Self::OmegaProV1 => "aether-omega-pro-v1.onnx",
         }
     }
 
     pub const fn slot_filename(self) -> &'static str {
         match self {
-            Self::NanoV1 | Self::SV1 | Self::ProV2 => AETHER_UI_DETECT_FILENAME,
+            Self::NanoV1 | Self::FastV5 | Self::MV5 | Self::SV1 | Self::ProV2 => {
+                AETHER_UI_DETECT_FILENAME
+            }
             Self::OmegaSV2 | Self::OmegaProV1 => AETHER_UI_OMEGA_FILENAME,
         }
     }
@@ -97,6 +109,8 @@ impl AetherModelVariant {
     pub const fn pinned_url(self) -> &'static str {
         match self {
             Self::NanoV1 => PINNED_AETHER_NANO_URL,
+            Self::FastV5 => PINNED_AETHER_FAST_URL,
+            Self::MV5 => PINNED_AETHER_M_URL,
             Self::SV1 => PINNED_AETHER_S_URL,
             Self::ProV2 => PINNED_AETHER_PRO_URL,
             Self::OmegaSV2 => PINNED_AETHER_OMEGA_S_URL,
@@ -107,6 +121,8 @@ impl AetherModelVariant {
     pub const fn pinned_sha256(self) -> &'static str {
         match self {
             Self::NanoV1 => PINNED_AETHER_NANO_SHA256,
+            Self::FastV5 => PINNED_AETHER_FAST_SHA256,
+            Self::MV5 => PINNED_AETHER_M_SHA256,
             Self::SV1 => PINNED_AETHER_S_SHA256,
             Self::ProV2 => PINNED_AETHER_PRO_SHA256,
             Self::OmegaSV2 => PINNED_AETHER_OMEGA_S_SHA256,
@@ -122,6 +138,8 @@ impl AetherModelVariant {
         let h = hex.trim();
         [
             Self::NanoV1,
+            Self::FastV5,
+            Self::MV5,
             Self::SV1,
             Self::ProV2,
             Self::OmegaSV2,
@@ -1435,8 +1453,8 @@ pub struct VisionModelSpec {
 
 /// Pinned model manifest (all weights are strictly permissive: MIT, Apache-2.0 or BSD-3-Clause).
 ///
-/// - `aether_ui_nano`: `minpeter/aether` `aether-nano-v1.onnx` (Apache-2.0, 12.3 MB, 1-class fast UI detector).
-/// - `aether_ui_omega`: `minpeter/aether` `aether-omega-s-v2.onnx` (Apache-2.0, 31.5 MB, 10-role semantic UI detector).
+/// - `aether_ui_nano`: `minpeter/aether` `aether-v5-fast.onnx` (Apache-2.0, 21.0 MiB, 1-class fast UI detector).
+/// - `aether_ui_omega`: `minpeter/aether` `aether-v5-omega-s.onnx` (Apache-2.0, 38.5 MiB, 10-role semantic UI detector).
 /// - `icon_detect_v3`: legacy OmniParser-v2.0 `icon_detect_v3` (YOLOv9-E, MIT) exported to ONNX.
 /// - `ppocr_det` / `ppocr_rec` / `ppocr_dict`: PP-OCRv5 DBNet detector, Korean+English CRNN/SVTR
 ///   recognizer and its character dictionary (Apache-2.0, via `monkt/paddleocr-onnx`).
@@ -1452,10 +1470,10 @@ pub const VISION_MODEL_MANIFEST: &[VisionModelSpec] = &[
     VisionModelSpec {
         id: "aether_ui_nano",
         filename: AETHER_UI_DETECT_FILENAME,
-        url: PINNED_AETHER_NANO_URL,
-        sha256: PINNED_AETHER_NANO_SHA256,
+        url: PINNED_AETHER_FAST_URL,
+        sha256: PINNED_AETHER_FAST_SHA256,
         license: "Apache-2.0",
-        size_hint_mb: 12,
+        size_hint_mb: 21,
     },
     VisionModelSpec {
         id: "aether_ui_omega",
@@ -1463,7 +1481,7 @@ pub const VISION_MODEL_MANIFEST: &[VisionModelSpec] = &[
         url: PINNED_AETHER_OMEGA_S_URL,
         sha256: PINNED_AETHER_OMEGA_S_SHA256,
         license: "Apache-2.0",
-        size_hint_mb: 32,
+        size_hint_mb: 39,
     },
     VisionModelSpec {
         id: "icon_detect_v3",
@@ -1537,9 +1555,9 @@ pub const PERMISSIVE_LICENSE_ALLOWLIST: [&str; 3] = ["MIT", "Apache-2.0", "BSD-3
 
 /// Download tier for `setup vision --download --tier <core|full>` and `models download`.
 ///
-/// - [`VisionModelTier::Core`]: Lightweight core perception pack (~110 MiB):
-///   `aether_ui_nano` (12 MB) + PP-OCRv5 `ppocr_det` / `ppocr_rec` / `ppocr_dict` (98 MB).
-/// - [`VisionModelTier::Full`]: Complete vision pack: Core + `aether_ui_omega` (32 MB) +
+/// - [`VisionModelTier::Core`]: Lightweight core perception pack (~119 MiB):
+///   `aether_ui_nano` (`aether-v5-fast.onnx`, 21 MiB) + PP-OCRv5 `ppocr_det` / `ppocr_rec` / `ppocr_dict` (98 MiB).
+/// - [`VisionModelTier::Full`]: Complete vision pack: Core + `aether_ui_omega` (`aether-v5-omega-s.onnx`, 39 MiB) +
 ///   `icon_cls_visual` DINOv2-small (85 MB) + `ner_pii` / `ner_pii_tokenizer` (283 MB)
 ///   (legacy `icon_detect_v3` is omitted from fresh downloads when AetherUI is used, unless
 ///   already cached locally).
@@ -2192,7 +2210,7 @@ mod tests {
             core_ids,
             vec!["aether_ui_nano", "ppocr_det", "ppocr_rec", "ppocr_dict"]
         );
-        assert_eq!(VisionModelTier::Core.total_size_hint_mb(), 110);
+        assert_eq!(VisionModelTier::Core.total_size_hint_mb(), 119);
 
         let full = vision_models_for_tier(VisionModelTier::Full);
         let full_ids: Vec<&str> = full.iter().map(|m| m.id).collect();
@@ -2202,7 +2220,7 @@ mod tests {
         assert!(full_ids.contains(&"ner_pii"));
         assert!(!full_ids.contains(&"icon_detect_v3"));
         assert!(!full_ids.contains(&"icon_cls_prototypes"));
-        assert!(VisionModelTier::Full.total_size_hint_mb() > 110);
+        assert!(VisionModelTier::Full.total_size_hint_mb() > 119);
     }
 
     #[test]
