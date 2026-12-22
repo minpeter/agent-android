@@ -1221,6 +1221,43 @@ impl AndroidClient {
             }
         }
 
+        // Stage pre-execution context (pre_observation_id, foreground_app, resolved_target) into
+        // the active trajectory step before executing the action.
+        if self.trajectory.is_enabled() {
+            if let Some(pre_obs_id) = self
+                .last_obs
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|o| o.observation_id.clone())
+            {
+                self.trajectory.stage_pre_observation_id(pre_obs_id);
+            }
+            if let Some(fg) = fg_pkgs.first() {
+                self.trajectory.stage_foreground_app(fg.clone());
+            }
+            if let Some((rx, ry)) = resolved_xy {
+                let kind = if req.element_ref.is_some() {
+                    "ref"
+                } else if req.selector.is_some() {
+                    "selector"
+                } else if req.label.is_some() {
+                    "label"
+                } else {
+                    "coordinates"
+                };
+                self.trajectory.stage_resolved_target(json!({
+                    "kind": kind,
+                    "ref": req.element_ref,
+                    "selector": req.selector,
+                    "label": resolved_label,
+                    "x": rx,
+                    "y": ry,
+                }));
+            }
+        }
+
+        let input_t0 = Instant::now();
         let exec_res: CoreResult<Value> = match act_name.as_str() {
             "tap" | "double_tap" | "long_press" => {
                 let (x, y) = resolved_xy.ok_or_else(|| {
@@ -2127,6 +2164,12 @@ impl AndroidClient {
                 format!("Unsupported action '{other}'."),
             )),
         };
+        if self.trajectory.is_enabled() {
+            self.trajectory.stage_step_timing(
+                "input",
+                u64::try_from(input_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+        }
 
         match exec_res {
             Ok(mut data) => {
@@ -2152,8 +2195,16 @@ impl AndroidClient {
                 if req.observe_after {
                     let delay = req.observe_delay.unwrap_or(0.5).clamp(0.0, 10.0);
                     if delay > 0.0 {
+                        let delay_t0 = Instant::now();
                         tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                        if self.trajectory.is_enabled() {
+                            self.trajectory.stage_step_timing(
+                                "observe_delay",
+                                u64::try_from(delay_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            );
+                        }
                     }
+                    let obs_after_t0 = Instant::now();
                     let obs_opts = ObserveOptions {
                         serial: req.serial.clone(),
                         output_path: req.observe_output_path.clone(),
@@ -2184,6 +2235,12 @@ impl AndroidClient {
                                 }
                             }
                         }
+                    }
+                    if self.trajectory.is_enabled() {
+                        self.trajectory.stage_step_timing(
+                            "observe_after",
+                            u64::try_from(obs_after_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
                     }
                 }
                 Ok(data)

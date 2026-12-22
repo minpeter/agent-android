@@ -898,6 +898,66 @@ pub fn resolve_onnx_input_hw(dims: &[i64], default_size: u32) -> (u32, u32) {
     (h, w)
 }
 
+/// Reclassify isolated false-positive `keyboard_key` detections when no real soft keyboard cluster
+/// exists in the lower half of the frame (`>= 4` key-sized detections in the lower keyboard band).
+pub fn sanitize_aether_detections_for_frame(
+    detections: &[(BBox, f64, &'static str)],
+    img_w: u32,
+    img_h: u32,
+) -> Vec<(BBox, f64, &'static str)> {
+    let w = img_w.max(1) as f64;
+    let h = img_h.max(1) as f64;
+    let is_tall = img_h >= img_w;
+    let min_kb_y = (h * if is_tall { 0.45 } else { 0.40 }) as i32;
+    let max_regular_kb_w = (w * 0.36) as i32;
+    let max_regular_kb_h = (h * 0.10) as i32;
+    let max_spacebar_kb_w = (w * 0.55) as i32;
+    let max_spacebar_kb_h = (h * 0.11) as i32;
+    let min_list_row_w = (w * 0.50) as i32;
+    let max_list_row_h = (h * 0.12) as i32;
+    let max_icon_dim = ((w.min(h) * 0.16) as i32).max(48);
+
+    let kb_cluster_count = detections
+        .iter()
+        .filter(|(b, conf, role)| {
+            *conf >= 0.10
+                && *role == "keyboard_key"
+                && b.center().1 >= min_kb_y
+                && b.width <= max_regular_kb_w
+                && b.height <= max_regular_kb_h
+        })
+        .count();
+
+    detections
+        .iter()
+        .map(|&(bounds, conf, role)| {
+            if role == "keyboard_key"
+                && !(kb_cluster_count >= 4
+                    && bounds.center().1 >= min_kb_y
+                    && bounds.width <= max_spacebar_kb_w
+                    && bounds.height <= max_spacebar_kb_h)
+            {
+                let new_role = if bounds.width >= min_list_row_w && bounds.height <= max_list_row_h
+                {
+                    "list_row"
+                } else if bounds.width <= max_icon_dim
+                    && bounds.height <= max_icon_dim
+                    && (bounds.width.max(bounds.height) as f64
+                        / bounds.width.min(bounds.height).max(1) as f64)
+                        <= 1.65
+                {
+                    "icon_button"
+                } else {
+                    "button"
+                };
+                (bounds, conf, new_role)
+            } else {
+                (bounds, conf, role)
+            }
+        })
+        .collect()
+}
+
 /// Convert decoded `AetherUI` role-tagged boxes into normalized [`UiElement`] entries (`source: "onnx"`).
 pub fn aether_detections_to_ui_elements(
     detections: &[(BBox, f64, &'static str)],
@@ -1233,7 +1293,16 @@ pub fn detect_onnx_icons_from_rgb_routed(
                     min_conf,
                 );
                 let use_semantic = is_omega_slot || num_classes == UI_SEMANTIC_ROLES_10.len();
-                return Ok(aether_detections_to_ui_elements(&dets, use_semantic));
+                let sanitized = if use_semantic {
+                    sanitize_aether_detections_for_frame(
+                        &dets,
+                        letterbox.orig_width,
+                        letterbox.orig_height,
+                    )
+                } else {
+                    dets
+                };
+                return Ok(aether_detections_to_ui_elements(&sanitized, use_semantic));
             }
         }
 
@@ -2134,5 +2203,28 @@ mod tests {
         assert!(!full_ids.contains(&"icon_detect_v3"));
         assert!(!full_ids.contains(&"icon_cls_prototypes"));
         assert!(VisionModelTier::Full.total_size_hint_mb() > 110);
+    }
+
+    #[test]
+    fn reclassifies_isolated_false_positive_keyboard_keys_and_preserves_keyboard_cluster() {
+        let isolated = vec![
+            (BBox::new(32, 240, 260, 72), 0.82, "keyboard_key"),
+            (BBox::new(40, 1580, 980, 110), 0.78, "keyboard_key"),
+            (BBox::new(960, 240, 68, 68), 0.80, "keyboard_key"),
+        ];
+        let fixed = sanitize_aether_detections_for_frame(&isolated, 1080, 2400);
+        assert_eq!(fixed[0].2, "button");
+        assert_eq!(fixed[1].2, "list_row");
+        assert_eq!(fixed[2].2, "icon_button");
+
+        let real_kb = vec![
+            (BBox::new(20, 1680, 88, 110), 0.90, "keyboard_key"),
+            (BBox::new(120, 1680, 88, 110), 0.90, "keyboard_key"),
+            (BBox::new(220, 1680, 88, 110), 0.90, "keyboard_key"),
+            (BBox::new(320, 1680, 88, 110), 0.90, "keyboard_key"),
+            (BBox::new(260, 2120, 520, 110), 0.88, "keyboard_key"),
+        ];
+        let kept = sanitize_aether_detections_for_frame(&real_kb, 1080, 2400);
+        assert!(kept.iter().all(|(_, _, r)| *r == "keyboard_key"));
     }
 }

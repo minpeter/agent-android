@@ -26,7 +26,7 @@ use agent_android_core::{
     daemon_is_alive, default_ipc_endpoint, find_script, fleet_report_to_junit_xml,
     flow_report_to_junit, format_bench_summary_markdown, format_human, format_latency_gate_json,
     format_latency_gate_markdown, list_scripts, list_trajectory_sessions,
-    parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
+    parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file, redact_trajectory_step,
     register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir, resolve_session_dir,
     resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
     run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
@@ -231,6 +231,35 @@ enum TrajectoryAction {
         /// Optional tags to merge into the session manifest (repeatable).
         #[arg(long = "tag")]
         tags: Vec<String>,
+        /// Mark or clear whether this session contains sensitive/PII data (`true`/`false`).
+        #[arg(long)]
+        taint: Option<bool>,
+        /// Human-readable reason when marking a session as tainted.
+        #[arg(long)]
+        taint_reason: Option<String>,
+    },
+    /// Permanently redact one recorded step (scrubs its JSONL response and deletes its artifact files).
+    RedactStep {
+        /// Optional positional session ID, "latest", or full path to a session folder.
+        #[arg(id = "trajectory_session_pos", value_name = "SESSION_ID")]
+        session_pos: Option<String>,
+        /// Session ID, "latest", or full path to a session folder (distinct from global `--session` lock key).
+        #[arg(
+            id = "trajectory_session_id",
+            long = "session-id",
+            value_name = "SESSION_ID",
+            default_value = "latest"
+        )]
+        session_id: String,
+        /// Trajectory root directory (when targeting an ID or "latest").
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// 1-based step `seq` number to redact.
+        #[arg(long)]
+        seq: u64,
+        /// Redaction reason stored in the step and manifest.
+        #[arg(long, default_value = "manual_pii_redaction")]
+        reason: String,
     },
     /// Redact, copy, and stitch a coding-agent native session transcript (Claude Code, Codex, Antigravity, or JSONL) into a recorded trajectory session.
     AttachTranscript {
@@ -4262,6 +4291,8 @@ async fn run_trajectory_command(
             result,
             note,
             tags,
+            taint,
+            taint_reason,
         } => {
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
@@ -4280,12 +4311,41 @@ async fn run_trajectory_command(
                     final_result: result.clone(),
                     note: note.clone(),
                     tags: tags.clone(),
+                    tainted: *taint,
+                    taint_reason: taint_reason.clone(),
                 },
             )?;
             Ok(json!({
                 "ok": true,
                 "outcome": "done",
                 "session_dir": session_dir.display().to_string(),
+                "manifest": manifest,
+            }))
+        }
+        TrajectoryAction::RedactStep {
+            session_pos,
+            session_id,
+            dir,
+            seq,
+            reason,
+        } => {
+            let root = non_blank_path(dir.as_ref())
+                .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+            let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
+            let session_opt = if target_session.eq_ignore_ascii_case("latest") {
+                None
+            } else {
+                Some(target_session)
+            };
+            let session_dir = resolve_session_dir(root.as_deref(), session_opt)?;
+            let manifest = redact_trajectory_step(&session_dir, *seq, Some(reason.as_str()))?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "session_dir": session_dir.display().to_string(),
+                "redacted_seq": seq,
+                "reason": reason,
                 "manifest": manifest,
             }))
         }
