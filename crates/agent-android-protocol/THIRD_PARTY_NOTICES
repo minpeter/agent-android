@@ -25,7 +25,7 @@ All **third-party Rust dependencies and optional runtime components** are strict
 
 `crates/agent-android-vision/src/onnx_vision.rs` and `crates/agent-android-core/src/ner.rs` support optional local ONNX inference via `ort` (`load-dynamic`). No weights are bundled in the repository or crates; users download pinned, SHA-256-verified models locally via `agent-android setup vision --download`:
 
-1. **`minpeter/aether` (`aether-v5-fast.onnx`, `aether-v5-omega-s.onnx`, commit `b14d82f868f020aa9fa2e32333743f4c1ddd8ae1` — Apache License 2.0)**
+1. **`minpeter/aether` (`aether-v6-fast.onnx`, `aether-v6-omega-s.onnx`, commit `6d785bd75c00d24bce3f78d5762a50cfc4402b57` — Apache License 2.0)**
    - Dual-slot D-FINE UI detector weights (1-class fast + 10-role semantic omega) used for AX-aware routed ONNX icon and interactive control detection.
 2. **`truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`icon_detect_v3.model.onnx`, YOLOv9-E — MIT License)**
    - Clean-room MIT legacy fallback icon detector weights derived from `microsoft/OmniParser` v2.0 `icon_detect_v3`, explicitly avoiding AGPL-3.0 YOLOv8 weights.

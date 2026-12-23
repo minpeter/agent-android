@@ -95,21 +95,22 @@ pub use onnx_ocr::{
     run_onnx_ocr_with_options, split_wide_component_x,
 };
 pub use onnx_vision::{
-    AETHER_UI_CONF_ENV, AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant,
-    DARK_MODE_GAMMA, DARK_MODE_LUMA_THRESHOLD, DEFAULT_AETHER_DEDUP_IOU,
-    DEFAULT_AETHER_DEDUP_NESTED, DEFAULT_AETHER_UI_CONF, DEFAULT_AETHER_UI_OMEGA_CONF,
-    DEFAULT_ONNX_MODEL_FILENAME, DEFAULT_VISION_RAW_MAX_BOXES, DEFAULT_VISION_RAW_TAIL_CONF,
-    DEFAULT_YOLO_CONF_THRESHOLD, DEFAULT_YOLO_INPUT_SIZE, DEFAULT_YOLO_IOU_THRESHOLD,
-    InstalledModelStatus, LEGACY_OMNIPARSER_ALT_FILENAME, LetterboxInfo, MODEL_DIR_ENV,
-    PERMISSIVE_LICENSE_ALLOWLIST, PINNED_AETHER_COMMIT, PINNED_AETHER_FAST_SHA256,
-    PINNED_AETHER_FAST_URL, PINNED_AETHER_M_SHA256, PINNED_AETHER_M_URL, PINNED_AETHER_NANO_SHA256,
-    PINNED_AETHER_NANO_URL, PINNED_AETHER_OMEGA_PRO_SHA256, PINNED_AETHER_OMEGA_PRO_URL,
-    PINNED_AETHER_OMEGA_S_SHA256, PINNED_AETHER_OMEGA_S_URL, PINNED_AETHER_PRO_SHA256,
-    PINNED_AETHER_PRO_URL, PINNED_AETHER_S_SHA256, PINNED_AETHER_S_URL, RawAetherBox, RawOcrBox,
-    UI_SEMANTIC_ROLES_10, VISION_MODEL_MANIFEST, VisionModelSpec, VisionModelTier,
-    VisionRawSnapshot, YoloDetection, active_icon_detector_file, aether_auto_routing_ready,
-    aether_detections_to_ui_elements, appearance_from_luma, apply_dark_mode_gamma_lift,
-    check_installed_models, compute_mean_luma, dark_mode_gamma_lut,
+    AETHER_DYNAMIC_MIN_SIDE, AETHER_DYNAMIC_STRIDE, AETHER_MAX_SIDE_ENV, AETHER_UI_CONF_ENV,
+    AETHER_UI_DETECT_FILENAME, AETHER_UI_OMEGA_FILENAME, AetherModelVariant, DARK_MODE_GAMMA,
+    DARK_MODE_LUMA_THRESHOLD, DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED,
+    DEFAULT_AETHER_UI_CONF, DEFAULT_AETHER_UI_OMEGA_CONF, DEFAULT_ONNX_MODEL_FILENAME,
+    DEFAULT_VISION_RAW_MAX_BOXES, DEFAULT_VISION_RAW_TAIL_CONF, DEFAULT_YOLO_CONF_THRESHOLD,
+    DEFAULT_YOLO_INPUT_SIZE, DEFAULT_YOLO_IOU_THRESHOLD, InstalledModelStatus,
+    LEGACY_OMNIPARSER_ALT_FILENAME, LetterboxInfo, MODEL_DIR_ENV, PERMISSIVE_LICENSE_ALLOWLIST,
+    PINNED_AETHER_COMMIT, PINNED_AETHER_FAST_SHA256, PINNED_AETHER_FAST_URL,
+    PINNED_AETHER_M_SHA256, PINNED_AETHER_M_URL, PINNED_AETHER_NANO_SHA256, PINNED_AETHER_NANO_URL,
+    PINNED_AETHER_OMEGA_PRO_SHA256, PINNED_AETHER_OMEGA_PRO_URL, PINNED_AETHER_OMEGA_S_SHA256,
+    PINNED_AETHER_OMEGA_S_URL, PINNED_AETHER_PRO_SHA256, PINNED_AETHER_PRO_URL,
+    PINNED_AETHER_S_SHA256, PINNED_AETHER_S_URL, RawAetherBox, RawOcrBox, UI_SEMANTIC_ROLES_10,
+    VISION_MODEL_MANIFEST, VisionModelSpec, VisionModelTier, VisionRawSnapshot, YoloDetection,
+    active_icon_detector_file, aether_auto_routing_ready, aether_detections_to_ui_elements,
+    appearance_from_luma, apply_dark_mode_gamma_lift, check_installed_models,
+    compute_dark_mode_gamma, compute_dynamic_canvas, compute_mean_luma, dark_mode_gamma_lut,
     decode_dfine_outputs_with_roles, decode_dfine_outputs_with_roles_xy, decode_dfine_raw_tail_xy,
     decode_yolo_detections, dedup_ui_boxes_with_roles, detect_aether_ui_raw_only_rgb,
     detect_onnx_icons, detect_onnx_icons_from_rgb_routed,
@@ -117,16 +118,17 @@ pub use onnx_vision::{
     detect_onnx_icons_with_config, detections_to_ui_elements, letterbox_rgb_to_nchw_f32,
     onnx_compiled, onnx_icon_models_ready, onnx_model_available, onnx_ocr_models_ready,
     resolve_aether_ui_min_conf, resolve_icon_detector_file, resolve_model_dir,
-    resolve_onnx_input_hw, select_aether_detector_slot, semantic_role_for_class,
-    verify_installed_model, verify_model_sha256, vision_model_spec, vision_models_for_tier,
+    resolve_onnx_input_hw, resolve_onnx_input_hw_for_image, select_aether_detector_slot,
+    semantic_role_for_class, verify_installed_model, verify_model_sha256, vision_model_spec,
+    vision_models_for_tier,
 };
-#[cfg(feature = "onnx")]
-pub use ort_runtime::cached_ort_session;
 pub use ort_runtime::{
     DEFAULT_EP_CASCADE, NER_ONNX_MODEL_FILENAME, NER_TOKENIZER_FILENAME, NER_VOCAB_FILENAME,
     ORT_EP_ENV, active_execution_provider, execution_provider_cascade, ner_onnx_models_ready,
     normalize_ep_name, ort_runtime_available, run_ner_onnx_logits,
 };
+#[cfg(feature = "onnx")]
+pub use ort_runtime::{cached_ort_session, cached_ort_session_for_hw};
 pub use quality::{AxQuality, AxTreeQuality, assess_ax_tree_quality};
 pub use redact::mask_png_regions;
 pub use som::{
