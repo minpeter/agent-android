@@ -626,6 +626,32 @@ pub fn format_human(command: &str, payload: &Value, lang: &str) -> String {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("ERROR");
+        if ko && err == crate::AGENT_STOP_CONFIRMATION_REQUIRED_CODE {
+            let cmd = payload
+                .get("details")
+                .and_then(|d| d.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("stop");
+            let reason_missing = payload
+                .get("details")
+                .and_then(|d| d.get("reason_missing"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let flag = crate::DANGEROUSLY_ALLOW_AGENT_STOP_FLAG;
+            if reason_missing {
+                return format!(
+                    "{tag} {err}: `agent-android {cmd} {flag}` 실행에는 비어 있지 않은 `--reason` 사유가 필수입니다. (힌트: 작업을 마치려는 경우 `{cmd}` 대신 `agent-android lock release` 또는 `agent-android daemon sleep`을 사용하세요. 영구 잠금이 꼭 필요하다면 `agent-android {cmd} {flag} --reason \"<잠금 사유>\"` 형식으로 다시 실행하세요.)"
+                );
+            }
+            let reason = payload
+                .get("details")
+                .and_then(|d| d.get("detection_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("에이전트 또는 비대화형 셸 감지");
+            return format!(
+                "{tag} {err}: 경고 — 에이전트/비대화형 환경에서 `agent-android {cmd}` 실행이 감지되어 차단했습니다 (감지 사유: {reason}). `{cmd}`는 사람이 로컬 터미널에서 직접 `agent-android resume`을 실행하기 전까지 모든 AI 제어를 영구 잠그며, 에이전트는 스스로 해제할 수 없습니다. (힌트: 작업을 마치거나 제어를 반납하려는 경우 `{cmd}`를 실행하지 말고 `agent-android lock release` 또는 `agent-android daemon sleep`을 사용하세요. 사용자가 명시적으로 영구 잠금을 요청한 경우에만 `agent-android {cmd} {flag} --reason \"<잠금 사유>\"`로 다시 실행하세요.)"
+            );
+        }
         let msg = payload.get("message").and_then(Value::as_str).unwrap_or("");
         let hint = payload
             .get("hint")
@@ -890,6 +916,27 @@ mod tests {
         });
         assert!(format_human("act", &err_payload, "en").contains("(hint: Pass --allow-control)"));
         assert!(format_human("act", &err_payload, "ko").contains("(힌트: Pass --allow-control)"));
+
+        let det = crate::AgentCallerDetection {
+            signal: "ancestor_process".into(),
+            reason: "AI agent / MCP ancestor process detected: hermes (pid=42, exe=hermes)".into(),
+            detail: Some("hermes".into()),
+        };
+        let stop_payload =
+            crate::build_agent_stop_confirmation_error("stop", &det).to_json_envelope();
+        let stop_en = format_human("stop", &stop_payload, "en");
+        let stop_ko = format_human("stop", &stop_payload, "ko");
+        assert!(stop_en.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(stop_en.contains("--dangerously-allow-agent-stop"));
+        assert!(stop_ko.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(stop_ko.contains("--dangerously-allow-agent-stop --reason"));
+        assert!(stop_ko.contains("agent-android resume"));
+        assert!(stop_ko.contains("agent-android lock release"));
+
+        let mr_payload = crate::build_agent_stop_reason_required_error("stop").to_json_envelope();
+        let mr_ko = format_human("stop", &mr_payload, "ko");
+        assert!(mr_ko.contains("AGENT_STOP_CONFIRMATION_REQUIRED"));
+        assert!(mr_ko.contains("--reason"));
 
         let obs = json!({
             "ok": true,

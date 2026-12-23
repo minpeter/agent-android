@@ -4,12 +4,15 @@
 //! and never allows `resume` (`OPERATOR_ONLY`).
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, CoreError, CoreResult, FlowParseOptions, FlowRunOptions,
-    ObserveOptions, parse_flow_file,
+    AgentCallerDetection, AndroidAction, AndroidClient, CoreError, CoreResult,
+    DANGEROUSLY_ALLOW_AGENT_STOP_FLAG, FlowParseOptions, FlowRunOptions, ObserveOptions,
+    build_agent_stop_confirmation_error, build_agent_stop_reason_required_error,
+    detect_agent_caller, has_controlling_tty, parse_flow_file,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -58,6 +61,23 @@ where
         }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Route `stop`/`pause` with the raw tail before general shell tokenization so human
+        // operators typing free-form punctuation (e.g. `stop don't touch it - urgent`) can still
+        // trigger an emergency halt without quote/flag parse friction.
+        let (first_word, raw_tail) = match trimmed.find(char::is_whitespace) {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
+        let first_cmd = first_word.to_ascii_lowercase();
+        if matches!(first_cmd.as_str(), "stop" | "pause") {
+            let detected_agent =
+                detect_agent_caller(std::io::stdin().is_terminal(), has_controlling_tty());
+            let res =
+                dispatch_repl_stop_raw(&client, &first_cmd, raw_tail, detected_agent.as_ref());
+            write_result_line(&mut writer, res).await?;
             continue;
         }
 
@@ -142,6 +162,81 @@ fn handle_target(current_serial: &mut Option<String>, args: &[String]) -> CoreRe
         "ok": true,
         "target": current_serial.as_deref(),
     }))
+}
+
+fn parse_repl_stop_args(cmd: &str, args: &[(String, bool)]) -> CoreResult<(bool, Option<String>)> {
+    let mut confirmed = false;
+    let mut reason_parts: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (ref tok, was_quoted) = args[i];
+        if !was_quoted && tok == DANGEROUSLY_ALLOW_AGENT_STOP_FLAG {
+            confirmed = true;
+        } else if !was_quoted {
+            if let Some(val) = tok.strip_prefix("--reason=") {
+                if !val.trim().is_empty() {
+                    reason_parts.push(val.trim());
+                }
+            } else if tok == "--reason" {
+                while let Some((next, next_quoted)) = args.get(i + 1) {
+                    if !next_quoted && next.starts_with('-') {
+                        break;
+                    }
+                    if !next.trim().is_empty() {
+                        reason_parts.push(next.trim());
+                    }
+                    i += 1;
+                }
+            } else if tok.starts_with('-') {
+                return Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    format!("Unknown flag '{tok}' for REPL `{cmd}`."),
+                ));
+            } else if !tok.trim().is_empty() {
+                reason_parts.push(tok.trim());
+            }
+        } else if !tok.trim().is_empty() {
+            reason_parts.push(tok.trim());
+        }
+        i += 1;
+    }
+    let joined = reason_parts.join(" ");
+    let reason = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
+    Ok((confirmed, reason))
+}
+
+fn dispatch_repl_stop_raw(
+    client: &AndroidClient,
+    cmd: &str,
+    raw_tail: &str,
+    detected_agent: Option<&AgentCallerDetection>,
+) -> CoreResult<Value> {
+    let parsed = split_repl_tokens_quoted(raw_tail, false)
+        .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))
+        .and_then(|tokens| parse_repl_stop_args(cmd, &tokens));
+    match parsed {
+        Ok((true, Some(reason_str))) => Ok(client.pause(Some(reason_str))),
+        Ok((true, None)) => Err(build_agent_stop_reason_required_error(cmd)),
+        Ok((false, reason)) => {
+            if let Some(detection) = detected_agent {
+                return Err(build_agent_stop_confirmation_error(cmd, detection));
+            }
+            Ok(client.pause(reason))
+        }
+        Err(err) => {
+            let has_bypass_flag = raw_tail
+                .split_whitespace()
+                .any(|t| t == DANGEROUSLY_ALLOW_AGENT_STOP_FLAG);
+            if has_bypass_flag {
+                return Err(err);
+            }
+            if let Some(detection) = detected_agent {
+                return Err(build_agent_stop_confirmation_error(cmd, detection));
+            }
+            let fallback = (!raw_tail.trim().is_empty()).then(|| raw_tail.trim().to_string());
+            Ok(client.pause(fallback))
+        }
+    }
 }
 
 async fn dispatch_repl_command(
@@ -338,14 +433,6 @@ async fn dispatch_repl_command(
         "bench" => {
             let suite = args.first().map(String::as_str).unwrap_or("eval");
             client.run_bench(suite, None, None).await
-        }
-        "pause" => {
-            let reason = if args.is_empty() {
-                None
-            } else {
-                Some(args.join(" "))
-            };
-            Ok(client.pause(reason))
         }
         "resume" => Err(CoreError::policy(
             "OPERATOR_ONLY",
@@ -599,11 +686,19 @@ fn parse_repl_act(
 }
 
 fn split_repl_tokens(line: &str) -> Result<Vec<String>, String> {
+    split_repl_tokens_quoted(line, true).map(|v| v.into_iter().map(|(tok, _)| tok).collect())
+}
+
+fn split_repl_tokens_quoted(
+    line: &str,
+    allow_comments: bool,
+) -> Result<Vec<(String, bool)>, String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escape = false;
+    let mut was_quoted = false;
     let mut has_token = false;
 
     for ch in line.chars() {
@@ -632,18 +727,25 @@ fn split_repl_tokens(line: &str) -> Result<Vec<String>, String> {
             continue;
         }
         match ch {
-            '#' if !has_token => break,
+            '#' if allow_comments && !has_token => break,
             c if c.is_whitespace() => {
                 if has_token {
-                    tokens.push(std::mem::take(&mut cur));
+                    tokens.push((std::mem::take(&mut cur), was_quoted));
+                    was_quoted = false;
                     has_token = false;
                 }
             }
-            '\'' => {
+            '\'' if allow_comments || !has_token => {
+                if !has_token {
+                    was_quoted = true;
+                }
                 in_single = true;
                 has_token = true;
             }
             '"' => {
+                if !has_token {
+                    was_quoted = true;
+                }
                 in_double = true;
                 has_token = true;
             }
@@ -661,13 +763,13 @@ fn split_repl_tokens(line: &str) -> Result<Vec<String>, String> {
         return Err("Unterminated quote or escape in REPL input.".into());
     }
     if has_token {
-        tokens.push(cur);
+        tokens.push((cur, was_quoted));
     }
     Ok(tokens)
 }
 
 fn repl_help_text() -> &'static str {
-    "Commands: status | apps [query] | read [--app] [--interactive] | observe [--som] [--grid] | find <selector> | act <action> [args...] | flow <file> [--var K=V] | qa | bench [eval|corpus|safety|all] | pause [reason] | journal [n] | target <serial|clear> | help | quit\n"
+    "Commands: status | apps [query] | read [--app] [--interactive] | observe [--som] [--grid] | find <selector> | act <action> [args...] | flow <file> [--var K=V] | qa | bench [eval|corpus|safety|all] | stop|pause [reason] | journal [n] | target <serial|clear> | help | quit\n"
 }
 
 #[cfg(test)]
@@ -811,5 +913,95 @@ mod tests {
         assert!(parsed.clear);
         assert!(parsed.submit);
         assert_eq!(parsed.approval_token.as_deref(), Some("tok-123"));
+    }
+
+    #[tokio::test]
+    async fn repl_pause_and_stop_block_agent_without_flag_and_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let det = AgentCallerDetection {
+            signal: "ancestor_process".into(),
+            reason: "AI agent / MCP ancestor process detected: hermes".into(),
+            detail: Some("hermes".into()),
+        };
+
+        // Agent without flag is blocked and does not latch pause (even with free-form punctuation).
+        for (cmd, tail) in [
+            ("pause", "human check"),
+            ("stop", "don't touch it - urgent"),
+        ] {
+            let err = dispatch_repl_stop_raw(&client, cmd, tail, Some(&det)).unwrap_err();
+            assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+            assert!(!client.policy().is_paused());
+        }
+
+        // Agent with flag but missing reason is blocked.
+        let err = dispatch_repl_stop_raw(
+            &client,
+            "stop",
+            "--dangerously-allow-agent-stop",
+            Some(&det),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+        assert!(!client.policy().is_paused());
+
+        // Agent with flag + unknown flag is rejected instead of counting the flag as `--reason`.
+        let err = dispatch_repl_stop_raw(
+            &client,
+            "stop",
+            "--dangerously-allow-agent-stop --bogus",
+            Some(&det),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "INVALID_PARAMS");
+        assert!(!client.policy().is_paused());
+
+        // Human operator with free-form apostrophe/hyphen latches immediately without friction.
+        let human_res =
+            dispatch_repl_stop_raw(&client, "stop", "don't touch it - urgent", None).unwrap();
+        assert_eq!(human_res["paused"], true);
+        assert_eq!(human_res["reason"], "don't touch it - urgent");
+        assert!(client.policy().is_paused());
+
+        // `#` inside a stop reason is preserved verbatim (never stripped as a REPL comment),
+        // and balanced mid-word apostrophes stay literal instead of acting as single quotes.
+        let hash_res =
+            dispatch_repl_stop_raw(&client, "stop", "device #3 is overheating", None).unwrap();
+        assert_eq!(hash_res["paused"], true);
+        assert_eq!(hash_res["reason"], "device #3 is overheating");
+
+        let apostrophe_res =
+            dispatch_repl_stop_raw(&client, "stop", "it's hot, don't touch", None).unwrap();
+        assert_eq!(apostrophe_res["paused"], true);
+        assert_eq!(apostrophe_res["reason"], "it's hot, don't touch");
+
+        // Agent with flag + quoted reason (including hyphen & escaped quotes) latches pause
+        // from a fresh unpaused client state.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let client2 = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp2.path()),
+        ));
+        assert!(!client2.policy().is_paused());
+        let res = dispatch_repl_stop_raw(
+            &client2,
+            "stop",
+            r#"--dangerously-allow-agent-stop --reason "user said \"stop\" - urgent""#,
+            Some(&det),
+        )
+        .unwrap();
+        assert_eq!(res["paused"], true);
+        assert_eq!(res["reason"], r#"user said "stop" - urgent"#);
+        assert!(client2.policy().is_paused());
     }
 }

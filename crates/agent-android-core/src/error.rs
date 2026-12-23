@@ -73,6 +73,7 @@ pub fn is_policy_error_code(code: &str) -> bool {
             | "BLOCKED_URI_SCHEME"
             | "OPERATOR_ONLY"
             | "AGENT_SELF_APPROVAL_BLOCKED"
+            | "AGENT_STOP_CONFIRMATION_REQUIRED"
             | "RATE_LIMITED"
             | "SESSION_TAINTED"
             | "EPOCH_MISMATCH"
@@ -177,6 +178,22 @@ impl CoreError {
             message: message.into(),
             outcome: Outcome::NotSent,
             hint: None,
+            details: Some(details),
+            is_policy: true,
+        }
+    }
+
+    pub fn policy_with_hint_and_details(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        Self::Coded {
+            code: code.into(),
+            message: message.into(),
+            outcome: Outcome::NotSent,
+            hint: Some(hint.into()),
             details: Some(details),
             is_policy: true,
         }

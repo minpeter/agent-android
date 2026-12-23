@@ -41,12 +41,17 @@ pub use agent_android_vision::{
     InlineImageBlock, RegionCrop, VisionModelTier, vision_models_for_tier,
 };
 pub use anti_self_approval::{
-    ACTIVE_AGENT_PIDS_FILENAME, AGENT_ANCESTOR_PATTERNS, AGENT_ENV_MARKERS, LineageVerdict,
-    check_ancestor_cmdlines, check_env_for_agent_markers, evaluate_lineage_from_inputs,
-    load_active_agent_pids_in_dir, parse_ps_ppid_command, parse_windows_cim_line, read_parent_pid,
-    read_process_comm, read_process_session_id, register_active_agent_pids_in_dir,
-    unregister_active_agent_pids_in_dir, verify_current_process_not_agent_descendant,
+    ACTIVE_AGENT_PIDS_FILENAME, AGENT_ANCESTOR_PATTERNS, AGENT_ENV_MARKERS,
+    AGENT_STOP_CONFIRMATION_REQUIRED_CODE, AgentCallerDetection, DANGEROUSLY_ALLOW_AGENT_STOP_FLAG,
+    LineageVerdict, build_agent_stop_confirmation_error, build_agent_stop_reason_required_error,
+    check_ancestor_cmdlines, check_env_for_agent_markers, detect_agent_caller,
+    detect_agent_caller_from_inputs, evaluate_lineage_from_inputs, has_controlling_tty,
+    load_active_agent_pids_in_dir, parse_ps_ppid_command, parse_ps_table, parse_windows_cim_line,
+    parse_windows_cim_table, read_parent_pid, read_process_comm, read_process_session_id,
+    register_active_agent_pids_in_dir, unregister_active_agent_pids_in_dir,
+    verify_current_process_not_agent_descendant,
     verify_current_process_not_agent_descendant_in_dir, verify_pid_not_in_active_agent_pids,
+    walk_ancestor_table,
 };
 pub use approval::{
     APPROVALS_FILENAME, ApprovalBinding, ApprovalBroker, ApprovalCard, ApprovalCardStatus,
