@@ -337,7 +337,7 @@ pub fn run_ner_onnx_logits(
 }
 
 #[cfg(feature = "onnx")]
-pub use session_cache::cached_ort_session;
+pub use session_cache::{cached_ort_session, cached_ort_session_for_hw};
 
 #[cfg(feature = "onnx")]
 mod session_cache {
@@ -349,6 +349,7 @@ mod session_cache {
     use ort::ep::ExecutionProviderDispatch;
     use ort::session::Session;
     use ort::session::builder::GraphOptimizationLevel;
+    use ort::value::ValueType;
 
     use super::{
         ORT_EP_ENV, ORT_THREADS_ENV, ep_state, execution_provider_cascade,
@@ -359,9 +360,57 @@ mod session_cache {
     type CacheKey = (PathBuf, u64, Option<SystemTime>);
     type SessionMap = HashMap<PathBuf, (CacheKey, Arc<Mutex<Session>>)>;
 
+    const MAX_STATIC_SHAPE_SESSIONS_PER_MODEL: usize = 4;
+
+    struct StaticShapeBucket {
+        key: CacheKey,
+        entries: Vec<(u32, u32, Arc<Mutex<Session>>)>,
+    }
+
+    type StaticShapeMap = HashMap<PathBuf, StaticShapeBucket>;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct DynamicHwSymbols {
+        batch: Option<String>,
+        height: String,
+        width: String,
+    }
+
     fn cache() -> &'static Mutex<SessionMap> {
         static CACHE: OnceLock<Mutex<SessionMap>> = OnceLock::new();
         CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn static_shape_cache() -> &'static Mutex<StaticShapeMap> {
+        static CACHE: OnceLock<Mutex<StaticShapeMap>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn extract_dynamic_hw_symbols(session: &Session) -> Option<DynamicHwSymbols> {
+        let input = session.inputs().first()?;
+        let ValueType::Tensor {
+            shape,
+            dimension_symbols,
+            ..
+        } = input.dtype()
+        else {
+            return None;
+        };
+        if shape.len() < 4 || dimension_symbols.len() < 4 {
+            return None;
+        }
+        let h_dyn = shape[2] <= 0 && !dimension_symbols[2].is_empty();
+        let w_dyn = shape[3] <= 0 && !dimension_symbols[3].is_empty();
+        if !h_dyn || !w_dyn {
+            return None;
+        }
+        let batch = (shape[0] <= 0 && !dimension_symbols[0].is_empty())
+            .then(|| dimension_symbols[0].clone());
+        Some(DynamicHwSymbols {
+            batch,
+            height: dimension_symbols[2].clone(),
+            width: dimension_symbols[3].clone(),
+        })
     }
 
     fn dispatch_for(name: &str) -> Option<ExecutionProviderDispatch> {
@@ -377,6 +426,13 @@ mod session_cache {
     }
 
     fn build_session(path: &Path) -> VisionResult<Session> {
+        build_session_with_overrides(path, &[])
+    }
+
+    fn build_session_with_overrides(
+        path: &Path,
+        dim_overrides: &[(&str, i64)],
+    ) -> VisionResult<Session> {
         let env = crate::onnx_vision::shared_ort_env()?;
         let spec = std::env::var(ORT_EP_ENV).ok();
         let cascade = execution_provider_cascade(spec.as_deref());
@@ -394,6 +450,10 @@ mod session_cache {
                 .map_err(|e| {
                     VisionError::Backend(format!("ONNX session optimization config error: {e}"))
                 })?
+                .with_memory_pattern(true)
+                .map_err(|e| {
+                    VisionError::Backend(format!("ONNX session memory pattern config error: {e}"))
+                })?
                 .with_intra_threads(intra_threads)
                 .map_err(|e| {
                     VisionError::Backend(format!("ONNX session thread config error: {e}"))
@@ -410,6 +470,24 @@ mod session_cache {
                 .map_err(|e| {
                     VisionError::Backend(format!("ONNX session spinning config error: {e}"))
                 })?;
+            for (k, v) in [
+                ("session.set_denormal_as_zero", "1"),
+                ("optimization.enable_gelu_approximation", "1"),
+                ("optimization.enable_cast_chain_elimination", "1"),
+            ] {
+                builder = builder.with_config_entry(k, v).map_err(|e| {
+                    VisionError::Backend(format!("ONNX session config entry '{k}' error: {e}"))
+                })?;
+            }
+            for &(dim_name, dim_val) in dim_overrides {
+                builder = builder
+                    .with_dimension_override(dim_name, dim_val)
+                    .map_err(|e| {
+                        VisionError::Backend(format!(
+                            "ONNX dimension override {dim_name}={dim_val} error: {e}"
+                        ))
+                    })?;
+            }
             if let Some(dispatch) = dispatch_for(ep)
                 && dispatch.register(&mut builder).is_err()
             {
@@ -437,6 +515,88 @@ mod session_cache {
         Err(last_err.unwrap_or_else(|| {
             VisionError::Backend(format!("failed to load ONNX model '{}'", path.display()))
         }))
+    }
+
+    /// Return a static-shape specialized [`Session`] for a dynamic-H/W ONNX model (such as
+    /// AetherUI v6 `[1, 3, height, width]`) using an LRU-4 per-model cache keyed by `(H, W)`.
+    /// Static-shape models and fallback errors transparently return `base_sess`.
+    pub fn cached_ort_session_for_hw(
+        path: &Path,
+        base_sess: &Arc<Mutex<Session>>,
+        target_h: u32,
+        target_w: u32,
+    ) -> VisionResult<Arc<Mutex<Session>>> {
+        let dyn_syms = {
+            let guard = base_sess.lock().unwrap_or_else(|e| e.into_inner());
+            extract_dynamic_hw_symbols(&guard)
+        };
+        let Some(syms) = dyn_syms else {
+            return Ok(Arc::clone(base_sess));
+        };
+        if !path.is_file() {
+            return Ok(Arc::clone(base_sess));
+        }
+        let canonical = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&canonical)?;
+        let key: CacheKey = (canonical.clone(), meta.len(), meta.modified().ok());
+
+        {
+            let mut guard = static_shape_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(bucket) = guard.get_mut(&canonical)
+                && bucket.key == key
+                && let Some(pos) = bucket
+                    .entries
+                    .iter()
+                    .position(|(h, w, _)| *h == target_h && *w == target_w)
+            {
+                let entry = bucket.entries.remove(pos);
+                let sess = Arc::clone(&entry.2);
+                bucket.entries.push(entry);
+                return Ok(sess);
+            }
+        }
+
+        let mut overrides: Vec<(&str, i64)> = Vec::with_capacity(3);
+        if let Some(ref b_sym) = syms.batch {
+            overrides.push((b_sym.as_str(), 1));
+        }
+        overrides.push((syms.height.as_str(), i64::from(target_h)));
+        overrides.push((syms.width.as_str(), i64::from(target_w)));
+
+        let Ok(specialized) = build_session_with_overrides(&canonical, &overrides) else {
+            return Ok(Arc::clone(base_sess));
+        };
+        let shared = Arc::new(Mutex::new(specialized));
+        let mut guard = static_shape_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bucket = guard.entry(canonical).or_insert_with(|| StaticShapeBucket {
+            key: key.clone(),
+            entries: Vec::new(),
+        });
+        if bucket.key != key {
+            bucket.key = key;
+            bucket.entries.clear();
+        }
+        if let Some(pos) = bucket
+            .entries
+            .iter()
+            .position(|(h, w, _)| *h == target_h && *w == target_w)
+        {
+            let entry = bucket.entries.remove(pos);
+            let existing = Arc::clone(&entry.2);
+            bucket.entries.push(entry);
+            return Ok(existing);
+        }
+        if bucket.entries.len() >= MAX_STATIC_SHAPE_SESSIONS_PER_MODEL {
+            bucket.entries.remove(0);
+        }
+        bucket
+            .entries
+            .push((target_h, target_w, Arc::clone(&shared)));
+        Ok(shared)
     }
 
     /// Return the process-wide shared [`Session`] for `path`, building it on first use.
