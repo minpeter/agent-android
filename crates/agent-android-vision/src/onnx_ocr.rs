@@ -1144,13 +1144,19 @@ pub fn run_onnx_ocr_with_options(
     #[cfg(feature = "onnx")]
     {
         let vocab = load_ocr_dictionary(dict_path)?;
-        let det = load_session(det_model)?;
+        let det_base = load_session(det_model)?;
         let rec = load_session(rec_model)?;
         let rgb = image::load_from_memory(png_bytes)?.to_rgb8();
 
         let input = preprocess_dbnet_image(&rgb, opts.limit_side_len)?;
         let (h, w) = (input.height as usize, input.width as usize);
         let (orig_w, orig_h) = (input.orig_width, input.orig_height);
+        let det = crate::ort_runtime::cached_ort_session_for_hw(
+            det_model,
+            &det_base,
+            input.height,
+            input.width,
+        )?;
         let (dims, prob) = run_f32(&det, [1, 3, h, w], input.data)?;
         if dims.len() < 2 {
             return Err(VisionError::Backend(format!(

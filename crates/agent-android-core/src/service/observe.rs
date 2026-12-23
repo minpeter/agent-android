@@ -1366,7 +1366,7 @@ impl AndroidClient {
             .values()
             .any(|node| recognition_spec_uses_vision(&node.recognition))
         {
-            "vision"
+            "hybrid"
         } else {
             "auto"
         };
@@ -2194,16 +2194,26 @@ impl AndroidClient {
         let observe_started = Instant::now();
         let takeover_gen = self.takeover_guard.current_generation();
         let scrcpy_opts = build_scrcpy_stream_options(opts)?;
-        let mode = opts
+        let raw_mode = opts
             .elements_mode
             .as_deref()
             .unwrap_or("auto")
             .trim()
             .to_ascii_lowercase();
-        if !matches!(mode.as_str(), "auto" | "ax" | "vision" | "ocr" | "none") {
+        let mode = match raw_mode.as_str() {
+            "aether" | "detect" => "vision",
+            "vision+ocr" | "vision_ocr" | "vision-ocr" => "vision+ocr",
+            other => other,
+        };
+        if !matches!(
+            mode,
+            "auto" | "ax" | "vision" | "hybrid" | "vision+ocr" | "ocr" | "none"
+        ) {
             return Err(CoreError::coded(
                 "INVALID_PARAMS",
-                format!("Unsupported elements_mode '{mode}' (expected auto|ax|vision|ocr|none)."),
+                format!(
+                    "Unsupported elements_mode '{raw_mode}' (expected auto|ax|vision|hybrid|vision+ocr|ocr|none)."
+                ),
             ));
         }
 
@@ -2225,7 +2235,7 @@ impl AndroidClient {
             .unwrap()
             .is_some_and(|until| Instant::now() < until);
         let want_ax_parallel = !opts.wait_stable
-            && (matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down));
+            && (matches!(mode, "ax" | "hybrid") || (mode == "auto" && !ax_cooling_down));
 
         let mut prefetched_ax: Option<
             CoreResult<(agent_android_protocol::AxDumpResult, Vec<String>)>,
@@ -2287,7 +2297,7 @@ impl AndroidClient {
 
                 // Check for empty 0-child WebView shell (still loading web content -> not settled!)
                 let mut empty_webview_shell = false;
-                if last_diff <= 0.005 && !matches!(mode.as_str(), "none" | "ocr") {
+                if last_diff <= 0.005 && !matches!(mode, "none" | "ocr" | "vision" | "vision+ocr") {
                     if let Ok((ax_chk, _)) = self
                         .backend
                         .dump_ax_tree(
@@ -2313,7 +2323,7 @@ impl AndroidClient {
                     }
                 } else if last_diff <= 0.08
                     && !dims_changed
-                    && !matches!(mode.as_str(), "none" | "ocr")
+                    && !matches!(mode, "none" | "ocr" | "vision" | "vision+ocr")
                 {
                     // Update anchor only on diff > threshold or dim change
                     anchor_frame = curr;
@@ -2489,8 +2499,7 @@ impl AndroidClient {
 
         let elements_t0 = Instant::now();
         if !capture.capture_blocked && mode != "none" {
-            let need_ax =
-                matches!(mode.as_str(), "ax" | "vision") || (mode == "auto" && !ax_cooling_down);
+            let need_ax = matches!(mode, "ax" | "hybrid") || (mode == "auto" && !ax_cooling_down);
             let mut ax_elems = Vec::new();
             let mut ax_src = String::new();
             if ax_cooling_down && mode == "auto" {
@@ -2639,7 +2648,7 @@ impl AndroidClient {
                 }
             };
 
-            match mode.as_str() {
+            match mode {
                 "ax" => {
                     elements = ax_elems;
                     elements_source = if ax_src.is_empty() {
@@ -2695,16 +2704,28 @@ impl AndroidClient {
                     vision_raw_opt = ocr_raw;
                     elements_source = "ocr".into();
                 }
-                "vision" => {
+                "vision" | "hybrid" | "vision+ocr" => {
                     let run_yolo = !capture.png_bytes.is_empty()
                         && !isolate_host_onnx_cache
                         && onnx_compiled()
                         && onnx_model_available(None);
                     vision_ran_detector = run_yolo;
-                    let prefer_semantic_roles = ax_elems.len() < 3
+                    let labeled_ax_count = ax_elems
+                        .iter()
+                        .filter(|e| !e.label.trim().is_empty())
+                        .count();
+                    let prefer_semantic_roles = mode == "vision"
+                        || mode == "vision+ocr"
+                        || ax_elems.len() < 3
                         || ax_quality
                             .as_ref()
                             .is_some_and(|q| q.quality == AxQuality::Unusable);
+                    // Zero-OCR hot path: `vision` runs AetherUI (omega-s) directly without
+                    // PaddleOCR, and `hybrid` skips PaddleOCR whenever native AX already
+                    // provides labeled elements (>= 3). Explicit `vision+ocr` always runs both,
+                    // and missing detector models gracefully fall back to OCR.
+                    let skip_ocr = run_yolo
+                        && (mode == "vision" || (mode == "hybrid" && labeled_ax_count >= 3));
                     let cache_arc = Arc::clone(&self.ocr_cache);
                     let sha = raw_cap_sha256.clone();
                     let png = capture.png_bytes.clone();
@@ -2721,7 +2742,27 @@ impl AndroidClient {
                                     rgb_opt = Some(dyn_img.to_rgb8());
                                 }
                             }
-                            let (ocr, onnx_res) = if run_yolo {
+                            let (ocr, onnx_res) = if run_yolo && skip_ocr {
+                                let onnx_res = match rgb_opt.as_ref() {
+                                    Some(rgb_img) => {
+                                        detect_onnx_icons_from_rgb_routed_with_raw(
+                                            rgb_img,
+                                            None,
+                                            prefer_semantic_roles,
+                                            None,
+                                            DEFAULT_YOLO_IOU_THRESHOLD,
+                                            traj_enabled,
+                                        )
+                                    }
+                                    None => detect_onnx_icons_routed(
+                                        &png,
+                                        None,
+                                        prefer_semantic_roles,
+                                    )
+                                    .map(|elems| (elems, None)),
+                                };
+                                (Vec::new(), onnx_res)
+                            } else if run_yolo {
                                 let rgb_ref = rgb_opt.as_ref();
                                 std::thread::scope(|s| {
                                     let yolo_handle = s.spawn(|| match rgb_ref {
@@ -2766,20 +2807,23 @@ impl AndroidClient {
                                     (Vec::new(), None, Some(err.to_string()))
                                 }
                             };
-                            let ocr_label: String = ocr
-                                .first()
-                                .map(|e| e.source.clone())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| {
-                                    if isolate_host_onnx_cache {
-                                        "tesseract".to_string()
-                                    } else {
-                                        match agent_android_vision::active_ocr_backend() {
-                                            "none" => "tesseract".to_string(),
-                                            other => other.to_string(),
+                            let ocr_label: String = if skip_ocr {
+                                "skipped".to_string()
+                            } else {
+                                ocr.first()
+                                    .map(|e| e.source.clone())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| {
+                                        if isolate_host_onnx_cache {
+                                            "tesseract".to_string()
+                                        } else {
+                                            match agent_android_vision::active_ocr_backend() {
+                                                "none" => "tesseract".to_string(),
+                                                other => other.to_string(),
+                                            }
                                         }
-                                    }
-                                });
+                                    })
+                            };
                             if traj_enabled {
                                 let raw_ocr = ocr_elements_to_raw_boxes(&ocr);
                                 if let Some(ref mut snap) = raw_opt {
@@ -2844,7 +2888,11 @@ impl AndroidClient {
                     } else {
                         elements = vision_fused;
                         elements_source = if vision_parts.is_empty() {
-                            "tesseract".into()
+                            if skip_ocr {
+                                "onnx".into()
+                            } else {
+                                "tesseract".into()
+                            }
                         } else {
                             vision_parts.join("+")
                         };
@@ -6125,5 +6173,55 @@ mod thumbnail_tests {
         let spec: crate::eval::TaskEvalSpec =
             serde_json::from_value(json!({ "assertions": [] })).unwrap();
         assert_eq!(spec.task_id, "inline");
+    }
+
+    #[tokio::test]
+    async fn observe_accepts_hybrid_vision_ocr_and_aether_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock.clone(),
+            None,
+            false,
+            false,
+            false,
+            None,
+            tmp.path().to_path_buf(),
+        );
+        for mode in [
+            "vision",
+            "aether",
+            "detect",
+            "hybrid",
+            "vision+ocr",
+            "vision_ocr",
+            "vision-ocr",
+        ] {
+            let (res, _) = client
+                .observe(&ObserveOptions {
+                    elements_mode: Some(mode.into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|e| panic!("mode '{mode}' should be accepted: {e}"));
+            assert_eq!(res["ok"], true, "mode '{mode}' should succeed");
+            if mode == "hybrid" {
+                assert!(
+                    res["elements"].as_array().is_some_and(|a| !a.is_empty()),
+                    "hybrid mode should include AX elements from mock backend"
+                );
+            }
+        }
+        let err = client
+            .observe(&ObserveOptions {
+                elements_mode: Some("bogus_mode".into()),
+                ..Default::default()
+            })
+            .await
+            .expect_err("unknown mode must fail");
+        assert_eq!(err.code(), "INVALID_PARAMS");
+        let msg = err.to_string();
+        assert!(msg.contains("hybrid"));
+        assert!(msg.contains("vision+ocr"));
     }
 }

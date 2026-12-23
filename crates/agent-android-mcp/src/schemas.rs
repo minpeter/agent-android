@@ -257,7 +257,7 @@ pub struct RegionParam {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ObserveParams {
     pub serial: Option<String>,
-    /// Element extraction mode: auto, ax, vision, ocr, or none.
+    /// Element extraction mode: auto, ax, vision, hybrid, vision+ocr, ocr, or none.
     pub elements_mode: Option<String>,
     /// OCR language code (e.g. eng, kor+eng).
     pub ocr_lang: Option<String>,
@@ -1279,7 +1279,15 @@ fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
             attach_enum(
                 &mut schema,
                 "elements_mode",
-                &["auto", "ax", "vision", "ocr", "none"],
+                &[
+                    "auto",
+                    "ax",
+                    "vision",
+                    "hybrid",
+                    "vision+ocr",
+                    "ocr",
+                    "none",
+                ],
             );
             attach_enum(&mut schema, "camera_facing", &["front", "back", "external"]);
             attach_enum(&mut schema, "video_codec", &["h264", "h265", "hevc", "av1"]);
