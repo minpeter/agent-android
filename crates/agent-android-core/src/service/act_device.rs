@@ -133,7 +133,7 @@ impl AndroidClient {
             "reason": reason,
             "inputs_released": release_res.is_ok(),
             "hid_released": release_res.is_ok(),
-            "note": "Released active inputs for human interaction without setting a persistent manual stop; run `agent-android stop` locally to halt AI mutations.",
+            "note": "Released active inputs for human interaction without latching a persistent manual stop.",
         });
         if let Err(err) = release_res {
             out["release_error"] = json!({

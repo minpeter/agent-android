@@ -14,22 +14,23 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_android_core::{
-    AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode, BenchCategory,
-    CanvasActRequest, CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator,
-    CanvasPlatform, CoreError, CoreResult, DeviceDriver, DriverRegistry, EXIT_FAILED, EXIT_OK,
-    EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, FillSecretRequest, FindVisualOptions,
-    FleetConfig, FlowParseOptions, FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase,
-    LogcatFilter, ObserveOptions, Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions,
-    SteeringQueue, TaskEvalSpec, TrajectoryAnnotationUpdate, TrajectoryConfig, WaitAuthOptions,
-    WaitLockOptions, WaitOptions, WaitReadyOptions, annotate_trajectory_session,
-    attach_agent_transcript, call_ipc, check_latency_regression, compute_latency_stats,
-    daemon_is_alive, default_ipc_endpoint, find_script, fleet_report_to_junit_xml,
-    flow_report_to_junit, format_bench_summary_markdown, format_human, format_latency_gate_json,
-    format_latency_gate_markdown, list_scripts, list_trajectory_sessions,
-    parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file, redact_trajectory_step,
-    register_active_agent_pids_in_dir, render_junit_xml, resolve_runtime_dir, resolve_session_dir,
-    resolve_session_key, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
+    AgentCallerDetection, AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode,
+    BenchCategory, CanvasActRequest, CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions,
+    CanvasOrchestrator, CanvasPlatform, CoreError, CoreResult, DeviceDriver, DriverRegistry,
+    EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, FillSecretRequest,
+    FindVisualOptions, FleetConfig, FlowParseOptions, FlowRunOptions, JunitFailure, JunitSuite,
+    JunitTestCase, LogcatFilter, ObserveOptions, Postcondition, RegionCrop, RpcDispatcher,
+    ScriptRunOptions, SteeringQueue, TaskEvalSpec, TrajectoryAnnotationUpdate, TrajectoryConfig,
+    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, annotate_trajectory_session,
+    attach_agent_transcript, build_agent_stop_confirmation_error,
+    build_agent_stop_reason_required_error, call_ipc, check_latency_regression,
+    compute_latency_stats, daemon_is_alive, default_ipc_endpoint, detect_agent_caller, find_script,
+    fleet_report_to_junit_xml, flow_report_to_junit, format_bench_summary_markdown, format_human,
+    format_latency_gate_json, format_latency_gate_markdown, has_controlling_tty, list_scripts,
+    list_trajectory_sessions, parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
+    redact_trajectory_step, register_active_agent_pids_in_dir, render_junit_xml,
+    resolve_runtime_dir, resolve_session_dir, resolve_session_key, run_116_task_corpus_offline,
+    run_builtin_eval_corpus, run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
     unregister_active_agent_pids_in_dir, write_private_bytes,
 };
 use agent_android_mcp::{
@@ -1074,23 +1075,30 @@ enum Commands {
     },
     /// Manually stop AI control mutations and release active inputs (run `agent-android resume` or `stop --clear` to restore).
     Stop {
-        /// Optional reason recorded with the manual stop.
+        /// Reason recorded with the manual stop (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
         /// Clear an active manual stop and any legacy lock files (equivalent to `agent-android resume`).
         #[arg(long)]
         clear: bool,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally latches a persistent human-only stop (cannot be self-resumed).
+        #[arg(long, conflicts_with = "clear")]
+        dangerously_allow_agent_stop: bool,
     },
-    /// Pause AI mutations and release active inputs for human takeover (alias for `stop`).
+    /// Legacy alias for `stop`: pause AI mutations and release active inputs for human takeover.
     Pause {
+        /// Reason recorded with the manual stop (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally latches a persistent human-only stop (cannot be self-resumed).
+        #[arg(long)]
+        dangerously_allow_agent_stop: bool,
     },
     /// Resume AI control mutations (local operator terminal ONLY; clears manual stop and any legacy locks).
     Resume,
     /// Trigger Emergency Stop (pauses AI, releases control_lock & active inputs), inspect status, or operator-clear (--clear).
     Estop {
-        /// Optional human-readable reason when triggering E-STOP.
+        /// Human-readable reason when triggering E-STOP (required when `--dangerously-allow-agent-stop` is passed).
         #[arg(long)]
         reason: Option<String>,
         /// Inspect current E-STOP status instead of triggering.
@@ -1099,6 +1107,9 @@ enum Commands {
         /// Operator-only local terminal clear of estop.json (requires interactive TTY + confirmation + process-lineage check).
         #[arg(long)]
         clear: bool,
+        /// Required (together with `--reason`) when an AI agent or non-interactive shell intentionally triggers a persistent human-only E-STOP (cannot be self-cleared).
+        #[arg(long, conflicts_with_all = ["clear", "status"])]
+        dangerously_allow_agent_stop: bool,
     },
     /// Inspect or operator-clear persistent HID input quarantine (`status` | `clear`).
     Quarantine {
@@ -2093,6 +2104,13 @@ async fn run_cli(mut cli: Cli) -> i32 {
         };
     }
 
+    // Prevent AI agents / non-interactive callers from accidentally latching a persistent
+    // human-takeover stop (`stop` / `pause` / triggering `estop`) without explicit
+    // `--dangerously-allow-agent-stop --reason "..."` confirmation.
+    if let Err(err) = enforce_agent_stop_confirmation_gate(&cli.command) {
+        return finish_result(cmd_name, Err(err), &cli);
+    }
+
     // Automatic CLI -> running daemon IPC routing for ALL device/stateful commands
     // (unless --no-daemon, --mock, --direct-adb, or stricter per-invocation policy overrides like
     // --dry-run / --lock-package / --strict-block are explicitly passed).
@@ -2265,12 +2283,14 @@ async fn run_cli(mut cli: Cli) -> i32 {
         Commands::Stop {
             clear: false,
             reason,
+            ..
         }
-        | Commands::Pause { reason }
+        | Commands::Pause { reason, .. }
         | Commands::Estop {
             clear: false,
             status: false,
             reason,
+            ..
         } if !cli.no_daemon && !cli.mock => Some(reason.clone()),
         _ => None,
     };
@@ -2504,6 +2524,66 @@ fn run_config_command(path: &Path, args: &ConfigArgs) -> CoreResult<Value> {
             }))
         }
     }
+}
+
+fn agent_stop_target(cmd: &Commands) -> Option<(&'static str, bool, Option<&str>)> {
+    match cmd {
+        Commands::Stop {
+            clear: false,
+            reason,
+            dangerously_allow_agent_stop,
+        } => Some(("stop", *dangerously_allow_agent_stop, reason.as_deref())),
+        Commands::Pause {
+            reason,
+            dangerously_allow_agent_stop,
+        } => Some(("pause", *dangerously_allow_agent_stop, reason.as_deref())),
+        Commands::Estop {
+            clear: false,
+            status: false,
+            reason,
+            dangerously_allow_agent_stop,
+        } => Some(("estop", *dangerously_allow_agent_stop, reason.as_deref())),
+        _ => None,
+    }
+}
+
+/// Guard against accidental AI-agent self-lockout via `stop`, `pause`, or triggering `estop`.
+///
+/// Interactive local human operators pass immediately with zero extra flags. When an AI agent
+/// or non-interactive shell is detected, the command refuses with a warning explaining that
+/// only a human operator in a local terminal can `resume`, requiring BOTH
+/// `--dangerously-allow-agent-stop` and a non-empty `--reason`.
+fn enforce_agent_stop_confirmation_gate_lazy(
+    cmd: &Commands,
+    detect: impl FnOnce() -> Option<AgentCallerDetection>,
+) -> CoreResult<()> {
+    let Some((cmd_name, confirmed, reason)) = agent_stop_target(cmd) else {
+        return Ok(());
+    };
+    if confirmed {
+        if reason.map(str::trim).filter(|r| !r.is_empty()).is_none() {
+            return Err(build_agent_stop_reason_required_error(cmd_name));
+        }
+        return Ok(());
+    }
+    if let Some(detection) = detect() {
+        return Err(build_agent_stop_confirmation_error(cmd_name, &detection));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn enforce_agent_stop_confirmation_gate_with(
+    cmd: &Commands,
+    detected_agent: Option<&AgentCallerDetection>,
+) -> CoreResult<()> {
+    enforce_agent_stop_confirmation_gate_lazy(cmd, || detected_agent.cloned())
+}
+
+fn enforce_agent_stop_confirmation_gate(cmd: &Commands) -> CoreResult<()> {
+    enforce_agent_stop_confirmation_gate_lazy(cmd, || {
+        detect_agent_caller(std::io::stdin().is_terminal(), has_controlling_tty())
+    })
 }
 
 /// P0-CL-02: gate for `agent-android resume`. Requires BOTH stdin and stdout to be a local
@@ -4475,6 +4555,7 @@ fn is_policy_error_code(code: &str) -> bool {
                 | "ESTOP_ACTIVE"
                 | "FLAG_SECURE_BLOCKED"
                 | "AGENT_SELF_APPROVAL_BLOCKED"
+                | "AGENT_STOP_CONFIRMATION_REQUIRED"
                 | "UNSAFE_OUTPUT_PATH"
                 | "PATH_CONFINEMENT"
                 | "BLOCKED_APP_LAUNCHER_TAP"
@@ -5530,7 +5611,7 @@ async fn dispatch_command(
                 })
                 .await
         }
-        Commands::Stop { reason, clear } => {
+        Commands::Stop { reason, clear, .. } => {
             if *clear {
                 authorize_operator_resume(
                     std::io::stdin().is_terminal(),
@@ -5542,7 +5623,7 @@ async fn dispatch_command(
                 client.stop_manual(reason.clone(), serial).await
             }
         }
-        Commands::Pause { reason } => client.stop_manual(reason.clone(), serial).await,
+        Commands::Pause { reason, .. } => client.stop_manual(reason.clone(), serial).await,
         Commands::Resume => {
             // P0-CL-02: only a human at a real local terminal may resume AI control; clear
             // `pause.json` locally instead of sending a spoofable `operator_cli` flag over IPC.
@@ -5557,6 +5638,7 @@ async fn dispatch_command(
             reason,
             status,
             clear,
+            ..
         } => {
             if *clear && *status {
                 return Err(CoreError::coded(
@@ -8661,5 +8743,137 @@ mod tests {
             },
             other => panic!("expected Trajectory, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn agent_stop_confirmation_gate_warns_agents_and_requires_dangerously_flag_and_reason() {
+        let detected = AgentCallerDetection {
+            signal: "ancestor_process".to_string(),
+            reason: "AI agent / MCP ancestor process detected: hermes (pid=42, exe=hermes)"
+                .to_string(),
+            detail: Some("hermes".to_string()),
+        };
+
+        // 1. Agent invoking stop, pause, or triggering estop without `--dangerously-allow-agent-stop`
+        //    is refused with AGENT_STOP_CONFIRMATION_REQUIRED (EXIT_POLICY = 3).
+        for (argv, expected_cmd) in [
+            (vec!["agent-android", "stop"], "stop"),
+            (vec!["agent-android", "stop", "--reason", "done"], "stop"),
+            (vec!["agent-android", "pause"], "pause"),
+            (vec!["agent-android", "estop"], "estop"),
+            (
+                vec!["agent-android", "estop", "--reason", "halting"],
+                "estop",
+            ),
+        ] {
+            let cmd = parse_cli(argv).unwrap().command;
+            let err = enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).unwrap_err();
+            assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+            assert_eq!(err.exit_code(), EXIT_POLICY);
+            let env = err.to_json_envelope();
+            assert_eq!(env["details"]["command"], expected_cmd);
+            assert_eq!(
+                env["details"]["required_flag"],
+                "--dangerously-allow-agent-stop"
+            );
+            assert_eq!(env["details"]["required_reason_flag"], "--reason");
+            assert_eq!(env["details"]["reason_missing"], false);
+            assert!(
+                env["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("--dangerously-allow-agent-stop --reason")
+            );
+            // Human operator (detected == None) passes immediately without extra flags or --reason!
+            assert!(enforce_agent_stop_confirmation_gate_with(&cmd, None).is_ok());
+        }
+
+        // 2. Passing `--dangerously-allow-agent-stop` WITHOUT a non-empty `--reason` is refused.
+        for argv in [
+            vec!["agent-android", "stop", "--dangerously-allow-agent-stop"],
+            vec![
+                "agent-android",
+                "stop",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "   ",
+            ],
+            vec!["agent-android", "pause", "--dangerously-allow-agent-stop"],
+            vec!["agent-android", "estop", "--dangerously-allow-agent-stop"],
+        ] {
+            let cmd = parse_cli(argv).unwrap().command;
+            let err = enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).unwrap_err();
+            assert_eq!(err.code(), "AGENT_STOP_CONFIRMATION_REQUIRED");
+            assert_eq!(err.to_json_envelope()["details"]["reason_missing"], true);
+        }
+
+        // 3. Passing BOTH `--dangerously-allow-agent-stop` AND a non-empty `--reason` succeeds.
+        for argv in [
+            vec![
+                "agent-android",
+                "stop",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "User asked to lock device",
+            ],
+            vec![
+                "agent-android",
+                "pause",
+                "--dangerously-allow-agent-stop",
+                "--reason",
+                "User asked to lock device",
+            ],
+            vec![
+                "agent-android",
+                "estop",
+                "--reason",
+                "intentional",
+                "--dangerously-allow-agent-stop",
+            ],
+        ] {
+            let cmd = parse_cli(argv).unwrap().command;
+            assert!(enforce_agent_stop_confirmation_gate_with(&cmd, Some(&detected)).is_ok());
+        }
+
+        // 4. Read-only `estop --status` is never blocked for agents.
+        let estop_status = parse_cli(["agent-android", "estop", "--status"])
+            .unwrap()
+            .command;
+        assert!(enforce_agent_stop_confirmation_gate_with(&estop_status, Some(&detected)).is_ok());
+
+        // 5. `--dangerously-allow-agent-stop` conflicts with `--clear` and `--status`, and
+        //    `--clear` still routes into `authorize_operator_resume` (`OPERATOR_ONLY`).
+        for argv in [
+            vec![
+                "agent-android",
+                "stop",
+                "--clear",
+                "--dangerously-allow-agent-stop",
+            ],
+            vec![
+                "agent-android",
+                "estop",
+                "--clear",
+                "--dangerously-allow-agent-stop",
+            ],
+            vec![
+                "agent-android",
+                "estop",
+                "--status",
+                "--dangerously-allow-agent-stop",
+            ],
+        ] {
+            assert!(parse_cli(argv).is_err());
+        }
+        let stop_clear = parse_cli(["agent-android", "stop", "--clear"])
+            .unwrap()
+            .command;
+        assert!(enforce_agent_stop_confirmation_gate_with(&stop_clear, Some(&detected)).is_ok());
+        assert_eq!(
+            authorize_operator_resume(false, false, || Ok(true))
+                .unwrap_err()
+                .code(),
+            "OPERATOR_ONLY"
+        );
     }
 }
