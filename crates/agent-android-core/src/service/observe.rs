@@ -3641,7 +3641,7 @@ impl AndroidClient {
             // P1 Opt-In Dual Capture: when `observe()` skipped ONNX Vision (e.g. AX-only `auto`)
             // and `AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE=1` is set, run AetherUI ONNX in a
             // detached background task on the post-redaction clean frame with zero latency impact.
-            if crate::trajectory::trajectory_dual_capture_enabled()
+            if self.trajectory.dual_capture_enabled()
                 && !vision_ran_detector
                 && !capture.capture_blocked
                 && !capture.flag_secure

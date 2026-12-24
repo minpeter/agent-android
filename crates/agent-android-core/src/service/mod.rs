@@ -905,6 +905,13 @@ impl AndroidClient {
         self
     }
 
+    /// Configure the persistent default for background dual capture on this client's trajectory
+    /// collector (explicit `AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE` env var still overrides).
+    pub fn with_trajectory_dual_capture(mut self, enabled: bool) -> Self {
+        self.trajectory = self.trajectory.with_dual_capture(enabled);
+        self
+    }
+
     /// Return current opt-in trajectory capture status (safe public snapshot).
     pub fn trajectory_status(&self) -> crate::trajectory::TrajectoryStatus {
         self.trajectory.status()

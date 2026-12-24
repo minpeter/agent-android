@@ -93,12 +93,14 @@ pub use canvas::{
     resolve_device_target, scale_tile_dimensions, validate_canvas_alias, validate_canvas_device_id,
 };
 pub use control_lock::{
-    AUTO_LOCK_TTL_ENV, AdmitOutcome, AutoAdmitRequest, ControlLock, ControlLockResponse,
-    ControlLockWaitResponse, DEFAULT_AUTO_CONTROL_TTL, DEFAULT_AUTO_READ_TTL, DEFAULT_TTL,
-    DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, KeepAwakeManager, LOCK_POLICY_ENV, LeaseMode,
-    LockOpClass, LockPolicy, MAX_AUTO_LEASE_LIFETIME, MAX_AUTO_LOCK_TTL, MAX_TTL, MAX_WAIT_TIMEOUT,
-    MIN_AUTO_LOCK_TTL, ProcessIdentity, PublicLease, SESSION_ENV, WaitLockOptions,
-    current_process_identity, is_process_dead, process_start_ticks, resolve_session_key,
+    AUTO_LOCK_TTL_ENV, AdmitOutcome, AutoAdmitRequest, CliSessionIdentity, ControlLock,
+    ControlLockResponse, ControlLockWaitResponse, DEFAULT_AUTO_CONTROL_TTL, DEFAULT_AUTO_READ_TTL,
+    DEFAULT_TTL, DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, KeepAwakeManager, LOCK_POLICY_ENV,
+    LeaseMode, LockOpClass, LockPolicy, MAX_AUTO_LEASE_LIFETIME, MAX_AUTO_LOCK_TTL, MAX_TTL,
+    MAX_WAIT_TIMEOUT, MIN_AUTO_LOCK_TTL, ProcessIdentity, PublicLease, SESSION_ENV,
+    WaitLockOptions, current_process_identity, is_process_dead, process_start_ticks,
+    resolve_anchor_process_for_pid, resolve_cli_session_identity,
+    resolve_cli_session_identity_with_inputs, resolve_session_key, verify_cli_proc_owner_for_peer,
 };
 pub use driver::{
     ANDROID_DRIVER_ACTIONS, AndroidDriver, DeviceDriver, DevicePlatform, DriverCapabilities,
