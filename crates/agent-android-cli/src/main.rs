@@ -2139,19 +2139,13 @@ async fn run_cli(mut cli: Cli) -> i32 {
                     });
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
-                        if let Some(obj) = params.as_object_mut() {
-                            obj.insert(
-                                "_allow_auto_acquire".into(),
-                                Value::Bool(cli.allow_control),
-                            );
-                            obj.insert(
-                                "_lock_policy".into(),
-                                Value::String(cli_lock_policy.as_str().to_string()),
-                            );
-                            if let Some(ref hint) = cli_identity.owner_hint {
-                                obj.insert("_owner_hint".into(), Value::String(hint.clone()));
-                            }
-                        }
+                        enrich_daemon_rpc_params(
+                            &mut params,
+                            cli.allow_control,
+                            cli_lock_policy,
+                            sess_key.as_deref(),
+                            cli_identity.owner_hint.as_deref(),
+                        );
                         if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
                             if let Some(obj) = params.as_object_mut() {
                                 if let Some(ref tok) = cli.approval_token {
@@ -2211,16 +2205,13 @@ async fn run_cli(mut cli: Cli) -> i32 {
                                 }
                                 let launch = match serde_json::to_value(act) {
                                     Ok(mut p) => {
-                                        if let Some(obj) = p.as_object_mut() {
-                                            obj.insert(
-                                                "_allow_auto_acquire".into(),
-                                                Value::Bool(cli.allow_control),
-                                            );
-                                            obj.insert(
-                                                "_lock_policy".into(),
-                                                Value::String(cli_lock_policy.as_str().to_string()),
-                                            );
-                                        }
+                                        enrich_daemon_rpc_params(
+                                            &mut p,
+                                            cli.allow_control,
+                                            cli_lock_policy,
+                                            sess_key.as_deref(),
+                                            cli_identity.owner_hint.as_deref(),
+                                        );
                                         call_ipc(&ep, "act", p).await
                                     }
                                     Err(e) => Err(e.into()),
@@ -2231,15 +2222,19 @@ async fn run_cli(mut cli: Cli) -> i32 {
                                 };
                                 let mut attached = attach_vdisplay_launch(created.clone(), launch);
                                 if launch_failed {
-                                    let cleanup_params = json!({
+                                    let mut cleanup_params = json!({
                                         "action": "destroy",
                                         "display_id": new_display,
                                         "serial": cli.serial,
-                                        "session_key": sess_key.as_deref(),
                                         "control_epoch": *control_epoch,
-                                        "_allow_auto_acquire": cli.allow_control,
-                                        "_lock_policy": cli_lock_policy.as_str(),
                                     });
+                                    enrich_daemon_rpc_params(
+                                        &mut cleanup_params,
+                                        cli.allow_control,
+                                        cli_lock_policy,
+                                        sess_key.as_deref(),
+                                        cli_identity.owner_hint.as_deref(),
+                                    );
                                     let cleaned =
                                         call_ipc(&ep, "vdisplay", cleanup_params).await.is_ok();
                                     if let Some(obj) = attached.as_object_mut() {
@@ -2871,7 +2866,52 @@ fn parse_match_order(raw: Option<&str>) -> CoreResult<MatchOrder> {
     }
 }
 
+fn inject_rpc_session_key(params: &mut Value, session_key: Option<&str>) {
+    if let (Some(sk), Some(obj)) = (
+        session_key.map(str::trim).filter(|s| !s.is_empty()),
+        params.as_object_mut(),
+    ) {
+        let needs_session_key = obj
+            .get("session_key")
+            .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()));
+        if needs_session_key {
+            obj.insert("session_key".into(), Value::String(sk.to_string()));
+        }
+    }
+}
+
+fn enrich_daemon_rpc_params(
+    params: &mut Value,
+    allow_control: bool,
+    lock_policy: agent_android_core::LockPolicy,
+    session_key: Option<&str>,
+    owner_hint: Option<&str>,
+) {
+    inject_rpc_session_key(params, session_key);
+    if let Some(obj) = params.as_object_mut() {
+        obj.insert("_allow_auto_acquire".into(), Value::Bool(allow_control));
+        obj.insert(
+            "_lock_policy".into(),
+            Value::String(lock_policy.as_str().to_string()),
+        );
+        if let Some(hint) = owner_hint {
+            obj.insert("_owner_hint".into(), Value::String(hint.to_string()));
+        }
+    }
+}
+
 fn cli_to_daemon_rpc(
+    cli: &Cli,
+    session_key: Option<&str>,
+) -> Option<CoreResult<(&'static str, Value)>> {
+    let mut prepared = cli_to_daemon_rpc_inner(cli, session_key)?;
+    if let Ok((_, ref mut params)) = prepared {
+        inject_rpc_session_key(params, session_key);
+    }
+    Some(prepared)
+}
+
+fn cli_to_daemon_rpc_inner(
     cli: &Cli,
     session_key: Option<&str>,
 ) -> Option<CoreResult<(&'static str, Value)>> {
@@ -9174,5 +9214,234 @@ mod tests {
         );
         assert!(steps.iter().any(|s| s["method"] == "act"));
         assert!(steps.iter().any(|s| s["method"] == "observe"));
+    }
+
+    #[tokio::test]
+    async fn daemon_rpc_observe_and_screenshot_carry_session_key_and_enforce_auto_lock() {
+        use agent_android_core::RpcDispatcher;
+
+        let rt_dir = tempfile::tempdir().unwrap();
+        let traj_dir = tempfile::tempdir().unwrap();
+        let rt = rt_dir.path().to_str().unwrap();
+
+        let sess_a = agent_android_core::resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                "HERMES_SESSION_ID" => Some("hermes-daemon-rpc-a".to_string()),
+                _ => None,
+            },
+            || None,
+            5151,
+        );
+        let sess_b = agent_android_core::resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                "HERMES_SESSION_ID" => Some("hermes-daemon-rpc-b".to_string()),
+                _ => None,
+            },
+            || None,
+            6262,
+        );
+
+        // 1. Every interactive/read CLI command mapped to daemon RPC must carry `session_key`.
+        for argv in [
+            vec![
+                "agent-android",
+                "--allow-control",
+                "observe",
+                "--elements",
+                "none",
+            ],
+            vec!["agent-android", "snapshot", "--elements", "none"],
+            vec!["agent-android", "screenshot"],
+            vec!["agent-android", "screenshot", "--fast"],
+            vec!["agent-android", "read"],
+            vec!["agent-android", "ax"],
+            vec!["agent-android", "find", "Wi-Fi"],
+            vec!["agent-android", "wait", "--text", "Wi-Fi", "--timeout", "1"],
+            vec!["agent-android", "wait-auth", "--timeout", "1"],
+            vec!["agent-android", "pull", "/sdcard/a.txt", "/tmp/a.txt"],
+            vec!["agent-android", "logcat", "status"],
+            vec!["agent-android", "diagnose"],
+        ] {
+            let cli = parse_cli(argv.clone()).unwrap();
+            let (_method, mut params) = cli_to_daemon_rpc(&cli, Some(&sess_a.session_key))
+                .expect("command should map to daemon RPC")
+                .expect("RPC payload should serialize");
+            assert_eq!(
+                params.get("session_key").and_then(Value::as_str),
+                Some(sess_a.session_key.as_str()),
+                "cli_to_daemon_rpc omitted session_key for argv={argv:?}"
+            );
+            enrich_daemon_rpc_params(
+                &mut params,
+                cli.allow_control,
+                agent_android_core::LockPolicy::Auto,
+                Some(&sess_a.session_key),
+                sess_a.owner_hint.as_deref(),
+            );
+            assert_eq!(
+                params.get("_allow_auto_acquire").and_then(Value::as_bool),
+                Some(cli.allow_control)
+            );
+            assert_eq!(
+                params.get("_lock_policy").and_then(Value::as_str),
+                Some("auto")
+            );
+            assert_eq!(
+                params.get("_owner_hint").and_then(Value::as_str),
+                sess_a.owner_hint.as_deref()
+            );
+        }
+
+        // 2. End-to-end daemon RpcDispatcher check:
+        //    - Session A `--allow-control observe --elements none` auto-acquires LockPolicy::Auto
+        //      and opens trajectory session step 1.
+        //    - Competing Session B `observe --elements none` is blocked with CONTROL_LOCKED.
+        //    - Follow-up read-only Session A `screenshot` + `read` (without `--allow-control`)
+        //      are admitted via AlreadyHeld and appended to the SAME trajectory session.
+        let traj_cfg = TrajectoryConfig::resolve_with_env_and_config(
+            None,
+            |_| None,
+            true,
+            Some(traj_dir.path()),
+        )
+        .expect("config-enabled trajectory");
+        let daemon = AndroidClient::mock(true, false, false, None, Some(rt_dir.path()))
+            .with_lock_policy(agent_android_core::LockPolicy::Auto)
+            .with_trajectory_config(Some(traj_cfg), "daemon");
+
+        let obs_a_cli = parse_cli([
+            "agent-android",
+            "--allow-control",
+            "--runtime-dir",
+            rt,
+            "observe",
+            "--elements",
+            "none",
+        ])
+        .unwrap();
+        let (m1, mut p1) = cli_to_daemon_rpc(&obs_a_cli, Some(&sess_a.session_key))
+            .unwrap()
+            .unwrap();
+        enrich_daemon_rpc_params(
+            &mut p1,
+            obs_a_cli.allow_control,
+            agent_android_core::LockPolicy::Auto,
+            Some(&sess_a.session_key),
+            sess_a.owner_hint.as_deref(),
+        );
+        let res1 = daemon.dispatch_with_peer(m1, p1, None).await.unwrap();
+        assert_eq!(res1["ok"], true);
+        let lock_st = daemon
+            .control_lock()
+            .status(Some(&sess_a.session_key))
+            .unwrap()
+            .expect("daemon observe with --allow-control must auto-acquire Auto lock");
+        assert_eq!(lock_st.mode, agent_android_core::LeaseMode::Auto);
+        assert!(lock_st.mine);
+
+        // Competing Session B read-only `observe` must be rejected with CONTROL_LOCKED.
+        let obs_b_cli = parse_cli([
+            "agent-android",
+            "--runtime-dir",
+            rt,
+            "observe",
+            "--elements",
+            "none",
+        ])
+        .unwrap();
+        let (mb, mut pb) = cli_to_daemon_rpc(&obs_b_cli, Some(&sess_b.session_key))
+            .unwrap()
+            .unwrap();
+        enrich_daemon_rpc_params(
+            &mut pb,
+            obs_b_cli.allow_control,
+            agent_android_core::LockPolicy::Auto,
+            Some(&sess_b.session_key),
+            sess_b.owner_hint.as_deref(),
+        );
+        let err_b = daemon.dispatch_with_peer(mb, pb, None).await.unwrap_err();
+        assert_eq!(err_b.code(), "CONTROL_LOCKED");
+
+        // Follow-up read-only Session A `screenshot` (without `--allow-control`) must succeed.
+        let shot_a_cli = parse_cli(["agent-android", "--runtime-dir", rt, "screenshot"]).unwrap();
+        let (m2, mut p2) = cli_to_daemon_rpc(&shot_a_cli, Some(&sess_a.session_key))
+            .unwrap()
+            .unwrap();
+        enrich_daemon_rpc_params(
+            &mut p2,
+            shot_a_cli.allow_control,
+            agent_android_core::LockPolicy::Auto,
+            Some(&sess_a.session_key),
+            sess_a.owner_hint.as_deref(),
+        );
+        let res2 = daemon.dispatch_with_peer(m2, p2, None).await.unwrap();
+        assert_eq!(res2["ok"], true);
+
+        // Follow-up read-only Session A `read` (without `--allow-control`) must also succeed.
+        let read_a_cli = parse_cli(["agent-android", "--runtime-dir", rt, "read"]).unwrap();
+        let (m3, mut p3) = cli_to_daemon_rpc(&read_a_cli, Some(&sess_a.session_key))
+            .unwrap()
+            .unwrap();
+        enrich_daemon_rpc_params(
+            &mut p3,
+            read_a_cli.allow_control,
+            agent_android_core::LockPolicy::Auto,
+            Some(&sess_a.session_key),
+            sess_a.owner_hint.as_deref(),
+        );
+        let res3 = daemon.dispatch_with_peer(m3, p3, None).await.unwrap();
+        assert_eq!(res3["ok"], true);
+
+        let sessions = list_trajectory_sessions(traj_dir.path()).unwrap();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "daemon-routed observe/screenshot/read from Session A must share one trajectory session"
+        );
+        let session_dir = PathBuf::from(&sessions[0].path);
+        let jsonl = std::fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
+        let steps: Vec<Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let methods: Vec<&str> = steps
+            .iter()
+            .filter_map(|s| s.get("method").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            methods,
+            vec!["control_lock_acquire", "observe", "observe", "read"],
+            "expected lifecycle acquire + 3 RPC steps (observe + screenshot + read, excluding denied Session B), got {methods:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|s| s.get("ok").and_then(Value::as_bool) == Some(true)),
+            "denied Session B call must not pollute Session A trajectory: {steps:?}"
+        );
+
+        // Release via daemon RPC leaves no active lock.
+        let rel_cli = parse_cli(["agent-android", "--runtime-dir", rt, "lock", "release"]).unwrap();
+        let (m4, mut p4) = cli_to_daemon_rpc(&rel_cli, Some(&sess_a.session_key))
+            .unwrap()
+            .unwrap();
+        enrich_daemon_rpc_params(
+            &mut p4,
+            rel_cli.allow_control,
+            agent_android_core::LockPolicy::Auto,
+            Some(&sess_a.session_key),
+            sess_a.owner_hint.as_deref(),
+        );
+        let rel_res = daemon.dispatch_with_peer(m4, p4, None).await.unwrap();
+        assert_eq!(rel_res["ok"], true);
+        assert!(
+            daemon
+                .control_lock()
+                .status(Some(&sess_a.session_key))
+                .unwrap()
+                .is_none()
+        );
     }
 }
