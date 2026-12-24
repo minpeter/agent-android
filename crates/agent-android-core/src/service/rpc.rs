@@ -1355,7 +1355,14 @@ mod tests {
 
         // 2. wait_ready RPC honors control_epoch
         let acq = client
-            .control_lock_op("acquire", Some("rpc-s"), Some("qa"), None, Some(60), false)
+            .control_lock_op(
+                "acquire",
+                Some("rpc-s"),
+                Some("qa"),
+                Some("rpc test"),
+                Some(60),
+                false,
+            )
             .await
             .unwrap();
         let cur_ep = acq.control_epoch.unwrap();

@@ -4425,7 +4425,10 @@ fn default_retry_hint(err: &CoreError) -> &'static str {
             "Stop mutating and wait for the human operator to resume via `agent-android resume`."
         }
         "CONTROL_LOCKED" => {
-            "Do not busy-poll; wait in FIFO queue with android_control_lock(operation=\"wait\", auto_acquire=true) or android_wait_ready(auto_acquire=true)."
+            "Do not busy-poll; wait in FIFO queue with android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\") or android_wait_ready(auto_acquire=true, reason=\"...\")."
+        }
+        "CONTROL_LOCK_NOT_HELD" => {
+            "Acquire an exclusive control lock with a descriptive reason first: android_control_lock(operation=\"acquire\", reason=\"...\")."
         }
         "STALE_REF_GENERATION" | "STALE_OBSERVATION" | "ELEMENT_NOT_FOUND" => {
             "Call android_observe to refresh @eN refs and observation_id, then retry with the updated ref."
@@ -7082,7 +7085,7 @@ mod tests {
         let lock = srv
             .call_tool(
                 "android_control_lock",
-                json!({ "operation": "acquire", "owner": "t", "ttl": 60 }),
+                json!({ "operation": "acquire", "owner": "t", "reason": "mcp test", "ttl": 60 }),
             )
             .await;
         assert_eq!(lock["isError"], false, "{}", lock["content"][0]["text"]);
@@ -7158,7 +7161,7 @@ mod tests {
         let lock = srv
             .call_tool(
                 "android_control_lock",
-                json!({ "operation": "acquire", "owner": "t", "ttl": 60 }),
+                json!({ "operation": "acquire", "owner": "t", "reason": "mcp test", "ttl": 60 }),
             )
             .await;
         assert_eq!(lock["isError"], false, "{}", lock["content"][0]["text"]);
@@ -7326,7 +7329,7 @@ mod tests {
         let lock = srv
             .call_tool(
                 "android_control_lock",
-                json!({ "operation": "acquire", "owner": "t", "ttl": 60 }),
+                json!({ "operation": "acquire", "owner": "t", "reason": "mcp test", "ttl": 60 }),
             )
             .await;
         let lock_body: Value =

@@ -5829,7 +5829,14 @@ mod thumbnail_tests {
 
         // 2. Reactive DAG with stale control_epoch propagates EPOCH_MISMATCH (EXIT_POLICY = 3)
         let _acq = client
-            .control_lock_op("acquire", Some("dag-s"), Some("qa"), None, Some(60), false)
+            .control_lock_op(
+                "acquire",
+                Some("dag-s"),
+                Some("qa"),
+                Some("dag test"),
+                Some(60),
+                false,
+            )
             .await
             .unwrap();
         let err = client
@@ -6018,7 +6025,14 @@ mod thumbnail_tests {
 
         // 3. control_epoch is threaded and stale epoch is rejected with EPOCH_MISMATCH
         let _acq = client
-            .control_lock_op("acquire", Some("vg-s"), Some("qa"), None, Some(60), false)
+            .control_lock_op(
+                "acquire",
+                Some("vg-s"),
+                Some("qa"),
+                Some("vg test"),
+                Some(60),
+                false,
+            )
             .await
             .unwrap();
         let err = client

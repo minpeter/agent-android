@@ -126,7 +126,7 @@ async fn main() -> Result<()> {
 
     let user_cfg =
         config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
-    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Auto);
+    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Strict);
     let lock_policy = match args.lock_policy.as_deref() {
         Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(

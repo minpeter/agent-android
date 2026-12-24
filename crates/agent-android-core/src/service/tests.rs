@@ -3126,7 +3126,7 @@ async fn strict_epoch_fencing() {
             "acquire",
             Some("alpha"),
             Some("agent-1"),
-            None,
+            Some("alpha task"),
             Some(60),
             false,
         )
@@ -4384,7 +4384,14 @@ async fn wave2_connect_op_and_pair_wifi_enforce_taint_lock_and_epoch() {
 
     // 2. Control lock admission + epoch fencing work on connect_op_with_options & pair_wifi_with_options
     let lock = client
-        .control_lock_op("acquire", Some("owner_a"), None, None, Some(60), false)
+        .control_lock_op(
+            "acquire",
+            Some("owner_a"),
+            None,
+            Some("wifi test"),
+            Some(60),
+            false,
+        )
         .await
         .unwrap();
     let ep = lock.control_epoch.unwrap();
@@ -4669,7 +4676,7 @@ async fn wave2_control_lock_op_and_keep_awake_heartbeat_enforce_estop_and_lease(
             "acquire",
             Some("sess_a"),
             Some("owner_a"),
-            None,
+            Some("wave2 task"),
             Some(60),
             false,
         )

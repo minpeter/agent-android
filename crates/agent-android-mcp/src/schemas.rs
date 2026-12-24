@@ -229,6 +229,7 @@ pub struct ControlLockParams {
     /// Operation: status, acquire, renew (extend TTL, keeps the control_epoch), preempt (take over an expired/stale lock with a fresh control_epoch), release, or wait. Acquire/renew/preempt return `control_epoch`; pass it as `control_epoch` on `act` / `fill_secret` to fence stale writers (EPOCH_MISMATCH).
     pub operation: Option<String>,
     pub owner: Option<String>,
+    /// Required for `acquire`, `preempt`, and `wait(auto_acquire=true)` (1-512 chars): describe the task so competing sessions know why the device is locked.
     pub reason: Option<String>,
     pub ttl: Option<u64>,
     pub auto_acquire: Option<bool>,
@@ -631,6 +632,7 @@ pub struct WaitReadyParams {
     pub gone_packages: Option<Vec<String>>,
     pub auto_acquire: Option<bool>,
     pub owner: Option<String>,
+    /// Required for `acquire`, `preempt`, and `wait(auto_acquire=true)` (1-512 chars): describe the task so competing sessions know why the device is locked.
     pub reason: Option<String>,
     pub ttl: Option<u64>,
     pub timeout: Option<f64>,
