@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agent-android"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "agent-android-core",
  "agent-android-mcp",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "agent-android-core"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "agent-android-protocol",
  "agent-android-vision",
@@ -112,7 +112,7 @@ dependencies = [
 
 [[package]]
 name = "agent-android-mcp"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "agent-android-core",
  "agent-android-protocol",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "agent-android-protocol"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "agent-android-vision"
-version = "0.10.9"
+version = "0.10.10"
 dependencies = [
  "ab_glyph",
  "base64 0.22.1",

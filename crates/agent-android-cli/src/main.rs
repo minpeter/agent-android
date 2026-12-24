@@ -29,8 +29,8 @@ use agent_android_core::{
     format_latency_gate_json, format_latency_gate_markdown, has_controlling_tty, list_scripts,
     list_trajectory_sessions, parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
     redact_trajectory_step, register_active_agent_pids_in_dir, render_junit_xml,
-    resolve_runtime_dir, resolve_session_dir, resolve_session_key, run_116_task_corpus_offline,
-    run_builtin_eval_corpus, run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
+    resolve_runtime_dir, resolve_session_dir, run_116_task_corpus_offline, run_builtin_eval_corpus,
+    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
     unregister_active_agent_pids_in_dir, write_private_bytes,
 };
 use agent_android_mcp::{
@@ -89,7 +89,7 @@ struct Cli {
     #[arg(long, global = true, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// Unheld control-lock admission policy: `auto` (default for daemon/mcp), `strict` (require explicit lock), or `advisory` (default for CLI).
+    /// Unheld control-lock admission policy: `auto` (default sliding lease), `strict` (require explicit lock), or `advisory`.
     #[arg(long, global = true, env = agent_android_core::LOCK_POLICY_ENV)]
     lock_policy: Option<String>,
 
@@ -1723,7 +1723,8 @@ async fn run_cli(mut cli: Cli) -> i32 {
     }
 
     let rt_dir = resolve_runtime_dir(cli.runtime_dir.as_deref());
-    let sess_key = resolve_session_key(cli.session.as_deref());
+    let cli_identity = agent_android_core::resolve_cli_session_identity(cli.session.as_deref());
+    let sess_key = Some(cli_identity.session_key.clone());
 
     // `add-mcp`: pure config-file edit (no device I/O, no daemon).
     if let Commands::AddMcp {
@@ -1981,13 +1982,14 @@ async fn run_cli(mut cli: Cli) -> i32 {
             }
         };
         let runtime_dir = client.runtime_dir().to_path_buf();
+        let mcp_default_policy = user_cfg
+            .parsed_lock_policy()
+            .unwrap_or(agent_android_core::LockPolicy::Auto);
         let mcp_lock_policy = cli
             .lock_policy
             .as_deref()
             .and_then(agent_android_core::LockPolicy::parse)
-            .unwrap_or_else(|| {
-                agent_android_core::LockPolicy::from_env_or(agent_android_core::LockPolicy::Auto)
-            });
+            .unwrap_or_else(|| agent_android_core::LockPolicy::from_env_or(mcp_default_policy));
         if tool_profile == ToolProfile::Compact
             && mcp_lock_policy == agent_android_core::LockPolicy::Strict
         {
@@ -2125,14 +2127,15 @@ async fn run_cli(mut cli: Cli) -> i32 {
             if daemon_is_alive(&ep).await
                 && daemon_matches_explicit_trajectory(&ep, cli.trajectory_dir.as_deref()).await
             {
+                let cli_default_policy = user_cfg
+                    .parsed_lock_policy()
+                    .unwrap_or(agent_android_core::LockPolicy::Auto);
                 let cli_lock_policy = cli
                     .lock_policy
                     .as_deref()
                     .and_then(agent_android_core::LockPolicy::parse)
                     .unwrap_or_else(|| {
-                        agent_android_core::LockPolicy::from_env_or(
-                            agent_android_core::LockPolicy::Advisory,
-                        )
+                        agent_android_core::LockPolicy::from_env_or(cli_default_policy)
                     });
                 let res = match rpc_prep {
                     Ok((method, mut params)) => {
@@ -2145,6 +2148,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
                                 "_lock_policy".into(),
                                 Value::String(cli_lock_policy.as_str().to_string()),
                             );
+                            if let Some(ref hint) = cli_identity.owner_hint {
+                                obj.insert("_owner_hint".into(), Value::String(hint.clone()));
+                            }
                         }
                         if matches!(method, "act" | "push" | "visual_ground" | "vision_dag") {
                             if let Some(obj) = params.as_object_mut() {
@@ -2296,11 +2302,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
     };
 
     let client = build_client(&cli, &rt_dir);
-    let local_admit = if client.lock_policy() != agent_android_core::LockPolicy::Advisory
-        && !matches!(
-            &cli.command,
-            Commands::Trajectory(_) | Commands::Daemon { .. }
-        ) {
+    let local_admit = if !is_cli_lock_exempt(&cli.command)
+        && client.lock_policy() != agent_android_core::LockPolicy::Advisory
+    {
         let (lock_method, lock_params) = match cli_to_daemon_rpc(&cli, sess_key.as_deref()) {
             Some(Ok((m, p))) => (m, p),
             _ => (cmd_name, json!({})),
@@ -2312,8 +2316,8 @@ async fn run_cli(mut cli: Cli) -> i32 {
                 None,
                 cli.allow_control,
                 sess_key.as_deref(),
-                Some("cli"),
-                None,
+                cli_identity.owner_hint.as_deref().or(Some("cli")),
+                cli_identity.owner_process,
                 "cli_local",
             )
             .await
@@ -4235,6 +4239,32 @@ fn display_power_action(
     })
 }
 
+fn is_cli_lock_exempt(cmd: &Commands) -> bool {
+    matches!(
+        cmd,
+        Commands::Schema { .. }
+            | Commands::Setup { .. }
+            | Commands::Models(_)
+            | Commands::Config(_)
+            | Commands::Stop { .. }
+            | Commands::Pause { .. }
+            | Commands::Resume
+            | Commands::Estop { .. }
+            | Commands::Quarantine { .. }
+            | Commands::Say { .. }
+            | Commands::Approvals { .. }
+            | Commands::Daemon { .. }
+            | Commands::Trajectory(_)
+            | Commands::Fleet { .. }
+            | Commands::AddMcp { .. }
+            | Commands::ServeMirror { .. }
+            | Commands::Repl
+            | Commands::Mcp { .. }
+            | Commands::Script { list: true, .. }
+            | Commands::Script { show: Some(_), .. }
+    )
+}
+
 fn build_client(cli: &Cli, rt_dir: &Path) -> Arc<AndroidClient> {
     build_client_with_mode(cli, rt_dir, "cli")
 }
@@ -4270,22 +4300,37 @@ fn build_client_with_mode(
     } else {
         client
     };
-    let default_lock_policy = match runtime_mode {
-        "daemon" | "mcp" => agent_android_core::LockPolicy::Auto,
-        _ => agent_android_core::LockPolicy::Advisory,
-    };
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    let default_lock_policy = user_cfg
+        .parsed_lock_policy()
+        .unwrap_or(agent_android_core::LockPolicy::Auto);
     let effective_lock_policy = cli
         .lock_policy
         .as_deref()
         .and_then(agent_android_core::LockPolicy::parse)
         .unwrap_or_else(|| agent_android_core::LockPolicy::from_env_or(default_lock_policy));
     let client = client.with_lock_policy(effective_lock_policy);
-    let trajectory_cfg = TrajectoryConfig::resolve(cli.trajectory_dir.as_deref());
-    Arc::new(client.with_trajectory_config(trajectory_cfg, runtime_mode))
+    let trajectory_cfg = TrajectoryConfig::resolve_with_config(
+        cli.trajectory_dir.as_deref(),
+        user_cfg.trajectory_capture_enabled(),
+        user_cfg.trajectory_dir_path(),
+    );
+    Arc::new(
+        client
+            .with_trajectory_config(trajectory_cfg, runtime_mode)
+            .with_trajectory_dual_capture(user_cfg.trajectory_dual_capture_enabled()),
+    )
 }
 
 async fn daemon_matches_explicit_trajectory(ep: &Path, explicit_dir: Option<&Path>) -> bool {
-    let Some(cfg) = TrajectoryConfig::resolve(explicit_dir) else {
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    let Some(cfg) = TrajectoryConfig::resolve_with_config(
+        explicit_dir,
+        user_cfg.trajectory_capture_enabled(),
+        user_cfg.trajectory_dir_path(),
+    ) else {
         return true;
     };
     let want = cfg.root_dir.display().to_string();
@@ -4330,9 +4375,15 @@ async fn run_trajectory_command(
                     return Ok(res);
                 }
             }
+            let user_cfg = config_file::load_config_at(&config_file::default_config_path())
+                .unwrap_or_default();
             let explicit_root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()));
-            let cfg = TrajectoryConfig::resolve(explicit_root.as_deref());
+            let cfg = TrajectoryConfig::resolve_with_config(
+                explicit_root.as_deref(),
+                user_cfg.trajectory_capture_enabled(),
+                user_cfg.trajectory_dir_path(),
+            );
             let status = agent_android_core::inspect_local_trajectory_status(
                 cfg.as_ref(),
                 cli.serial.as_deref(),
@@ -4344,9 +4395,19 @@ async fn run_trajectory_command(
             }))
         }
         TrajectoryAction::List { dir, limit } => {
+            let user_cfg = config_file::load_config_at(&config_file::default_config_path())
+                .unwrap_or_default();
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
-                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+                .or_else(|| {
+                    TrajectoryConfig::resolve_with_config(
+                        None,
+                        user_cfg.trajectory_capture_enabled(),
+                        user_cfg.trajectory_dir_path(),
+                    )
+                    .map(|c| c.root_dir)
+                })
+                .or_else(|| user_cfg.trajectory_dir_path().map(Path::to_path_buf))
                 .ok_or_else(|| {
                     CoreError::coded(
                         "INVALID_PARAMS",
@@ -4376,9 +4437,12 @@ async fn run_trajectory_command(
             taint,
             taint_reason,
         } => {
+            let user_cfg = config_file::load_config_at(&config_file::default_config_path())
+                .unwrap_or_default();
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
-                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+                .or_else(|| user_cfg.trajectory_dir_path().map(Path::to_path_buf));
             let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
             let session_opt = if target_session.eq_ignore_ascii_case("latest") {
                 None
@@ -4411,9 +4475,12 @@ async fn run_trajectory_command(
             seq,
             reason,
         } => {
+            let user_cfg = config_file::load_config_at(&config_file::default_config_path())
+                .unwrap_or_default();
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
-                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+                .or_else(|| user_cfg.trajectory_dir_path().map(Path::to_path_buf));
             let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
             let session_opt = if target_session.eq_ignore_ascii_case("latest") {
                 None
@@ -4439,9 +4506,12 @@ async fn run_trajectory_command(
             source,
             from_claude_hook,
         } => {
+            let user_cfg = config_file::load_config_at(&config_file::default_config_path())
+                .unwrap_or_default();
             let root = non_blank_path(dir.as_ref())
                 .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
-                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir));
+                .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+                .or_else(|| user_cfg.trajectory_dir_path().map(Path::to_path_buf));
             let target_session = session_pos.as_deref().unwrap_or(session_id.as_str());
             let session_opt = if target_session.eq_ignore_ascii_case("latest") {
                 None
@@ -8875,5 +8945,234 @@ mod tests {
                 .code(),
             "OPERATOR_ONLY"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_cli_auto_lock_and_config_trajectory_unify_consecutive_calls() {
+        let rt_dir = tempfile::tempdir().unwrap();
+        let traj_dir = tempfile::tempdir().unwrap();
+        let rt = rt_dir.path().to_str().unwrap();
+
+        // 1. Host/operator commands are lock-exempt; device mutating/interactive calls are not.
+        for exempt_argv in [
+            vec!["agent-android", "config", "show"],
+            vec!["agent-android", "models", "status"],
+            vec!["agent-android", "stop"],
+            vec!["agent-android", "estop"],
+            vec!["agent-android", "script", "--list"],
+        ] {
+            assert!(
+                is_cli_lock_exempt(&parse_cli(exempt_argv.clone()).unwrap().command),
+                "expected lock-exempt for {exempt_argv:?}"
+            );
+        }
+        assert!(!is_cli_lock_exempt(
+            &parse_cli([
+                "agent-android",
+                "--mock",
+                "--allow-control",
+                "tap",
+                "100",
+                "200"
+            ])
+            .unwrap()
+            .command
+        ));
+
+        // 2. Consecutive raw CLI processes from the same derived harness session share one
+        //    sliding Auto lock + trajectory session, while a competing session gets CONTROL_LOCKED.
+        let derived = agent_android_core::resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                "HERMES_SESSION_ID" => Some("hermes-android-session-01".to_string()),
+                _ => None,
+            },
+            || None,
+            4242,
+        );
+        let traj_cfg = TrajectoryConfig::resolve_with_env_and_config(
+            None,
+            |_| None,
+            true,
+            Some(traj_dir.path()),
+        )
+        .expect("config-enabled trajectory");
+        assert_eq!(
+            traj_cfg.source,
+            agent_android_core::TrajectoryEnableSource::ConfigFile
+        );
+
+        // Process 1: `--allow-control tap` auto-acquires LockPolicy::Auto lease and records step 1.
+        let tap_cli = parse_cli([
+            "agent-android",
+            "--mock",
+            "--allow-control",
+            "--runtime-dir",
+            rt,
+            "tap",
+            "160",
+            "320",
+        ])
+        .unwrap();
+        let client_ctl = Arc::new(
+            AndroidClient::mock(true, false, false, None, Some(rt_dir.path()))
+                .with_lock_policy(agent_android_core::LockPolicy::Auto)
+                .with_trajectory_config(Some(traj_cfg.clone()), "cli_local"),
+        );
+        let (tap_method, tap_params) = cli_to_daemon_rpc(&tap_cli, Some(&derived.session_key))
+            .unwrap()
+            .unwrap();
+        client_ctl
+            .ensure_admitted_for_call(
+                tap_method,
+                &tap_params,
+                None,
+                true,
+                Some(&derived.session_key),
+                derived.owner_hint.as_deref(),
+                derived.owner_process,
+                "cli_local",
+            )
+            .await
+            .expect("raw CLI --allow-control tap should auto-acquire");
+        let lock_st = client_ctl
+            .control_lock()
+            .status(Some(&derived.session_key))
+            .unwrap()
+            .expect("Auto lease must be persisted on disk");
+        assert_eq!(lock_st.mode, agent_android_core::LeaseMode::Auto);
+        let lease_snap = client_ctl
+            .control_lock()
+            .active_lease_snapshot()
+            .unwrap()
+            .expect("Auto lease snapshot must be present on disk");
+        let step1_tok = client_ctl
+            .trajectory()
+            .begin_step("cli_local", None, Some(&lease_snap));
+        let tap_out = dispatch_command(
+            Arc::clone(&client_ctl),
+            &tap_cli,
+            Some(&derived.session_key),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tap_out["ok"], true);
+        client_ctl.trajectory().finish_step(
+            step1_tok,
+            agent_android_core::StepRecordInput {
+                method: "act".into(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"command": "act"}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(tap_out),
+            },
+        );
+
+        // Competing caller with a different derived session is immediately blocked by CONTROL_LOCKED.
+        let rival = agent_android_core::resolve_cli_session_identity_with_inputs(
+            None,
+            |k| match k {
+                "CODEX_THREAD_ID" => Some("rival-android-agent".to_string()),
+                _ => None,
+            },
+            || None,
+            9999,
+        );
+        let rival_client = Arc::new(
+            AndroidClient::mock(true, false, false, None, Some(rt_dir.path()))
+                .with_lock_policy(agent_android_core::LockPolicy::Auto)
+                .with_trajectory_config(Some(traj_cfg.clone()), "cli_local"),
+        );
+        let rival_err = rival_client
+            .ensure_admitted_for_call(
+                "act",
+                &json!({"action": "tap", "x": 10, "y": 10}),
+                None,
+                true,
+                Some(&rival.session_key),
+                rival.owner_hint.as_deref(),
+                rival.owner_process,
+                "cli_local",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rival_err.code(), "CONTROL_LOCKED");
+
+        // Process 2 (same harness session, read-only follow-up `observe` WITHOUT `--allow-control`):
+        // admitted via AlreadyHeld and appends step 2 to the SAME trajectory session!
+        let obs_cli =
+            parse_cli(["agent-android", "--mock", "--runtime-dir", rt, "observe"]).unwrap();
+        let client_ro = Arc::new(
+            AndroidClient::mock(false, false, false, None, Some(rt_dir.path()))
+                .with_lock_policy(agent_android_core::LockPolicy::Auto)
+                .with_trajectory_config(Some(traj_cfg), "cli_local"),
+        );
+        let (obs_method, obs_params) = cli_to_daemon_rpc(&obs_cli, Some(&derived.session_key))
+            .unwrap()
+            .unwrap();
+        client_ro
+            .ensure_admitted_for_call(
+                obs_method,
+                &obs_params,
+                None,
+                false,
+                Some(&derived.session_key),
+                derived.owner_hint.as_deref(),
+                derived.owner_process,
+                "cli_local",
+            )
+            .await
+            .expect("follow-up read-only observe from same session should be admitted");
+        let lease_snap2 = client_ro
+            .control_lock()
+            .active_lease_snapshot()
+            .unwrap()
+            .expect("Auto lease still active");
+        let step2_tok = client_ro
+            .trajectory()
+            .begin_step("cli_local", None, Some(&lease_snap2));
+        let obs_out =
+            dispatch_command(Arc::clone(&client_ro), &obs_cli, Some(&derived.session_key))
+                .await
+                .unwrap();
+        assert_eq!(obs_out["ok"], true);
+        client_ro.trajectory().finish_step(
+            step2_tok,
+            agent_android_core::StepRecordInput {
+                method: "observe".into(),
+                peer_pid: Some(std::process::id()),
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"command": "observe"}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(obs_out),
+            },
+        );
+
+        let sessions = list_trajectory_sessions(traj_dir.path()).unwrap();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "consecutive raw CLI calls from same session must share one trajectory session"
+        );
+        let session_dir = PathBuf::from(&sessions[0].path);
+        let jsonl = std::fs::read_to_string(session_dir.join("trajectory.jsonl")).unwrap();
+        let steps: Vec<Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            steps.len() >= 2,
+            "expected >= 2 recorded steps (act + observe), got {}",
+            steps.len()
+        );
+        assert!(steps.iter().any(|s| s["method"] == "act"));
+        assert!(steps.iter().any(|s| s["method"] == "observe"));
     }
 }

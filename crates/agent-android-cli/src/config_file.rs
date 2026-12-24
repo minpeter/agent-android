@@ -20,6 +20,10 @@ const ALLOWED_KEYS: &[&str] = &[
     "adb_host",
     "adb_port",
     "adb_path",
+    "lock_policy",
+    "trajectory_capture",
+    "trajectory_dir",
+    "trajectory_dual_capture",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +42,26 @@ pub struct UserConfig {
     pub adb_port: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adb_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_capture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_dual_capture: Option<String>,
+}
+
+fn parse_bool_config_value(key: &str, trimmed: &str) -> CoreResult<String> {
+    let low = trimmed.to_ascii_lowercase();
+    match low.as_str() {
+        "1" | "true" | "yes" | "on" => Ok("true".to_string()),
+        "0" | "false" | "no" | "off" => Ok("false".to_string()),
+        _ => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid {key} {trimmed:?}; expected true or false"),
+        )),
+    }
 }
 
 impl UserConfig {
@@ -54,6 +78,10 @@ impl UserConfig {
             "adb_host" => Ok(self.adb_host.as_deref()),
             "adb_port" => Ok(self.adb_port.as_deref()),
             "adb_path" => Ok(self.adb_path.as_deref()),
+            "lock_policy" => Ok(self.lock_policy.as_deref()),
+            "trajectory_capture" => Ok(self.trajectory_capture.as_deref()),
+            "trajectory_dir" => Ok(self.trajectory_dir.as_deref()),
+            "trajectory_dual_capture" => Ok(self.trajectory_dual_capture.as_deref()),
             _ => unreachable!(),
         }
     }
@@ -82,18 +110,7 @@ impl UserConfig {
             }
             "model_dir" => self.model_dir = Some(trimmed),
             "direct_adb" => {
-                let low = trimmed.to_ascii_lowercase();
-                let norm = match low.as_str() {
-                    "1" | "true" | "yes" | "on" => "true",
-                    "0" | "false" | "no" | "off" => "false",
-                    _ => {
-                        return Err(CoreError::coded(
-                            "INVALID_PARAMS",
-                            format!("Invalid direct_adb {trimmed:?}; expected true or false"),
-                        ));
-                    }
-                };
-                self.direct_adb = Some(norm.to_string());
+                self.direct_adb = Some(parse_bool_config_value("direct_adb", &trimmed)?);
             }
             "adb_host" => self.adb_host = Some(trimmed),
             "adb_port" => {
@@ -112,6 +129,28 @@ impl UserConfig {
                 self.adb_port = Some(port.to_string());
             }
             "adb_path" => self.adb_path = Some(trimmed),
+            "lock_policy" => {
+                let parsed = agent_android_core::LockPolicy::parse(&trimmed).ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!(
+                            "Invalid lock_policy {trimmed:?}; expected auto, strict, or advisory"
+                        ),
+                    )
+                })?;
+                self.lock_policy = Some(parsed.as_str().to_string());
+            }
+            "trajectory_capture" => {
+                self.trajectory_capture =
+                    Some(parse_bool_config_value("trajectory_capture", &trimmed)?);
+            }
+            "trajectory_dir" => self.trajectory_dir = Some(trimmed),
+            "trajectory_dual_capture" => {
+                self.trajectory_dual_capture = Some(parse_bool_config_value(
+                    "trajectory_dual_capture",
+                    &trimmed,
+                )?);
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -126,6 +165,10 @@ impl UserConfig {
             "adb_host" => self.adb_host = None,
             "adb_port" => self.adb_port = None,
             "adb_path" => self.adb_path = None,
+            "lock_policy" => self.lock_policy = None,
+            "trajectory_capture" => self.trajectory_capture = None,
+            "trajectory_dir" => self.trajectory_dir = None,
+            "trajectory_dual_capture" => self.trajectory_dual_capture = None,
             _ => unreachable!(),
         }
         Ok(())
@@ -133,6 +176,32 @@ impl UserConfig {
 
     pub fn direct_adb_enabled(&self) -> bool {
         self.direct_adb
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    }
+
+    pub fn parsed_lock_policy(&self) -> Option<agent_android_core::LockPolicy> {
+        self.lock_policy
+            .as_deref()
+            .and_then(agent_android_core::LockPolicy::parse)
+    }
+
+    pub fn trajectory_capture_enabled(&self) -> bool {
+        self.trajectory_capture
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+    }
+
+    pub fn trajectory_dir_path(&self) -> Option<&Path> {
+        self.trajectory_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new)
+    }
+
+    pub fn trajectory_dual_capture_enabled(&self) -> bool {
+        self.trajectory_dual_capture
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
     }
@@ -306,11 +375,23 @@ pub fn save_config_at(path: &Path, cfg: &UserConfig) -> CoreResult<()> {
     if let Some(ref v) = cfg.lang {
         pairs.insert("lang", v);
     }
+    if let Some(ref v) = cfg.lock_policy {
+        pairs.insert("lock_policy", v);
+    }
     if let Some(ref v) = cfg.model_dir {
         pairs.insert("model_dir", v);
     }
     if let Some(ref v) = cfg.serial {
         pairs.insert("serial", v);
+    }
+    if let Some(ref v) = cfg.trajectory_capture {
+        pairs.insert("trajectory_capture", v);
+    }
+    if let Some(ref v) = cfg.trajectory_dir {
+        pairs.insert("trajectory_dir", v);
+    }
+    if let Some(ref v) = cfg.trajectory_dual_capture {
+        pairs.insert("trajectory_dual_capture", v);
     }
 
     let mut buf = String::from("# agent-android persistent CLI configuration (0600)\n");
@@ -413,5 +494,32 @@ mod tests {
         assert!(bad.set("adb_port", "0".into()).is_err());
         bad.unset("lang").unwrap();
         assert_eq!(bad.get("lang").unwrap(), None);
+
+        // Lock policy and persistent trajectory keys round-trip cleanly and validate inputs.
+        bad.set("lock_policy", "strict".into()).unwrap();
+        bad.set("trajectory_capture", "true".into()).unwrap();
+        bad.set("trajectory_dir", "/tmp/android-trajectories".into())
+            .unwrap();
+        bad.set("trajectory_dual_capture", "1".into()).unwrap();
+        save_config_at(&cfg_path, &bad).unwrap();
+        let reloaded = load_config_at(&cfg_path).unwrap();
+        assert_eq!(
+            reloaded.parsed_lock_policy(),
+            Some(agent_android_core::LockPolicy::Strict)
+        );
+        assert!(reloaded.trajectory_capture_enabled());
+        assert_eq!(
+            reloaded.trajectory_dir_path(),
+            Some(Path::new("/tmp/android-trajectories"))
+        );
+        assert!(reloaded.trajectory_dual_capture_enabled());
+        let mut check_bad = reloaded;
+        assert!(check_bad.set("lock_policy", "bogus".into()).is_err());
+        assert!(check_bad.set("trajectory_capture", "maybe".into()).is_err());
+        assert!(
+            check_bad
+                .set("trajectory_dual_capture", "nope".into())
+                .is_err()
+        );
     }
 }

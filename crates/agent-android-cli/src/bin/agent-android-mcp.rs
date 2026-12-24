@@ -12,6 +12,10 @@ use agent_android_core::{
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, serve_http_mcp_with_options, validate_catalog,
 };
+
+#[allow(dead_code)]
+#[path = "../config_file.rs"]
+mod config_file;
 use anyhow::Result;
 use clap::Parser;
 
@@ -120,6 +124,9 @@ async fn main() -> Result<()> {
         )
     })?;
 
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    let default_lock_policy = user_cfg.parsed_lock_policy().unwrap_or(LockPolicy::Auto);
     let lock_policy = match args.lock_policy.as_deref() {
         Some(raw) => LockPolicy::parse(raw).ok_or_else(|| {
             anyhow::anyhow!(
@@ -127,14 +134,18 @@ async fn main() -> Result<()> {
                 raw
             )
         })?,
-        None => LockPolicy::from_env_or(LockPolicy::Auto),
+        None => LockPolicy::from_env_or(default_lock_policy),
     };
     if tool_profile == ToolProfile::Compact && lock_policy == LockPolicy::Strict {
         anyhow::bail!(
             "--profile compact omits android_control_lock and cannot be combined with --lock-policy strict; use --lock-policy auto or --profile full"
         );
     }
-    let trajectory_cfg = TrajectoryConfig::resolve(args.trajectory_dir.as_deref());
+    let trajectory_cfg = TrajectoryConfig::resolve_with_config(
+        args.trajectory_dir.as_deref(),
+        user_cfg.trajectory_capture_enabled(),
+        user_cfg.trajectory_dir_path(),
+    );
     let client = Arc::new(
         (if args.mock || args.print_tools {
             AndroidClient::mock(
@@ -156,7 +167,8 @@ async fn main() -> Result<()> {
             )
         })
         .with_lock_policy(lock_policy)
-        .with_trajectory_config(trajectory_cfg, "mcp"),
+        .with_trajectory_config(trajectory_cfg.clone(), "mcp")
+        .with_trajectory_dual_capture(user_cfg.trajectory_dual_capture_enabled()),
     );
 
     let filter: Option<Vec<String>> = args.tools.map(|s| {
@@ -180,7 +192,7 @@ async fn main() -> Result<()> {
         // If trajectory capture is opted in (via `--trajectory-dir` OR dual env vars) and the
         // running daemon does not have matching trajectory capture enabled, stay in-process so
         // capture is never silently dropped.
-        if let Some(wanted_traj) = TrajectoryConfig::resolve(args.trajectory_dir.as_deref()) {
+        if let Some(wanted_traj) = trajectory_cfg {
             let want_norm = wanted_traj.root_dir.display().to_string();
             let daemon_matches = if agent_android_core::ipc::daemon_is_alive(&ep).await {
                 agent_android_core::ipc::call_ipc(&ep, "trajectory_status", serde_json::json!({}))

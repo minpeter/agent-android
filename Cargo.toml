@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.9"
+version = "0.10.10"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -21,10 +21,10 @@ keywords = ["android", "adb", "mcp", "automation", "scrcpy"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.10.9" }
-agent-android-vision = { path = "crates/agent-android-vision", version = "0.10.9" }
-agent-android-core = { path = "crates/agent-android-core", version = "0.10.9" }
-agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.10.9" }
+agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.10.10" }
+agent-android-vision = { path = "crates/agent-android-vision", version = "0.10.10" }
+agent-android-core = { path = "crates/agent-android-core", version = "0.10.10" }
+agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.10.10" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }

@@ -60,11 +60,19 @@ impl RpcDispatcher for AndroidClient {
             .as_object_mut()
             .and_then(|o| o.remove("_lock_policy"))
             .and_then(|v| v.as_str().and_then(LockPolicy::parse));
+        let explicit_owner_hint = params
+            .as_object_mut()
+            .and_then(|o| o.remove("_owner_hint"))
+            .and_then(|v| v.as_str().map(ToString::to_string));
         let client_allow_auto_acquire = params
             .as_object_mut()
             .and_then(|o| o.remove("_allow_auto_acquire"))
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| peer.is_none() && self.policy.allow_control);
+        let session_key = params
+            .get("session_key")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let owner_process = if process_bound {
             if let Some(peer_pid) = peer.and_then(|p| p.pid) {
                 // Trust ONLY the kernel-verified peer PID + daemon-side `/proc/<pid>/stat` ticks
@@ -81,6 +89,10 @@ impl RpcDispatcher for AndroidClient {
             } else {
                 None
             }
+        } else if let (Some(peer_pid), Some(sk)) =
+            (peer.and_then(|p| p.pid), session_key.as_deref())
+        {
+            crate::control_lock::verify_cli_proc_owner_for_peer(peer_pid, sk)
         } else {
             None
         };
@@ -93,14 +105,11 @@ impl RpcDispatcher for AndroidClient {
         // Enforce E-STOP & adaptive/strict/advisory control-lock admission BEFORE opening a
         // trajectory step so competing denied callers never pollute an active session and
         // auto-acquired leases capture Step #1 natively (including screenshots & AX trees).
-        let session_key = params
-            .get("session_key")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
         let owner_hint = params
             .get("owner")
             .and_then(Value::as_str)
-            .map(ToString::to_string);
+            .map(ToString::to_string)
+            .or(explicit_owner_hint);
         let admit = self
             .ensure_admitted_for_call(
                 m,
