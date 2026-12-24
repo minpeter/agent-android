@@ -965,7 +965,7 @@ impl ControlLock {
             ""
         };
         let hint = format!(
-            "Wait for {} to finish (~{:.0}s remaining{mode_note}) by calling `android_control_lock(operation=\"wait\", auto_acquire=true, owner=..., reason=...)` or `agent-android lock wait --auto-acquire` (event-driven FIFO queue; never busy-poll).",
+            "Wait for {} to finish (~{:.0}s remaining{mode_note}) by calling `android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")` or `agent-android --allow-control lock wait --auto-acquire --reason \"...\"` (event-driven FIFO queue; never busy-poll).",
             lease.owner,
             remaining_s.ceil()
         );
@@ -989,9 +989,9 @@ impl ControlLock {
     fn deny_not_held(method: &str) -> CoreError {
         CoreError::with_details(
             "CONTROL_LOCK_NOT_HELD",
-            format!("Active control lock required before executing '{method}'."),
+            format!("Active control lock required before executing '{method}' (lock_policy=strict)."),
             Some(
-                "Acquire the lock first with `android_control_lock(operation=\"acquire\", owner=..., reason=...)` (or `agent-android lock acquire --owner ... --reason ...`), then release when finished."
+                "Acquire the lock first with a descriptive reason so competing sessions know what task is using the device: `android_control_lock(operation=\"acquire\", reason=\"...\")` (or `agent-android --allow-control lock acquire --reason \"...\"`), then release when finished."
                     .into(),
             ),
             serde_json::json!({ "method": method }),
@@ -1047,7 +1047,7 @@ impl ControlLock {
         Ok(Some(Self::stored_to_trajectory_snapshot(&lease)))
     }
 
-    fn validate_acquire_params(
+    pub(crate) fn validate_acquire_params(
         session_key: Option<&str>,
         owner: Option<&str>,
         reason: Option<&str>,
@@ -1074,7 +1074,13 @@ impl ControlLock {
         let reason_str = reason
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 512)
-            .unwrap_or("interactive control");
+            .ok_or_else(|| {
+                CoreError::with_hint(
+                    "INVALID_PARAMS",
+                    "Provide a non-empty lock reason (1-512 characters) describing the task so competing sessions know why the device is locked.",
+                    "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP), e.g. `agent-android --allow-control lock acquire --reason \"...\"`.",
+                )
+            })?;
         let ttl_val = ttl.unwrap_or(DEFAULT_TTL);
         if !(1..=MAX_TTL).contains(&ttl_val) {
             return Err(CoreError::coded(
@@ -1087,6 +1093,12 @@ impl ControlLock {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("session-{}", &caller_hash[..10]));
+        if owner_str.len() > 128 {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                "Owner label must be at most 128 characters.",
+            ));
+        }
         Ok((caller_hash, owner_str, reason_str.to_string(), ttl_val))
     }
 
@@ -1499,7 +1511,7 @@ impl ControlLock {
                             "CONTROL_LOCKED",
                             format!("Control is held by {}: {}", fresh.owner, fresh.reason),
                             Some(format!(
-                                "Wait for {} to finish (~{:.0}s remaining) via `android_control_lock(operation=\"wait\", auto_acquire=true, ...)`.",
+                                "Wait for {} to finish (~{:.0}s remaining) via `android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")` or `agent-android --allow-control lock wait --auto-acquire --reason \"...\"`.",
                                 fresh.owner,
                                 remaining_s.ceil()
                             )),
@@ -2687,5 +2699,62 @@ mod tests {
                 Some(self_anchor)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn acquire_preempt_and_wait_auto_acquire_require_non_empty_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl"));
+
+        for bad_reason in [None, Some(""), Some("   \t\n  ")] {
+            let err = lock
+                .change(
+                    "acquire",
+                    Some("sess-a"),
+                    Some("agent-a"),
+                    bad_reason,
+                    Some(60),
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS");
+
+            let err = lock
+                .preempt(Some("sess-a"), Some("agent-a"), bad_reason, Some(60))
+                .unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS");
+
+            let err = lock
+                .wait(&WaitLockOptions {
+                    session_key: Some("sess-a".into()),
+                    owner: Some("agent-a".into()),
+                    reason: bad_reason.map(ToString::to_string),
+                    ttl: Some(60),
+                    auto_acquire: true,
+                    timeout: Some(1.0),
+                    interval: Some(0.05),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "INVALID_PARAMS");
+        }
+
+        // Valid descriptive reason succeeds and is surfaced to competing callers in CONTROL_LOCKED.
+        let acq = lock
+            .change(
+                "acquire",
+                Some("sess-a"),
+                Some("agent-a"),
+                Some("coupon SMS check"),
+                Some(60),
+            )
+            .unwrap();
+        assert!(acq.ok);
+        assert_eq!(
+            acq.control_lock.as_ref().unwrap().reason,
+            "coupon SMS check"
+        );
+        let err_b = lock.check_admitted(Some("sess-b")).unwrap_err();
+        assert_eq!(err_b.code(), "CONTROL_LOCKED");
+        assert!(err_b.to_string().contains("coupon SMS check"));
     }
 }

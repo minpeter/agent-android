@@ -680,6 +680,16 @@ impl AndroidClient {
                 ));
             }
         }
+        if opts.auto_acquire {
+            self.estop.check_fast()?;
+            self.enforce_control_enabled_and_not_paused("wait_ready:auto_acquire")?;
+            crate::control_lock::ControlLock::validate_acquire_params(
+                opts.session_key.as_deref(),
+                opts.owner.as_deref(),
+                opts.reason.as_deref(),
+                opts.ttl,
+            )?;
+        }
         let timeout_s = opts.timeout.unwrap_or(300.0).clamp(0.1, 3600.0);
         let interval = Duration::from_secs_f64(opts.interval.unwrap_or(0.5).clamp(0.05, 10.0));
         let start = Instant::now();
@@ -876,7 +886,7 @@ mod tests {
                 "acquire",
                 Some("sess-ep"),
                 Some("qa"),
-                None,
+                Some("wait_ready epoch test"),
                 Some(60),
                 false,
             )
@@ -910,5 +920,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "EPOCH_MISMATCH");
         assert_eq!(err.exit_code(), crate::error::EXIT_POLICY);
+    }
+
+    #[tokio::test]
+    async fn wait_ready_auto_acquire_requires_non_empty_reason_upfront() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+        let started = Instant::now();
+        let err = client
+            .wait_ready(&WaitReadyOptions {
+                session_key: Some("sess-wr".into()),
+                auto_acquire: true,
+                reason: Some("   ".into()),
+                timeout: Some(30.0),
+                interval: Some(0.5),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_PARAMS");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

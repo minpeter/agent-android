@@ -1984,7 +1984,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
         let runtime_dir = client.runtime_dir().to_path_buf();
         let mcp_default_policy = user_cfg
             .parsed_lock_policy()
-            .unwrap_or(agent_android_core::LockPolicy::Auto);
+            .unwrap_or(agent_android_core::LockPolicy::Strict);
         let mcp_lock_policy = cli
             .lock_policy
             .as_deref()
@@ -2129,7 +2129,7 @@ async fn run_cli(mut cli: Cli) -> i32 {
             {
                 let cli_default_policy = user_cfg
                     .parsed_lock_policy()
-                    .unwrap_or(agent_android_core::LockPolicy::Auto);
+                    .unwrap_or(agent_android_core::LockPolicy::Strict);
                 let cli_lock_policy = cli
                     .lock_policy
                     .as_deref()
@@ -2896,6 +2896,13 @@ fn enrich_daemon_rpc_params(
         );
         if let Some(hint) = owner_hint {
             obj.insert("_owner_hint".into(), Value::String(hint.to_string()));
+            if obj.contains_key("owner")
+                && obj
+                    .get("owner")
+                    .is_none_or(|v| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty()))
+            {
+                obj.insert("owner".into(), Value::String(hint.to_string()));
+            }
         }
     }
 }
@@ -4344,7 +4351,7 @@ fn build_client_with_mode(
         config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
     let default_lock_policy = user_cfg
         .parsed_lock_policy()
-        .unwrap_or(agent_android_core::LockPolicy::Auto);
+        .unwrap_or(agent_android_core::LockPolicy::Strict);
     let effective_lock_policy = cli
         .lock_policy
         .as_deref()

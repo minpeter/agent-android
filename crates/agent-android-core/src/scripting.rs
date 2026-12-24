@@ -1780,7 +1780,7 @@ mod tests {
         let res = run_script(
             client,
             r#"
-            const acq = android.controlLock({ operation: "acquire", owner: "qjs-test", ttl: 60 });
+            const acq = android.controlLock({ operation: "acquire", owner: "qjs-test", reason: "qjs fill_secret test", ttl: 60 });
             const st = phone.controlLock("status");
             const obs = android.observe({});
             const sec = android.fillSecret({
