@@ -1,0 +1,1070 @@
+/// Pure-Blood PP-OCRv5 (PaddleOCR v4/v5) end-to-end OCR pipeline:
+/// - **DBNet** preprocessing (aspect-preserving resize to multiples of 32, BGR ImageNet normalization)
+/// - **DBNet** postprocessing (binarization, 8-connected components, wide-component valley split,
+///   unclipping, IoU/containment deduplication, visual-line reading-order sort)
+/// - **CRNN/SVTR** crop preprocessing (height-48 aspect-preserving resize, width-homogeneous bucketing,
+///   BGR `[-1, 1]` normalization + canonical `0.0f32` right-padding)
+/// - **CTC** greedy decoding (blank-0 collapse, repeat suppression, softmax/prob auto-detect,
+///   Hangul/CJK/Latin confidence thresholds, mixed-script line merging)
+/// - End-to-end ONNX execution (`run_ppocr_png`) backed by lazy-`dlopen` ONNX Runtime (`OnnxSession`).
+namespace aa_vision;
+
+pub const DEFAULT_DBNET_LIMIT_SIDE_LEN: u32 = 1088u32
+pub const CRNN_INPUT_HEIGHT: u32 = 48u32
+pub const CRNN_MAX_WIDTH: u32 = 1600u32
+pub const CRNN_BATCH_SIZE: u64 = 16u64
+pub const CRNN_BUCKET_MAX_RATIO: f64 = 1.35
+pub const CRNN_BUCKET_MAX_PAD_PX: u32 = 64u32
+
+pub const DEFAULT_DBNET_THRESHOLD: f64 = 0.30
+pub const DEFAULT_DBNET_BOX_THRESHOLD: f64 = 0.60
+pub const DEFAULT_DBNET_UNCLIP_RATIO: f64 = 1.50
+pub const DEFAULT_WIDE_SPLIT_MIN_ASPECT: f64 = 4.0
+pub const DEFAULT_WIDE_SPLIT_VALLEY_THRESH: f64 = 0.45
+
+pub const READING_ORDER_LINE_OVERLAP: f64 = 0.50
+pub const DEDUP_IOU_THRESHOLD: f64 = 0.70
+pub const DEDUP_CONTAINMENT_THRESHOLD: f64 = 0.90
+pub const DEFAULT_SCRIPT_MERGE_MAX_GAP_RATIO: f64 = 0.60
+
+pub const REC_MIN_CONF_CJK: f64 = 0.30
+pub const REC_MIN_CONF_LATIN: f64 = 0.50
+pub const REC_MIN_CONF_SHORT: f64 = 0.80
+
+pub const PPOCR_DICT_FILENAME: str = "ppocr_dict.txt"
+
+// ---------------------------------------------------------------------------
+// DBNet preprocessing (BGR ImageNet NCHW FP32)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct DbnetInput {
+    pub data_bytes: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub orig_width: u32
+    pub orig_height: u32
+}
+
+priv fn round_to_mult32(v: f64) -> u32 {
+    let q = (v / 32.0).round().to_i64()
+    let clamped = if q < 1i64 { 1i64 } else { q }
+    (clamped * 32i64).to_u32()
+}
+
+/// Compute DBNet resized `(width, height)` as multiples of 32 with longest side `<= limit_side_len`.
+pub fn compute_dbnet_resize_dims(orig_w: u32, orig_h: u32, limit_side_len: u32) -> (u32, u32) {
+    let limit = if limit_side_len < 32u32 { 32u32 } else { limit_side_len }
+    let max_side = if orig_w > orig_h { orig_w } else { orig_h }
+    let ratio = if max_side > limit {
+        limit.to_f64() / max_side.to_f64()
+    } else {
+        1.0
+    }
+    (round_to_mult32(orig_w.to_f64() * ratio), round_to_mult32(orig_h.to_f64() * ratio))
+}
+
+priv fn sample_bilinear_rgba(img: image.Image, fx: f64, fy: f64) -> (f64, f64, f64) {
+    let max_x = (img.w - 1u32).to_f64()
+    let max_y = (img.h - 1u32).to_f64()
+    let cx = std.f64.clamp(fx, 0.0, max_x)
+    let cy = std.f64.clamp(fy, 0.0, max_y)
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let x1 = if x0 + 1 < img.w.to_u64() { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < img.h.to_u64() { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f64()
+    let ty = cy - y0.to_f64()
+    let w = img.w.to_u64()
+
+    let i00 = (y0 * w + x0) * 4
+    let i10 = (y0 * w + x1) * 4
+    let i01 = (y1 * w + x0) * 4
+    let i11 = (y1 * w + x1) * 4
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let r = img.pixels[i00].to_f64() * w00 + img.pixels[i10].to_f64() * w10 + img.pixels[i01].to_f64() * w01 + img.pixels[i11].to_f64() * w11
+    let g = img.pixels[i00 + 1].to_f64() * w00 + img.pixels[i10 + 1].to_f64() * w10 + img.pixels[i01 + 1].to_f64() * w01 + img.pixels[i11 + 1].to_f64() * w11
+    let b = img.pixels[i00 + 2].to_f64() * w00 + img.pixels[i10 + 2].to_f64() * w10 + img.pixels[i01 + 2].to_f64() * w01 + img.pixels[i11 + 2].to_f64() * w11
+    (r, g, b)
+}
+
+/// Resize an RGBA image to multiples of 32 and build a PP-OCRv5 BGR ImageNet-normalized
+/// `[1, 3, height, width]` FP32 LE byte buffer.
+pub fn preprocess_dbnet_image(img: image.Image, limit_side_len: u32) -> DbnetInput fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidInput { msg: "DBNet input image has zero dimensions" }
+    }
+    let (nw, nh) = compute_dbnet_resize_dims(img.w, img.h, limit_side_len)
+    let plane = nw.to_u64() * nh.to_u64()
+    let b_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let g_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let r_plane = std.bytes.Bytes.with_capacity(plane * 4)
+
+    let sx = img.w.to_f64() / nw.to_f64()
+    let sy = img.h.to_f64() / nh.to_f64()
+    let same_dims = nw == img.w && nh == img.h
+
+    for dy in 0u32..nh {
+        let fy = (dy.to_f64() + 0.5) * sy - 0.5
+        for dx in 0u32..nw {
+            let (rf, gf, bf) = if same_dims {
+                let off = (dy.to_u64() * img.w.to_u64() + dx.to_u64()) * 4
+                (img.pixels[off].to_f64(), img.pixels[off + 1].to_f64(), img.pixels[off + 2].to_f64())
+            } else {
+                let fx = (dx.to_f64() + 0.5) * sx - 0.5
+                sample_bilinear_rgba(img, fx, fy)
+            }
+            // Canonical OpenCV / PaddleOCR BGR channel order: ch0=B, ch1=G, ch2=R
+            let nb = ((bf / 255.0 - 0.485) / 0.229).to_f32()
+            let ng = ((gf / 255.0 - 0.456) / 0.224).to_f32()
+            let nr = ((rf / 255.0 - 0.406) / 0.225).to_f32()
+            b_plane.push_u32_le(nb.to_bits())
+            g_plane.push_u32_le(ng.to_bits())
+            r_plane.push_u32_le(nr.to_bits())
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(plane * 12)
+    out.push_bytes(b_plane.view_of())
+    out.push_bytes(g_plane.view_of())
+    out.push_bytes(r_plane.view_of())
+    DbnetInput {
+        data_bytes: out.into_vec(),
+        width: nw,
+        height: nh,
+        orig_width: img.w,
+        orig_height: img.h,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DBNet postprocessing (8-CC, wide-valley split, unclip, dedup, reading order)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct DbnetDecodeOptions {
+    pub threshold: f64 = 0.30
+    pub box_threshold: f64 = 0.60
+    pub unclip_ratio: f64 = 1.50
+    pub min_size: i64 = 3i64
+    pub max_candidates: u64 = 1000u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextBox {
+    pub bounds: BBox
+    pub score_milli: i64
+}
+
+pub fn TextBox.score(tb: TextBox) -> f64 {
+    tb.score_milli.to_f64() / 1000.0
+}
+
+priv fn ocr_read_f32_le(buf: [u8], idx: u64) -> f64 {
+    std.f32.from_bits(std.bytes.load_u32_le(buf, idx * 4)).to_f64()
+}
+
+priv fn mean_prob_above(prob: [f64], map_w: u64, x0: u64, y0: u64, x1: u64, y1: u64, thresh: f64) -> f64 {
+    let sum = 0.0
+    let n: u64 = 0
+    for y in y0..y1 {
+        let row = y * map_w
+        for x in x0..x1 {
+            let p = prob[row + x]
+            if p > thresh {
+                sum += p
+                n += 1
+            }
+        }
+    }
+    if n == 0 { 0.0 } else { sum / n.to_f64() }
+}
+
+/// Split a wide merged DBNet connected component along vertical probability valleys.
+pub fn split_wide_component_x(
+    prob: [f64],
+    map_w: u64,
+    map_h: u64,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+    min_aspect: f64,
+    valley_thresh: f64,
+) -> Vec<(u64, u64, u64, u64)> {
+    let whole: Vec<(u64, u64, u64, u64)> = [(x0, y0, x1, y1)]
+    if x1 <= x0 || y1 <= y0 || x1 > map_w || y1 > map_h || prob.len < map_w * map_h {
+        return whole
+    }
+    let w = x1 - x0
+    let h = y1 - y0
+    if w.to_f64() < min_aspect * h.to_f64() {
+        return whole
+    }
+
+    let segments: Vec<(u64, u64)> = []
+    let in_seg = false
+    let seg_start: u64 = 0
+    for i in 0u64..w {
+        let col_x = x0 + i
+        let cmax = 0.0
+        for y in y0..y1 {
+            let p = prob[y * map_w + col_x]
+            if p > cmax { cmax = p }
+        }
+        if cmax >= valley_thresh {
+            if !in_seg {
+                in_seg = true
+                seg_start = i
+            }
+        } else if in_seg {
+            segments.push((seg_start, i))
+            in_seg = false
+        }
+    }
+    if in_seg {
+        segments.push((seg_start, w))
+    }
+    if segments.len() < 2 {
+        return whole
+    }
+
+    let min_seg = if h / 2 < 2 { 2u64 } else { h / 2 }
+    let merged: Vec<(u64, u64)> = []
+    for seg in segments {
+        let (sx0, sx1) = seg
+        if !merged.is_empty() && (sx1 - sx0) < min_seg {
+            let last_idx = merged.len() - 1
+            let prev = merged[last_idx]
+            merged[last_idx] = (prev.0, sx1)
+        } else {
+            merged.push((sx0, sx1))
+        }
+    }
+    if merged.len() >= 2 && (merged[0].1 - merged[0].0) < min_seg {
+        let first_x0 = merged[0].0
+        let rest: Vec<(u64, u64)> = []
+        rest.push((first_x0, merged[1].1))
+        for k in 2u64..merged.len() {
+            rest.push(merged[k])
+        }
+        merged = move rest
+    }
+    if merged.len() < 2 {
+        return whole
+    }
+    let out: Vec<(u64, u64, u64, u64)> = []
+    for seg in merged {
+        out.push((x0 + seg.0, y0, x0 + seg.1, y1))
+    }
+    out
+}
+
+priv fn vertical_overlap_ratio(a: BBox, b: BBox) -> f64 {
+    let top = if a.y > b.y { a.y } else { b.y }
+    let ay2 = a.y2()
+    let by2 = b.y2()
+    let bot = if ay2 < by2 { ay2 } else { by2 }
+    let shorter = if a.height < b.height { a.height } else { b.height }
+    if bot <= top || shorter <= 0 { return 0.0 }
+    (bot - top).to_f64() / shorter.to_f64()
+}
+
+priv fn bbox_inter_area(a: BBox, b: BBox) -> i64 {
+    let x1 = if a.x > b.x { a.x } else { b.x }
+    let y1 = if a.y > b.y { a.y } else { b.y }
+    let ax2 = a.x2()
+    let bx2 = b.x2()
+    let ay2 = a.y2()
+    let by2 = b.y2()
+    let x2 = if ax2 < bx2 { ax2 } else { bx2 }
+    let y2 = if ay2 < by2 { ay2 } else { by2 }
+    if x2 <= x1 || y2 <= y1 { return 0i64 }
+    (x2 - x1) * (y2 - y1)
+}
+
+/// Group bounding boxes into visual lines by vertical overlap (`>= 0.5`), returning
+/// indices top-to-bottom per line and left-to-right within each line.
+pub fn group_boxes_into_lines(boxes: [BBox]) -> Vec<Vec<u64>> {
+    let n = boxes.len
+    let order: Vec<u64> = []
+    for i in 0u64..n { order.push(i) }
+    // Sort by (2*y + h, x)
+    for i in 1u64..order.len() {
+        let key = order[i]
+        let kb = boxes[key]
+        let kcy = kb.y * 2 + kb.height
+        let j = i
+        while j > 0 {
+            let pb = boxes[order[j - 1]]
+            let pcy = pb.y * 2 + pb.height
+            if pcy > kcy || (pcy == kcy && pb.x > kb.x) {
+                order[j] = order[j - 1]
+                j -= 1
+            } else {
+                break
+            }
+        }
+        order[j] = key
+    }
+
+    let anchors: Vec<u64> = []
+    let lines: Vec<Vec<u64>> = []
+    for idx in order {
+        let joined = false
+        for li in 0u64..anchors.len() {
+            if vertical_overlap_ratio(boxes[anchors[li]], boxes[idx]) >= READING_ORDER_LINE_OVERLAP {
+                lines[li].push(idx)
+                joined = true
+                break
+            }
+        }
+        if !joined {
+            anchors.push(idx)
+            lines.push([idx])
+        }
+    }
+
+    // Sort each line left-to-right by x
+    for li in 0u64..lines.len() {
+        let m = lines[li].clone()
+        for i in 1u64..m.len() {
+            let key = m[i]
+            let kx = boxes[key].x
+            let j = i
+            while j > 0 && boxes[m[j - 1]].x > kx {
+                m[j] = m[j - 1]
+                j -= 1
+            }
+            m[j] = key
+        }
+        lines[li] = move m
+    }
+    lines
+}
+
+/// Sort `TextBox`es into visual reading order (top-to-bottom lines, left-to-right per line).
+pub fn sort_text_boxes_reading_order(boxes: [TextBox]) -> Vec<TextBox> {
+    let bs: Vec<BBox> = []
+    for tb in boxes { bs.push(tb.bounds) }
+    let lines = group_boxes_into_lines(bs.view_of())
+    let out: Vec<TextBox> = []
+    for line in lines {
+        for idx in line {
+            out.push(boxes[idx])
+        }
+    }
+    out
+}
+
+/// Deduplicate overlapping DBNet `TextBox`es by descending score (`IoU >= 0.7` or containment `>= 0.9`).
+pub fn dedup_text_boxes(boxes: [TextBox]) -> Vec<TextBox> {
+    let ranked: Vec<TextBox> = []
+    for b in boxes { ranked.push(b) }
+    for i in 1u64..ranked.len() {
+        let key = ranked[i]
+        let j = i
+        while j > 0 {
+            let prev = ranked[j - 1]
+            let less = prev.score_milli < key.score_milli
+                || (prev.score_milli == key.score_milli && prev.bounds.area() < key.bounds.area())
+            if less {
+                ranked[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        ranked[j] = key
+    }
+
+    let kept: Vec<TextBox> = []
+    for cand in ranked {
+        let area = cand.bounds.area()
+        let suppressed = false
+        for k in kept {
+            let inter = bbox_inter_area(k.bounds, cand.bounds)
+            if inter <= 0 { continue }
+            let union_a = k.bounds.area() + area - inter
+            let iou_v = inter.to_f64() / (if union_a < 1 { 1.0 } else { union_a.to_f64() })
+            let cont = inter.to_f64() / (if area < 1 { 1.0 } else { area.to_f64() })
+            if iou_v >= DEDUP_IOU_THRESHOLD || cont >= DEDUP_CONTAINMENT_THRESHOLD {
+                suppressed = true
+                break
+            }
+        }
+        if !suppressed {
+            kept.push(cand)
+        }
+    }
+    sort_text_boxes_reading_order(kept.view_of())
+}
+
+/// Decode a DBNet probability map (`map_w * map_h`, row-major f64 values in `0..=1`) into
+/// unclipped, deduplicated, reading-order `TextBox`es in `(orig_w, orig_h)` coordinates.
+pub fn decode_dbnet_prob_map(
+    prob: [f64],
+    map_w: u64,
+    map_h: u64,
+    orig_w: u32,
+    orig_h: u32,
+    opts: DbnetDecodeOptions,
+) -> Vec<TextBox> fails { VisionError } {
+    if map_w == 0 || map_h == 0 || prob.len != map_w * map_h {
+        fail VisionError.InvalidInput { msg: "DBNet probability map size mismatch" }
+    }
+    let total = prob.len
+    let visited: Vec<bool> = Vec.filled(total, false)
+    let stack: Vec<u64> = []
+    let boxes: Vec<TextBox> = []
+
+    for start in 0u64..total {
+        if visited[start] || prob[start] <= opts.threshold { continue }
+        visited[start] = true
+        stack.push(start)
+
+        let min_x = map_w
+        let max_x: u64 = 0
+        let min_y = map_h
+        let max_y: u64 = 0
+        let sum = 0.0
+        let count: u64 = 0
+
+        while !stack.is_empty() {
+            let last_i = stack.len() - 1
+            let idx = stack[last_i]
+            stack.truncate(last_i)
+
+            let x = idx % map_w
+            let y = idx / map_w
+            if x < min_x { min_x = x }
+            if x > max_x { max_x = x }
+            if y < min_y { min_y = y }
+            if y > max_y { max_y = y }
+            sum += prob[idx]
+            count += 1
+
+            let y_lo = if y > 0 { y - 1 } else { 0u64 }
+            let y_hi = if y + 1 < map_h { y + 1 } else { map_h - 1 }
+            let x_lo = if x > 0 { x - 1 } else { 0u64 }
+            let x_hi = if x + 1 < map_w { x + 1 } else { map_w - 1 }
+
+            let ny = y_lo
+            while ny <= y_hi {
+                let row_off = ny * map_w
+                let nx = x_lo
+                while nx <= x_hi {
+                    let nidx = row_off + nx
+                    if !visited[nidx] && prob[nidx] > opts.threshold {
+                        visited[nidx] = true
+                        stack.push(nidx)
+                    }
+                    nx += 1
+                }
+                ny += 1
+            }
+        }
+
+        let comp_score = if count == 0 { 0.0 } else { sum / count.to_f64() }
+        let pieces = split_wide_component_x(
+            prob,
+            map_w,
+            map_h,
+            min_x,
+            min_y,
+            max_x + 1,
+            max_y + 1,
+            DEFAULT_WIDE_SPLIT_MIN_ASPECT,
+            DEFAULT_WIDE_SPLIT_VALLEY_THRESH,
+        )
+        let is_split = pieces.len() > 1
+        for k in 0u64..pieces.len() {
+            let (px0, py0, px1, py1) = pieces[k]
+            let bw = (px1 - px0).to_f64()
+            let bh = (py1 - py0).to_f64()
+            let min_side = if bw < bh { bw } else { bh }
+            if min_side < opts.min_size.to_f64() { continue }
+
+            let score = if is_split {
+                mean_prob_above(prob, map_w, px0, py0, px1, py1, opts.threshold)
+            } else {
+                comp_score
+            }
+            if score < opts.box_threshold { continue }
+
+            let dist = bw * bh * opts.unclip_ratio / (2.0 * (bw + bh))
+            let left_lim = if k > 0 { (pieces[k - 1].2 + px0).to_f64() / 2.0 } else { 0.0 }
+            let right_lim = if k + 1 < pieces.len() {
+                (px1 + pieces[k + 1].0).to_f64() / 2.0
+            } else {
+                map_w.to_f64()
+            }
+
+            let rx1 = std.f64.max(px0.to_f64() - dist, left_lim)
+            let ry1 = std.f64.max(py0.to_f64() - dist, 0.0)
+            let rx2 = std.f64.min(px1.to_f64() + dist, right_lim)
+            let ry2 = std.f64.min(py1.to_f64() + dist, map_h.to_f64())
+
+            let sx = orig_w.to_f64() / map_w.to_f64()
+            let sy = orig_h.to_f64() / map_h.to_f64()
+            let ox1 = std.num.clamp<i64>((rx1 * sx).floor().to_i64(), 0i64, orig_w.to_i64())
+            let oy1 = std.num.clamp<i64>((ry1 * sy).floor().to_i64(), 0i64, orig_h.to_i64())
+            let ox2 = std.num.clamp<i64>((rx2 * sx).ceil().to_i64(), 0i64, orig_w.to_i64())
+            let oy2 = std.num.clamp<i64>((ry2 * sy).ceil().to_i64(), 0i64, orig_h.to_i64())
+            if ox2 <= ox1 || oy2 <= oy1 { continue }
+
+            boxes.push(TextBox {
+                bounds: BBox.new(ox1, oy1, ox2 - ox1, oy2 - oy1),
+                score_milli: (score * 1000.0).round().to_i64(),
+            })
+        }
+    }
+
+    let deduped = dedup_text_boxes(boxes.view_of())
+    if deduped.len() > opts.max_candidates {
+        deduped.truncate(opts.max_candidates)
+    }
+    deduped
+}
+
+// ---------------------------------------------------------------------------
+// CRNN / SVTR preprocessing & width-homogeneous batching
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct CrnnInput {
+    pub data_bytes: Vec<u8>
+    pub width: u32
+    pub height: u32
+    pub content_width: u32
+}
+
+priv fn padded_crnn_width(content_w: u32) -> u32 {
+    let rem = content_w % 8u32
+    let m8 = if rem == 0u32 { content_w } else { content_w + (8u32 - rem) }
+    if m8 < 48u32 { 48u32 } else { m8 }
+}
+
+/// Partition sorted recognition crop widths into width-homogeneous `(start, end)` ranges.
+pub fn partition_rec_batches(
+    widths: [u32],
+    max_batch: u64,
+    max_ratio: f64,
+    max_pad_px: u32,
+) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    if widths.len == 0 || max_batch == 0 { return ranges }
+    let start: u64 = 0
+    while start < widths.len {
+        let first_w = if widths[start] < 1u32 { 1u32 } else { widths[start] }
+        let end = start + 1
+        while end < widths.len && (end - start) < max_batch {
+            let w = widths[end]
+            let diff = if w > first_w { w - first_w } else { 0u32 }
+            if w.to_f64() > first_w.to_f64() * max_ratio && diff > max_pad_px {
+                break
+            }
+            end += 1
+        }
+        ranges.push((start, end))
+        start = end
+    }
+    ranges
+}
+
+/// Crop `bounds` from an RGBA image, resize height to 48 preserving aspect ratio,
+/// BGR-normalize to `[-1, 1]`, and right-pad to `padded_w` with canonical `0.0f32`.
+pub fn preprocess_crnn_crop(img: image.Image, bounds: BBox) -> CrnnInput fails { VisionError } {
+    let x1 = std.num.clamp<i64>(bounds.x, 0i64, img.w.to_i64())
+    let y1 = std.num.clamp<i64>(bounds.y, 0i64, img.h.to_i64())
+    let x2 = std.num.clamp<i64>(bounds.x2(), 0i64, img.w.to_i64())
+    let y2 = std.num.clamp<i64>(bounds.y2(), 0i64, img.h.to_i64())
+    if x2 <= x1 || y2 <= y1 {
+        fail VisionError.InvalidInput { msg: "CRNN crop lies outside image bounds" }
+    }
+    let cw = (x2 - x1).to_u32()
+    let ch = (y2 - y1).to_u32()
+    let ratio = cw.to_f64() / ch.to_f64()
+    let raw_w = (CRNN_INPUT_HEIGHT.to_f64() * ratio).ceil().to_u32()
+    let content_w = std.num.clamp<u32>(raw_w, 1u32, CRNN_MAX_WIDTH)
+    let padded_w = padded_crnn_width(content_w)
+
+    let plane = CRNN_INPUT_HEIGHT.to_u64() * padded_w.to_u64()
+    let b_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let g_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let r_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let zero_bits = 0.0f32.to_bits()
+
+    let sx = cw.to_f64() / content_w.to_f64()
+    let sy = ch.to_f64() / CRNN_INPUT_HEIGHT.to_f64()
+
+    for dy in 0u32..CRNN_INPUT_HEIGHT {
+        let fy = y1.to_f64() + (dy.to_f64() + 0.5) * sy - 0.5
+        for dx in 0u32..padded_w {
+            if dx < content_w {
+                let fx = x1.to_f64() + (dx.to_f64() + 0.5) * sx - 0.5
+                let (rf, gf, bf) = sample_bilinear_rgba(img, fx, fy)
+                let nb = ((bf / 255.0 - 0.5) / 0.5).to_f32()
+                let ng = ((gf / 255.0 - 0.5) / 0.5).to_f32()
+                let nr = ((rf / 255.0 - 0.5) / 0.5).to_f32()
+                b_plane.push_u32_le(nb.to_bits())
+                g_plane.push_u32_le(ng.to_bits())
+                r_plane.push_u32_le(nr.to_bits())
+            } else {
+                b_plane.push_u32_le(zero_bits)
+                g_plane.push_u32_le(zero_bits)
+                r_plane.push_u32_le(zero_bits)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(plane * 12)
+    out.push_bytes(b_plane.view_of())
+    out.push_bytes(g_plane.view_of())
+    out.push_bytes(r_plane.view_of())
+    CrnnInput {
+        data_bytes: out.into_vec(),
+        width: padded_w,
+        height: CRNN_INPUT_HEIGHT,
+        content_width: content_w,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PaddleOCR dictionary, CTC greedy decode, script filtering & merging
+// ---------------------------------------------------------------------------
+
+/// Parse a PaddleOCR dictionary (UTF-8, one token per line) into CTC vocab:
+/// index `0` is blank (`""`), `1..=N` are lines, and trailing `" "` is appended (`use_space_char=true`).
+pub fn parse_ocr_dictionary(raw: str) -> Vec<str> {
+    let text = if raw.starts_with("\u{feff}") {
+        let bs: [u8] = raw
+        if bs.len >= 3 { std.text.from_utf8_lossy(bs[3..bs.len]) } else { "" }
+    } else {
+        raw.clone()
+    }
+    let vocab: Vec<str> = [""]
+    for line in text.lines() {
+        let clean = if line.ends_with("\r") {
+            let lbs: [u8] = line
+            std.text.from_utf8_lossy(lbs[0..lbs.len - 1])
+        } else {
+            line.clone()
+        }
+        if clean.is_empty() { continue }
+        vocab.push(clean)
+    }
+    vocab.push(" ")
+    vocab
+}
+
+/// Load a PaddleOCR dictionary file from disk.
+pub fn load_ocr_dictionary(path: str) -> Vec<str> needs { std.sys.Fs } fails { VisionError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail VisionError.ImageFailed { msg: "Failed to read OCR dictionary: ${path}" },
+    }
+    let vocab = parse_ocr_dictionary(raw)
+    if vocab.len() <= 2 {
+        fail VisionError.InvalidInput { msg: "OCR dictionary '${path}' contains no tokens" }
+    }
+    vocab
+}
+
+@derive(Show)
+pub struct CtcDecoded {
+    pub text: str
+    pub confidence: f64
+}
+
+/// Number of valid (non-padding) CTC time steps for one crop in a padded batch.
+pub fn ctc_valid_steps(crop_resized_w: u32, batch_max_w: u32, seq_len: u64) -> u64 {
+    if seq_len == 0 { return 0u64 }
+    if batch_max_w == 0u32 { return seq_len }
+    let num = seq_len * crop_resized_w.to_u64()
+    let denom = batch_max_w.to_u64()
+    let steps = (num + denom - 1) / denom
+    std.num.clamp<u64>(steps, 1u64, seq_len)
+}
+
+/// Greedy CTC decoder over flat `[seq_len, classes]` FP32 LE bytes (up to `valid_steps`).
+/// Auto-detects already-softmaxed probabilities (PP-OCRv5 default) vs raw logits.
+pub fn decode_ctc_greedy_bytes(
+    logits_bytes: [u8],
+    valid_steps: u64,
+    num_classes: u64,
+    vocab: [str],
+) -> CtcDecoded {
+    let out = std.bytes.Bytes.new()
+    let conf_sum = 0.0
+    let conf_n: u64 = 0
+    let prev: u64 = 0
+
+    for t in 0u64..valid_steps {
+        let row_base = t * num_classes
+        if (row_base + num_classes) * 4 > logits_bytes.len { break }
+
+        let best: u64 = 0
+        let best_v = -1.0e30
+        let row_sum = 0.0
+        let non_neg = true
+        for c in 0u64..num_classes {
+            let v = ocr_read_f32_le(logits_bytes, row_base + c)
+            if v > best_v {
+                best_v = v
+                best = c
+            }
+            row_sum += v
+            if v < 0.0 { non_neg = false }
+        }
+
+        let diff_one = if row_sum > 1.0 { row_sum - 1.0 } else { 1.0 - row_sum }
+        let is_prob = non_neg && diff_one < 0.05
+        let prob = if is_prob {
+            best_v
+        } else {
+            let denom = 0.0
+            for c in 0u64..num_classes {
+                let v = ocr_read_f32_le(logits_bytes, row_base + c)
+                denom += std.f64.exp(v - best_v)
+            }
+            if denom > 0.0 { 1.0 / denom } else { 0.0 }
+        }
+
+        if best != 0 && best != prev && best < vocab.len {
+            out.push_str(vocab[best])
+            conf_sum += prob
+            conf_n += 1
+        }
+        prev = best
+    }
+
+    let confidence = if conf_n == 0 { 0.0 } else { conf_sum / conf_n.to_f64() }
+    CtcDecoded { text: out.into_str_lossy(), confidence }
+}
+
+priv fn is_hangul_or_cjk_cp(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0x3040u32 && cp <= 0x30FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+}
+
+/// Decode UTF-8 code points from string bytes (safe, handles 1..4-byte sequences).
+priv fn utf8_codepoints(s: str) -> Vec<u32> {
+    let bs: [u8] = s
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    while i < bs.len {
+        let b0 = bs[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1 < bs.len {
+            let cp = ((b0 & 0x1Fu32) << 6) | (bs[i + 1].to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 2
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2 < bs.len {
+            let cp = ((b0 & 0x0Fu32) << 12) | ((bs[i + 1].to_u32() & 0x3Fu32) << 6) | (bs[i + 2].to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 3
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3 < bs.len {
+            let cp = ((b0 & 0x07u32) << 18) | ((bs[i + 1].to_u32() & 0x3Fu32) << 12) | ((bs[i + 2].to_u32() & 0x3Fu32) << 6) | (bs[i + 3].to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn has_cjk_text(s: str) -> bool {
+    for cp in utf8_codepoints(s) {
+        if is_hangul_or_cjk_cp(cp) { return true }
+    }
+    false
+}
+
+priv fn non_ws_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for cp in utf8_codepoints(s) {
+        if cp != 0x20u32 && cp != 0x09u32 && cp != 0x0Au32 && cp != 0x0Du32 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Apply PP-OCRv5 confidence gating: CJK/Hangul `>= 0.30`, 1-2 char Latin `>= 0.80`, longer Latin `>= 0.50`.
+pub fn accept_rec_token(text: str, confidence: f64) -> bool {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || confidence.is_nan() { return false }
+    if has_cjk_text(trimmed) {
+        return confidence >= REC_MIN_CONF_CJK
+    }
+    if non_ws_char_count(trimmed) <= 2 {
+        confidence >= REC_MIN_CONF_SHORT
+    } else {
+        confidence >= REC_MIN_CONF_LATIN
+    }
+}
+
+priv fn edge_is_cjk(text: str, last: bool) -> Option<bool> {
+    let found: Option<bool> = .None
+    for cp in utf8_codepoints(text) {
+        let is_alnum = is_hangul_or_cjk_cp(cp)
+            || (cp >= 0x30u32 && cp <= 0x39u32)
+            || (cp >= 0x41u32 && cp <= 0x5Au32)
+            || (cp >= 0x61u32 && cp <= 0x7Au32)
+        if !is_alnum { continue }
+        let cjk = is_hangul_or_cjk_cp(cp)
+        if !last { return .Some(cjk) }
+        found = .Some(cjk)
+    }
+    found
+}
+
+/// Merge adjacent fragments split at a Hangul/CJK <-> Latin boundary on the same visual line.
+pub fn merge_script_boundary_items(
+    items: [(TextBox, CtcDecoded)],
+    max_gap_ratio: f64,
+) -> Vec<(TextBox, CtcDecoded)> {
+    let out: Vec<(TextBox, CtcDecoded)> = []
+    if items.len < 2 {
+        for it in items { out.push((it.0, CtcDecoded { text: it.1.text.clone(), confidence: it.1.confidence })) }
+        return out
+    }
+    let bounds: Vec<BBox> = []
+    for it in items { bounds.push(it.0.bounds) }
+    let lines = group_boxes_into_lines(bounds.view_of())
+
+    for line in lines {
+        let has_cur = false
+        let cur_tb = TextBox { bounds: BBox.new(0, 0, 0, 0), score_milli: 0 }
+        let cur_text = ""
+        let cur_conf = 0.0
+
+        for idx in line {
+            let tb = items[idx].0
+            let dec_text = items[idx].1.text.clone()
+            let dec_conf = items[idx].1.confidence
+
+            if !has_cur {
+                has_cur = true
+                cur_tb = tb
+                cur_text = dec_text
+                cur_conf = dec_conf
+                continue
+            }
+
+            let h_i = if cur_tb.bounds.height > tb.bounds.height { cur_tb.bounds.height } else { tb.bounds.height }
+            let h = if h_i < 1 { 1.0 } else { h_i.to_f64() }
+            let gap = (tb.bounds.x - cur_tb.bounds.x2()).to_f64()
+
+            let boundary = match (edge_is_cjk(cur_text, true), edge_is_cjk(dec_text, false)) {
+                (.Some(a), .Some(b)) => a != b,
+                _ => false,
+            }
+            let ratio_lim = if max_gap_ratio < 0.0 { 0.0 } else { max_gap_ratio }
+            let mergeable = boundary
+                && gap >= -0.25 * h
+                && gap <= ratio_lim * h
+                && vertical_overlap_ratio(cur_tb.bounds, tb.bounds) >= 0.60
+
+            if !mergeable {
+                out.push((cur_tb, CtcDecoded { text: cur_text.clone(), confidence: cur_conf }))
+                cur_tb = tb
+                cur_text = dec_text
+                cur_conf = dec_conf
+            } else {
+                let w1_u = non_ws_char_count(cur_text)
+                let w2_u = non_ws_char_count(dec_text)
+                let w1 = if w1_u < 1 { 1.0 } else { w1_u.to_f64() }
+                let w2 = if w2_u < 1 { 1.0 } else { w2_u.to_f64() }
+                let sep = if gap >= 0.20 * h { " " } else { "" }
+                cur_text = "${cur_text.trim()}${sep}${dec_text.trim()}"
+                cur_conf = (cur_conf * w1 + dec_conf * w2) / (w1 + w2)
+
+                let nx1 = if cur_tb.bounds.x < tb.bounds.x { cur_tb.bounds.x } else { tb.bounds.x }
+                let ny1 = if cur_tb.bounds.y < tb.bounds.y { cur_tb.bounds.y } else { tb.bounds.y }
+                let nx2 = if cur_tb.bounds.x2() > tb.bounds.x2() { cur_tb.bounds.x2() } else { tb.bounds.x2() }
+                let ny2 = if cur_tb.bounds.y2() > tb.bounds.y2() { cur_tb.bounds.y2() } else { tb.bounds.y2() }
+                let best_sm = if cur_tb.score_milli > tb.score_milli { cur_tb.score_milli } else { tb.score_milli }
+                cur_tb = TextBox {
+                    bounds: BBox.new(nx1, ny1, nx2 - nx1, ny2 - ny1),
+                    score_milli: best_sm,
+                }
+            }
+        }
+        if has_cur {
+            out.push((cur_tb, CtcDecoded { text: cur_text, confidence: cur_conf }))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end PP-OCRv5 ONNX Runtime Runner (DBNet + CRNN)
+// ---------------------------------------------------------------------------
+
+priv fn first_tensor_name_from_info(info_json: str, field: str, fallback: str) -> str {
+    let parsed = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(info_json)?)
+    } catch {
+        b => Result.Err<std.json.Doc, std.json.Bad>(move b),
+    }
+    if parsed is .Ok(doc) {
+        if doc.root().get(field) is .Some(arr) {
+            if arr.at(0u64) is .Some(first) {
+                if first.get("name") is .Some(nv) {
+                    if nv.as_str() is .Some(s) {
+                        if !s.is_empty() { return s }
+                    }
+                }
+            }
+        }
+    }
+    fallback.clone()
+}
+
+/// Run the full PP-OCRv5 pipeline (DBNet text detection + CRNN/SVTR CTC recognition) over PNG bytes
+/// using lazy-`dlopen` ONNX Runtime sessions (`det_model_path`, `rec_model_path`, `dict_path`).
+pub fn run_ppocr_png(
+    png_bytes: [u8],
+    det_model_path: str,
+    rec_model_path: str,
+    dict_path: str,
+    limit_side_len: u32,
+    intra_threads: u32,
+) -> Vec<UiElement> needs { std.sys.Fs, aa_ffi.Native } fails { VisionError } {
+    let vocab = load_ocr_dictionary(dict_path)?
+    let img = try {
+        image.decode(png_bytes, image.Caps.default())?
+    } catch {
+        e => fail map_image_error(e, "PP-OCR PNG decode"),
+    }
+
+    let db_in = preprocess_dbnet_image(img, limit_side_len)?
+    let det_sess = OnnxSession.open(det_model_path, intra_threads)?
+    let det_info = det_sess.info_json()?
+    let det_in_name = first_tensor_name_from_info(det_info, "inputs", "x")
+    let det_out_name = first_tensor_name_from_info(det_info, "outputs", "fetch_name_0")
+
+    let det_shape: Vec<i64> = [1i64, 3i64, db_in.height.to_i64(), db_in.width.to_i64()]
+    let det_out_cap = db_in.width.to_u64() * db_in.height.to_u64() * 4 + 65536u64
+    let det_res = try {
+        Result.Ok<aa_ffi.OrtRunOutput, VisionError>(
+            det_sess.run_f32(det_in_name, det_shape.view_of(), db_in.data_bytes.view_of(), det_out_name, det_out_cap)?
+        )
+    } catch {
+        e => Result.Err<aa_ffi.OrtRunOutput, VisionError>(move e),
+    }
+    det_sess.close()
+    let det_out = match det_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+
+    // Extract map dimensions (expect [1, 1, H, W] or [1, H, W])
+    let map_h = db_in.height.to_u64()
+    let map_w = db_in.width.to_u64()
+    if det_out.shape.len() == 4 {
+        map_h = det_out.shape[2].to_u64()
+        map_w = det_out.shape[3].to_u64()
+    } else if det_out.shape.len() == 3 {
+        map_h = det_out.shape[1].to_u64()
+        map_w = det_out.shape[2].to_u64()
+    }
+    let map_elems = map_h * map_w
+    let prob: Vec<f64> = Vec.with_capacity(map_elems)
+    for i in 0u64..map_elems {
+        if (i + 1) * 4 <= det_out.data_bytes.len() {
+            prob.push(ocr_read_f32_le(det_out.data_bytes.view_of(), i))
+        } else {
+            prob.push(0.0)
+        }
+    }
+
+    let boxes = decode_dbnet_prob_map(
+        prob.view_of(),
+        map_w,
+        map_h,
+        img.w,
+        img.h,
+        DbnetDecodeOptions {},
+    )?
+    if boxes.is_empty() {
+        return []
+    }
+
+    // Recognize each detected box with CRNN/SVTR ONNX session
+    let rec_sess = OnnxSession.open(rec_model_path, intra_threads)?
+    let rec_info = rec_sess.info_json()?
+    let rec_in_name = first_tensor_name_from_info(rec_info, "inputs", "x")
+    let rec_out_name = first_tensor_name_from_info(rec_info, "outputs", "fetch_name_0")
+
+    let recognized: Vec<(TextBox, CtcDecoded)> = []
+    let max_boxes = if boxes.len() > 64 { 64u64 } else { boxes.len() }
+    for bi in 0u64..max_boxes {
+        let tb = boxes[bi]
+        let crnn = try {
+            Result.Ok<CrnnInput, VisionError>(preprocess_crnn_crop(img, tb.bounds)?)
+        } catch {
+            e => Result.Err<CrnnInput, VisionError>(move e),
+        }
+        if crnn is .Ok(ci) {
+            let rec_shape: Vec<i64> = [1i64, 3i64, ci.height.to_i64(), ci.width.to_i64()]
+            // Up to 16 MiB for [1, seq_len <= 200, classes <= 16000] FP32
+            let rres = try {
+                Result.Ok<aa_ffi.OrtRunOutput, VisionError>(
+                    rec_sess.run_f32(rec_in_name, rec_shape.view_of(), ci.data_bytes.view_of(), rec_out_name, 16777216u64)?
+                )
+            } catch {
+                e => Result.Err<aa_ffi.OrtRunOutput, VisionError>(move e),
+            }
+            if rres is .Ok(ro) {
+                if ro.shape.len() == 3 && ro.shape[1] > 0 && ro.shape[2] > 0 {
+                    let seq_len = ro.shape[1].to_u64()
+                    let classes = ro.shape[2].to_u64()
+                    let valid = ctc_valid_steps(ci.content_width, ci.width, seq_len)
+                    let dec = decode_ctc_greedy_bytes(ro.data_bytes.view_of(), valid, classes, vocab.view_of())
+                    if accept_rec_token(dec.text, dec.confidence) {
+                        recognized.push((tb, dec))
+                    }
+                }
+            }
+        }
+    }
+    rec_sess.close()
+
+    let merged = merge_script_boundary_items(recognized.view_of(), DEFAULT_SCRIPT_MERGE_MAX_GAP_RATIO)
+    let elements: Vec<UiElement> = []
+    for pair in merged {
+        let (tb, dec) = pair
+        let label = dec.text.trim()
+        if label.is_empty() { continue }
+        let idx_num = elements.len() + 1
+        elements.push(UiElement {
+            ref_id: "@e${idx_num}",
+            label: label.clone(),
+            role: "text",
+            bounds: tb.bounds,
+            source: "onnx_ocr",
+            confidence: dec.confidence,
+            clickable: false,
+            enabled: true,
+            text: label,
+        })
+    }
+    elements
+}

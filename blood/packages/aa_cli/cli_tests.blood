@@ -57,8 +57,14 @@ test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
             assert !o1.contains("android_resume")
         }
 
+        // PR #19: default lock_policy is strict, so --profile compact without --lock-policy auto/advisory is rejected (exit 3)
         provide { std.sys.Stdio.Capture } {
-            let c2 = run_mcp_binary(["--print-tools", "--profile", "compact"])
+            let c2_strict = run_mcp_binary(["--print-tools", "--profile", "compact"])
+            assert c2_strict == 3u8
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_mcp_binary(["--print-tools", "--profile", "compact", "--lock-policy", "auto"])
             assert c2 == 0u8
             let o2 = std.sys.Stdio.Capture.stdout_text()?
             assert o2.contains("\"tool_count\":5")
@@ -138,6 +144,63 @@ test "cli live quickjs script execution, builtin list/run, and models status" {
             let o4 = std.sys.Stdio.Capture.stdout_text()?
             assert o4.contains("\"onnx_runtime_available\":")
             assert o4.contains("\"models\":[")
+        }
+    }
+}
+
+test "cli PR #17 #18 #19 schema 75 subcommands trajectory and enrich_daemon_rpc_params" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-p19-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. Canonical CLI schema reports all 75 subcommands
+        assert all_cli_subcommands().len() == 75u64
+        provide { std.sys.Stdio.Capture } {
+            let cs = run_cli(["schema"])
+            assert cs == 0u8
+            let os = std.sys.Stdio.Capture.stdout_text()?
+            assert os.contains("\"cli_subcommands_count\":75")
+            assert os.contains("\"trajectory\"")
+            assert os.contains("\"serve-mirror\"")
+        }
+
+        // 2. PR #18: enrich_daemon_rpc_params attaches session/lock/epoch/approval metadata
+        let g = default_global_opts()
+        g.session_key = "cli-sess-42"
+        g.lock_policy = .Strict
+        g.owner_hint = "alice"
+        g.control_epoch = .Some(7u64)
+        g.approval_token = .Some("tok-example-1")
+        let enriched = enrich_daemon_rpc_params("{\"action\":\"tap\"}", g)
+        assert enriched.contains("\"session_key\":\"cli-sess-42\"")
+        assert enriched.contains("\"_lock_policy\":\"strict\"")
+        assert enriched.contains("\"_allow_auto_acquire\":false")
+        assert enriched.contains("\"_owner_hint\":\"alice\"")
+        assert enriched.contains("\"control_epoch\":7")
+        assert enriched.contains("\"approval_token\":\"tok-example-1\"")
+
+        // 3. PR #19: CLI control-lock acquire rejects missing --reason, succeeds with --reason
+        provide { std.sys.Stdio.Capture } {
+            let cb = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "control-lock", "acquire"])
+            assert cb == 1u8
+            let eb = std.sys.Stdio.Capture.stderr_text()?
+            assert eb.contains("INVALID_PARAMS")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cg = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "control-lock", "acquire", "--reason", "cli integration test"])
+            assert cg == 0u8
+            let og = std.sys.Stdio.Capture.stdout_text()?
+            assert og.contains("\"acquired\":true")
+        }
+
+        // 4. PR #17: trajectory status & list via CLI
+        let tdir = "${dir}/trajs"
+        provide { std.sys.Stdio.Capture } {
+            let ct = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "trajectory", "status"])
+            assert ct == 0u8
+            let ot = std.sys.Stdio.Capture.stdout_text()?
+            assert ot.contains("\"enabled\":true")
         }
     }
 }

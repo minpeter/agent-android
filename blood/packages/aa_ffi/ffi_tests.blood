@@ -176,3 +176,49 @@ test "onnx runtime lazy dlopen version and real model smoke" {
         }
     }
 }
+
+test "tls strict verify and adb pin validation reject invalid args and unreachable hosts" {
+    provide { aa_ffi.Native } {
+        // Strict TLS rejects empty host / port 0
+        let bad_host = try {
+            let _ = tls_connect_verified("", 443u16)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_host
+
+        // Strict TLS rejects closed local port (fails closed)
+        let bad_port = try {
+            let _ = tls_connect_verified("127.0.0.1", 1u16)?
+            false
+        } catch {
+            FfiError.TlsFailed { .. } => true,
+            _ => false,
+        }
+        assert bad_port
+
+        // ADB TLS rejects non-32-byte pin length upfront
+        let bad_pin_len: Vec<u8> = [1u8, 2u8, 3u8]
+        let empty_pem: Vec<u8> = []
+        let bad_pin = try {
+            let _ = tls_connect_adb("127.0.0.1", 5555u16, bad_pin_len, empty_pem, empty_pem)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_pin
+
+        // Peer cert sha256 rejects null handle
+        let bad_handle = try {
+            let _ = tls_peer_cert_sha256(0u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_handle
+    }
+}

@@ -342,9 +342,9 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "control_lock",
         "Device control lock",
-        "Inspect, acquire, renew, preempt, release, or FIFO-wait for exclusive device control lock with fencing control_epoch.",
+        "Inspect, acquire, renew, preempt, release, or FIFO-wait for exclusive device control lock with fencing control_epoch. Non-empty reason (1-512 chars) is required for acquire, preempt, and wait(auto_acquire=true).",
         ann_mut(false, false, false),
-        "\"operation\":{\"type\":\"string\",\"description\":\"Operation: status, acquire, renew, preempt, release, or wait.\"},\"action\":{\"type\":\"string\",\"description\":\"Alias for operation.\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\"},\"force\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "\"operation\":{\"type\":\"string\",\"description\":\"Operation: status, acquire, renew, preempt, release, or wait.\"},\"action\":{\"type\":\"string\",\"description\":\"Alias for operation.\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\",\"description\":\"Required non-empty task reason (1-512 chars) for acquire, preempt, or wait(auto_acquire=true).\"},\"ttl_s\":{\"type\":\"integer\"},\"ttl\":{\"type\":\"integer\"},\"auto_acquire\":{\"type\":\"boolean\"},\"force\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
     // 5. apps
@@ -462,9 +462,9 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "wait_ready",
         "Wait until device ready",
-        "Zero-screenshot readiness wait until control_lock is free, screen is unlocked, unpaused, and outside sensitive/auth screens.",
+        "Zero-screenshot readiness wait until control_lock is free, screen is unlocked, unpaused, and outside sensitive/auth screens. Requires non-empty reason when auto_acquire=true.",
         ann_mut(false, true, false),
-        "\"auto_acquire\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"auto_acquire\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\",\"description\":\"Required non-empty reason (1-512 chars) when auto_acquire=true.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
     // 17. doctor

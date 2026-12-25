@@ -371,11 +371,16 @@ test "15 tools/call android_push rejects path traversal and unsafe remote roots"
         assert r2.contains("\"isError\":true")
         assert r2.contains("UNSAFE_OUTPUT_PATH")
 
-        let .Some(r3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_push\",\"arguments\":{\"local_path\":\"/tmp/ok.txt\",\"remote_path\":\"/data/local/tmp/ok.txt\"}}}") else {
+        let ok_file = "/tmp/aa-mcp-push-ok.txt"
+        std.sys.write_text(ok_file, "push-payload")?
+        defer { try { std.sys.Fs.remove(ok_file)? } catch { _ => {} } }
+
+        let .Some(r3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_push\",\"arguments\":{\"local_path\":\"/tmp/aa-mcp-push-ok.txt\",\"remote_path\":\"/data/local/tmp/ok.txt\"}}}") else {
             assert false; return
         }
         assert_single_line_json(r3)
         assert r3.contains("\"isError\":false")
+        assert r3.contains("sha256")
     }
 }
 
@@ -393,8 +398,17 @@ test "16 tools/call fill_secret requires held control lock and never cold-auto-a
         assert r1.contains("\"isError\":true")
         assert r1.contains("CONTROL_LOCK_NOT_HELD")
 
-        // Acquire explicit lock via android_control_lock -> fill_secret succeeds
-        let .Some(acq) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control_lock\",\"arguments\":{\"operation\":\"acquire\",\"session_key\":\"worker-1\",\"owner\":\"agent\"}}}") else {
+        // PR #19: acquire without non-empty reason must fail with INVALID_PARAMS
+        let .Some(acq_bad) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control_lock\",\"arguments\":{\"operation\":\"acquire\",\"session_key\":\"worker-1\",\"owner\":\"agent\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(acq_bad)
+        assert acq_bad.contains("\"isError\":true")
+        assert acq_bad.contains("INVALID_PARAMS")
+
+        // Store secret value and acquire explicit lock WITH reason -> fill_secret succeeds without leaking value
+        let _ = aa_core.store_secret_json(tmp.path(), "demo_pin", "example-pin-4242")?
+        let .Some(acq) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control_lock\",\"arguments\":{\"operation\":\"acquire\",\"session_key\":\"worker-1\",\"owner\":\"agent\",\"reason\":\"enter demo pin\"}}}") else {
             assert false; return
         }
         assert_single_line_json(acq)
@@ -406,6 +420,7 @@ test "16 tools/call fill_secret requires held control lock and never cold-auto-a
         assert_single_line_json(r2)
         assert r2.contains("\"isError\":false")
         assert r2.contains("redacted")
+        assert !r2.contains("example-pin-4242")
     }
 }
 
@@ -444,7 +459,8 @@ test "17 tools/call eval batch dnd flow visual_assert manage_workflows" {
         }
         assert_single_line_json(fl)
         assert fl.contains("\"isError\":false")
-        assert fl.contains("command_count\\\":2")
+        assert fl.contains("steps_executed\\\":2")
+        assert fl.contains("passed\\\":2")
 
         // visual_assert fails closed without VLM config
         let .Some(va) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_visual_assert\",\"arguments\":{\"prompt\":\"Is Wi-Fi on?\"}}}") else {
@@ -454,13 +470,47 @@ test "17 tools/call eval batch dnd flow visual_assert manage_workflows" {
         assert va.contains("\"isError\":true")
         assert va.contains("VLM_NOT_CONFIGURED")
 
-        // manage_workflows
+        // manage_workflows list + dynamic disable + reset
         let .Some(mw) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"list\"}}}") else {
             assert false; return
         }
         assert_single_line_json(mw)
         assert mw.contains("\"isError\":false")
         assert mw.contains("tool_count\\\":41")
+
+        let .Some(mw_dis) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"disable\",\"groups\":[\"vision\",\"diagnostics\"]}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(mw_dis)
+        assert mw_dis.contains("\"isError\":false")
+        assert srv.tools.len() < 41u64
+
+        let .Some(mw_rst) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"reset\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(mw_rst)
+        assert srv.tools.len() == 41u64
+    }
+}
+
+test "24 PR #19 wait_ready auto_acquire requires non-empty reason" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-pr19-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        let .Some(bad) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_wait_ready\",\"arguments\":{\"auto_acquire\":true,\"session_key\":\"w1\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(bad)
+        assert bad.contains("\"isError\":true")
+        assert bad.contains("INVALID_PARAMS")
+
+        let .Some(good) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_wait_ready\",\"arguments\":{\"auto_acquire\":true,\"session_key\":\"w1\",\"reason\":\"wait for checkout screen\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(good)
+        assert good.contains("\"isError\":false")
     }
 }
 

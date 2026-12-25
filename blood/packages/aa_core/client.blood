@@ -14,14 +14,23 @@ pub struct AndroidClient {
     pub mode: BackendMode
     pub adb: aa_protocol.AdbClient
     pub policy: ControlPolicy
-    pub lock_policy: LockPolicy = .Auto
+    pub lock_policy: LockPolicy = .Strict
+    pub direct_adb: bool = false
+    pub direct_adb_host: str = ""
+    pub direct_adb_port: u16 = 0u16
+    pub scrcpy_port: u16 = 0u16
+    pub use_helper_dex: bool = true
     pub refs_generation: u64 = 0
     pub last_elements: Vec<aa_vision.UiElement> = []
+    pub last_png: Vec<u8> = []
     pub tainted: bool = false
     pub mock_screen: str = "settings"
     pub mock_typed_text: str = ""
     pub mock_package: str = "com.android.settings"
     pub mock_dnd: str = "off"
+    pub mock_rotation: u32 = 0u32
+    pub mock_screen_on: bool = true
+    pub trajectory: TrajectoryRecorder = TrajectoryRecorder.new(TrajectoryConfig {})
     pub journal: Vec<str> = []
 }
 
@@ -45,14 +54,23 @@ pub fn AndroidClient.mock(
             approval_mode: .ConfirmFlag,
             runtime_dir: runtime_dir.clone(),
         },
-        lock_policy: .Auto,
+        lock_policy: .Strict,
+        direct_adb: false,
+        direct_adb_host: "",
+        direct_adb_port: 0u16,
+        scrcpy_port: 0u16,
+        use_helper_dex: false,
         refs_generation: 0,
         last_elements: [],
+        last_png: [],
         tainted: false,
         mock_screen: "settings",
         mock_typed_text: "",
         mock_package: "com.android.settings",
         mock_dnd: "off",
+        mock_rotation: 0u32,
+        mock_screen_on: true,
+        trajectory: TrajectoryRecorder.new(TrajectoryConfig {}),
         journal: [],
     }
 }
@@ -78,14 +96,23 @@ pub fn AndroidClient.adb(
             approval_mode: .ConfirmFlag,
             runtime_dir: runtime_dir.clone(),
         },
-        lock_policy: .Auto,
+        lock_policy: .Strict,
+        direct_adb: false,
+        direct_adb_host: "",
+        direct_adb_port: 0u16,
+        scrcpy_port: 0u16,
+        use_helper_dex: true,
         refs_generation: 0,
         last_elements: [],
+        last_png: [],
         tainted: false,
         mock_screen: "live",
         mock_typed_text: "",
         mock_package: "",
         mock_dnd: "unknown",
+        mock_rotation: 0u32,
+        mock_screen_on: true,
+        trajectory: TrajectoryRecorder.new(TrajectoryConfig {}),
         journal: [],
     }
 }
@@ -371,26 +398,204 @@ pub fn AndroidClient.status_json(c: AndroidClient) -> str needs { std.sys.Net, s
     out.into_str_lossy()
 }
 
-/// Observe current UI tree + screenshot (with optional Cobalt SoM overlay and PII redaction).
+/// Execute a shell command via Direct TCP ADB (when `direct_adb` + host/port are active) or ADB server.
+pub fn AndroidClient.exec_adb_shell(c: AndroidClient, cmd: str) -> str needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    if c.direct_adb && !c.direct_adb_host.is_empty() && c.direct_adb_port > 0u16 {
+        let kp_res = try {
+            Result.Ok<aa_protocol.AdbKeyPair, aa_protocol.ProtocolError>(aa_protocol.AdbKeyPair.generate()?)
+        } catch {
+            e => Result.Err<aa_protocol.AdbKeyPair, aa_protocol.ProtocolError>(move e),
+        }
+        if kp_res is .Ok(kp) {
+            let direct_out = try {
+                let sess = aa_protocol.DirectTcpAdbSession.connect_and_handshake(
+                    c.direct_adb_host,
+                    c.direct_adb_port,
+                    kp,
+                )?
+                let bytes_res = try {
+                    Result.Ok<Vec<u8>, aa_protocol.ProtocolError>(sess.open_and_read_service("shell:${cmd}")?)
+                } catch {
+                    e => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(move e),
+                }
+                aa_protocol.DirectTcpAdbSession.close(move sess)
+                match bytes_res {
+                    .Ok(bs) => Result.Ok<str, aa_protocol.ProtocolError>(std.text.from_utf8_lossy(bs)),
+                    .Err(e) => Result.Err<str, aa_protocol.ProtocolError>(move e),
+                }
+            } catch {
+                e => Result.Err<str, aa_protocol.ProtocolError>(move e),
+            }
+            if direct_out is .Ok(s) {
+                return s
+            }
+        }
+    }
+    try {
+        c.adb.shell(cmd)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+}
+
+/// Capture screenshot PNG bytes via live `ScrcpyTcpSession` (when `scrcpy_port > 0`),
+/// falling back cleanly to `adb.screencap_png()` (or deterministic mock PNG in Mock mode).
+pub fn AndroidClient.capture_screenshot_png(c: AndroidClient) -> Vec<u8> needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    if c.mode == .Mock {
+        let els = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
+        return render_mock_png(MOCK_SCREEN_W, MOCK_SCREEN_H, els.view_of())?
+    }
+    if c.scrcpy_port > 0u16 {
+        let scrcpy_png = try {
+            let sess = aa_protocol.ScrcpyTcpSession.connect("127.0.0.1", c.scrcpy_port, false)?
+            let frame_res = try {
+                Result.Ok<aa_protocol.DecodedRgbFrame, aa_protocol.ProtocolError>(sess.capture_next_rgb_frame(16u64)?)
+            } catch {
+                e => Result.Err<aa_protocol.DecodedRgbFrame, aa_protocol.ProtocolError>(move e),
+            }
+            aa_protocol.ScrcpyTcpSession.close(move sess)
+            match frame_res {
+                .Ok(fr) => {
+                    let rgba = aa_protocol.rgb24_to_rgba32(fr.rgb24)
+                    let img = image.Image { w: fr.width, h: fr.height, pixels: move rgba }
+                    let enc = try {
+                        Result.Ok<Vec<u8>, aa_protocol.ProtocolError>(image.png_encode(img)?)
+                    } catch {
+                        _ => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(aa_protocol.ProtocolError.InvalidFrame),
+                    }
+                    enc
+                }
+                _ => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(aa_protocol.ProtocolError.InvalidFrame),
+            }
+        } catch {
+            e => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(move e),
+        }
+        if scrcpy_png is .Ok(bs) {
+            if !bs.is_empty() { return bs }
+        }
+    }
+    try {
+        c.adb.screencap_png()?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+}
+
+/// Dump accessibility nodes via clean-room Helper DEX v8 (`app_process --once dump_ax`) first,
+/// automatically falling back to `uiautomator dump` XML when helper DEX is unavailable.
+priv fn AndroidClient.dump_live_ax_elements(c: AndroidClient) -> (Vec<aa_vision.UiElement>, str) needs { std.sys.Net } fails { CoreError } {
+    if c.use_helper_dex {
+        let helper = aa_protocol.HelperDexClient.new(c.adb.clone())
+        let h_res = try {
+            let raw_json = helper.dump_ax_once_json()?
+            let parsed = aa_protocol.parse_helper_ax_json(raw_json)?
+            let folded = aa_protocol.fold_compose_fake_nodes(parsed.nodes.view_of())
+            Result.Ok<Vec<aa_vision.UiElement>, aa_protocol.ProtocolError>(ax_nodes_to_elements(folded.view_of()))
+        } catch {
+            e => Result.Err<Vec<aa_vision.UiElement>, aa_protocol.ProtocolError>(move e),
+        }
+        if h_res is .Ok(els) {
+            if !els.is_empty() {
+                return (els, "helper_dex_v8")
+            }
+        }
+    }
+    let xml_raw = try {
+        c.adb.shell("uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml)")?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let parsed_ax = try {
+        aa_protocol.parse_uiautomator_xml(xml_raw)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let folded = aa_protocol.fold_compose_fake_nodes(parsed_ax.nodes.view_of())
+    (ax_nodes_to_elements(folded.view_of()), "uiautomator_xml")
+}
+
+/// Run ONNX YOLO UI detection (`aether_ui_detect.onnx` / `icon_detect_v3.onnx`) on PNG bytes if installed.
+priv fn run_onnx_ui_detect_png(png_bytes: [u8], prefer_icon_model: bool) -> Vec<aa_vision.UiElement> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    if png_bytes.len == 0u64 { return [] }
+    let ort_ver = aa_vision.onnx_runtime_version()
+    if ort_ver.is_empty() { return [] }
+    let mdir = match std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") {
+        .Some(ed) if !ed.trim().is_empty() => ed.trim(),
+        _ => default_models_dir(),
+    }
+    let sep = if mdir.ends_with("/") { "" } else { "/" }
+    let primary = if prefer_icon_model {
+        "${mdir}${sep}${aa_vision.DEFAULT_ONNX_MODEL_FILENAME}"
+    } else {
+        "${mdir}${sep}${aa_vision.AETHER_UI_DETECT_FILENAME}"
+    }
+    let secondary = if prefer_icon_model {
+        "${mdir}${sep}${aa_vision.AETHER_UI_DETECT_FILENAME}"
+    } else {
+        "${mdir}${sep}${aa_vision.DEFAULT_ONNX_MODEL_FILENAME}"
+    }
+    let model_p = ""
+    let p_exists = try { std.sys.Fs.exists(primary)? } catch { _ => false }
+    if p_exists {
+        model_p = primary
+    } else {
+        let s_exists = try { std.sys.Fs.exists(secondary)? } catch { _ => false }
+        if s_exists { model_p = secondary }
+    }
+    if model_p.is_empty() { return [] }
+
+    let img_res = try {
+        Result.Ok<image.Image, image.Error>(image.decode(png_bytes, image.Caps.default())?)
+    } catch {
+        e => Result.Err<image.Image, image.Error>(move e),
+    }
+    let .Ok(img) = img_res else { return [] }
+    let threads = aa_vision.resolve_ort_intra_threads(.None)
+    let det_res = try {
+        let sess = aa_vision.OnnxSession.open(model_p, threads)?
+        let els = try {
+            Result.Ok<Vec<aa_vision.UiElement>, aa_vision.VisionError>(
+                aa_vision.detect_ui_elements_onnx(sess, img, "images", "output0", 640u32, 640u32, 0.25, 0.45)?
+            )
+        } catch {
+            e => Result.Err<Vec<aa_vision.UiElement>, aa_vision.VisionError>(move e),
+        }
+        sess.close()
+        els
+    } catch {
+        e => Result.Err<Vec<aa_vision.UiElement>, aa_vision.VisionError>(move e),
+    }
+    match det_res {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+/// Observe current UI tree + screenshot with configurable mode (`ax`, `vision`, `hybrid`, `vision+ocr`, `auto`),
+/// optional Cobalt SoM overlay, and PII redaction.
 /// Clears `c.tainted` and monotonically increments `c.refs_generation`.
-pub fn AndroidClient.observe_json(
+pub fn AndroidClient.observe_with_mode_json(
     mut c: AndroidClient,
+    obs_mode: str,
     include_som: bool,
     privacy_redact: bool,
 ) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let mode_norm = ascii_lower(obs_mode.trim())
+    if mode_norm.is_empty() { mode_norm = "auto" }
     let screen_w: u32 = MOCK_SCREEN_W
     let screen_h: u32 = MOCK_SCREEN_H
     let fg_pkg = c.mock_package.clone()
     let capture_blocked = false
     let elements: Vec<aa_vision.UiElement> = []
     let png_bytes: Vec<u8> = []
+    let ax_source = "mock"
 
     if c.mode == .Mock {
         elements = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
         png_bytes = render_mock_png(screen_w, screen_h, elements.view_of())?
     } else {
-        let disp_raw = try { c.adb.shell("wm size && wm density && dumpsys display | head -n 80")? } catch { e => fail map_protocol_error(e, false) }
-        let win_raw = try { c.adb.shell("dumpsys window windows")? } catch { e => fail map_protocol_error(e, false) }
+        let disp_raw = c.exec_adb_shell("wm size && wm density && dumpsys display | head -n 80")?
+        let win_raw = c.exec_adb_shell("dumpsys window windows")?
         let disp = aa_protocol.parse_display_state(disp_raw)
         let fg = aa_protocol.parse_foreground_state(win_raw)
         let sec = aa_protocol.parse_flag_secure(win_raw)
@@ -401,23 +606,19 @@ pub fn AndroidClient.observe_json(
         fg_pkg = fg.package_name
         capture_blocked = sec.flag_secure
 
-        let xml_raw = try {
-            c.adb.shell("uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml)")?
-        } catch {
-            e => fail map_protocol_error(e, false),
+        if mode_norm != "vision" && mode_norm != "vision+ocr" {
+            let (ax_els, src_name) = c.dump_live_ax_elements()?
+            elements = move ax_els
+            ax_source = src_name
+        } else {
+            ax_source = "vision_only"
         }
-        let parsed_ax = try {
-            aa_protocol.parse_uiautomator_xml(xml_raw)?
-        } catch {
-            e => fail map_protocol_error(e, false),
-        }
-        elements = ax_nodes_to_elements(parsed_ax.nodes.view_of())
 
         if !capture_blocked {
             let cap = try {
-                Result.Ok<Vec<u8>, aa_protocol.ProtocolError>(c.adb.screencap_png()?)
+                Result.Ok<Vec<u8>, CoreError>(c.capture_screenshot_png()?)
             } catch {
-                e => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(move e),
+                e => Result.Err<Vec<u8>, CoreError>(move e),
             }
             match cap {
                 .Ok(raw_png) => {
@@ -434,6 +635,37 @@ pub fn AndroidClient.observe_json(
             }
         }
     }
+
+    // Wire real ONNX YOLO & PP-OCRv5 vision fusion when requested or when AX is empty/sparse in auto/hybrid mode
+    let quality_pre = aa_vision.assess_ax_tree_quality(elements.view_of(), screen_w, screen_h)
+    let want_vision = mode_norm == "vision" || mode_norm == "hybrid" || mode_norm == "vision+ocr"
+        || (mode_norm == "auto" && c.mode == .Adb && elements.is_empty())
+    let want_ocr = mode_norm == "vision+ocr" || mode_norm == "ocr"
+    let vision_count: u64 = 0u64
+    if want_vision && !png_bytes.is_empty() && !capture_blocked {
+        let vis_els = run_onnx_ui_detect_png(png_bytes.view_of(), false)
+        if want_ocr {
+            let mdir = match std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") {
+                .Some(ed) if !ed.trim().is_empty() => ed.trim(),
+                _ => default_models_dir(),
+            }
+            let sep = if mdir.ends_with("/") { "" } else { "/" }
+            let det_p = "${mdir}${sep}${aa_vision.PPOCR_DET_FILENAME}"
+            let rec_p = "${mdir}${sep}${aa_vision.PPOCR_REC_FILENAME}"
+            let dict_p = "${mdir}${sep}${aa_vision.PPOCR_DICT_FILENAME}"
+            let ocr_els = try {
+                aa_vision.run_ppocr_png(png_bytes.view_of(), det_p, rec_p, dict_p, aa_vision.DEFAULT_DBNET_LIMIT_SIDE_LEN, aa_vision.resolve_ort_intra_threads(.None))?
+            } catch {
+                _ => [],
+            }
+            for oe in ocr_els { vis_els.push(oe.clone()) }
+        }
+        vision_count = vis_els.len()
+        if !vis_els.is_empty() {
+            elements = aa_vision.fuse_ax_and_vision(elements.view_of(), vis_els.view_of(), 0.45)
+        }
+    }
+    let _ = quality_pre
 
     let redacted_boxes_count: u64 = 0
     if privacy_redact {
@@ -470,6 +702,7 @@ pub fn AndroidClient.observe_json(
     c.tainted = false
     c.refs_generation += 1
     c.last_elements = elements.clone()
+    c.last_png = png_bytes.clone()
     c.journal.push("observe:gen=${c.refs_generation}:els=${elements.len()}")
 
     let out = std.bytes.Bytes.with_capacity(1024)
@@ -477,6 +710,8 @@ pub fn AndroidClient.observe_json(
     json_push_kv_bool(mut out, false, "ok", true)
     json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
     json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+    json_push_kv_str(mut out, true, "observe_mode", mode_norm)
+    json_push_kv_str(mut out, true, "ax_source", ax_source)
     json_push_kv_u64(mut out, true, "refs_generation", c.refs_generation)
     json_push_kv_str(mut out, true, "foreground_package", fg_pkg)
     json_push_kv_u64(mut out, true, "screen_width", screen_w.to_u64())
@@ -485,11 +720,144 @@ pub fn AndroidClient.observe_json(
     json_push_kv_bool(mut out, true, "som_applied", som_applied)
     json_push_kv_bool(mut out, true, "privacy_redacted", privacy_redact)
     json_push_kv_u64(mut out, true, "redacted_regions", redacted_boxes_count)
+    json_push_kv_u64(mut out, true, "vision_detections", vision_count)
     json_push_kv_u64(mut out, true, "png_bytes_len", png_bytes.len())
     json_push_kv_str(mut out, true, "frame_sha256", frame_hash)
     json_push_kv_str(mut out, true, "ax_quality", quality.quality.as_str())
     json_push_kv_u64(mut out, true, "element_count", elements.len())
     json_push_kv_raw(mut out, true, "elements", encode_elements_array(elements.view_of()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Observe current UI tree + screenshot (default `"auto"` mode).
+pub fn AndroidClient.observe_json(
+    mut c: AndroidClient,
+    include_som: bool,
+    privacy_redact: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    c.observe_with_mode_json("auto", include_som, privacy_redact)?
+}
+
+/// Capture screenshot honoring `FLAG_SECURE` and optionally saving to a confined output path.
+pub fn AndroidClient.screenshot_json(
+    mut c: AndroidClient,
+    output_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if c.mode == .Adb {
+        let win_raw = c.exec_adb_shell("dumpsys window windows")?
+        let sec = aa_protocol.parse_flag_secure(win_raw)
+        if sec.flag_secure {
+            fail CoreError.policy("FLAG_SECURE_BLOCKED", "Foreground window has FLAG_SECURE set; screenshot capture refused.")
+        }
+    }
+    let png = c.capture_screenshot_png()?
+    let blank = try { aa_vision.is_blank_screenshot(png.view_of())? } catch { _ => false }
+    if blank {
+        fail CoreError.policy("FLAG_SECURE_BLOCKED", "Captured blank/black screenshot (likely FLAG_SECURE).")
+    }
+    c.last_png = png.clone()
+    let digest = try { aa_ffi.sha256_hex(png.view_of())? } catch { _ => "" }
+    let saved_path = ""
+    if output_path is .Some(op) {
+        if !op.trim().is_empty() {
+            let safe = if enforce_mcp_confinement { validate_mcp_output_path(op)? } else { op.trim() }
+            try { std.sys.Fs.write(safe, png.clone())? } catch { e => fail map_io_error(e, "write screenshot") }
+            saved_path = safe
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_u64(mut out, true, "bytes", png.len())
+    json_push_kv_str(mut out, true, "frame_sha256", digest)
+    if !saved_path.is_empty() {
+        json_push_kv_str(mut out, true, "output_path", saved_path)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Detect UI icons via `icon_detect_v3.onnx` (when installed) fused with AX icon nodes.
+pub fn AndroidClient.icons_json(
+    mut c: AndroidClient,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let ax_els = c.refresh_elements_only()?
+    let png = try {
+        c.capture_screenshot_png()?
+    } catch {
+        _ => [],
+    }
+    let onnx_icons = if !png.is_empty() { run_onnx_ui_detect_png(png.view_of(), true) } else { [] }
+    let combined: Vec<aa_vision.UiElement> = []
+    for el in onnx_icons { combined.push(el.clone()) }
+    for el in ax_els {
+        if el.clickable || el.role == "button" || el.role == "icon_button" {
+            combined.push(el.clone())
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "source", if onnx_icons.is_empty() { "ax" } else { "onnx+ax" })
+    json_push_kv_u64(mut out, true, "onnx_count", onnx_icons.len())
+    json_push_kv_u64(mut out, true, "count", combined.len())
+    json_push_kv_raw(mut out, true, "icons", encode_elements_array(combined.view_of()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Find a visual element by text/label query using local ONNX + PP-OCRv5 + AX fusion.
+pub fn AndroidClient.find_visual_json(
+    mut c: AndroidClient,
+    query: str,
+    max_side: u32,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if query.trim().is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "find-visual requires a non-empty query.")
+    }
+    let png = c.capture_screenshot_png()?
+    let cands: Vec<aa_vision.UiElement> = []
+    let ax_els = c.refresh_elements_only()?
+    for el in ax_els { cands.push(el.clone()) }
+    let vis_els = run_onnx_ui_detect_png(png.view_of(), false)
+    for el in vis_els { cands.push(el.clone()) }
+
+    let mdir = match std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") {
+        .Some(ed) if !ed.trim().is_empty() => ed.trim(),
+        _ => default_models_dir(),
+    }
+    let sep = if mdir.ends_with("/") { "" } else { "/" }
+    let lim = if max_side == 0u32 { aa_vision.DEFAULT_DBNET_LIMIT_SIDE_LEN } else { max_side }
+    let ocr_els = try {
+        aa_vision.run_ppocr_png(
+            png.view_of(),
+            "${mdir}${sep}${aa_vision.PPOCR_DET_FILENAME}",
+            "${mdir}${sep}${aa_vision.PPOCR_REC_FILENAME}",
+            "${mdir}${sep}${aa_vision.PPOCR_DICT_FILENAME}",
+            lim,
+            aa_vision.resolve_ort_intra_threads(.None),
+        )?
+    } catch {
+        _ => [],
+    }
+    for el in ocr_els { cands.push(el.clone()) }
+
+    let best = aa_vision.select_best_vision_candidate(cands.view_of(), query)
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "query", query)
+    json_push_kv_u64(mut out, true, "candidates_scanned", cands.len())
+    if best is .Some(hit) {
+        json_push_kv_bool(mut out, true, "found", true)
+        out.push_str(",\"match\":")
+        encode_element_json(mut out, hit)
+    } else {
+        json_push_kv_bool(mut out, true, "found", false)
+        out.push_str(",\"match\":null")
+    }
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -500,17 +868,7 @@ priv fn AndroidClient.refresh_elements_only(mut c: AndroidClient) -> Vec<aa_visi
         c.last_elements = els.clone()
         return els
     }
-    let xml_raw = try {
-        c.adb.shell("uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml)")?
-    } catch {
-        e => fail map_protocol_error(e, false),
-    }
-    let parsed_ax = try {
-        aa_protocol.parse_uiautomator_xml(xml_raw)?
-    } catch {
-        e => fail map_protocol_error(e, false),
-    }
-    let els = ax_nodes_to_elements(parsed_ax.nodes.view_of())
+    let (els, _) = c.dump_live_ax_elements()?
     c.last_elements = els.clone()
     els
 }
@@ -714,45 +1072,130 @@ pub fn AndroidClient.act_json(
 
     // 10. Execute on Mock or live ADB
     if c.mode == .Mock {
-        if act == "tap" || act == "click" {
+        if act == "tap" || act == "click" || act == "long_press" || act == "double_tap" {
             if ascii_lower(target_label).contains("wi-fi") || ascii_lower(target_label).contains("network") {
                 c.mock_screen = if c.mock_screen == "wifi" { "settings" } else { "wifi" }
             }
-        } else if act == "type" || act == "input_text" {
+        } else if act == "type" || act == "input_text" || act == "fill" {
             c.mock_typed_text = text.clone()
         } else if act == "back" {
             c.mock_screen = "settings"
         } else if act == "home" {
             c.mock_screen = "home"
             c.mock_package = "com.android.launcher3"
-        } else if act == "launch" || act == "open_app" {
+        } else if act == "launch" || act == "open" || act == "open_app" {
             if !text.trim().is_empty() {
                 check_package_scope(c.policy, text.trim(), confirm_risky)?
                 c.mock_package = text.trim()
                 c.mock_screen = "app"
             }
+        } else if act == "terminate" || act == "force_stop" {
+            c.mock_screen = "home"
+            c.mock_package = "com.android.launcher3"
         } else if act == "open_uri" || act == "deep_link" {
             c.mock_screen = "uri"
+        } else if act == "rotate" {
+            let r = ascii_lower(text.trim())
+            c.mock_rotation = if r == "landscape" || r == "1" { 1u32 } else if r == "2" { 2u32 } else if r == "3" { 3u32 } else { 0u32 }
+        } else if act == "display_power" {
+            let p = ascii_lower(text.trim())
+            c.mock_screen_on = !(p == "off" || p == "sleep")
         } else if act == "dnd" {
             c.mock_dnd = if text.trim().is_empty() { "on" } else { text.trim() }
+        } else if act == "swipe" || act == "drag" || act == "scroll" || act == "pinch" || act == "stroke" || act == "key" || act == "button" {
+            // Deterministic mock gesture/key acknowledged
         }
         c.journal.push("act:${act}:${target_ref}:${tap_x},${tap_y}")
     } else {
         let cmd = if act == "tap" || act == "click" {
             "input tap ${tap_x} ${tap_y}"
+        } else if act == "long_press" {
+            "input swipe ${tap_x} ${tap_y} ${tap_x} ${tap_y} 700"
+        } else if act == "double_tap" {
+            "input tap ${tap_x} ${tap_y} && input tap ${tap_x} ${tap_y}"
         } else if act == "type" || act == "input_text" {
             let escaped = aa_protocol.shell_quote_arg(text.replace(" ", "%s"))
             "input text ${escaped}"
+        } else if act == "fill" {
+            let escaped = aa_protocol.shell_quote_arg(text.replace(" ", "%s"))
+            if tap_x > 0i64 || tap_y > 0i64 {
+                "input tap ${tap_x} ${tap_y} && input keyevent 123 && input text ${escaped}"
+            } else {
+                "input text ${escaped}"
+            }
+        } else if act == "swipe" || act == "drag" || act == "stroke" {
+            // Expect optional "x2,y2,ms" encoded in uri or default swipe up/down
+            let x2 = tap_x
+            let y2 = if tap_y > 300i64 { tap_y - 400i64 } else { tap_y + 400i64 }
+            let dur: i64 = 300i64
+            if !text.trim().is_empty() {
+                let parts = text.trim().split(",")
+                if parts.len() >= 2u64 {
+                    x2 = parse_i64_opt(parts[0].trim()) ?? x2
+                    y2 = parse_i64_opt(parts[1].trim()) ?? y2
+                }
+                if parts.len() >= 3u64 {
+                    dur = parse_i64_opt(parts[2].trim()) ?? dur
+                }
+            }
+            "input swipe ${tap_x} ${tap_y} ${x2} ${y2} ${dur}"
+        } else if act == "scroll" {
+            let dir = ascii_lower(text.trim())
+            if dir == "up" {
+                "input swipe 540 700 540 1600 300"
+            } else if dir == "left" {
+                "input swipe 850 1000 200 1000 300"
+            } else if dir == "right" {
+                "input swipe 200 1000 850 1000 300"
+            } else {
+                "input swipe 540 1600 540 700 300"
+            }
+        } else if act == "pinch" {
+            let dir = ascii_lower(text.trim())
+            if dir == "out" {
+                "input swipe 540 1200 540 700 250"
+            } else {
+                "input swipe 540 700 540 1200 250"
+            }
+        } else if act == "key" || act == "button" {
+            let k = ascii_lower(text.trim())
+            let kc = if k == "home" { "3" }
+                else if k == "back" { "4" }
+                else if k == "recent" || k == "recents" || k == "app_switch" { "187" }
+                else if k == "enter" { "66" }
+                else if k == "delete" || k == "backspace" { "67" }
+                else if k == "power" { "26" }
+                else if k == "volume_up" { "24" }
+                else if k == "volume_down" { "25" }
+                else if k == "tab" { "61" }
+                else if k == "escape" || k == "esc" { "111" }
+                else { text.trim() }
+            let escaped = aa_protocol.shell_quote_arg(kc)
+            "input keyevent ${escaped}"
         } else if act == "back" {
             "input keyevent 4"
         } else if act == "home" {
             "input keyevent 3"
+        } else if act == "rotate" {
+            let r = ascii_lower(text.trim())
+            if r == "auto" {
+                "settings put system accelerometer_rotation 1"
+            } else {
+                let code = if r == "landscape" || r == "1" { "1" } else if r == "2" { "2" } else if r == "3" { "3" } else { "0" }
+                "settings put system accelerometer_rotation 0 && settings put system user_rotation ${code}"
+            }
+        } else if act == "display_power" {
+            let p = ascii_lower(text.trim())
+            if p == "off" || p == "sleep" { "input keyevent 223" } else { "input keyevent 224" }
         } else if act == "open_uri" || act == "deep_link" {
             let escaped = aa_protocol.shell_quote_arg(uri)
             "am start -a android.intent.action.VIEW -d ${escaped}"
-        } else if act == "launch" || act == "open_app" {
+        } else if act == "launch" || act == "open" || act == "open_app" {
             let escaped = aa_protocol.shell_quote_arg(text.trim())
             "monkey -p ${escaped} -c android.intent.category.LAUNCHER 1"
+        } else if act == "terminate" || act == "force_stop" {
+            let escaped = aa_protocol.shell_quote_arg(text.trim())
+            "am force-stop ${escaped}"
         } else {
             fail CoreError.coded("UNSUPPORTED_ACTION", "Unsupported act action '${act}'")
         }
@@ -813,6 +1256,13 @@ pub fn AndroidClient.doctor_json(
             _ => false,
         }
     }
+    let scrcpy_jar_present = aa_protocol.resolve_scrcpy_server_jar().is_some()
+    let usb_adb_count: u64 = try {
+        let ifs = aa_protocol.discover_usb_adb_interfaces()?
+        ifs.len()
+    } catch {
+        _ => 0u64,
+    }
     let adb_ok = if !device_checks {
         true
     } else if c.mode == .Mock {
@@ -835,10 +1285,96 @@ pub fn AndroidClient.doctor_json(
     json_push_kv_str(mut out, true, "onnx_runtime_version", ort_ver)
     json_push_kv_bool(mut out, true, "helper_dex_present", helper_present)
     json_push_kv_bool(mut out, true, "helper_dex_sha256_ok", helper_sha_ok)
+    json_push_kv_bool(mut out, true, "scrcpy_jar_present", scrcpy_jar_present)
+    json_push_kv_u64(mut out, true, "usb_adb_interfaces", usb_adb_count)
     json_push_kv_bool(mut out, true, "device_checks", device_checks)
     json_push_kv_bool(mut out, true, "adb_reachable", adb_ok)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// Run the PP-OCRv5 DBNet + CRNN pipeline on a PNG file (or current device/mock screenshot)
+/// and return compact single-line JSON with recognized text boxes and labels.
+pub fn AndroidClient.ocr_json(
+    c: AndroidClient,
+    image_path: Option<str>,
+    model_dir_override: Option<str>,
+    limit_side_len: u32,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let dir = match model_dir_override {
+        .Some(d) if !d.trim().is_empty() => d.trim(),
+        _ => {
+            if std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") is .Some(ed) {
+                if !ed.trim().is_empty() { ed.trim() } else { default_models_dir() }
+            } else {
+                default_models_dir()
+            }
+        }
+    }
+    let det_p = if dir.ends_with("/") { "${dir}${aa_vision.PPOCR_DET_FILENAME}" } else { "${dir}/${aa_vision.PPOCR_DET_FILENAME}" }
+    let rec_p = if dir.ends_with("/") { "${dir}${aa_vision.PPOCR_REC_FILENAME}" } else { "${dir}/${aa_vision.PPOCR_REC_FILENAME}" }
+    let dict_p = if dir.ends_with("/") { "${dir}${aa_vision.PPOCR_DICT_FILENAME}" } else { "${dir}/${aa_vision.PPOCR_DICT_FILENAME}" }
+
+    let png_bytes: Vec<u8> = match image_path {
+        .Some(p) if !p.trim().is_empty() => {
+            try {
+                std.sys.Fs.read(p.trim())?
+            } catch {
+                _ => fail CoreError.coded("IO_ERROR", "Failed to read PNG file: ${p}"),
+            }
+        }
+        _ => {
+            if c.mode == .Mock {
+                let els = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
+                render_mock_png(MOCK_SCREEN_W, MOCK_SCREEN_H, els.view_of())?
+            } else {
+                try {
+                    c.adb.screencap_png()?
+                } catch {
+                    e => fail map_protocol_error(e, false),
+                }
+            }
+        }
+    }
+
+    let lim = if limit_side_len == 0u32 { aa_vision.DEFAULT_DBNET_LIMIT_SIDE_LEN } else { limit_side_len }
+    let threads = aa_vision.resolve_ort_intra_threads(.None)
+    let ocr_els = try {
+        aa_vision.run_ppocr_png(png_bytes.view_of(), det_p, rec_p, dict_p, lim, threads)?
+    } catch {
+        e => fail map_vision_error(e),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + ocr_els.len() * 128)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "engine", "ppocr_v5_onnx")
+    json_push_kv_u64(mut out, true, "count", ocr_els.len())
+    out.push_str(",\"elements\":[")
+    for i in 0u64..ocr_els.len() {
+        if i > 0 { out.push_byte(',') }
+        let el = ocr_els[i]
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "ref", el.ref_id)
+        json_push_kv_str(mut out, true, "label", el.label)
+        json_push_kv_str(mut out, true, "source", el.source)
+        let conf_milli = (el.confidence * 1000.0).round().to_i64()
+        out.push_str(",\"confidence_milli\":${conf_milli}")
+        out.push_str(",\"bounds\":{\"x\":${el.bounds.x},\"y\":${el.bounds.y},\"width\":${el.bounds.width},\"height\":${el.bounds.height}}")
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Discover attached USB ADB interfaces (`0xFF/0x42/0x01`) and return compact JSON.
+pub fn usb_adb_devices_json() -> str needs { aa_ffi.Native } fails { CoreError } {
+    let raw = try {
+        aa_protocol.discover_usb_adb_devices_json()?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    "{\"ok\":true,\"interfaces\":${raw}}"
 }
 
 /// Resolve the ONNX models directory (`override` -> `AGENT_ANDROID_MODEL_DIR` -> `$HOME/.cache/agent-android/models`)
@@ -1152,10 +1688,43 @@ pub fn AndroidClient.dispatch_rpc(
     if m == "status" || m == "android_status" {
         return c.status_json()?
     }
-    if m == "observe" || m == "android_observe" {
+    if m == "observe" || m == "android_observe" || m == "snapshot" {
+        let obs_mode = param_str(root, "mode", "auto")
         let som = param_bool(root, "include_som", false)
         let redact = param_bool(root, "privacy_redact", false)
-        return c.observe_json(som, redact)?
+        let res = c.observe_with_mode_json(obs_mode, som, redact)?
+        if c.trajectory.config.enabled {
+            let serial_str = c.adb.serial ?? "mock-emulator-5554"
+            let _ = try {
+                let _ = c.trajectory.record_step(
+                    "observe",
+                    serial_str,
+                    c.mock_package,
+                    "observe:${obs_mode}:gen=${c.refs_generation}",
+                    res,
+                    c.last_png.view_of(),
+                    param_str(root, "_owner_hint", ""),
+                    "",
+                )?
+            } catch {
+                _ => {}
+            }
+        }
+        return res
+    }
+    if m == "screenshot" || m == "android_screenshot" {
+        let op = param_str(root, "output_path", "")
+        let opt_p: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.screenshot_json(opt_p, confine)?
+    }
+    if m == "icons" || m == "android_icons" {
+        return c.icons_json()?
+    }
+    if m == "find_visual" || m == "android_find_visual" {
+        let q = param_str(root, "query", param_str(root, "text", ""))
+        let lim = param_u64(root, "max_side", 0u64).to_u32()
+        return c.find_visual_json(q, lim)?
     }
     if m == "ax" || m == "android_ax" {
         return c.ax_json()?
@@ -1182,7 +1751,208 @@ pub fn AndroidClient.dispatch_rpc(
         let uri = param_str(root, "uri", "")
         let confirm = param_bool(root, "confirm_risky", false)
         let expected_gen = param_u64(root, "expected_gen", 0u64)
-        return c.act_json(action, target_ref, sel, x, y, text, uri, confirm, expected_gen)?
+        let res = c.act_json(action, target_ref, sel, x, y, text, uri, confirm, expected_gen)?
+        if c.trajectory.config.enabled {
+            let serial_str = c.adb.serial ?? "mock-emulator-5554"
+            let _ = try {
+                let _ = c.trajectory.record_step(
+                    "act",
+                    serial_str,
+                    c.mock_package,
+                    "act:${action}:${target_ref}",
+                    res,
+                    c.last_png.view_of(),
+                    param_str(root, "_owner_hint", ""),
+                    "",
+                )?
+            } catch {
+                _ => {}
+            }
+        }
+        return res
+    }
+    if m == "push" || m == "android_push" {
+        let lp = param_str(root, "local_path", "")
+        let rp = param_str(root, "remote_path", "")
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.push_file_json(lp, rp, confine)?
+    }
+    if m == "pull" || m == "android_pull" {
+        let rp = param_str(root, "remote_path", "")
+        let lp = param_str(root, "local_path", "")
+        let max_b = param_u64(root, "max_bytes", 16777216u64)
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.pull_file_json(rp, lp, max_b, confine)?
+    }
+    if m == "logcat" || m == "android_logcat" {
+        let act = param_str(root, "action", "read")
+        let lines = param_u64(root, "lines", 100u64)
+        let tag = param_str(root, "tag", "")
+        let op = param_str(root, "output_path", "")
+        let opt_p: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.logcat_json(act, lines, tag, opt_p, confine)?
+    }
+    if m == "record" || m == "android_record" {
+        let act = param_str(root, "action", "status")
+        let tl = param_u64(root, "time_limit", param_u64(root, "time_limit_s", 30u64))
+        let op = param_str(root, "output_path", "")
+        let opt_p: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.record_json(act, tl, opt_p, confine)?
+    }
+    if m == "dnd" || m == "android_dnd" {
+        let act = param_str(root, "action", "status")
+        return c.dnd_json(act)?
+    }
+    if m == "connect" || m == "android_connect" {
+        let act = param_str(root, "action", "list")
+        let ep = param_str(root, "endpoint", param_str(root, "address", ""))
+        let code = param_str(root, "pairing_code", param_str(root, "code", ""))
+        return c.connect_json(act, ep, code)?
+    }
+    if m == "fill_secret" || m == "android_fill_secret" {
+        let alias = param_str(root, "alias", "")
+        let tref = param_str(root, "ref", "")
+        let sel = param_str(root, "selector", "")
+        let sk = param_str(root, "session_key", "")
+        let ep_opt: Option<u64> = if root.get("control_epoch") is .Some(n) { n.as_u64() } else { .None }
+        let lp_eff = if root.get("_lock_policy") is .Some(n) {
+            if n.as_str() is .Some(s) {
+                if LockPolicy.parse(s) is .Some(p) { LockPolicy.max_strictness(c.lock_policy, p) } else { c.lock_policy }
+            } else { c.lock_policy }
+        } else { c.lock_policy }
+        return c.fill_secret_json(alias, tref, sel, sk, ep_opt, lp_eff)?
+    }
+    if m == "audio_listen" || m == "android_audio_listen" || m == "audio" {
+        let wp = param_str(root, "wav_path", param_str(root, "path", ""))
+        let opt_w: Option<str> = if wp.is_empty() { .None } else { .Some(wp) }
+        let dur = param_u64(root, "duration_s", 5u64)
+        return c.audio_listen_json(opt_w, dur)?
+    }
+    if m == "visual_assert" || m == "android_visual_assert" || m == "assert_visual" {
+        let prompt = param_str(root, "prompt", "")
+        let allow_vlm = param_bool(root, "allow_vlm", false)
+        return c.vlm_visual_assert_json(prompt, allow_vlm)?
+    }
+    if m == "visual_query" || m == "android_visual_query" || m == "query_visual" {
+        let prompt = param_str(root, "prompt", "")
+        let allow_vlm = param_bool(root, "allow_vlm", false)
+        let execute = param_bool(root, "execute", false)
+        return c.vlm_visual_query_json(prompt, allow_vlm, execute)?
+    }
+    if m == "ground_visual" || m == "visual_ground" || m == "ai_act" {
+        let prompt = param_str(root, "prompt", "")
+        let allow_vlm = param_bool(root, "allow_vlm", false)
+        let execute = param_bool(root, "execute", false)
+        return c.vlm_ground_visual_json(prompt, allow_vlm, execute)?
+    }
+    if m == "vision_dag" || m == "android_vision_dag" {
+        let goal = param_str(root, "goal", "")
+        let nodes_j = if root.get("nodes") is .Some(n) { n.encode() } else { param_str(root, "nodes_json", "[]") }
+        let execute = param_bool(root, "execute", false)
+        let sk = param_str(root, "session_key", "")
+        let ep_opt: Option<u64> = if root.get("control_epoch") is .Some(n) { n.as_u64() } else { .None }
+        return c.vision_dag_json(goal, nodes_j, execute, sk, ep_opt, c.lock_policy)?
+    }
+    if m == "otg" || m == "android_otg" {
+        let act = param_str(root, "action", "probe")
+        let x = param_i64(root, "x", 0i64)
+        let y = param_i64(root, "y", 0i64)
+        let text = param_str(root, "text", "")
+        return c.otg_json(act, x, y, text)?
+    }
+    if m == "vdisplay" || m == "android_vdisplay" {
+        let act = param_str(root, "action", "list")
+        let did = param_u64(root, "display_id", 0u64).to_u32()
+        let w = param_u64(root, "width", 1080u64).to_u32()
+        let h = param_u64(root, "height", 1920u64).to_u32()
+        let dpi = param_u64(root, "dpi", 320u64).to_u32()
+        let op = param_str(root, "output_path", "")
+        let opt_p: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.vdisplay_json(act, did, w, h, dpi, opt_p, confine)?
+    }
+    if m == "cameras" || m == "android_cameras" {
+        return c.cameras_json()?
+    }
+    if m == "flow" || m == "android_flow" {
+        let ft = param_str(root, "flow", param_str(root, "yaml", ""))
+        let jp = param_str(root, "junit_path", "")
+        let opt_j: Option<str> = if jp.is_empty() { .None } else { .Some(jp) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.flow_run_json(ft, opt_j, confine)?
+    }
+    if m == "bench" || m == "android_bench" {
+        let suite = param_str(root, "suite", "all")
+        let jp = param_str(root, "junit_path", "")
+        let opt_j: Option<str> = if jp.is_empty() { .None } else { .Some(jp) }
+        let confine = param_bool(root, "_from_mcp", false)
+        return c.bench_run_json(suite, opt_j, confine)?
+    }
+    if m == "steering" || m == "android_steering" || m == "say" {
+        let act = param_str(root, "action", "peek")
+        let msg = param_str(root, "message", param_str(root, "text", ""))
+        let from_mcp = param_bool(root, "_from_mcp", false)
+        return steering_json(c.policy.runtime_dir, act, msg, from_mcp)?
+    }
+    if m == "canvas" || m == "android_canvas" {
+        let op = param_str(root, "op", param_str(root, "action", "status"))
+        let shape = param_str(root, "shape", "line")
+        let pts = if root.get("points") is .Some(n) { n.encode() } else { param_str(root, "points_json", "[]") }
+        let x1 = param_i64(root, "x1", param_i64(root, "x", 0i64))
+        let y1 = param_i64(root, "y1", param_i64(root, "y", 0i64))
+        let x2 = param_i64(root, "x2", 0i64)
+        let y2 = param_i64(root, "y2", 0i64)
+        let dur = param_u64(root, "duration_ms", 300u64)
+        return c.canvas_json(op, shape, pts, x1, y1, x2, y2, dur)?
+    }
+    if m == "quarantine" || m == "android_quarantine" {
+        let act = param_str(root, "action", "status")
+        let ser = param_str(root, "serial", c.adb.serial ?? "")
+        let reason = param_str(root, "reason", "")
+        let from_mcp = param_bool(root, "_from_mcp", false)
+        return quarantine_json(c.policy.runtime_dir, act, ser, reason, from_mcp)?
+    }
+    if m == "approvals" || m == "android_approvals" {
+        let act = param_str(root, "action", "status")
+        let req_id = param_str(root, "request_id", param_str(root, "id", ""))
+        let reason = param_str(root, "reason", "")
+        let from_mcp = param_bool(root, "_from_mcp", false)
+        return approvals_json(c.policy.runtime_dir, act, req_id, reason, from_mcp)?
+    }
+    if m == "fleet" || m == "android_fleet" {
+        let act = param_str(root, "action", "status")
+        let cmd = param_str(root, "command", param_str(root, "shell", ""))
+        return c.fleet_json(act, cmd)?
+    }
+    if m == "trajectory_status" {
+        return c.trajectory.status_json()
+    }
+    if m == "trajectory" {
+        let act = ascii_lower(param_str(root, "action", "status"))
+        let dir = param_str(root, "dir", c.trajectory.config.dir)
+        if act == "status" {
+            return c.trajectory.status_json()
+        }
+        if act == "list" {
+            return trajectory_list_episodes_json(dir)
+        }
+        if act == "stats" {
+            return trajectory_stats_json(dir)
+        }
+        if act == "export" {
+            let ep = param_str(root, "episode_id", "")
+            let opt_ep: Option<str> = if ep.is_empty() { .None } else { .Some(ep) }
+            let op = param_str(root, "output_path", "")
+            let opt_op: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+            return trajectory_export_jsonl(dir, opt_ep, opt_op)?
+        }
+        if act == "prune" {
+            let keep = param_u64(root, "keep", 10u64)
+            return trajectory_prune_json(dir, keep)?
+        }
+        fail CoreError.coded("INVALID_PARAMS", "Unknown trajectory action '${act}'")
     }
     if m == "doctor" || m == "android_doctor" {
         let dev = param_bool(root, "device_checks", true)
@@ -1223,23 +1993,35 @@ pub fn AndroidClient.dispatch_rpc(
         let opt_dir: Option<str> = if mdir.is_empty() { .None } else { .Some(mdir) }
         return models_status_json(opt_dir)
     }
+    if m == "ocr" || m == "android_ocr" {
+        let img_p = param_str(root, "image", "")
+        let opt_img: Option<str> = if img_p.is_empty() { .None } else { .Some(img_p) }
+        let mdir = param_str(root, "model_dir", "")
+        let opt_dir: Option<str> = if mdir.is_empty() { .None } else { .Some(mdir) }
+        let lim = param_u64(root, "max_side", 0u64).to_u32()
+        return c.ocr_json(opt_img, opt_dir, lim)?
+    }
+    if m == "usb_devices" {
+        return usb_adb_devices_json()?
+    }
     if m == "control_lock" || m == "android_control_lock" {
-        let sub = ascii_lower(param_str(root, "action", "status"))
+        let sub = ascii_lower(param_str(root, "action", param_str(root, "operation", "status")))
         let lock = ControlLock.new(c.policy.runtime_dir)
         let sk = param_str(root, "session_key", "default")
-        let owner = param_str(root, "owner", sk)
-        let reason = param_str(root, "reason", "rpc")
-        let ttl = param_u64(root, "ttl_s", DEFAULT_LOCK_TTL_S)
+        let owner = param_str(root, "owner", param_str(root, "_owner_hint", sk))
+        // PR #19: NEVER fabricate a default reason; blank/missing reason must be rejected with INVALID_PARAMS.
+        let reason = param_str(root, "reason", "")
+        let ttl = param_u64(root, "ttl_s", param_u64(root, "ttl", DEFAULT_LOCK_TTL_S))
         if sub == "status" {
             let st = lock.status()?
             if st is .Some(lease) {
-                return "{\"ok\":true,\"held\":true,\"owner\":${std.json.encode<str>(lease.owner)},\"epoch\":${lease.control_epoch},\"mode\":${std.json.encode<str>(lease.mode.as_str())}}"
+                return "{\"ok\":true,\"held\":true,\"owner\":${std.json.encode<str>(lease.owner)},\"reason\":${std.json.encode<str>(lease.reason)},\"epoch\":${lease.control_epoch},\"mode\":${std.json.encode<str>(lease.mode.as_str())}}"
             }
             return "{\"ok\":true,\"held\":false,\"epoch\":${lock.current_epoch()?}}"
         }
         if sub == "acquire" {
             let lease = lock.acquire(owner, reason, sk, ttl)?
-            return "{\"ok\":true,\"acquired\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+            return "{\"ok\":true,\"acquired\":true,\"owner\":${std.json.encode<str>(lease.owner)},\"reason\":${std.json.encode<str>(lease.reason)},\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
         }
         if sub == "renew" {
             let lease = lock.renew(sk, ttl)?
@@ -1247,7 +2029,28 @@ pub fn AndroidClient.dispatch_rpc(
         }
         if sub == "preempt" {
             let lease = lock.preempt(owner, reason, sk, ttl)?
-            return "{\"ok\":true,\"preempted\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+            return "{\"ok\":true,\"preempted\":true,\"owner\":${std.json.encode<str>(lease.owner)},\"reason\":${std.json.encode<str>(lease.reason)},\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if sub == "wait" {
+            let auto_acq = param_bool(root, "auto_acquire", false)
+            if auto_acq {
+                let _ = ControlLock.validate_acquire_params(sk, owner, reason, ttl)?
+            }
+            let st = lock.status()?
+            if st is .Some(cur) {
+                if cur.session_key != sk {
+                    fail CoreError.policy_with_hint(
+                        "CONTROL_LOCKED",
+                        "Control is held by ${cur.owner}: ${cur.reason} (epoch ${cur.control_epoch}).",
+                        "Wait for ${cur.owner} to finish via `android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")`.",
+                    )
+                }
+            }
+            if auto_acq {
+                let lease = lock.acquire(owner, reason, sk, ttl)?
+                return "{\"ok\":true,\"waited\":true,\"acquired\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+            }
+            return "{\"ok\":true,\"waited\":true,\"acquired\":false,\"epoch\":${lock.current_epoch()?}}"
         }
         if sub == "release" {
             let force = param_bool(root, "force", false)

@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netdb.h>
+#include <arpa/inet.h>
 
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -29,6 +30,9 @@
 #include <openssl/ecdsa.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <openssl/crypto.h>
 #include <openssl/core_names.h>
 #include <openssl/param_build.h>
 
@@ -378,7 +382,7 @@ done:
 }
 
 /* =========================================================================
- * 2. OpenSSL TLS 1.3 Client (for Wireless Direct ADB A_STLS & pairing)
+ * 2. OpenSSL TLS Client (Strict CA/Hostname Verification + Pinned ADB TLS 1.3)
  * ========================================================================= */
 
 typedef struct {
@@ -387,11 +391,7 @@ typedef struct {
     int fd;
 } AaTlsConn;
 
-uint64_t aa_tls_client_connect(const uint8_t *host, size_t host_len, uint16_t port) {
-    if (!host || host_len == 0 || host_len > 255) return 0;
-    char host_z[256];
-    memcpy(host_z, host, host_len);
-    host_z[host_len] = '\0';
+static int aa_tcp_connect_host_port(const char *host_z, uint16_t port) {
     char port_z[16];
     snprintf(port_z, sizeof(port_z), "%u", (unsigned)port);
 
@@ -401,7 +401,7 @@ uint64_t aa_tls_client_connect(const uint8_t *host, size_t host_len, uint16_t po
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host_z, port_z, &hints, &res) != 0 || !res) return 0;
+    if (getaddrinfo(host_z, port_z, &hints, &res) != 0 || !res) return -1;
 
     int fd = -1;
     for (struct addrinfo *rp = res; rp; rp = rp->ai_next) {
@@ -412,21 +412,77 @@ uint64_t aa_tls_client_connect(const uint8_t *host, size_t host_len, uint16_t po
         fd = -1;
     }
     freeaddrinfo(res);
+    return fd;
+}
+
+/*
+ * Standard HTTPS / TLS client connection with MANDATORY peer certificate & hostname verification
+ * (`SSL_VERIFY_PEER`, system root CAs, TLS >= 1.2, strict SAN/hostname or IP check).
+ */
+uint64_t aa_tls_client_connect(const uint8_t *host, size_t host_len, uint16_t port) {
+    if (!host || host_len == 0 || host_len > 255) return 0;
+    char host_z[256];
+    memcpy(host_z, host, host_len);
+    host_z[host_len] = '\0';
+
+    int fd = aa_tcp_connect_host_port(host_z, port);
     if (fd < 0) return 0;
 
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) { close(fd); return 0; }
-    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        close(fd);
+        return 0;
+    }
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+
     SSL *ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); close(fd); return 0; }
     SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, host_z);
+
+    /* Enforce strict hostname or IP SAN verification matching rustls webpki-roots policy */
+    struct in_addr ipv4_tmp;
+    struct in6_addr ipv6_tmp;
+    int is_ip = (inet_pton(AF_INET, host_z, &ipv4_tmp) == 1) ||
+                (inet_pton(AF_INET6, host_z, &ipv6_tmp) == 1);
+    if (is_ip) {
+        X509_VERIFY_PARAM *vparam = SSL_get0_param(ssl);
+        if (!vparam || X509_VERIFY_PARAM_set1_ip_asc(vparam, host_z) != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return 0;
+        }
+    } else {
+        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(ssl, host_z) != 1 || SSL_set_tlsext_host_name(ssl, host_z) != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return 0;
+        }
+    }
+
     if (SSL_connect(ssl) != 1) {
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         close(fd);
         return 0;
     }
+
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    long verify_res = SSL_get_verify_result(ssl);
+    if (!peer || verify_res != X509_V_OK) {
+        if (peer) X509_free(peer);
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(fd);
+        return 0;
+    }
+    X509_free(peer);
 
     AaTlsConn *conn = (AaTlsConn *)calloc(1, sizeof(AaTlsConn));
     if (!conn) {
@@ -437,6 +493,136 @@ uint64_t aa_tls_client_connect(const uint8_t *host, size_t host_len, uint16_t po
     conn->ssl = ssl;
     conn->fd = fd;
     return (uint64_t)(uintptr_t)conn;
+}
+
+/*
+ * ADB TLS 1.3 peer verification callback:
+ * Android adbd uses device-generated self-signed X.509 certificates (no public CA chain) and
+ * authenticates peers via SPAKE2 over TLS 1.3 `adb-label\0` exported keying material (pairing)
+ * and/or SHA-256 certificate pinning + mutual client certificate auth (`A_STLS`).
+ * This callback still enforces `SSL_VERIFY_PEER` (requiring a valid X.509 cert & TLS 1.3 handshake
+ * signature) while permitting self-signed ADB device certs so post-handshake SHA-256 pin check or
+ * SPAKE2 EKM binding can complete securely.
+ */
+static int aa_adb_tls_verify_cb(int preverify_ok, X509_STORE_CTX *store_ctx) {
+    if (preverify_ok) return 1;
+    int err = X509_STORE_CTX_get_error(store_ctx);
+    if (err == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
+        err == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
+        err == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
+        err == X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Dedicated TLS 1.3 connector for Wireless Direct ADB (`A_STLS` and Android 11+ SPAKE2 pairing).
+ * - Requires TLS 1.3 strictly.
+ * - Sets `SSL_VERIFY_PEER` (never `SSL_VERIFY_NONE`).
+ * - When `pin_sha256` (32 bytes) is provided, enforces constant-time SHA-256 leaf-cert pinning.
+ * - Supports optional mutual-TLS client certificate & RSA private key PEM.
+ */
+uint64_t aa_tls_client_connect_adb(
+    const uint8_t *host, size_t host_len, uint16_t port,
+    const uint8_t *pin_sha256, size_t pin_len,
+    const uint8_t *client_cert_pem, size_t client_cert_len,
+    const uint8_t *client_key_pem, size_t client_key_len
+) {
+    if (!host || host_len == 0 || host_len > 255) return 0;
+    if (pin_len != 0 && (!pin_sha256 || pin_len != 32)) return 0;
+
+    char host_z[256];
+    memcpy(host_z, host, host_len);
+    host_z[host_len] = '\0';
+
+    int fd = aa_tcp_connect_host_port(host_z, port);
+    if (fd < 0) return 0;
+
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) { close(fd); return 0; }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, aa_adb_tls_verify_cb);
+
+    if (client_cert_pem && client_cert_len > 0 && client_key_pem && client_key_len > 0) {
+        BIO *cbio = BIO_new_mem_buf(client_cert_pem, (int)client_cert_len);
+        BIO *kbio = BIO_new_mem_buf(client_key_pem, (int)client_key_len);
+        X509 *cert = cbio ? PEM_read_bio_X509(cbio, NULL, NULL, NULL) : NULL;
+        EVP_PKEY *pkey = kbio ? PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
+        if (cbio) BIO_free(cbio);
+        if (kbio) BIO_free(kbio);
+        int ok_client = (cert && pkey &&
+                         SSL_CTX_use_certificate(ctx, cert) == 1 &&
+                         SSL_CTX_use_PrivateKey(ctx, pkey) == 1 &&
+                         SSL_CTX_check_private_key(ctx) == 1);
+        if (cert) X509_free(cert);
+        if (pkey) EVP_PKEY_free(pkey);
+        if (!ok_client) {
+            SSL_CTX_free(ctx);
+            close(fd);
+            return 0;
+        }
+    }
+
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) { SSL_CTX_free(ctx); close(fd); return 0; }
+    SSL_set_fd(ssl, fd);
+    SSL_set_tlsext_host_name(ssl, host_z);
+
+    if (SSL_connect(ssl) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(fd);
+        return 0;
+    }
+
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (!peer) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(fd);
+        return 0;
+    }
+
+    if (pin_len == 32) {
+        uint8_t digest[32];
+        unsigned int dlen = 0;
+        int ok_pin = (X509_digest(peer, EVP_sha256(), digest, &dlen) == 1 &&
+                      dlen == 32 &&
+                      CRYPTO_memcmp(digest, pin_sha256, 32) == 0);
+        if (!ok_pin) {
+            X509_free(peer);
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(fd);
+            return 0;
+        }
+    }
+    X509_free(peer);
+
+    AaTlsConn *conn = (AaTlsConn *)calloc(1, sizeof(AaTlsConn));
+    if (!conn) {
+        SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
+        return 0;
+    }
+    conn->ctx = ctx;
+    conn->ssl = ssl;
+    conn->fd = fd;
+    return (uint64_t)(uintptr_t)conn;
+}
+
+int32_t aa_tls_peer_cert_sha256(uint64_t handle, uint8_t *out, size_t out_len) {
+    AaTlsConn *conn = (AaTlsConn *)(uintptr_t)handle;
+    if (!conn || !conn->ssl || !out || out_len < 32) return -1;
+    X509 *peer = SSL_get1_peer_certificate(conn->ssl);
+    if (!peer) return -2;
+    unsigned int dlen = 0;
+    int ok = X509_digest(peer, EVP_sha256(), out, &dlen);
+    X509_free(peer);
+    return (ok == 1 && dlen == 32) ? 32 : -3;
 }
 
 int32_t aa_tls_export_keying_material(

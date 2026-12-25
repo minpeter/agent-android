@@ -689,3 +689,97 @@ test "onnx runtime lazy dlopen scan and real aether_ui_detect inference" {
         }
     }
 }
+
+test "ppocr dbnet preprocess, 8cc valley split, crnn batching, ctc decode and script merge" {
+    let (dw, dh) = compute_dbnet_resize_dims(1080u32, 2400u32, 1088u32)
+    assert dw % 32u32 == 0u32 && dh % 32u32 == 0u32
+    assert dh <= 1088u32 && dw < dh
+
+    // Synthetic 64x32 probability map with two separated text regions on same visual line
+    let map_w: u64 = 64
+    let map_h: u64 = 32
+    let prob: Vec<f64> = Vec.filled(map_w * map_h, 0.0)
+    for y in 8u64..16u64 {
+        for x in 4u64..18u64 { prob[y * map_w + x] = 0.90 }
+        for x in 30u64..48u64 { prob[y * map_w + x] = 0.85 }
+    }
+    let boxes = decode_dbnet_prob_map(prob.view_of(), map_w, map_h, 640u32, 320u32, DbnetDecodeOptions {})?
+    assert boxes.len() == 2
+    assert boxes[0].bounds.x < boxes[1].bounds.x
+
+    // Wide-component valley split: aspect >= 4.0 with valley in the middle
+    let wprob: Vec<f64> = Vec.filled(80u64 * 10u64, 0.0)
+    for y in 2u64..8u64 {
+        for x in 4u64..34u64 { wprob[y * 80 + x] = 0.85 }
+        for x in 34u64..42u64 { wprob[y * 80 + x] = 0.35 }
+        for x in 42u64..74u64 { wprob[y * 80 + x] = 0.88 }
+    }
+    let pieces = split_wide_component_x(wprob.view_of(), 80u64, 10u64, 4u64, 2u64, 74u64, 8u64, 4.0, 0.45)
+    assert pieces.len() == 2
+
+    // CRNN crop preprocessing & width bucketing
+    let px: Vec<u8> = Vec.filled(100u64 * 60u64 * 4u64, 200u8)
+    let img = image.Image { w: 100u32, h: 60u32, pixels: move px }
+    let ci = preprocess_crnn_crop(img, BBox.new(10, 10, 80, 24))?
+    assert ci.height == 48u32
+    assert ci.width >= 48u32 && ci.width % 8u32 == 0u32
+    assert ci.data_bytes.len() == 3 * 48 * ci.width.to_u64() * 4
+
+    let ranges = partition_rec_batches([48u32, 56u32, 240u32, 256u32], 16u64, 1.35, 64u32)
+    assert ranges.len() == 2
+
+    // PaddleOCR dictionary + CTC greedy decode (blank=0, collapse repeats)
+    let vocab = parse_ocr_dictionary("a\nb\nc\n한\n글\n")
+    assert vocab[0] == ""
+    assert vocab[1] == "a"
+    assert vocab[vocab.len() - 1] == " "
+    assert ctc_valid_steps(48u32, 96u32, 20u64) == 10u64
+
+    // 5 timesteps x 7 classes: [1('a'), 1('a'), 0(blank), 1('a'), 2('b')] -> "aab"
+    let logits = std.bytes.Bytes.with_capacity(5 * 7 * 4)
+    let winners: Vec<u64> = [1u64, 1u64, 0u64, 1u64, 2u64]
+    for w_idx in winners {
+        for c in 0u64..7u64 {
+            let p: f32 = if c == w_idx { 0.94f32 } else { 0.01f32 }
+            logits.push_u32_le(p.to_bits())
+        }
+    }
+    let dec = decode_ctc_greedy_bytes(logits.view_of(), 5u64, 7u64, vocab.view_of())
+    assert dec.text == "aab"
+    assert dec.confidence > 0.90
+
+    // Script confidence gates + Hangul <-> Latin boundary merge
+    assert accept_rec_token("한글", 0.35)
+    assert !accept_rec_token("ok", 0.60)
+    assert accept_rec_token("ok", 0.85)
+    assert accept_rec_token("Settings", 0.55)
+
+    let merged = merge_script_boundary_items([
+        (TextBox { bounds: BBox.new(10, 100, 80, 40), score_milli: 900 }, CtcDecoded { text: "카카오", confidence: 0.80 }),
+        (TextBox { bounds: BBox.new(92, 100, 70, 40), score_milli: 880 }, CtcDecoded { text: "Talk", confidence: 0.90 }),
+    ], DEFAULT_SCRIPT_MERGE_MAX_GAP_RATIO)
+    assert merged.len() == 1
+    assert merged[0].1.text == "카카오Talk"
+}
+
+test "ppocr real cached onnx det+rec forward pass and dictionary load" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let model_dir = "/home/minpeter/.cache/agent-android/models"
+        let det_p = "${model_dir}/${PPOCR_DET_FILENAME}"
+        let rec_p = "${model_dir}/${PPOCR_REC_FILENAME}"
+        let dict_p = "${model_dir}/${PPOCR_DICT_FILENAME}"
+        let ver = onnx_runtime_version()
+        let has_det = try { std.sys.Fs.exists(det_p)? } catch { _ => false }
+        let has_rec = try { std.sys.Fs.exists(rec_p)? } catch { _ => false }
+        let has_dict = try { std.sys.Fs.exists(dict_p)? } catch { _ => false }
+        if !ver.is_empty() && has_det && has_rec && has_dict {
+            let vocab = load_ocr_dictionary(dict_p)?
+            assert vocab.len() > 10000
+            // Run real PP-OCRv5 DBNet + CRNN pipeline on a synthetic 256x128 PNG
+            let png = make_solid_png(256u32, 128u32, 245u8, 245u8, 245u8, 255u8)?
+            let els = run_ppocr_png(png.view_of(), det_p, rec_p, dict_p, 320u32, 2u32)?
+            // Blank synthetic image should complete cleanly with >=0 elements
+            assert els.len() == 0
+        }
+    }
+}

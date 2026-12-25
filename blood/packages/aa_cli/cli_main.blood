@@ -151,12 +151,18 @@ pub struct GlobalOpts {
     pub allow_control: bool = false
     pub strict_block: bool = false
     pub approval_mode: Option<str> = .None
+    pub approval_token: Option<str> = .None
     pub lock_package: Option<str> = .None
     pub dry_run: bool = false
     pub mock: bool = false
+    pub direct_adb: bool = false
     pub runtime_dir: str = ""
-    pub lock_policy: aa_core.LockPolicy = .Auto
+    pub lock_policy: aa_core.LockPolicy = .Strict
     pub lock_policy_explicit: bool = false
+    pub session_key: str = ""
+    pub owner_hint: str = ""
+    pub control_epoch: Option<u64> = .None
+    pub trajectory_dir: Option<str> = .None
     pub no_daemon: bool = false
     pub pretty: bool = false
     pub human: bool = false
@@ -178,8 +184,19 @@ pub struct McpOpts {
     pub bearer_token: Option<str> = .None
 }
 
-priv fn default_global_opts() -> GlobalOpts needs { std.sys.Env } {
-    let lp = aa_core.LockPolicy.Auto
+priv fn load_user_cfg_best_effort() -> aa_core.UserConfig needs { std.sys.Fs, std.sys.Env } {
+    let p = default_config_path()
+    try {
+        aa_core.load_config_at(p)?
+    } catch {
+        _ => aa_core.UserConfig.default(),
+    }
+}
+
+priv fn default_global_opts() -> GlobalOpts needs { std.sys.Fs, std.sys.Env } {
+    let user_cfg = load_user_cfg_best_effort()
+    // PR #19 (`6760059`): default lock_policy is Strict (overridable via config.toml, env, or --lock-policy).
+    let lp = user_cfg.parsed_lock_policy() ?? aa_core.LockPolicy.Strict
     let lp_exp = false
     if std.sys.Env.var("AGENT_ANDROID_LOCK_POLICY") is .Some(raw) {
         if aa_core.LockPolicy.parse(raw) is .Some(parsed) {
@@ -187,17 +204,35 @@ priv fn default_global_opts() -> GlobalOpts needs { std.sys.Env } {
             lp_exp = true
         }
     }
+    let ser: Option<str> = match std.sys.Env.var("AGENT_ANDROID_SERIAL") {
+        .Some(s) if !s.trim().is_empty() => Option.Some(s.trim()),
+        _ => user_cfg.serial.clone(),
+    }
+    let sk = match std.sys.Env.var("AGENT_ANDROID_SESSION_KEY") {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => "cli-session",
+    }
+    let owner_h = match std.sys.Env.var("AGENT_ANDROID_OWNER") {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => std.sys.Env.var("USER") ?? "cli-operator",
+    }
     GlobalOpts {
-        serial: std.sys.Env.var("AGENT_ANDROID_SERIAL"),
+        serial: ser,
         allow_control: env_bool("AGENT_ANDROID_ALLOW_CONTROL"),
         strict_block: env_bool("AGENT_ANDROID_STRICT_BLOCK"),
         approval_mode: std.sys.Env.var("AGENT_ANDROID_APPROVAL_MODE"),
+        approval_token: std.sys.Env.var("AGENT_ANDROID_APPROVAL_TOKEN"),
         lock_package: .None,
         dry_run: false,
         mock: false,
+        direct_adb: env_bool("AGENT_ANDROID_DIRECT_ADB") || user_cfg.direct_adb_enabled(),
         runtime_dir: default_runtime_dir(),
         lock_policy: lp,
         lock_policy_explicit: lp_exp,
+        session_key: sk,
+        owner_hint: owner_h,
+        control_epoch: .None,
+        trajectory_dir: .None,
         no_daemon: false,
         pretty: false,
         human: false,
@@ -206,7 +241,7 @@ priv fn default_global_opts() -> GlobalOpts needs { std.sys.Env } {
     }
 }
 
-priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient fails { aa_core.CoreError } {
+priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient needs { std.sys.Fs, std.sys.Env } fails { aa_core.CoreError } {
     let client = if g.mock {
         aa_core.AndroidClient.mock(
             g.allow_control,
@@ -226,6 +261,10 @@ priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient fails { aa_core.Core
         )
     }
     client.lock_policy = g.lock_policy
+    client.direct_adb = g.direct_adb
+    let user_cfg = load_user_cfg_best_effort()
+    let traj_cfg = aa_core.TrajectoryConfig.resolve(g.trajectory_dir.clone(), user_cfg, "cli")
+    client.trajectory = aa_core.TrajectoryRecorder.new(traj_cfg)
     if g.approval_mode is .Some(am) {
         if aa_core.ApprovalPolicyMode.parse(am) is .Some(mode) {
             client.policy.approval_mode = mode
@@ -240,7 +279,7 @@ priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient fails { aa_core.Core
 // Parse & Execute `agent-android-mcp` (and `agent-android mcp`)
 // ---------------------------------------------------------------------------
 
-pub fn parse_mcp_opts(args: [str]) -> McpOpts needs { std.sys.Env } fails { aa_core.CoreError } {
+pub fn parse_mcp_opts(args: [str]) -> McpOpts needs { std.sys.Fs, std.sys.Env } fails { aa_core.CoreError } {
     let g = default_global_opts()
     let opts = McpOpts {
         global: move g,
@@ -345,7 +384,8 @@ pub fn parse_mcp_opts(args: [str]) -> McpOpts needs { std.sys.Env } fails { aa_c
             opts.bearer_token = .Some(v)
             i = next_i
         } else if key == "--trajectory-dir" {
-            let (_, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.global.trajectory_dir = .Some(v)
             i = next_i
         } else {
             fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown MCP argument: '${raw}'")
@@ -475,19 +515,80 @@ pub fn run_mcp_binary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, st
 // Main `agent-android` CLI Dispatch
 // ---------------------------------------------------------------------------
 
+/// PR #18 (`74d5692`): Attach `session_key`, `_allow_auto_acquire`, `_lock_policy`, `_owner_hint`
+/// (and optional `control_epoch` / `approval_token`) across ALL daemon-routed RPC payloads.
+pub fn enrich_daemon_rpc_params(params_json: str, g: GlobalOpts) -> str {
+    let trimmed = params_json.trim()
+    let base = if trimmed.is_empty() || trimmed == "{}" { "" } else if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let bs: [u8] = trimmed
+        std.text.from_utf8_lossy(bs[1u64..(bs.len - 1u64)]).trim()
+    } else {
+        return params_json.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 256)
+    out.push_byte('{')
+    let need_comma = false
+    if !base.is_empty() {
+        out.push_str(base)
+        need_comma = true
+    }
+    if !base.contains("\"session_key\"") && !g.session_key.trim().is_empty() {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"session_key\":")
+        std.json.push_str(mut out, g.session_key.trim())
+        need_comma = true
+    }
+    if !base.contains("\"_allow_auto_acquire\"") {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"_allow_auto_acquire\":")
+        out.push_str(if g.allow_control { "true" } else { "false" })
+        need_comma = true
+    }
+    if !base.contains("\"_lock_policy\"") {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"_lock_policy\":")
+        std.json.push_str(mut out, g.lock_policy.as_str())
+        need_comma = true
+    }
+    if !base.contains("\"_owner_hint\"") && !g.owner_hint.trim().is_empty() {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"_owner_hint\":")
+        std.json.push_str(mut out, g.owner_hint.trim())
+        need_comma = true
+    }
+    if g.control_epoch is .Some(ep) {
+        if !base.contains("\"control_epoch\"") {
+            if need_comma { out.push_byte(',') }
+            out.push_str("\"control_epoch\":")
+            out.push_u64(ep)
+            need_comma = true
+        }
+    }
+    if g.approval_token is .Some(tok) {
+        if !tok.trim().is_empty() && !base.contains("\"approval_token\"") {
+            if need_comma { out.push_byte(',') }
+            out.push_str("\"approval_token\":")
+            std.json.push_str(mut out, tok.trim())
+        }
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
 priv fn dispatch_or_ipc(
     mut client: aa_core.AndroidClient,
     g: GlobalOpts,
     method: str,
     params_json: str,
 ) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let enriched = enrich_daemon_rpc_params(params_json, g.clone())
     if !g.no_daemon {
         let ep = aa_core.default_ipc_endpoint(g.runtime_dir)
         if aa_core.daemon_is_alive(ep) {
-            return aa_core.call_ipc(ep, method, params_json)?
+            return aa_core.call_ipc(ep, method, enriched)?
         }
     }
-    client.dispatch_rpc(method, params_json)?
+    client.dispatch_rpc(method, enriched)?
 }
 
 priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
@@ -539,6 +640,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
             g.human = true
             i = i + 1u64
         } else if key == "--direct-adb" {
+            g.direct_adb = true
             i = i + 1u64
         } else if key == "--serial" {
             let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
@@ -547,6 +649,10 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         } else if key == "--approval-mode" {
             let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
             g.approval_mode = .Some(v)
+            i = next_i
+        } else if key == "--approval-token" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.approval_token = .Some(v)
             i = next_i
         } else if key == "--lock-package" {
             let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
@@ -564,7 +670,20 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
             g.lock_policy = lp
             g.lock_policy_explicit = true
             i = next_i
-        } else if key == "--trajectory-dir" || key == "--session" || key == "--lang" || key == "--approval-receipt" || key == "--approval-token" {
+        } else if key == "--session" || key == "--session-key" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.session_key = v
+            i = next_i
+        } else if key == "--control-epoch" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            let ep = try { std.num.parse_u64(v)? } catch { _ => fail aa_core.CoreError.coded("INVALID_ARGS", "Invalid --control-epoch '${v}'") }
+            g.control_epoch = .Some(ep)
+            i = next_i
+        } else if key == "--trajectory-dir" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.trajectory_dir = .Some(v)
+            i = next_i
+        } else if key == "--lang" || key == "--approval-receipt" {
             let (_, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
             i = next_i
         } else if subcmd.is_empty() && !raw.starts_with("-") {
@@ -580,7 +699,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return "agent-android ${VERSION} (blood)"
     }
     if g.show_help || subcmd.is_empty() {
-        return "agent-android ${VERSION} (blood) — Pure-Blood + audited C-FFI CLI & MCP server for physical Android automation (read-only by default).\nSubcommands: devices, capabilities, status, observe, ax, apps, find, read, act, doctor, qa, pause, stop, resume, estop, estop-clear, control-lock, config, daemon, flow, script, mcp"
+        return "agent-android ${VERSION} (blood) — Pure-Blood + audited C-FFI CLI & MCP server for physical Android automation (read-only by default, lock_policy=strict).\nAll 75 subcommands supported (run `agent-android schema` for full catalog)."
     }
 
     if subcmd == "mcp" {
@@ -624,17 +743,17 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return "{\"ok\":true,\"resumed\":true,\"estop_cleared\":${if cleared_e { "true" } else { "false" }},\"pause_cleared\":${if cleared_p { "true" } else { "false" }}}"
     }
     if subcmd == "estop" {
-        let reason = "operator_estop"
-        let j: u64 = 0u64
-        while j < rest.len() {
-            if rest[j] == "--reason" && j + 1u64 < rest.len() {
-                reason = rest[j + 1u64].clone()
-                j = j + 2u64
-            } else {
-                j = j + 1u64
-            }
-        }
+        let act = if !rest.is_empty() && !rest[0].starts_with("-") { rest[0].clone() } else { "trigger" }
         let estop = aa_core.EstopController.new(g.runtime_dir)
+        if act == "status" {
+            let rec = estop.status()
+            return "{\"ok\":true,\"active\":${if rec.active { "true" } else { "false" }},\"reason\":\"${json_escape_str(rec.reason)}\",\"triggered_by\":\"${json_escape_str(rec.triggered_by)}\"}"
+        }
+        if act == "clear" {
+            let cleared = estop.clear_operator_only(false)?
+            return "{\"ok\":true,\"cleared\":${if cleared { "true" } else { "false" }}}"
+        }
+        let reason = flag_opt_val(rest, "--reason", "") ?? "operator_estop"
         let rec = estop.trigger(reason, "cli_operator")?
         return "{\"ok\":true,\"active\":true,\"reason\":\"${json_escape_str(rec.reason)}\"}"
     }
@@ -672,10 +791,12 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         }
         let cfg = aa_core.load_config_at(cfg_path)?
         if action == "show" {
-            let lp_str = cfg.lock_policy ?? "auto"
+            let lp_str = cfg.lock_policy ?? "strict"
             let lang_str = cfg.lang ?? "en"
             let ser_str = cfg.serial ?? ""
-            return "{\"ok\":true,\"path\":\"${json_escape_str(cfg_path)}\",\"serial\":\"${json_escape_str(ser_str)}\",\"lock_policy\":\"${json_escape_str(lp_str)}\",\"lang\":\"${json_escape_str(lang_str)}\"}"
+            let traj_cap = cfg.trajectory_capture ?? "false"
+            let traj_dir = cfg.trajectory_dir ?? ""
+            return "{\"ok\":true,\"path\":\"${json_escape_str(cfg_path)}\",\"serial\":\"${json_escape_str(ser_str)}\",\"lock_policy\":\"${json_escape_str(lp_str)}\",\"lang\":\"${json_escape_str(lang_str)}\",\"trajectory_capture\":\"${json_escape_str(traj_cap)}\",\"trajectory_dir\":\"${json_escape_str(traj_dir)}\"}"
         }
         if action == "get" {
             if rest.len() < 2u64 { fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: config get <key>") }
@@ -700,28 +821,61 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown config action '${action}'")
     }
 
-    // Control lock subcommand
-    if subcmd == "control-lock" {
+    // Control lock subcommand (`lock` and `control-lock` alias) — PR #19 non-empty reason enforced
+    if subcmd == "lock" || subcmd == "control-lock" {
         let action = if rest.is_empty() { "status" } else { rest[0].clone() }
         let cl = aa_core.ControlLock.new(g.runtime_dir)
+        let owner = flag_opt_val(rest, "--owner", "") ?? g.owner_hint
+        // PR #19: NEVER fabricate a fallback reason; pass empty if omitted so validate_acquire_params rejects with INVALID_PARAMS.
+        let reason = flag_opt_val(rest, "--reason", "") ?? ""
+        let ttl_s = parse_u64_or(flag_opt_val(rest, "--ttl", "") ?? "${aa_core.DEFAULT_LOCK_TTL_S}", aa_core.DEFAULT_LOCK_TTL_S)
+        let force = flag_has(rest, "--force", "")
+        let auto_acq = flag_has(rest, "--auto-acquire", "")
+
         if action == "status" {
             let st = cl.status()?
             return match st {
-                .Some(l) => "{\"ok\":true,\"held\":true,\"owner\":\"${json_escape_str(l.owner)}\",\"mode\":\"${l.mode.as_str()}\",\"epoch\":${l.control_epoch},\"expires_at_s\":${l.expires_at_s}}",
+                .Some(l) => "{\"ok\":true,\"held\":true,\"owner\":\"${json_escape_str(l.owner)}\",\"reason\":\"${json_escape_str(l.reason)}\",\"mode\":\"${l.mode.as_str()}\",\"epoch\":${l.control_epoch},\"expires_at_s\":${l.expires_at_s}}",
                 .None => "{\"ok\":true,\"held\":false,\"epoch\":${cl.current_epoch()?}}",
             }
         }
         if action == "acquire" {
-            let owner = "cli-operator"
-            let ttl_s = aa_core.DEFAULT_LOCK_TTL_S
-            let lease = cl.acquire(owner, "cli acquire", "cli-session", ttl_s)?
-            return "{\"ok\":true,\"acquired\":true,\"owner\":\"${json_escape_str(lease.owner)}\",\"epoch\":${lease.control_epoch}}"
+            let lease = cl.acquire(owner, reason, g.session_key, ttl_s)?
+            return "{\"ok\":true,\"acquired\":true,\"owner\":\"${json_escape_str(lease.owner)}\",\"reason\":\"${json_escape_str(lease.reason)}\",\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if action == "renew" {
+            let lease = cl.renew(g.session_key, ttl_s)?
+            return "{\"ok\":true,\"renewed\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if action == "preempt" {
+            let lease = cl.preempt(owner, reason, g.session_key, ttl_s)?
+            return "{\"ok\":true,\"preempted\":true,\"owner\":\"${json_escape_str(lease.owner)}\",\"reason\":\"${json_escape_str(lease.reason)}\",\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if action == "wait" {
+            if auto_acq {
+                let _ = aa_core.ControlLock.validate_acquire_params(g.session_key, owner, reason, ttl_s)?
+            }
+            let st = cl.status()?
+            if st is .Some(cur) {
+                if cur.session_key != g.session_key {
+                    fail aa_core.CoreError.policy_with_hint(
+                        "CONTROL_LOCKED",
+                        "Control is held by ${cur.owner}: ${cur.reason} (epoch ${cur.control_epoch}).",
+                        "Wait for ${cur.owner} via `agent-android --allow-control lock wait --auto-acquire --reason \"...\"`.",
+                    )
+                }
+            }
+            if auto_acq {
+                let lease = cl.acquire(owner, reason, g.session_key, ttl_s)?
+                return "{\"ok\":true,\"waited\":true,\"acquired\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+            }
+            return "{\"ok\":true,\"waited\":true,\"acquired\":false,\"epoch\":${cl.current_epoch()?}}"
         }
         if action == "release" {
-            let released = cl.release("cli-session", false)?
+            let released = cl.release(g.session_key, force)?
             return "{\"ok\":true,\"released\":${if released { "true" } else { "false" }}}"
         }
-        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown control-lock action '${action}'")
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown lock action '${action}' (expected status|acquire|renew|preempt|wait|release)")
     }
 
     // Daemon lifecycle subcommands
@@ -751,19 +905,31 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown daemon action '${action}' (expected start|status|stop)")
     }
 
-    // Flow validation
+    // Flow validation & execution (`flow validate <path>` | `flow run <path> [--junit <path>]`)
     if subcmd == "flow" {
-        if rest.len() < 2u64 || rest[0] != "validate" {
-            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: flow validate <path>")
+        if rest.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: flow validate <path> | flow run <path> [--junit <path>]")
         }
-        let raw = try {
-            std.sys.Fs.read_text(rest[1])?
+        if rest[0] == "validate" {
+            if rest.len() < 2u64 { fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: flow validate <path>") }
+            let raw = try {
+                std.sys.Fs.read_text(rest[1])?
+            } catch {
+                _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read flow '${rest[1]}'"),
+            }
+            let spec = aa_core.parse_flow_str(raw)?
+            let app_id_s = spec.app_id ?? ""
+            return "{\"ok\":true,\"app_id\":\"${json_escape_str(app_id_s)}\",\"steps\":${spec.commands.len()}}"
+        }
+        let flow_path = if rest[0] == "run" && rest.len() >= 2u64 { rest[1].clone() } else { rest[0].clone() }
+        let raw = flag_opt_val(rest.view_of(), "--yaml", "") ?? (try {
+            std.sys.Fs.read_text(flow_path)?
         } catch {
-            _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read flow '${rest[1]}'"),
-        }
-        let spec = aa_core.parse_flow_str(raw)?
-        let app_id_s = spec.app_id ?? ""
-        return "{\"ok\":true,\"app_id\":\"${json_escape_str(app_id_s)}\",\"steps\":${spec.commands.len()}}"
+            _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read flow '${flow_path}'"),
+        })
+        let jp = flag_opt_val(rest.view_of(), "--junit", "")
+        let client = make_client(g.clone())?
+        return client.flow_run_json(raw, jp, false)?
     }
 
     // ONNX vision model status & runtime inspection
@@ -783,6 +949,34 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
             return aa_core.models_status_json(model_dir)
         }
         fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown models action '${action}' (expected status)")
+    }
+
+    // PP-OCRv5 DBNet + CRNN OCR subcommand (`ocr [--image <png>] [--model-dir <dir>] [--max-side <N>]`)
+    if subcmd == "ocr" {
+        let img_path: Option<str> = .None
+        let model_dir: Option<str> = .None
+        let max_side: u32 = 0u32
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--image" && j + 1u64 < rest.len() {
+                img_path = .Some(rest[j + 1u64].clone()); j = j + 2u64
+            } else if rest[j] == "--model-dir" && j + 1u64 < rest.len() {
+                model_dir = .Some(rest[j + 1u64].clone()); j = j + 2u64
+            } else if rest[j] == "--max-side" && j + 1u64 < rest.len() {
+                let v = try { std.num.parse_u64(rest[j + 1u64])? } catch { _ => 0u64 }
+                max_side = v.to_u32()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        let client = make_client(g.clone())?
+        return client.ocr_json(img_path, model_dir, max_side)?
+    }
+
+    // Direct USB ADB interface discovery (`usb-devices`)
+    if subcmd == "usb-devices" {
+        return aa_core.usb_adb_devices_json()?
     }
 
     // Embedded QuickJS-NG synchronous script execution (`--code`, `--file`, `--args`, `--list`, `--show`, `--run`)
@@ -863,13 +1057,10 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return dispatch_or_ipc(mut client, g, "status", "{}")?
     }
     if subcmd == "observe" {
-        let som = false
-        let redact = false
-        for r in rest {
-            if r == "--som" || r == "--include-som" { som = true }
-            if r == "--redact" || r == "--privacy-redact" { redact = true }
-        }
-        let params = "{\"include_som\":${if som { "true" } else { "false" }},\"privacy_redact\":${if redact { "true" } else { "false" }}}"
+        let som = flag_has(rest.view_of(), "--som", "") || flag_has(rest.view_of(), "--include-som", "")
+        let redact = flag_has(rest.view_of(), "--redact", "") || flag_has(rest.view_of(), "--privacy-redact", "")
+        let mode = flag_opt_val(rest.view_of(), "--mode", "") ?? "auto"
+        let params = "{\"mode\":\"${json_escape_str(mode)}\",\"include_som\":${if som { "true" } else { "false" }},\"privacy_redact\":${if redact { "true" } else { "false" }}}"
         return dispatch_or_ipc(mut client, g, "observe", params)?
     }
     if subcmd == "ax" {
@@ -943,6 +1134,10 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         }
         let params = "{\"action\":\"${json_escape_str(action)}\",\"ref\":\"${json_escape_str(target_ref)}\",\"selector\":\"${json_escape_str(sel)}\",\"x\":${x},\"y\":${y},\"text\":\"${json_escape_str(text)}\",\"uri\":\"${json_escape_str(uri)}\",\"confirm_risky\":${if confirm_risky { "true" } else { "false" }}}"
         return dispatch_or_ipc(mut client, g, "act", params)?
+    }
+
+    if dispatch_extended_cli(subcmd, rest.view_of(), g, mut client)? is .Some(ext_out) {
+        return ext_out
     }
 
     fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown subcommand '${subcmd}'")

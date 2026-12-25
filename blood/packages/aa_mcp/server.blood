@@ -11,7 +11,7 @@ namespace aa_mcp;
 
 pub const MCP_PROTOCOL_VERSION: str = "2025-11-25"
 priv const MCP_SERVER_NAME: str = "agent-android-mcp"
-priv const MCP_SERVER_VERSION: str = "0.8.0"
+priv const MCP_SERVER_VERSION: str = "0.10.12"
 priv const HTTP_MAX_HEADER_BYTES: u64 = 65_536u64
 priv const HTTP_MAX_BODY_BYTES: u64 = 4_194_304u64
 
@@ -34,12 +34,53 @@ pub struct McpServer {
     pub client: aa_core.AndroidClient
     pub prefix: str
     pub tools: Vec<McpToolDefinition>
+    pub active_groups: Vec<str>
     pub schema_profile: SchemaProfile
     pub tool_profile: ToolProfile
     pub daemon_endpoint: Option<str>
     pub lock_policy: aa_core.LockPolicy
     pub fence_untrusted: bool
     pub initialized: bool
+}
+
+priv fn default_workflow_groups() -> Vec<str> {
+    ["core", "input", "vision", "safety", "diagnostics", "flow_eval"]
+}
+
+priv fn tools_for_workflow_group(group: str) -> Vec<str> {
+    let g = mcp_ascii_lower(group.trim())
+    if g == "core" {
+        return ["devices", "capabilities", "status", "apps", "observe", "ax", "read", "find", "wait", "wait_auth", "wait_ready", "script"]
+    }
+    if g == "input" {
+        return ["act", "batch", "fill_secret", "canvas", "otg", "vdisplay"]
+    }
+    if g == "vision" {
+        return ["icons", "visual_assert", "visual_query", "vision_dag", "cameras", "audio_listen"]
+    }
+    if g == "safety" {
+        return ["control_lock", "pause", "estop", "steering"]
+    }
+    if g == "diagnostics" {
+        return ["doctor", "qa", "diagnose", "logcat", "record", "dnd", "connect", "push", "pull"]
+    }
+    if g == "flow_eval" {
+        return ["flow", "eval", "bench", "manage_workflows"]
+    }
+    []
+}
+
+priv fn McpServer.rebuild_tools_for_groups(mut s: McpServer) {
+    let allow_names: Vec<str> = []
+    for grp in s.active_groups {
+        let gtools = tools_for_workflow_group(grp)
+        for t in gtools {
+            allow_names.push(t.clone())
+        }
+    }
+    // Always keep manage_workflows available so caller can re-enable groups
+    allow_names.push("manage_workflows")
+    s.tools = build_tool_catalog(s.prefix, s.tool_profile, s.schema_profile, allow_names.view_of())
 }
 
 /// Construct an `McpServer` wrapping `client` with the chosen prefix, profiles, optional tool
@@ -62,6 +103,7 @@ pub fn McpServer.new(
         client: move c,
         prefix: eff_prefix,
         tools: move tools,
+        active_groups: default_workflow_groups(),
         schema_profile,
         tool_profile,
         daemon_endpoint: daemon_endpoint.clone(),
@@ -245,6 +287,25 @@ priv fn is_daemon_proxied_suffix(suffix: str) -> bool {
         || suffix == "read"
         || suffix == "find"
         || suffix == "qa"
+        || suffix == "icons"
+        || suffix == "push"
+        || suffix == "pull"
+        || suffix == "logcat"
+        || suffix == "record"
+        || suffix == "dnd"
+        || suffix == "connect"
+        || suffix == "fill_secret"
+        || suffix == "audio_listen"
+        || suffix == "visual_assert"
+        || suffix == "visual_query"
+        || suffix == "vision_dag"
+        || suffix == "otg"
+        || suffix == "vdisplay"
+        || suffix == "cameras"
+        || suffix == "flow"
+        || suffix == "bench"
+        || suffix == "steering"
+        || suffix == "canvas"
 }
 
 priv fn McpServer.try_daemon_proxy(
@@ -365,14 +426,16 @@ priv fn McpServer.dispatch_tool_call(
     }
 
     if suffix == "control_lock" {
-        // Normalize `operation` -> `action` for aa_core.dispatch_rpc
+        // Normalize `operation` -> `action` for aa_core.dispatch_rpc.
+        // PR #19: NEVER fabricate a fallback `reason`; blank/missing reason is rejected by `ControlLock.validate_acquire_params`.
         let op = doc_str(root, "action", doc_str(root, "operation", "status"))
         let sk = doc_str(root, "session_key", "mcp-default")
         let owner = doc_str(root, "owner", sk)
-        let reason = doc_str(root, "reason", "mcp")
+        let reason = doc_str(root, "reason", "")
         let ttl = doc_u64(root, "ttl_s", doc_u64(root, "ttl", aa_core.DEFAULT_LOCK_TTL_S))
+        let auto_acq = doc_bool(root, "auto_acquire", false)
         let force = doc_bool(root, "force", false)
-        let rewritten = std.bytes.Bytes.with_capacity(192)
+        let rewritten = std.bytes.Bytes.with_capacity(224)
         rewritten.push_str("{\"action\":")
         std.json.push_str(mut rewritten, op)
         rewritten.push_str(",\"session_key\":")
@@ -383,6 +446,8 @@ priv fn McpServer.dispatch_tool_call(
         std.json.push_str(mut rewritten, reason)
         rewritten.push_str(",\"ttl_s\":")
         rewritten.push_u64(ttl)
+        rewritten.push_str(",\"auto_acquire\":")
+        rewritten.push_str(if auto_acq { "true" } else { "false" })
         rewritten.push_str(",\"force\":")
         rewritten.push_str(if force { "true" } else { "false" })
         rewritten.push_byte('}')
@@ -451,23 +516,14 @@ priv fn McpServer.dispatch_tool_call(
         )?
     }
 
-    // 5. Push / Pull with path traversal & confinement enforcement
+    // 5. Push / Pull — real ADB sync: transfer + MCP path confinement
     if suffix == "push" {
         let lp = doc_str(root, "local_path", "")
         let rp = doc_str(root, "remote_path", "")
         if lp.trim().is_empty() || rp.trim().is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "push requires both 'local_path' and 'remote_path'.")
         }
-        let safe_local = aa_core.validate_mcp_output_path(lp)?
-        let safe_remote = validate_remote_android_path(rp, true)?
-        enforce_mutation_gates(s.client)?
-        let out = std.bytes.Bytes.with_capacity(192)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"local_path\":")
-        std.json.push_str(mut out, safe_local)
-        out.push_str(",\"remote_path\":")
-        std.json.push_str(mut out, safe_remote)
-        out.push_byte('}')
-        return out.into_str_lossy()
+        return s.client.push_file_json(lp, rp, true)?
     }
 
     if suffix == "pull" {
@@ -476,15 +532,8 @@ priv fn McpServer.dispatch_tool_call(
         if lp.trim().is_empty() || rp.trim().is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "pull requires both 'local_path' and 'remote_path'.")
         }
-        let safe_local = aa_core.validate_mcp_output_path(lp)?
-        let safe_remote = validate_remote_android_path(rp, false)?
-        let out = std.bytes.Bytes.with_capacity(192)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"local_path\":")
-        std.json.push_str(mut out, safe_local)
-        out.push_str(",\"remote_path\":")
-        std.json.push_str(mut out, safe_remote)
-        out.push_str(",\"bytes\":0}")
-        return out.into_str_lossy()
+        let max_b = doc_u64(root, "max_bytes", 16777216u64)
+        return s.client.pull_file_json(rp, lp, max_b, true)?
     }
 
     // 6. Batch execution
@@ -576,8 +625,11 @@ priv fn McpServer.dispatch_tool_call(
             enforce_mutation_gates(s.client)?
             let sk = doc_str(root, "session_key", "mcp-wait-ready")
             let owner = doc_str(root, "owner", sk)
-            let reason = doc_str(root, "reason", "wait_ready auto_acquire")
-            let lease = aa_core.ControlLock.new(s.client.policy.runtime_dir).acquire(owner, reason, sk, aa_core.DEFAULT_LOCK_TTL_S)?
+            // PR #19: non-empty reason is strictly required upfront when auto_acquire=true
+            let reason = doc_str(root, "reason", "")
+            let ttl = doc_u64(root, "ttl_s", doc_u64(root, "ttl", aa_core.DEFAULT_LOCK_TTL_S))
+            let _ = aa_core.ControlLock.validate_acquire_params(sk, owner, reason, ttl)?
+            let lease = aa_core.ControlLock.new(s.client.policy.runtime_dir).acquire(owner, reason, sk, ttl)?
             return "{\"ok\":true,\"ready\":true,\"acquired\":true,\"control_epoch\":${lease.control_epoch}}"
         }
         let estop = aa_core.EstopController.new(s.client.policy.runtime_dir).status()
@@ -588,33 +640,21 @@ priv fn McpServer.dispatch_tool_call(
         return "{\"ok\":true,\"ready\":${if ready { "true" } else { "false" }},\"estop_active\":${if estop.active { "true" } else { "false" }},\"paused\":${if paused.paused { "true" } else { "false" }},\"lock_held\":${if lock_held { "true" } else { "false" }}}"
     }
 
-    // 8. Icons
+    // 8. Icons (real ONNX icon_detect_v3 + AX fusion)
     if suffix == "icons" {
-        let ax = s.client.ax_json()?
-        let out = std.bytes.Bytes.with_capacity(ax.len() + 48)
-        out.push_str("{\"ok\":true,\"source\":\"ax\",\"tree\":")
-        out.push_str(ax)
-        out.push_byte('}')
-        return out.into_str_lossy()
+        return s.client.icons_json()?
     }
 
-    // 9. Logcat / Record / DND / Connect / Diagnose
+    // 9. Logcat / Record / DND / Connect / Diagnose — real runtime_services
     if suffix == "logcat" {
         let act = mcp_ascii_lower(doc_str(root, "action", ""))
         if act.is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "logcat requires 'action' (status, start, read, stop, clear).")
         }
-        if doc_opt_str(root, "output_path") is .Some(op) {
-            let _ = aa_core.validate_mcp_output_path(op)?
-        }
-        if act == "clear" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"lines\":[],\"next_seq\":0,\"untrusted_data\":true}")
-        return out.into_str_lossy()
+        let lines = doc_u64(root, "lines", 100u64)
+        let tag = doc_str(root, "tag", "")
+        let op = doc_opt_str(root, "output_path")
+        return s.client.logcat_json(act, lines, tag, op, true)?
     }
 
     if suffix == "record" {
@@ -622,25 +662,9 @@ priv fn McpServer.dispatch_tool_call(
         if act.is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "record requires 'action' (start, stop, status).")
         }
-        let out_path = if doc_opt_str(root, "output_path") is .Some(op) {
-            aa_core.validate_mcp_output_path(op)?
-        } else {
-            ""
-        }
-        if act == "start" || act == "stop" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(160)
-        out.push_str("{\"ok\":true,\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"recording\":")
-        out.push_str(if act == "start" { "true" } else { "false" })
-        if !out_path.is_empty() {
-            out.push_str(",\"output_path\":")
-            std.json.push_str(mut out, out_path)
-        }
-        out.push_byte('}')
-        return out.into_str_lossy()
+        let tl = doc_u64(root, "time_limit", doc_u64(root, "time_limit_s", 30u64))
+        let op = doc_opt_str(root, "output_path")
+        return s.client.record_json(act, tl, op, true)?
     }
 
     if suffix == "dnd" {
@@ -648,34 +672,14 @@ priv fn McpServer.dispatch_tool_call(
         if act.is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "dnd requires 'action' (status, on, off, priority, alarms, none).")
         }
-        if act == "status" {
-            let out = std.bytes.Bytes.with_capacity(96)
-            out.push_str("{\"ok\":true,\"action\":\"status\",\"zen_mode\":")
-            std.json.push_str(mut out, s.client.mock_dnd)
-            out.push_byte('}')
-            return out.into_str_lossy()
-        }
-        enforce_mutation_gates(s.client)?
-        s.client.mock_dnd = act.clone()
-        let out = std.bytes.Bytes.with_capacity(96)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"zen_mode\":")
-        std.json.push_str(mut out, s.client.mock_dnd)
-        out.push_byte('}')
-        return out.into_str_lossy()
+        return s.client.dnd_json(act)?
     }
 
     if suffix == "connect" {
         let act = mcp_ascii_lower(doc_str(root, "action", "list"))
-        if act != "list" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"endpoints\":[]}")
-        return out.into_str_lossy()
+        let ep = doc_str(root, "endpoint", doc_str(root, "address", ""))
+        let code = doc_str(root, "pairing_code", doc_str(root, "code", ""))
+        return s.client.connect_json(act, ep, code)?
     }
 
     if suffix == "diagnose" {
@@ -693,26 +697,14 @@ priv fn McpServer.dispatch_tool_call(
         return out.into_str_lossy()
     }
 
-    // 10. Secret injection (requires control + held control lease; never cold-auto-acquires)
+    // 10. Secret injection — real OpenSSL encrypted vault / env + ControlLock(.Secret)
     if suffix == "fill_secret" {
         let alias = doc_str(root, "alias", "")
-        if alias.trim().is_empty() {
-            fail aa_core.CoreError.coded("INVALID_PARAMS", "fill_secret requires non-empty 'alias'.")
-        }
-        enforce_mutation_gates(s.client)?
+        let tref = doc_str(root, "ref", "")
+        let sel = doc_str(root, "selector", "")
         let sk = doc_str(root, "session_key", "")
         let exp_epoch = doc_opt_u64(root, "control_epoch")
-        let _ = aa_core.ControlLock.new(s.client.policy.runtime_dir).admit(
-            s.lock_policy,
-            .Secret,
-            sk,
-            exp_epoch,
-        )?
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"alias\":")
-        std.json.push_str(mut out, alias)
-        out.push_str(",\"redacted\":true}")
-        return out.into_str_lossy()
+        return s.client.fill_secret_json(alias, tref, sel, sk, exp_epoch, s.lock_policy)?
     }
 
     // 11. Eval / Audio / Workflows / Visual / Vision DAG
@@ -746,7 +738,9 @@ priv fn McpServer.dispatch_tool_call(
     }
 
     if suffix == "audio_listen" {
-        return "{\"ok\":true,\"silence_detected\":true,\"transcript\":\"\"}"
+        let wp = doc_opt_str(root, "wav_path")
+        let dur = doc_u64(root, "duration_s", 5u64)
+        return s.client.audio_listen_json(wp, dur)?
     }
 
     if suffix == "manage_workflows" {
@@ -754,10 +748,62 @@ priv fn McpServer.dispatch_tool_call(
         if act.is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "manage_workflows requires 'action' (list, enable, disable, set, reset).")
         }
-        let out = std.bytes.Bytes.with_capacity(192)
+        let req_groups: Vec<str> = []
+        if root.get("groups") is .Some(gn) {
+            if gn.is_array() {
+                for i in 0u64..gn.len() {
+                    if gn.at(i) is .Some(it) {
+                        if it.as_str() is .Some(gs) {
+                            let low = mcp_ascii_lower(gs.trim())
+                            if !low.is_empty() { req_groups.push(low) }
+                        }
+                    }
+                }
+            }
+        }
+        if doc_opt_str(root, "group") is .Some(gs) {
+            let low = mcp_ascii_lower(gs.trim())
+            if !low.is_empty() { req_groups.push(low) }
+        }
+        if act == "reset" {
+            s.active_groups = default_workflow_groups()
+            s.rebuild_tools_for_groups()
+        } else if act == "set" {
+            s.active_groups = req_groups.clone()
+            s.rebuild_tools_for_groups()
+        } else if act == "enable" {
+            for g in req_groups {
+                let exists = false
+                for cur in s.active_groups {
+                    if cur == g { exists = true; break }
+                }
+                if !exists { s.active_groups.push(g.clone()) }
+            }
+            s.rebuild_tools_for_groups()
+        } else if act == "disable" {
+            let kept: Vec<str> = []
+            for cur in s.active_groups {
+                let drop = false
+                for g in req_groups {
+                    if cur == g { drop = true; break }
+                }
+                if !drop { kept.push(cur.clone()) }
+            }
+            s.active_groups = move kept
+            s.rebuild_tools_for_groups()
+        } else if act != "list" {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "Unknown manage_workflows action '${act}'.")
+        }
+
+        let out = std.bytes.Bytes.with_capacity(256)
         out.push_str("{\"ok\":true,\"action\":")
         std.json.push_str(mut out, act)
-        out.push_str(",\"active_groups\":[\"core\",\"input\",\"vision\",\"safety\",\"diagnostics\",\"flow_eval\"],\"tool_count\":")
+        out.push_str(",\"active_groups\":[")
+        for i in 0u64..s.active_groups.len() {
+            if i > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, s.active_groups[i])
+        }
+        out.push_str("],\"tool_count\":")
         out.push_u64(s.tools.len())
         out.push_byte('}')
         return out.into_str_lossy()
@@ -765,53 +811,33 @@ priv fn McpServer.dispatch_tool_call(
 
     if suffix == "visual_assert" {
         let prompt = doc_str(root, "prompt", "")
-        if prompt.trim().is_empty() {
-            fail aa_core.CoreError.coded("INVALID_PARAMS", "visual_assert requires non-empty 'prompt'.")
-        }
-        if !doc_bool(root, "allow_vlm", false) {
-            fail aa_core.CoreError.policy(
-                "VLM_NOT_CONFIGURED",
-                "visual_assert requires opt-in allow_vlm=true and a configured VLM endpoint.",
-            )
-        }
-        fail aa_core.CoreError.policy("VLM_NOT_CONFIGURED", "No VLM endpoint configured for visual_assert.")
+        let allow_vlm = doc_bool(root, "allow_vlm", false)
+        return s.client.vlm_visual_assert_json(prompt, allow_vlm)?
     }
 
     if suffix == "visual_query" {
         let prompt = doc_str(root, "prompt", "")
-        if prompt.trim().is_empty() {
-            fail aa_core.CoreError.coded("INVALID_PARAMS", "visual_query requires non-empty 'prompt'.")
-        }
-        if doc_bool(root, "execute", false) {
-            enforce_mutation_gates(s.client)?
-        }
-        if !doc_bool(root, "allow_vlm", false) {
-            fail aa_core.CoreError.policy(
-                "VLM_NOT_CONFIGURED",
-                "visual_query requires opt-in allow_vlm=true and a configured VLM endpoint.",
-            )
-        }
-        fail aa_core.CoreError.policy("VLM_NOT_CONFIGURED", "No VLM endpoint configured for visual_query.")
+        let allow_vlm = doc_bool(root, "allow_vlm", false)
+        let execute = doc_bool(root, "execute", false)
+        return s.client.vlm_visual_query_json(prompt, allow_vlm, execute)?
     }
 
     if suffix == "vision_dag" {
-        if doc_bool(root, "execute", false) {
-            enforce_mutation_gates(s.client)?
-        }
-        return "{\"ok\":true,\"nodes_visited\":0,\"actions_executed\":0}"
+        let goal = doc_str(root, "goal", "")
+        let nodes_j = if root.get("nodes") is .Some(n) { n.encode() } else { doc_str(root, "nodes_json", "[]") }
+        let execute = doc_bool(root, "execute", false)
+        let sk = doc_str(root, "session_key", "")
+        let exp_epoch = doc_opt_u64(root, "control_epoch")
+        return s.client.vision_dag_json(goal, nodes_j, execute, sk, exp_epoch, s.lock_policy)?
     }
 
-    // 12. OTG / VirtualDisplay / Cameras / Flow / Bench / Steering / Canvas
+    // 12. OTG / VirtualDisplay / Cameras / Flow / Bench / Steering / Canvas — real runtime_services
     if suffix == "otg" {
         let act = mcp_ascii_lower(doc_str(root, "action", "probe"))
-        if act != "probe" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"attached\":false}")
-        return out.into_str_lossy()
+        let x = doc_i64(root, "x", 0i64)
+        let y = doc_i64(root, "y", 0i64)
+        let text = doc_str(root, "text", "")
+        return s.client.otg_json(act, x, y, text)?
     }
 
     if suffix == "vdisplay" {
@@ -819,69 +845,46 @@ priv fn McpServer.dispatch_tool_call(
         if act.is_empty() {
             fail aa_core.CoreError.coded("INVALID_PARAMS", "vdisplay requires 'action'.")
         }
-        if act != "list" && act != "capture" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"action\":")
-        std.json.push_str(mut out, act)
-        out.push_str(",\"displays\":[]}")
-        return out.into_str_lossy()
+        let did = doc_u64(root, "display_id", 0u64).to_u32()
+        let w = doc_u64(root, "width", 1080u64).to_u32()
+        let h = doc_u64(root, "height", 1920u64).to_u32()
+        let dpi = doc_u64(root, "dpi", 320u64).to_u32()
+        let op = doc_opt_str(root, "output_path")
+        return s.client.vdisplay_json(act, did, w, h, dpi, op, true)?
     }
 
     if suffix == "cameras" {
-        return "{\"ok\":true,\"cameras\":[]}"
+        return s.client.cameras_json()?
     }
 
     if suffix == "flow" {
-        enforce_mutation_gates(s.client)?
         let flow_text = doc_str(root, "flow", doc_str(root, "yaml", ""))
-        if flow_text.trim().is_empty() {
-            fail aa_core.CoreError.coded("INVALID_PARAMS", "flow requires non-empty 'flow' or 'yaml' text.")
-        }
-        let spec = aa_core.parse_flow_str(flow_text)?
-        let out = std.bytes.Bytes.with_capacity(160)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"name\":")
-        std.json.push_str(mut out, spec.name)
-        out.push_str(",\"command_count\":")
-        out.push_u64(spec.commands.len())
-        out.push_byte('}')
-        return out.into_str_lossy()
+        let jp = doc_opt_str(root, "junit_path")
+        return s.client.flow_run_json(flow_text, jp, true)?
     }
 
     if suffix == "bench" {
-        if doc_opt_str(root, "junit_path") is .Some(jp) {
-            let _ = aa_core.validate_mcp_output_path(jp)?
-        }
         let suite = doc_str(root, "suite", "all")
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"suite\":")
-        std.json.push_str(mut out, suite)
-        out.push_str(",\"passed\":true}")
-        return out.into_str_lossy()
+        let jp = doc_opt_str(root, "junit_path")
+        return s.client.bench_run_json(suite, jp, true)?
     }
 
     if suffix == "steering" {
         let act = mcp_ascii_lower(doc_str(root, "action", "peek"))
-        if act != "peek" && act != "status" {
-            fail aa_core.CoreError.policy(
-                "OPERATOR_ONLY",
-                "Mutating steering queue ('${act}') is strictly OPERATOR_ONLY.",
-            )
-        }
-        return "{\"ok\":true,\"action\":\"peek\",\"messages\":[]}"
+        let msg = doc_str(root, "message", doc_str(root, "text", ""))
+        return aa_core.steering_json(s.client.policy.runtime_dir, act, msg, true)?
     }
 
     if suffix == "canvas" {
-        let op = mcp_ascii_lower(doc_str(root, "op", "status"))
-        if op == "act" {
-            enforce_mutation_gates(s.client)?
-        }
-        let out = std.bytes.Bytes.with_capacity(128)
-        out.push_str("{\"ok\":true,\"op\":")
-        std.json.push_str(mut out, op)
-        out.push_str(",\"devices\":[]}")
-        return out.into_str_lossy()
+        let op = mcp_ascii_lower(doc_str(root, "op", doc_str(root, "action", "status")))
+        let shape = doc_str(root, "shape", "line")
+        let pts = if root.get("points") is .Some(n) { n.encode() } else { doc_str(root, "points_json", "[]") }
+        let x1 = doc_i64(root, "x1", doc_i64(root, "x", 0i64))
+        let y1 = doc_i64(root, "y1", doc_i64(root, "y", 0i64))
+        let x2 = doc_i64(root, "x2", 0i64)
+        let y2 = doc_i64(root, "y2", 0i64)
+        let dur = doc_u64(root, "duration_ms", 300u64)
+        return s.client.canvas_json(op, shape, pts, x1, y1, x2, y2, dur)?
     }
 
     fail aa_core.CoreError.coded("TOOL_NOT_FOUND", "Unknown MCP tool '${raw_name}'.")

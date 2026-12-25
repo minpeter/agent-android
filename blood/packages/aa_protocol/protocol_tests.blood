@@ -667,3 +667,191 @@ test "adb sync wire encoding, forward commands, helper dex sha256 and scrcpy str
     assert rgba.len() == 8
     assert rgba[3] == 255u8 && rgba[7] == 255u8
 }
+
+priv fn run_scrcpy_mock_server(listener: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let vres = try {
+        Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+    }
+    let .Ok(vconn) = move vres else { return [] }
+
+    let cres = try {
+        let meta77 = encode_scrcpy_device_meta("SM-N950N-LIVE", SCRCPY_CODEC_ID_H264, 1080u32, 2220u32)
+        std.sys.Net.send(vconn, meta77.view_of())?
+        Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+    }
+    let cconn = match move cres {
+        .Ok(c) => move c,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move vconn)
+            return []
+        },
+    }
+
+    let ctrl_rx: Vec<u8> = try {
+        let spkt = encode_scrcpy_v5_session_packet(true, 720u32, 1480u32)
+        std.sys.Net.send(vconn, spkt.view_of())?
+        let cpkt = encode_scrcpy_v5_media_packet(true, false, 0u64, [0u8, 0u8, 0u8, 1u8, 0x67u8, 0x42u8])
+        std.sys.Net.send(vconn, cpkt.view_of())?
+        let fpkt = encode_scrcpy_v5_media_packet(false, true, 12345u64, [0u8, 0u8, 0u8, 1u8, 0x65u8, 0x88u8])
+        std.sys.Net.send(vconn, fpkt.view_of())?
+        net_read_exact(cconn, 64u64)?
+    } catch {
+        _ => []
+    }
+    std.sys.Net.close_quiet(move cconn)
+    std.sys.Net.close_quiet(move vconn)
+    ctrl_rx
+}
+
+priv fn run_direct_adb_mock_server(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let ares = try {
+        Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+    }
+    let .Ok(conn) = move ares else { return false }
+
+    let ok = try {
+        let m1 = read_adb_wire_tcp(conn, A_MAXDATA.to_u64())?
+        if m1.command != A_CNXN { fail ProtocolError.InvalidFrame }
+
+        let token: Vec<u8> = Vec.filled(20u64, 0xABu8)
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_AUTH, A_AUTH_TOKEN, 0u32, token.view_of()))?
+
+        let m2 = read_adb_wire_tcp(conn, A_MAXDATA.to_u64())?
+        if m2.command != A_AUTH || m2.arg0 != A_AUTH_SIGNATURE || m2.payload.len() != 256 { fail ProtocolError.InvalidFrame }
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_AUTH, A_AUTH_TOKEN, 0u32, token.view_of()))?
+
+        let m3 = read_adb_wire_tcp(conn, A_MAXDATA.to_u64())?
+        if m3.command != A_AUTH || m3.arg0 != A_AUTH_RSAPUBLICKEY || m3.payload.len() <= 600 { fail ProtocolError.InvalidFrame }
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_CNXN, A_VERSION, 65536u32, "device::ro.product.model=SM-N950N\0"))?
+
+        let m4 = read_adb_wire_tcp(conn, A_MAXDATA.to_u64())?
+        if m4.command != A_OPEN { fail ProtocolError.InvalidFrame }
+        let client_id = m4.arg0
+        let srv_id: u32 = 42u32
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_OKAY, srv_id, client_id, []))?
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_WRTE, srv_id, client_id, "SM-N950N\n"))?
+        let ack = read_adb_wire_tcp(conn, A_MAXDATA.to_u64())?
+        if ack.command != A_OKAY || ack.arg0 != client_id || ack.arg1 != srv_id { fail ProtocolError.InvalidFrame }
+        write_adb_wire_tcp(conn, AdbWireMessage.new(A_CLSE, srv_id, client_id, []))?
+        let _ = try { read_adb_wire_tcp(conn, A_MAXDATA.to_u64())? } catch { _ => AdbWireMessage.new(A_CLSE, 0u32, 0u32, []) }
+        true
+    } catch {
+        _ => false
+    }
+    std.sys.Net.close_quiet(move conn)
+    ok
+}
+
+test "live scrcpy tcp session handshake, session resize, packet demux and control socket" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+        let port_res = try {
+            Result.Ok<u16, std.sys.IoError>(std.sys.Net.local_port(listener)?)
+        } catch {
+            e => Result.Err<u16, std.sys.IoError>(move e),
+        }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+
+        let passed = false
+        scope {
+            let srv = fork { run_scrcpy_mock_server(listener) }
+            let cli_ok = try {
+                let sess = ScrcpyTcpSession.connect("127.0.0.1", port, true)?
+                let inner_ok = try {
+                    let ok1 = sess.meta.device_name == "SM-N950N-LIVE"
+                        && sess.meta.codec_name == "h264"
+                        && sess.current_width == 1080u32
+                        && sess.current_height == 2220u32
+                    let p1 = sess.read_next_packet()?
+                    let ok2 = p1.is_session && p1.is_client_resize
+                        && sess.current_width == 720u32 && sess.current_height == 1480u32
+                    let p2 = sess.read_next_packet()?
+                    let ok3 = !p2.is_session && p2.is_config && p2.payload.len() == 6
+                    let p3 = sess.read_next_packet()?
+                    let ok4 = !p3.is_session && p3.is_keyframe && p3.pts_us == 12345u64 && p3.payload.len() == 6
+                    sess.send_tap(360i32, 740i32)?
+                    ok1 && ok2 && ok3 && ok4 && sess.control_sent == 2u64
+                } catch {
+                    _ => false
+                }
+                ScrcpyTcpSession.close(move sess)
+                inner_ok
+            } catch {
+                _ => false
+            }
+            let ctrl_rx: Vec<u8> = try { srv.join()? } catch { _ => [] }
+            passed = cli_ok
+                && ctrl_rx.len() == 64
+                && ctrl_rx[0] == SCRCPY_TYPE_INJECT_TOUCH_EVENT && ctrl_rx[1] == 0u8
+                && ctrl_rx[32] == SCRCPY_TYPE_INJECT_TOUCH_EVENT && ctrl_rx[33] == 1u8
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert passed
+    }
+}
+
+test "direct tcp adb full handshake (A_CNXN/A_AUTH/A_OPEN/A_WRTE/A_CLSE) and usb adb discovery" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        // 1. Live libusb-1.0 ADB interface discovery (non-disruptive read-only descriptor scan)
+        let ifs = discover_usb_adb_interfaces()?
+        let _ = ifs.len()
+
+        // 2. Full loopback Direct ADB wire handshake + RSA auth + service execution
+        let kp = AdbKeyPair.generate()?
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+        let port_res = try {
+            Result.Ok<u16, std.sys.IoError>(std.sys.Net.local_port(listener)?)
+        } catch {
+            e => Result.Err<u16, std.sys.IoError>(move e),
+        }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+
+        let passed = false
+        scope {
+            let srv = fork { run_direct_adb_mock_server(listener) }
+            let cli_ok = try {
+                let sess = DirectTcpAdbSession.connect_and_handshake("127.0.0.1", port, kp)?
+                let inner_ok = try {
+                    let ok1 = sess.banner.contains("SM-N950N") && sess.max_data == 65536u32
+                    let out = sess.open_and_read_service("shell:getprop ro.product.model")?
+                    let ok2 = std.text.from_utf8_lossy(out.view_of()) == "SM-N950N\n"
+                    ok1 && ok2
+                } catch {
+                    _ => false
+                }
+                DirectTcpAdbSession.close(move sess)
+                inner_ok
+            } catch {
+                _ => false
+            }
+            let srv_ok = try { srv.join()? } catch { _ => false }
+            passed = cli_ok && srv_ok
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert passed
+    }
+}

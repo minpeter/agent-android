@@ -657,3 +657,42 @@ pub fn AdbClient.screencap_png(c: AdbClient) -> Vec<u8> needs { std.sys.Net } fa
     }
     png
 }
+
+/// Capture PNG screenshot bytes from a specific Android display ID via `exec:screencap -d <id> -p`.
+pub fn AdbClient.screencap_display_png(c: AdbClient, display_id: u32) -> Vec<u8> needs { std.sys.Net } fails { ProtocolError } {
+    let raw = c.exec_raw("screencap -d ${display_id} -p")?
+    let png = trim_png_prefix(raw)
+    if png.is_empty() {
+        fail ProtocolError.InvalidFrame
+    }
+    png
+}
+
+/// Connect ADB server to a TCP wireless endpoint (`host:connect:<addr>`).
+pub fn AdbClient.host_connect(c: AdbClient, endpoint: str) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let clean = endpoint.trim()
+    if clean.is_empty() {
+        fail ProtocolError.AdbFail { msg: "ADB connect endpoint must not be empty" }
+    }
+    c.host_query("host:connect:${clean}")?
+}
+
+/// Disconnect ADB server from a TCP wireless endpoint (`host:disconnect:<addr>`).
+pub fn AdbClient.host_disconnect(c: AdbClient, endpoint: str) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let clean = endpoint.trim()
+    if clean.is_empty() {
+        c.host_query("host:disconnect:")?
+    } else {
+        c.host_query("host:disconnect:${clean}")?
+    }
+}
+
+/// Pair with an Android 11+ wireless ADB pairing endpoint via ADB server (`host:pair:<code?>:<addr>`).
+pub fn AdbClient.host_pair(c: AdbClient, endpoint: str, pairing_code: str) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let clean_ep = endpoint.trim()
+    let clean_code = pairing_code.trim()
+    if clean_ep.is_empty() || clean_code.is_empty() {
+        fail ProtocolError.AdbFail { msg: "Wireless ADB pairing requires both endpoint and pairing_code" }
+    }
+    c.host_query("host:pair:${clean_code}:${clean_ep}")?
+}

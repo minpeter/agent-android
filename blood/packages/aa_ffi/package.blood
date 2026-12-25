@@ -25,6 +25,8 @@ Package {
             "aa_crypto_rsa_android_pubkey",
             "aa_crypto_ecdsa_p256_verify",
             "aa_tls_client_connect",
+            "aa_tls_client_connect_adb",
+            "aa_tls_peer_cert_sha256",
             "aa_tls_export_keying_material",
             "aa_tls_read",
             "aa_tls_write",

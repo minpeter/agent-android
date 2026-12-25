@@ -1,0 +1,762 @@
+/// Opt-in, fail-closed agent trajectory engine (PR #17 parity):
+/// config resolution, content-addressed PNG frame deduplication via `aa_ffi.sha256_hex`,
+/// redacted single-line `events.jsonl` recording, episode listing, aggregate stats,
+/// path-guarded JSONL export, and retention pruning.
+namespace aa_core;
+
+pub const TRAJECTORY_SCHEMA_VERSION: u64 = 1u64
+pub const TRAJECTORY_CAPTURE_ENV: str = "AGENT_ANDROID_TRAJECTORY_CAPTURE"
+pub const TRAJECTORY_DIR_ENV: str = "AGENT_ANDROID_TRAJECTORY_DIR"
+pub const TRAJECTORY_DUAL_CAPTURE_ENV: str = "AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE"
+
+priv const TRAJ_EPISODES_SUBDIR: str = "episodes"
+priv const TRAJ_FRAMES_SUBDIR: str = "frames"
+priv const TRAJ_MANIFEST_FILE: str = "manifest.json"
+priv const TRAJ_EVENTS_FILE: str = "events.jsonl"
+
+// ---------------------------------------------------------------------------
+// 1. TrajectoryConfig
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TrajectoryConfig {
+    pub enabled: bool = false
+    pub dir: str = ""
+    pub dual_capture: bool = false
+    pub source: str = "cli"
+}
+
+priv fn traj_is_strict_true(raw: str) -> bool {
+    let low = ascii_lower(raw.trim())
+    low == "1" || low == "true"
+}
+
+/// Resolve trajectory capture configuration with strict opt-in precedence:
+/// - `dir`: `dir_override` -> `AGENT_ANDROID_TRAJECTORY_DIR` -> `cfg.trajectory_dir`
+///   -> `$HOME/.local/share/agent-android/trajectories` (fallback `/tmp/agent-android/trajectories`).
+/// - `enabled`: `true` when `dir_override` is non-empty, or `AGENT_ANDROID_TRAJECTORY_CAPTURE` is
+///   `"1"`/`"true"` (explicit env overrides `cfg`), or `cfg.trajectory_capture == "true"`.
+/// - `dual_capture`: `true` when `AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE` is `"1"`/`"true"`
+///   (explicit env overrides `cfg`), or `cfg.trajectory_dual_capture == "true"`.
+pub fn TrajectoryConfig.resolve(
+    dir_override: Option<str>,
+    cfg: UserConfig,
+    source: str,
+) -> TrajectoryConfig needs { std.sys.Env } {
+    let has_override = false
+    let resolved_dir = ""
+
+    if dir_override is .Some(raw_override) {
+        let trimmed = raw_override.trim()
+        if !trimmed.is_empty() {
+            has_override = true
+            resolved_dir = trimmed
+        }
+    }
+
+    if resolved_dir.is_empty() {
+        if std.sys.Env.var(TRAJECTORY_DIR_ENV) is .Some(env_dir) {
+            let trimmed = env_dir.trim()
+            if !trimmed.is_empty() {
+                resolved_dir = trimmed
+            }
+        }
+    }
+
+    if resolved_dir.is_empty() {
+        if cfg.trajectory_dir is .Some(cfg_dir) {
+            let trimmed = cfg_dir.trim()
+            if !trimmed.is_empty() {
+                resolved_dir = trimmed
+            }
+        }
+    }
+
+    if resolved_dir.is_empty() {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let home_trimmed = home.trim()
+        resolved_dir = if !home_trimmed.is_empty() {
+            path_join(home_trimmed, ".local/share/agent-android/trajectories")
+        } else {
+            "/tmp/agent-android/trajectories"
+        }
+    }
+
+    let enabled = false
+    if has_override {
+        enabled = true
+    } else if std.sys.Env.var(TRAJECTORY_CAPTURE_ENV) is .Some(env_cap) {
+        let trimmed = env_cap.trim()
+        if !trimmed.is_empty() {
+            enabled = traj_is_strict_true(trimmed)
+        } else if cfg.trajectory_capture is .Some(cfg_cap) {
+            enabled = traj_is_strict_true(cfg_cap)
+        }
+    } else if cfg.trajectory_capture is .Some(cfg_cap) {
+        enabled = traj_is_strict_true(cfg_cap)
+    }
+
+    let dual_capture = false
+    if std.sys.Env.var(TRAJECTORY_DUAL_CAPTURE_ENV) is .Some(env_dual) {
+        let trimmed = env_dual.trim()
+        if !trimmed.is_empty() {
+            dual_capture = traj_is_strict_true(trimmed)
+        } else if cfg.trajectory_dual_capture is .Some(cfg_dual) {
+            dual_capture = traj_is_strict_true(cfg_dual)
+        }
+    } else if cfg.trajectory_dual_capture is .Some(cfg_dual) {
+        dual_capture = traj_is_strict_true(cfg_dual)
+    }
+
+    let eff_source = if source.trim().is_empty() { "cli" } else { source.trim() }
+
+    TrajectoryConfig {
+        enabled,
+        dir: resolved_dir,
+        dual_capture,
+        source: eff_source,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Fs / Crypto / JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn traj_map_ffi_error(err: aa_ffi.FfiError, ctx: str) -> CoreError {
+    let detail = std.text.show<aa_ffi.FfiError>(err)
+    CoreError.coded("CRYPTO_ERROR", "${ctx}: ${detail}")
+}
+
+priv fn traj_episodes_root(dir: str) -> str {
+    path_join(dir, TRAJ_EPISODES_SUBDIR)
+}
+
+priv fn traj_is_dir_kind(k: std.sys.FileKind) -> bool {
+    match k {
+        .Dir => true,
+        _ => false,
+    }
+}
+
+priv fn traj_is_file_kind(k: std.sys.FileKind) -> bool {
+    match k {
+        .File => true,
+        _ => false,
+    }
+}
+
+priv fn traj_format_u64_padded(val: u64, width: u64) -> str {
+    let s = "${val}"
+    if s.len() >= width { return s }
+    let out = std.bytes.Bytes.with_capacity(width)
+    let pad = width - s.len()
+    for _ in 0u64..pad {
+        out.push_byte('0')
+    }
+    out.push_str(s)
+    out.into_str_lossy()
+}
+
+priv fn traj_generate_episode_id(now_s: u64) -> str needs { aa_ffi.Native } fails { CoreError } {
+    let rnd = try {
+        aa_ffi.rand_bytes(6u64)?
+    } catch {
+        e => fail traj_map_ffi_error(e, "Failed to generate trajectory episode ID"),
+    }
+    let suffix = aa_ffi.hex_lower(rnd.view_of())
+    let ts_pad = traj_format_u64_padded(now_s, 12u64)
+    "ep-${ts_pad}-${suffix}"
+}
+
+priv fn traj_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CoreError } {
+    let buf = std.bytes.Bytes.with_capacity(data.len)
+    buf.push_bytes(data)
+    let vec = buf.into_vec()
+    try {
+        std.sys.Fs.write(path, vec)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write trajectory artifact '${path}'"),
+    }
+}
+
+priv fn traj_append_line(path: str, line: str) needs { std.sys.Fs } fails { CoreError } {
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    payload.push_str(line)
+    payload.push_byte('\n')
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail map_io_error(e, "Failed to stat trajectory log '${path}'"),
+    }
+    if !exists {
+        let init_vec = payload.into_vec()
+        try {
+            std.sys.Fs.write(path, init_vec)?
+        } catch {
+            e => fail map_io_error(e, "Failed to create trajectory log '${path}'"),
+        }
+    } else {
+        let fd = try {
+            std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        } catch {
+            e => fail map_io_error(e, "Failed to open trajectory log '${path}' for append"),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.write_all(fd, payload.view_of())?
+        } catch {
+            e => fail map_io_error(e, "Failed to append to trajectory log '${path}'"),
+        }
+    }
+}
+
+priv fn traj_doc_str(root: std.json.DocNode, key: str, fallback: str) -> str {
+    if root.get(key) is .Some(n) {
+        if n.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn traj_doc_bool(root: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if root.get(key) is .Some(n) {
+        if n.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn traj_doc_u64(root: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if root.get(key) is .Some(n) {
+        if n.as_u64() is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn traj_validate_episode_id(raw: str) -> str fails { CoreError } {
+    let cleaned = raw.trim()
+    if cleaned.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Trajectory episode_id cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '/' || b == '\\' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Invalid trajectory episode_id '${cleaned}'.")
+        }
+    }
+    if cleaned == "." || cleaned == ".." || cleaned.starts_with(".") || cleaned.contains("..") {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Invalid trajectory episode_id '${cleaned}'.")
+    }
+    cleaned
+}
+
+priv struct TrajEpisodeInfo {
+    episode_id: str
+    dir_name: str
+    schema_version: u64
+    serial: str
+    source: str
+    dual_capture: bool
+    created_at_s: u64
+    lock_owner: str
+    lock_reason: str
+    event_count: u64
+    frame_count: u64
+    frame_bytes: u64
+}
+
+priv fn traj_count_events(events_path: str) -> u64 needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(events_path)?
+    } catch {
+        _ => return 0u64,
+    }
+    let count: u64 = 0u64
+    for raw_line in text.lines() {
+        if !raw_line.trim().is_empty() {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn traj_scan_frames(frames_dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(frames_dir)?
+    } catch {
+        _ => return (0u64, 0u64),
+    }
+    let count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for entry in entries {
+        if !traj_is_file_kind(entry.kind) { continue }
+        if !ascii_lower(entry.name).ends_with(".png") { continue }
+        count += 1u64
+        let full = path_join(frames_dir, entry.name)
+        let sz = try {
+            let st = std.sys.Fs.stat(full)?
+            st.len
+        } catch {
+            _ => 0u64,
+        }
+        total_bytes += sz
+    }
+    (count, total_bytes)
+}
+
+priv fn traj_load_episode_info(episodes_dir: str, dir_name: str) -> TrajEpisodeInfo needs { std.sys.Fs } {
+    let ep_dir = path_join(episodes_dir, dir_name)
+    let manifest_path = path_join(ep_dir, TRAJ_MANIFEST_FILE)
+    let events_path = path_join(ep_dir, TRAJ_EVENTS_FILE)
+    let frames_dir = path_join(ep_dir, TRAJ_FRAMES_SUBDIR)
+
+    let schema_version: u64 = TRAJECTORY_SCHEMA_VERSION
+    let resolved_id = dir_name.clone()
+    let serial = ""
+    let source = ""
+    let dual_capture = false
+    let created_at_s: u64 = 0u64
+    let lock_owner = ""
+    let lock_reason = ""
+
+    let raw_manifest = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        _ => "",
+    }
+    if !raw_manifest.trim().is_empty() {
+        let parsed = try {
+            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(raw_manifest)?)
+        } catch {
+            bad => Result.Err<std.json.Doc, std.json.Bad>(move bad),
+        }
+        if parsed is .Ok(doc) {
+            let root = doc.root()
+            schema_version = traj_doc_u64(root, "schema_version", TRAJECTORY_SCHEMA_VERSION)
+            let mid = traj_doc_str(root, "episode_id", "")
+            if !mid.is_empty() { resolved_id = mid }
+            serial = traj_doc_str(root, "serial", "")
+            source = traj_doc_str(root, "source", "")
+            dual_capture = traj_doc_bool(root, "dual_capture", false)
+            created_at_s = traj_doc_u64(root, "created_at_s", 0u64)
+            lock_owner = traj_doc_str(root, "lock_owner", "")
+            lock_reason = traj_doc_str(root, "lock_reason", "")
+        }
+    }
+
+    let event_count = traj_count_events(events_path)
+    let (frame_count, frame_bytes) = traj_scan_frames(frames_dir)
+
+    TrajEpisodeInfo {
+        episode_id: resolved_id,
+        dir_name: dir_name.clone(),
+        schema_version,
+        serial,
+        source,
+        dual_capture,
+        created_at_s,
+        lock_owner,
+        lock_reason,
+        event_count,
+        frame_count,
+        frame_bytes,
+    }
+}
+
+priv fn traj_scan_episodes(dir: str, newest_first: bool) -> Vec<TrajEpisodeInfo> needs { std.sys.Fs } {
+    let ep_root = traj_episodes_root(dir.trim())
+    let entries = try {
+        std.sys.Fs.list(ep_root)?
+    } catch {
+        _ => return [],
+    }
+    let out: Vec<TrajEpisodeInfo> = []
+    for entry in entries {
+        if !traj_is_dir_kind(entry.kind) { continue }
+        if entry.name.is_empty() || entry.name.starts_with(".") { continue }
+        out.push(traj_load_episode_info(ep_root, entry.name))
+    }
+    if newest_first {
+        out.sort_by({ (a: TrajEpisodeInfo, b: TrajEpisodeInfo) -> std.Ordering =>
+            if a.created_at_s > b.created_at_s { .Less }
+            else if a.created_at_s < b.created_at_s { .Greater }
+            else { std.text.cmp(b.dir_name, a.dir_name) }
+        })
+    } else {
+        out.sort_by({ (a: TrajEpisodeInfo, b: TrajEpisodeInfo) -> std.Ordering =>
+            if a.created_at_s < b.created_at_s { .Less }
+            else if a.created_at_s > b.created_at_s { .Greater }
+            else { std.text.cmp(a.dir_name, b.dir_name) }
+        })
+    }
+    out
+}
+
+priv fn traj_count_episode_dirs(dir: str) -> u64 needs { std.sys.Fs } {
+    let ep_root = traj_episodes_root(dir.trim())
+    let entries = try {
+        std.sys.Fs.list(ep_root)?
+    } catch {
+        _ => return 0u64,
+    }
+    let count: u64 = 0u64
+    for entry in entries {
+        if !traj_is_dir_kind(entry.kind) { continue }
+        if entry.name.is_empty() || entry.name.starts_with(".") { continue }
+        count += 1u64
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// 2. TrajectoryRecorder
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TrajectoryRecorder {
+    pub config: TrajectoryConfig
+    pub episode_id: str = ""
+    pub step_index: u64 = 0u64
+    pub frames_saved: u64 = 0u64
+}
+
+pub fn TrajectoryRecorder.new(cfg: TrajectoryConfig) -> TrajectoryRecorder {
+    TrajectoryRecorder {
+        config: cfg.clone(),
+        episode_id: "",
+        step_index: 0u64,
+        frames_saved: 0u64,
+    }
+}
+
+/// Ensure an active episode directory `<dir>/episodes/<episode_id>/frames/` and `manifest.json`
+/// exist on disk, returning the active `episode_id`.
+pub fn TrajectoryRecorder.ensure_episode(
+    mut r: TrajectoryRecorder,
+    serial: str,
+    lock_owner: str,
+    lock_reason: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let base_dir = validate_mcp_output_path(r.config.dir)?
+    let now_s = wall_now_secs()
+
+    if !r.episode_id.is_empty() {
+        let safe_id = traj_validate_episode_id(r.episode_id)?
+        r.episode_id = safe_id
+        let existing_ep = path_join(traj_episodes_root(base_dir), r.episode_id)
+        let existing_manifest = path_join(existing_ep, TRAJ_MANIFEST_FILE)
+        let manifest_exists = try {
+            std.sys.Fs.exists(existing_manifest)?
+        } catch {
+            _ => false,
+        }
+        if manifest_exists {
+            return r.episode_id.clone()
+        }
+    } else {
+        r.episode_id = traj_generate_episode_id(now_s)?
+    }
+
+    let ep_dir = path_join(traj_episodes_root(base_dir), r.episode_id)
+    let frames_dir = path_join(ep_dir, TRAJ_FRAMES_SUBDIR)
+    ensure_dir_exists(frames_dir)?
+
+    let manifest = std.bytes.Bytes.with_capacity(256u64)
+    manifest.push_byte('{')
+    json_push_kv_u64(mut manifest, false, "schema_version", TRAJECTORY_SCHEMA_VERSION)
+    json_push_kv_str(mut manifest, true, "episode_id", r.episode_id)
+    json_push_kv_str(mut manifest, true, "serial", serial)
+    json_push_kv_str(mut manifest, true, "source", r.config.source)
+    json_push_kv_bool(mut manifest, true, "dual_capture", r.config.dual_capture)
+    json_push_kv_u64(mut manifest, true, "created_at_s", now_s)
+    json_push_kv_str(mut manifest, true, "lock_owner", redact_text(lock_owner))
+    json_push_kv_str(mut manifest, true, "lock_reason", redact_text(lock_reason))
+    manifest.push_byte('}')
+
+    let manifest_path = path_join(ep_dir, TRAJ_MANIFEST_FILE)
+    let manifest_str = manifest.into_str_lossy()
+    try {
+        std.sys.write_text(manifest_path, manifest_str)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write trajectory manifest.json"),
+    }
+
+    r.episode_id.clone()
+}
+
+/// Record one step into the active trajectory episode.
+/// Returns `.None` immediately (zero disk I/O) when `!r.config.enabled`.
+/// Otherwise ensures the episode exists, writes content-addressed `frames/<sha256>.png`
+/// only when absent on disk, redacts `summary`, appends a single-line JSON record to
+/// `<episode_dir>/events.jsonl`, updates `r.step_index`, and returns `.Some(episode_id)`.
+pub fn TrajectoryRecorder.record_step(
+    mut r: TrajectoryRecorder,
+    kind: str,
+    serial: str,
+    package_name: str,
+    summary: str,
+    payload_json: str,
+    png_bytes: [u8],
+    lock_owner: str,
+    lock_reason: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    if !r.config.enabled {
+        return .None
+    }
+
+    let ep_id = r.ensure_episode(serial, lock_owner, lock_reason)?
+    let base_dir = r.config.dir.trim()
+    let ep_dir = path_join(traj_episodes_root(base_dir), ep_id)
+
+    let frame_sha = ""
+    if png_bytes.len > 0u64 {
+        let digest = try {
+            aa_ffi.sha256_hex(png_bytes)?
+        } catch {
+            e => fail traj_map_ffi_error(e, "Failed to compute SHA-256 for trajectory frame"),
+        }
+        let frames_dir = path_join(ep_dir, TRAJ_FRAMES_SUBDIR)
+        let frame_path = path_join(frames_dir, "${digest}.png")
+        let already_present = try {
+            std.sys.Fs.exists(frame_path)?
+        } catch {
+            e => fail map_io_error(e, "Failed to stat trajectory frame '${frame_path}'"),
+        }
+        if !already_present {
+            traj_write_bytes(frame_path, png_bytes)?
+            r.frames_saved += 1u64
+        }
+        frame_sha = digest
+    }
+
+    let step_num = r.step_index + 1u64
+    let ts_s = wall_now_secs()
+    let safe_summary = redact_text(summary)
+    let payload_bytes = payload_json.len()
+
+    let line = std.bytes.Bytes.with_capacity(256u64)
+    line.push_byte('{')
+    json_push_kv_u64(mut line, false, "step", step_num)
+    json_push_kv_u64(mut line, true, "ts_s", ts_s)
+    json_push_kv_str(mut line, true, "kind", kind)
+    json_push_kv_str(mut line, true, "package", package_name)
+    json_push_kv_str(mut line, true, "summary", safe_summary)
+    json_push_kv_str(mut line, true, "frame_sha256", frame_sha)
+    json_push_kv_bool(mut line, true, "dual_capture", r.config.dual_capture)
+    json_push_kv_u64(mut line, true, "payload_bytes", payload_bytes)
+    line.push_byte('}')
+
+    let events_path = path_join(ep_dir, TRAJ_EVENTS_FILE)
+    traj_append_line(events_path, line.into_str_lossy())?
+    r.step_index = step_num
+
+    .Some(ep_id)
+}
+
+/// Return compact single-line JSON status for this `TrajectoryRecorder`.
+pub fn TrajectoryRecorder.status_json(r: TrajectoryRecorder) -> str needs { std.sys.Fs } {
+    let episode_count = if r.config.dir.trim().is_empty() {
+        0u64
+    } else {
+        traj_count_episode_dirs(r.config.dir)
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_bool(mut out, true, "enabled", r.config.enabled)
+    json_push_kv_str(mut out, true, "dir", r.config.dir)
+    json_push_kv_bool(mut out, true, "dual_capture", r.config.dual_capture)
+    json_push_kv_str(mut out, true, "source", r.config.source)
+    json_push_kv_str(mut out, true, "episode_id", r.episode_id)
+    json_push_kv_u64(mut out, true, "step_index", r.step_index)
+    json_push_kv_u64(mut out, true, "frames_saved", r.frames_saved)
+    json_push_kv_u64(mut out, true, "episode_count", episode_count)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Free Management Functions (CLI & RPC)
+// ---------------------------------------------------------------------------
+
+/// Scan `<dir>/episodes/` and return compact single-line JSON:
+/// `{"ok":true,"dir":...,"count":N,"episodes":[...]}` (sorted newest-first).
+pub fn trajectory_list_episodes_json(dir: str) -> str needs { std.sys.Fs } {
+    let eps = traj_scan_episodes(dir, true)
+    let out = std.bytes.Bytes.with_capacity(256u64 + eps.len() * 192u64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "dir", dir)
+    json_push_kv_u64(mut out, true, "count", eps.len())
+    out.push_str(",\"episodes\":[")
+    for i in 0u64..eps.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ep = eps[i]
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "episode_id", ep.episode_id)
+        json_push_kv_u64(mut out, true, "schema_version", ep.schema_version)
+        json_push_kv_str(mut out, true, "serial", ep.serial)
+        json_push_kv_str(mut out, true, "source", ep.source)
+        json_push_kv_bool(mut out, true, "dual_capture", ep.dual_capture)
+        json_push_kv_u64(mut out, true, "created_at_s", ep.created_at_s)
+        json_push_kv_str(mut out, true, "lock_owner", ep.lock_owner)
+        json_push_kv_str(mut out, true, "lock_reason", ep.lock_reason)
+        json_push_kv_u64(mut out, true, "events", ep.event_count)
+        json_push_kv_u64(mut out, true, "frames", ep.frame_count)
+        json_push_kv_u64(mut out, true, "frame_bytes", ep.frame_bytes)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Aggregate total episodes, events, frame PNGs, and frame bytes across `<dir>/episodes/`.
+pub fn trajectory_stats_json(dir: str) -> str needs { std.sys.Fs } {
+    let eps = traj_scan_episodes(dir, true)
+    let total_events: u64 = 0u64
+    let total_frames: u64 = 0u64
+    let total_frame_bytes: u64 = 0u64
+    for ep in eps {
+        total_events += ep.event_count
+        total_frames += ep.frame_count
+        total_frame_bytes += ep.frame_bytes
+    }
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "dir", dir)
+    json_push_kv_u64(mut out, true, "episodes", eps.len())
+    json_push_kv_u64(mut out, true, "events", total_events)
+    json_push_kv_u64(mut out, true, "frames", total_frames)
+    json_push_kv_u64(mut out, true, "frame_bytes", total_frame_bytes)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Export JSONL events from one or all episodes under `<dir>/episodes/`.
+/// When `out_path` is provided, validates it with `validate_mcp_output_path` and writes the
+/// combined JSONL file to disk. Returns compact single-line JSON:
+/// `{"ok":true,"exported_events":N,"episodes":M,"out_path":...}`.
+pub fn trajectory_export_jsonl(
+    dir: str,
+    episode_id: Option<str>,
+    out_path: Option<str>,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_out = ""
+    if out_path is .Some(raw_out) {
+        safe_out = validate_mcp_output_path(raw_out)?
+    }
+
+    let ep_root = traj_episodes_root(dir.trim())
+    let target_dirs: Vec<str> = []
+
+    let has_specific = false
+    if episode_id is .Some(raw_ep) {
+        if !raw_ep.trim().is_empty() {
+            has_specific = true
+            let safe_ep = traj_validate_episode_id(raw_ep)?
+            let ep_dir = path_join(ep_root, safe_ep)
+            let exists = try {
+                std.sys.Fs.exists(ep_dir)?
+            } catch {
+                e => fail map_io_error(e, "Failed to stat trajectory episode '${safe_ep}'"),
+            }
+            if !exists {
+                fail CoreError.coded("TRAJECTORY_NOT_FOUND", "Trajectory episode '${safe_ep}' not found.")
+            }
+            target_dirs.push(safe_ep)
+        }
+    }
+
+    if !has_specific {
+        let eps = traj_scan_episodes(dir, false)
+        for ep in eps {
+            target_dirs.push(ep.dir_name.clone())
+        }
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    let exported_events: u64 = 0u64
+    let exported_episodes: u64 = 0u64
+
+    for ep_dir_name in target_dirs {
+        exported_episodes += 1u64
+        let ev_path = path_join(path_join(ep_root, ep_dir_name), TRAJ_EVENTS_FILE)
+        let ev_exists = try {
+            std.sys.Fs.exists(ev_path)?
+        } catch {
+            e => fail map_io_error(e, "Failed to stat trajectory events '${ev_path}'"),
+        }
+        if !ev_exists { continue }
+        let text = try {
+            std.sys.Fs.read_text(ev_path)?
+        } catch {
+            std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed to read trajectory events '${ev_path}'"),
+            std.Malformed { .. } => fail CoreError.coded("TRAJECTORY_PARSE_ERROR", "Trajectory events '${ev_path}' is not valid UTF-8"),
+        }
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim()
+            if trimmed.is_empty() { continue }
+            buf.push_str(trimmed)
+            buf.push_byte('\n')
+            exported_events += 1u64
+        }
+    }
+
+    if !safe_out.is_empty() {
+        let parent = try { std.path.parent(safe_out)? } catch { NotFound { .. } => "" }
+        if !parent.is_empty() && parent != "." {
+            ensure_dir_exists(parent)?
+        }
+        let rendered = buf.into_str_lossy()
+        try {
+            std.sys.write_text(safe_out, rendered)?
+        } catch {
+            e => fail map_io_error(e, "Failed to write exported trajectory JSONL to '${safe_out}'"),
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_u64(mut out, true, "exported_events", exported_events)
+    json_push_kv_u64(mut out, true, "episodes", exported_episodes)
+    if safe_out.is_empty() {
+        json_push_kv_raw(mut out, true, "out_path", "null")
+    } else {
+        json_push_kv_str(mut out, true, "out_path", safe_out)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Delete older episodes under `<dir>/episodes/`, keeping the `keep_latest` most recent episodes.
+/// Returns compact single-line JSON: `{"ok":true,"kept":K,"removed":R}`.
+pub fn trajectory_prune_json(dir: str, keep_latest: u64) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_dir = validate_mcp_output_path(dir)?
+    let ep_root = traj_episodes_root(safe_dir)
+    let eps = traj_scan_episodes(safe_dir, true)
+
+    let kept: u64 = 0u64
+    let removed: u64 = 0u64
+    for i in 0u64..eps.len() {
+        if i < keep_latest {
+            kept += 1u64
+        } else {
+            let ep = eps[i]
+            let ep_dir = path_join(ep_root, ep.dir_name)
+            try {
+                std.sys.Fs.remove_tree(ep_dir)?
+            } catch {
+                e => fail map_io_error(e, "Failed to prune trajectory episode '${ep.dir_name}'"),
+            }
+            removed += 1u64
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_u64(mut out, true, "kept", kept)
+    json_push_kv_u64(mut out, true, "removed", removed)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

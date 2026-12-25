@@ -125,6 +125,37 @@ pub fn UserConfig.unset(mut c: UserConfig, key: str) fails { CoreError } {
     else if k == "trajectory_dual_capture" { c.trajectory_dual_capture = .None }
 }
 
+pub fn UserConfig.parsed_lock_policy(c: UserConfig) -> Option<LockPolicy> {
+    if c.lock_policy is .Some(raw) {
+        return LockPolicy.parse(raw)
+    }
+    .None
+}
+
+pub fn UserConfig.direct_adb_enabled(c: UserConfig) -> bool {
+    if c.direct_adb is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
+pub fn UserConfig.trajectory_capture_enabled(c: UserConfig) -> bool {
+    if c.trajectory_capture is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
+pub fn UserConfig.trajectory_dual_capture_enabled(c: UserConfig) -> bool {
+    if c.trajectory_dual_capture is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
 priv fn toml_val_to_str(root: toml.Value, key: str) -> Option<str> {
     if root.get_str(key) is .Some(s) { return .Some(s) }
     if root.get_int(key) is .Some(n) { return .Some("${n}") }

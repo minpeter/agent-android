@@ -1,0 +1,3940 @@
+/// Real runtime service handlers for `aa_core`: file transfer (`sync:` push/pull),
+/// logcat ring & redaction, screen recording, Do Not Disturb, wireless ADB connect/pair,
+/// encrypted secret vault (HKDF-SHA256 + AES-256-GCM) & `fill_secret`, WAV PCM16 & dumpsys audio,
+/// HTTPS/loopback VLM assert/query/ground, Vision DAG execution, USB OTG/AOA probe & HID,
+/// virtual displays, camera inspection, Maestro flow execution + JUnit XML, micro-benchmarks,
+/// operator steering queue, canvas strokes, device quarantine, approval broker, and fleet control.
+namespace aa_core;
+
+priv const RS_MOCK_SCREEN_W: u32 = 1080u32
+priv const RS_MOCK_SCREEN_H: u32 = 2400u32
+priv const RS_DEFAULT_PULL_MAX_BYTES: u64 = 16_777_216u64
+priv const RS_RECORD_MAX_BYTES: u64 = 67_108_864u64
+priv const RS_VLM_MAX_RESPONSE_BYTES: u64 = 2_097_152u64
+priv const RS_SECRETS_AAD: str = "agent-android-secrets-v1"
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers (all prefixed `rs_` to avoid namespace collisions)
+// ---------------------------------------------------------------------------
+
+priv fn rs_map_ffi_err(err: aa_ffi.FfiError, ctx: str) -> CoreError {
+    match err {
+        .CryptoFailed { code } => CoreError.coded("CRYPTO_ERROR", "${ctx}: OpenSSL crypto error (${code})"),
+        .TlsFailed { code } => CoreError.coded("TLS_ERROR", "${ctx}: TLS error (${code})"),
+        .UsbFailed { code } => CoreError.coded("USB_ERROR", "${ctx}: libusb error (${code})"),
+        .VideoFailed { code } => CoreError.coded("VIDEO_ERROR", "${ctx}: video error (${code})"),
+        .ScriptFailed { code } => CoreError.coded("SCRIPT_ERROR", "${ctx}: script error (${code})"),
+        .OnnxFailed { code } => CoreError.coded("ONNX_ERROR", "${ctx}: ONNX error (${code})"),
+        .InvalidInput => CoreError.coded("INVALID_PARAMS", "${ctx}: invalid FFI input"),
+    }
+}
+
+priv fn rs_enforce_mutation_gates(c: AndroidClient) needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    check_control_allowed(c.policy)?
+    EstopController.new(c.policy.runtime_dir).check_fast()?
+    check_not_paused(c.policy.runtime_dir)?
+}
+
+priv fn rs_validate_local_path(path: str, enforce_mcp_confinement: bool) -> str fails { CoreError } {
+    if enforce_mcp_confinement {
+        return validate_mcp_output_path(path)?
+    }
+    let cleaned = path.trim()
+    if cleaned.is_empty() {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Local path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Local path contains forbidden control or NUL bytes.")
+        }
+    }
+    cleaned
+}
+
+priv fn rs_validate_remote_upload_path(remote_path: str) -> str fails { CoreError } {
+    let cleaned = remote_path.trim()
+    if cleaned.is_empty() {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Remote path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Remote path contains forbidden control or NUL bytes.")
+        }
+    }
+    for seg in cleaned.split("/") {
+        if seg == ".." {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Path traversal '..' rejected in remote path: ${cleaned}")
+        }
+    }
+    let allowed = cleaned.starts_with("/data/local/tmp/") || cleaned.starts_with("/sdcard/")
+    if !allowed {
+        fail CoreError.policy(
+            "UNSAFE_OUTPUT_PATH",
+            "Remote push path must be under /data/local/tmp/ or /sdcard/: ${cleaned}",
+        )
+    }
+    try {
+        aa_protocol.validate_remote_push_path(cleaned)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+}
+
+priv fn rs_validate_remote_pull_path(remote_path: str) -> str fails { CoreError } {
+    let cleaned = remote_path.trim()
+    if cleaned.is_empty() {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Remote path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Remote path contains forbidden control or NUL bytes.")
+        }
+    }
+    for seg in cleaned.split("/") {
+        if seg == ".." {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Path traversal '..' rejected in remote path: ${cleaned}")
+        }
+    }
+    try {
+        aa_protocol.validate_remote_pull_path(cleaned)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+}
+
+priv fn rs_ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CoreError } {
+    let parent = try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        ensure_dir_exists(parent)?
+    }
+}
+
+priv fn rs_write_file_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { CoreError } {
+    rs_ensure_parent_dir(path)?
+    let b = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    try {
+        std.sys.Fs.write(path, b.into_vec())?
+    } catch {
+        e => fail map_io_error(e, "Failed to write ${path}"),
+    }
+}
+
+priv fn rs_write_file_text(path: str, text: str) needs { std.sys.Fs } fails { CoreError } {
+    rs_ensure_parent_dir(path)?
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write ${path}"),
+    }
+}
+
+priv fn rs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { CoreError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail map_io_error(e, "stat ${path}") }
+    if !exists { return .None }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed to read ${path}"),
+        std.Malformed { .. } => fail CoreError.coded("IO_ERROR", "Non-UTF8 content in ${path}"),
+    }
+    .Some(text)
+}
+
+priv fn rs_mock_fs_path(runtime_dir: str, remote_path: str) -> str {
+    let rel = remote_path.trim()
+    let bs: [u8] = rel
+    let start: u64 = 0
+    while start < bs.len && bs[start] == '/' { start += 1 }
+    let trimmed = slice_str(bs, start, bs.len)
+    path_join(path_join(runtime_dir, "mock_fs"), trimmed)
+}
+
+priv fn rs_now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn rs_format_f64_2dp(v: f64) -> str {
+    if !v.is_finite() { return "0.00" }
+    let scaled = (v * 100.0).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_v: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 100u64
+    let frac = abs_v % 100u64
+    let sign = if neg { "-" } else { "" }
+    if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn rs_node_i64(node: std.json.DocNode) -> Option<i64> {
+    if node.as_i64() is .Some(v) { return .Some(v) }
+    if node.as_f64() is .Some(f) {
+        if f.is_finite() { return .Some(f.round().to_i64()) }
+    }
+    .None
+}
+
+priv fn rs_node_str(node: std.json.DocNode, key: str, fallback: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn rs_node_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn rs_node_u64(node: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+priv fn rs_node_i64_field(node: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    if node.get(key) is .Some(v) {
+        if rs_node_i64(v) is .Some(n) { return n }
+    }
+    fallback
+}
+
+priv fn rs_find_bytes_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 || needle.len > hay.len || from > hay.len - needle.len {
+        return .None
+    }
+    let limit = hay.len - needle.len
+    let i = from
+    while i <= limit {
+        let matched = true
+        for k in 0u64..needle.len {
+            if hay[i + k] != needle[k] { matched = false; break }
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn rs_str_to_vec_u8(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+priv fn rs_mode_str(c: AndroidClient) -> str {
+    if c.mode == .Mock { "mock" } else { "adb" }
+}
+
+// ---------------------------------------------------------------------------
+// 1 & 2. File Transfer (`push_file_json` / `pull_file_json`)
+// ---------------------------------------------------------------------------
+
+/// Push a local file to an Android device over ADB `sync:` (or `<runtime_dir>/mock_fs/` in Mock mode).
+pub fn AndroidClient.push_file_json(
+    c: AndroidClient,
+    local_path: str,
+    remote_path: str,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let local_clean = rs_validate_local_path(local_path, enforce_mcp_confinement)?
+    let remote_clean = rs_validate_remote_upload_path(remote_path)?
+    rs_enforce_mutation_gates(c)?
+
+    let bytes = try {
+        std.sys.Fs.read(local_clean)?
+    } catch {
+        e => fail map_io_error(e, "Failed to read local file ${local_clean}"),
+    }
+    let sha = try {
+        aa_ffi.sha256_hex(bytes.view_of())?
+    } catch {
+        e => fail rs_map_ffi_err(e, "push sha256"),
+    }
+
+    if c.mode == .Adb {
+        try {
+            c.adb.sync_send(remote_clean, 0o644u32, bytes.view_of(), 0u32)?
+        } catch {
+            e => fail map_protocol_error(e, true),
+        }
+    } else {
+        let mock_dst = rs_mock_fs_path(c.policy.runtime_dir, remote_clean)
+        rs_write_file_bytes(mock_dst, bytes.view_of())?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+    json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+    json_push_kv_str(mut out, true, "local_path", local_clean)
+    json_push_kv_str(mut out, true, "remote_path", remote_clean)
+    json_push_kv_u64(mut out, true, "bytes", bytes.len())
+    json_push_kv_str(mut out, true, "sha256", sha)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Pull a remote file from an Android device over ADB `sync:` (or `<runtime_dir>/mock_fs/` in Mock mode).
+pub fn AndroidClient.pull_file_json(
+    c: AndroidClient,
+    remote_path: str,
+    local_path: str,
+    max_bytes: u64,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let remote_clean = rs_validate_remote_pull_path(remote_path)?
+    let local_clean = rs_validate_local_path(local_path, enforce_mcp_confinement)?
+    let cap = if max_bytes == 0u64 { RS_DEFAULT_PULL_MAX_BYTES } else { max_bytes }
+
+    let bytes: Vec<u8> = if c.mode == .Adb {
+        try {
+            c.adb.sync_recv(remote_clean, cap)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+    } else {
+        let mock_src = rs_mock_fs_path(c.policy.runtime_dir, remote_clean)
+        let has_mock = try { std.sys.Fs.exists(mock_src)? } catch { _ => false }
+        let raw = if has_mock {
+            try {
+                std.sys.Fs.read(mock_src)?
+            } catch {
+                e => fail map_io_error(e, "Failed to read mock file ${mock_src}"),
+            }
+        } else {
+            rs_str_to_vec_u8("agent-android-mock-file:${remote_clean}\n")
+        }
+        if raw.len() > cap {
+            fail CoreError.coded("PULL_MAX_BYTES_EXCEEDED", "Remote file exceeds max_bytes (${cap})")
+        }
+        move raw
+    }
+
+    rs_write_file_bytes(local_clean, bytes.view_of())?
+    let sha = try {
+        aa_ffi.sha256_hex(bytes.view_of())?
+    } catch {
+        e => fail rs_map_ffi_err(e, "pull sha256"),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+    json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+    json_push_kv_str(mut out, true, "remote_path", remote_clean)
+    json_push_kv_str(mut out, true, "local_path", local_clean)
+    json_push_kv_u64(mut out, true, "bytes", bytes.len())
+    json_push_kv_str(mut out, true, "sha256", sha)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Logcat Capture, Redaction & State (`logcat_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct RsLogcatState {
+    pub active: bool = false
+    pub next_seq: u64 = 1
+    pub tag: str = ""
+    pub started_at: str = ""
+    pub cleared_at: str = ""
+}
+
+priv fn rs_load_logcat_state(runtime_dir: str) -> RsLogcatState needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "logcat_state.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return RsLogcatState {} }
+    try {
+        std.json.decode<RsLogcatState>(text)?
+    } catch {
+        std.json.Bad { .. } => RsLogcatState {},
+    }
+}
+
+priv fn rs_save_logcat_state(runtime_dir: str, st: RsLogcatState) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let encoded = std.json.encode<RsLogcatState>(st)
+    rs_write_file_text(path_join(runtime_dir, "logcat_state.json"), encoded)?
+}
+
+priv fn rs_mock_logcat_dump(eff_tag: str, limit: u64) -> str {
+    let sample: Vec<str> = [
+        "12-25 10:00:01.100  1204  1204 I ActivityManager: Displayed com.android.settings/.Settings: +82ms",
+        "12-25 10:00:01.240  1840  1852 D SettingsApp: Loaded preferences for support@example.com",
+        "12-25 10:00:01.410  1840  1852 I WifiService: Scan completed with 4 access points",
+        "12-25 10:00:01.580  1840  1860 W NetworkMonitor: Captive portal check skipped on mock interface",
+        "12-25 10:00:01.720  1840  1860 I SettingsApp: Contact fallback 010-1234-5678 registered",
+        "12-25 10:00:01.900  1204  1215 I WindowManager: Focus changed to com.android.settings",
+    ]
+    let tag_low = ascii_lower(eff_tag.trim())
+    let out = std.bytes.Bytes.with_capacity(512)
+    let count: u64 = 0
+    for i in 0u64..sample.len() {
+        if count >= limit { break }
+        let s = sample[i]
+        if !tag_low.is_empty() && !ascii_lower(s).contains(tag_low) {
+            continue
+        }
+        if count > 0 { out.push_byte('\n') }
+        out.push_str(s)
+        count += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Manage logcat capture state and read PII-redacted logcat lines with monotonic sequence cursors.
+pub fn AndroidClient.logcat_json(
+    c: AndroidClient,
+    action: str,
+    lines: u64,
+    tag: str,
+    output_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff_act = if act.is_empty() { "status" } else { act }
+    let st = rs_load_logcat_state(c.policy.runtime_dir)?
+
+    if eff_act == "status" {
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "status")
+        json_push_kv_bool(mut out, true, "active", st.active)
+        json_push_kv_u64(mut out, true, "next_seq", st.next_seq)
+        json_push_kv_str(mut out, true, "tag", st.tag)
+        json_push_kv_str(mut out, true, "started_at", st.started_at)
+        json_push_kv_str(mut out, true, "cleared_at", st.cleared_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "start" {
+        st.active = true
+        if !tag.trim().is_empty() { st.tag = tag.trim() }
+        st.started_at = wall_now_iso()
+        rs_save_logcat_state(c.policy.runtime_dir, st)?
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "start")
+        json_push_kv_bool(mut out, true, "active", true)
+        json_push_kv_u64(mut out, true, "next_seq", st.next_seq)
+        json_push_kv_str(mut out, true, "tag", st.tag)
+        json_push_kv_str(mut out, true, "started_at", st.started_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "stop" {
+        st.active = false
+        rs_save_logcat_state(c.policy.runtime_dir, st)?
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "stop")
+        json_push_kv_bool(mut out, true, "active", false)
+        json_push_kv_u64(mut out, true, "next_seq", st.next_seq)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "clear" {
+        rs_enforce_mutation_gates(c)?
+        if c.mode == .Adb {
+            try {
+                let _ = c.adb.shell("logcat -c")?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        }
+        st.next_seq = 1u64
+        st.cleared_at = wall_now_iso()
+        rs_save_logcat_state(c.policy.runtime_dir, st)?
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "clear")
+        json_push_kv_u64(mut out, true, "next_seq", st.next_seq)
+        json_push_kv_str(mut out, true, "cleared_at", st.cleared_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "read" {
+        let limit = if lines == 0u64 { 50u64 } else { std.num.clamp<u64>(lines, 1u64, 2000u64) }
+        let eff_tag = if !tag.trim().is_empty() { tag.trim() } else { st.tag.trim() }
+        let raw_dump = if c.mode == .Adb {
+            let cmd = if eff_tag.is_empty() {
+                "logcat -d -v threadtime -t ${limit}"
+            } else {
+                let spec = aa_protocol.shell_quote_arg("${eff_tag}:V")
+                "logcat -d -v threadtime -t ${limit} -s ${spec}"
+            }
+            try {
+                c.adb.shell(cmd)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        } else {
+            rs_mock_logcat_dump(eff_tag, limit)
+        }
+
+        let redacted_lines: Vec<str> = []
+        let parsed_entries: Vec<aa_protocol.LogcatEntry> = []
+        let seq = st.next_seq
+        for raw_line in raw_dump.lines() {
+            let trimmed = raw_line.trim_end()
+            if trimmed.is_empty() || trimmed.starts_with("--------- beginning of ") {
+                continue
+            }
+            let safe_line = redact_text(trimmed)
+            redacted_lines.push(safe_line.clone())
+            if aa_protocol.parse_logcat_line(safe_line, seq) is .Some(entry) {
+                parsed_entries.push(entry)
+            }
+            seq += 1u64
+            if redacted_lines.len() >= limit { break }
+        }
+
+        st.next_seq = seq
+        rs_save_logcat_state(c.policy.runtime_dir, st)?
+
+        let saved_path = ""
+        if output_path is .Some(op) {
+            if !op.trim().is_empty() {
+                let out_clean = rs_validate_local_path(op, enforce_mcp_confinement)?
+                let jbuf = std.bytes.Bytes.with_capacity(redacted_lines.len() * 80 + 16)
+                for i in 0u64..redacted_lines.len() {
+                    if i > 0u64 { jbuf.push_byte('\n') }
+                    jbuf.push_str(redacted_lines[i])
+                }
+                rs_write_file_text(out_clean, jbuf.into_str_lossy())?
+                saved_path = out_clean
+            }
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512 + redacted_lines.len() * 96)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "read")
+        json_push_kv_bool(mut out, true, "untrusted_data", true)
+        json_push_kv_u64(mut out, true, "next_seq", st.next_seq)
+        json_push_kv_u64(mut out, true, "count", redacted_lines.len())
+        if !eff_tag.is_empty() {
+            json_push_kv_str(mut out, true, "tag", eff_tag)
+        }
+        if !saved_path.is_empty() {
+            json_push_kv_str(mut out, true, "output_path", saved_path)
+        }
+        out.push_str(",\"lines\":[")
+        for i in 0u64..redacted_lines.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, redacted_lines[i])
+        }
+        out.push_str("],\"entries\":[")
+        for i in 0u64..parsed_entries.len() {
+            let e = parsed_entries[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            json_push_kv_u64(mut out, false, "seq", e.seq)
+            json_push_kv_str(mut out, true, "timestamp", e.timestamp)
+            json_push_kv_u64(mut out, true, "pid", e.pid.to_u64())
+            json_push_kv_u64(mut out, true, "tid", e.tid.to_u64())
+            json_push_kv_str(mut out, true, "level", e.level)
+            json_push_kv_str(mut out, true, "tag", e.tag)
+            json_push_kv_str(mut out, true, "message", e.message)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported logcat action '${action}'; expected status, start, read, stop, or clear.")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Screen Recording (`record_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct RsRecordState {
+    pub recording: bool = false
+    pub pid: u64 = 0
+    pub remote_path: str = "/sdcard/aa_rec.mp4"
+    pub time_limit_s: u64 = 60
+    pub started_at: str = ""
+    pub stopped_at: str = ""
+}
+
+priv fn rs_load_record_state(runtime_dir: str) -> RsRecordState needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "record_state.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return RsRecordState {} }
+    try {
+        std.json.decode<RsRecordState>(text)?
+    } catch {
+        std.json.Bad { .. } => RsRecordState {},
+    }
+}
+
+priv fn rs_save_record_state(runtime_dir: str, st: RsRecordState) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let encoded = std.json.encode<RsRecordState>(st)
+    rs_write_file_text(path_join(runtime_dir, "record_state.json"), encoded)?
+}
+
+priv fn rs_build_mock_mp4_bytes() -> Vec<u8> {
+    // Minimal valid ISO-BMFF ftyp (`isom`) + empty `moov` container header
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_u32_be(24u32)
+    out.push_str("ftyp")
+    out.push_str("isom")
+    out.push_u32_be(512u32)
+    out.push_str("isom")
+    out.push_str("mp41")
+    out.push_u32_be(8u32)
+    out.push_str("moov")
+    out.into_vec()
+}
+
+/// Control Android `screenrecord` lifecycle (`status`, `start`, `stop`) and optional pull.
+pub fn AndroidClient.record_json(
+    c: AndroidClient,
+    action: str,
+    time_limit_s: u64,
+    output_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff_act = if act.is_empty() { "status" } else { act }
+    let st = rs_load_record_state(c.policy.runtime_dir)?
+
+    if eff_act == "status" {
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "status")
+        json_push_kv_bool(mut out, true, "recording", st.recording)
+        json_push_kv_u64(mut out, true, "pid", st.pid)
+        json_push_kv_str(mut out, true, "remote_path", st.remote_path)
+        json_push_kv_u64(mut out, true, "time_limit_s", st.time_limit_s)
+        json_push_kv_str(mut out, true, "started_at", st.started_at)
+        json_push_kv_str(mut out, true, "stopped_at", st.stopped_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "start" {
+        rs_enforce_mutation_gates(c)?
+        let eff_limit = if time_limit_s == 0u64 { 60u64 } else { std.num.clamp<u64>(time_limit_s, 1u64, 180u64) }
+        let remote = "/sdcard/aa_rec.mp4"
+        let pid: u64 = 0u64
+        if c.mode == .Adb {
+            let cmd = "screenrecord --time-limit ${eff_limit} ${remote} >/dev/null 2>&1 & echo $!"
+            let raw = try {
+                c.adb.shell(cmd)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            for line in raw.lines() {
+                if parse_u64_opt(line.trim()) is .Some(p) {
+                    pid = p
+                    break
+                }
+            }
+        } else {
+            pid = 4242u64
+        }
+
+        st.recording = true
+        st.pid = pid
+        st.remote_path = remote.clone()
+        st.time_limit_s = eff_limit
+        st.started_at = wall_now_iso()
+        rs_save_record_state(c.policy.runtime_dir, st)?
+
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "start")
+        json_push_kv_bool(mut out, true, "recording", true)
+        json_push_kv_u64(mut out, true, "pid", pid)
+        json_push_kv_str(mut out, true, "remote_path", remote)
+        json_push_kv_u64(mut out, true, "time_limit_s", eff_limit)
+        json_push_kv_str(mut out, true, "started_at", st.started_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff_act == "stop" {
+        rs_enforce_mutation_gates(c)?
+        let remote = if st.remote_path.trim().is_empty() { "/sdcard/aa_rec.mp4" } else { st.remote_path.clone() }
+        if c.mode == .Adb {
+            let kill_cmd = if st.pid > 0u64 {
+                "kill -INT ${st.pid} 2>/dev/null || pkill -INT screenrecord || true"
+            } else {
+                "pkill -INT screenrecord || true"
+            }
+            try {
+                let _ = c.adb.shell(kill_cmd)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        }
+
+        let saved_path = ""
+        let pulled_bytes: u64 = 0u64
+        let sha = ""
+        if output_path is .Some(op) {
+            if !op.trim().is_empty() {
+                let out_clean = rs_validate_local_path(op, enforce_mcp_confinement)?
+                let data: Vec<u8> = if c.mode == .Adb {
+                    try {
+                        c.adb.sync_recv(remote, RS_RECORD_MAX_BYTES)?
+                    } catch {
+                        e => fail map_protocol_error(e, false),
+                    }
+                } else {
+                    rs_build_mock_mp4_bytes()
+                }
+                rs_write_file_bytes(out_clean, data.view_of())?
+                pulled_bytes = data.len()
+                sha = try {
+                    aa_ffi.sha256_hex(data.view_of())?
+                } catch {
+                    e => fail rs_map_ffi_err(e, "record sha256"),
+                }
+                saved_path = out_clean
+            }
+        }
+
+        st.recording = false
+        st.pid = 0u64
+        st.stopped_at = wall_now_iso()
+        rs_save_record_state(c.policy.runtime_dir, st)?
+
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "stop")
+        json_push_kv_bool(mut out, true, "recording", false)
+        json_push_kv_str(mut out, true, "remote_path", remote)
+        json_push_kv_str(mut out, true, "stopped_at", st.stopped_at)
+        if !saved_path.is_empty() {
+            json_push_kv_str(mut out, true, "output_path", saved_path)
+            json_push_kv_u64(mut out, true, "bytes", pulled_bytes)
+            json_push_kv_str(mut out, true, "sha256", sha)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported record action '${action}'; expected status, start, or stop.")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Do Not Disturb (`dnd_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_parse_dnd_mode(raw: str) -> str {
+    let low = ascii_lower(raw.trim())
+    if low.contains("zen_mode_off") || low.contains("mode: off") || low == "off" || low == "0" {
+        return "off"
+    }
+    if low.contains("zen_mode_important_interruptions") || low.contains("priority") || low == "1" {
+        return "priority"
+    }
+    if low.contains("zen_mode_no_interruptions") || low.contains("total silence") || low.contains("none") || low == "2" {
+        return "none"
+    }
+    if low.contains("zen_mode_alarms") || low.contains("alarms") || low == "3" {
+        return "alarms"
+    }
+    if low.contains("on") {
+        return "on"
+    }
+    "unknown"
+}
+
+/// Query or mutate Android Do Not Disturb (`status`, `on`, `off`, `priority`, `alarms`, `none`).
+pub fn AndroidClient.dnd_json(
+    mut c: AndroidClient,
+    action: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+
+    if eff == "status" {
+        let mode_val = if c.mode == .Adb {
+            let raw = try {
+                c.adb.shell("cmd notification get_dnd")?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            rs_parse_dnd_mode(raw)
+        } else {
+            c.mock_dnd.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "status")
+        json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+        json_push_kv_str(mut out, true, "dnd", mode_val)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "on" || eff == "off" || eff == "priority" || eff == "alarms" || eff == "none" {
+        rs_enforce_mutation_gates(c)?
+        if c.mode == .Adb {
+            try {
+                let _ = c.adb.shell("cmd notification set_dnd ${eff}")?
+            } catch {
+                e => fail map_protocol_error(e, true),
+            }
+        }
+        c.mock_dnd = eff.clone()
+        c.journal.push("dnd:${eff}")
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+        json_push_kv_str(mut out, true, "dnd", c.mock_dnd)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported dnd action '${action}'; expected status, on, off, priority, alarms, or none.")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Device Connection & Wireless ADB Pairing (`connect_json`)
+// ---------------------------------------------------------------------------
+
+/// List connected ADB/USB devices or run wireless ADB `connect`, `disconnect`, or `pair`.
+pub fn AndroidClient.connect_json(
+    c: AndroidClient,
+    action: str,
+    endpoint: str,
+    pairing_code: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "list" } else { act }
+
+    if eff == "list" {
+        let usb_ifs: Vec<aa_protocol.UsbAdbInterfaceInfo> = try {
+            aa_protocol.discover_usb_adb_interfaces()?
+        } catch {
+            _ => [],
+        }
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "list")
+        json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+        out.push_str(",\"devices\":[")
+        if c.mode == .Mock {
+            out.push_str("{\"serial\":\"mock-emulator-5554\",\"status\":\"device\",\"model\":\"Pixel_Mock\",\"transport\":\"emulator\"}")
+        } else {
+            let devs = try {
+                c.adb.devices()?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            for i in 0u64..devs.len() {
+                let d = devs[i]
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('{')
+                json_push_kv_str(mut out, false, "serial", d.serial)
+                json_push_kv_str(mut out, true, "status", d.status.as_str())
+                json_push_kv_str(mut out, true, "model", d.model)
+                json_push_kv_str(mut out, true, "transport", d.transport_kind)
+                out.push_byte('}')
+            }
+        }
+        out.push_str("],\"usb_interfaces\":[")
+        for i in 0u64..usb_ifs.len() {
+            let u = usb_ifs[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            json_push_kv_u64(mut out, false, "bus", u.bus.to_u64())
+            json_push_kv_u64(mut out, true, "address", u.address.to_u64())
+            json_push_kv_u64(mut out, true, "vendor_id", u.vendor_id.to_u64())
+            json_push_kv_u64(mut out, true, "product_id", u.product_id.to_u64())
+            json_push_kv_i64(mut out, true, "interface", u.interface_num.to_i64())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    if eff == "connect" {
+        rs_enforce_mutation_gates(c)?
+        let ep = endpoint.trim()
+        if ep.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "connect requires a non-empty endpoint (host:port).")
+        }
+        let detail = if c.mode == .Adb {
+            let raw = try {
+                c.adb.host_connect(ep)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            let cls = aa_protocol.classify_adb_connect_output(raw)
+            if cls.starts_with("error:") {
+                fail CoreError.coded("ADB_CONNECT_FAILED", "ADB connect failed for ${ep}: ${raw.trim()}")
+            }
+            raw.trim()
+        } else {
+            ensure_dir_exists(c.policy.runtime_dir)?
+            rs_write_file_text(path_join(c.policy.runtime_dir, "mock_connect_endpoint.txt"), ep)?
+            "connected to ${ep}"
+        }
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "connect")
+        json_push_kv_str(mut out, true, "endpoint", ep)
+        json_push_kv_str(mut out, true, "detail", detail)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "disconnect" {
+        rs_enforce_mutation_gates(c)?
+        let ep = endpoint.trim()
+        let detail = if c.mode == .Adb {
+            let raw = try {
+                c.adb.host_disconnect(ep)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            raw.trim()
+        } else {
+            let p = path_join(c.policy.runtime_dir, "mock_connect_endpoint.txt")
+            let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+            if exists {
+                let _ = try { std.sys.Fs.remove(p)? } catch { _ => {} }
+            }
+            if ep.is_empty() { "disconnected everything" } else { "disconnected ${ep}" }
+        }
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "disconnect")
+        json_push_kv_str(mut out, true, "endpoint", ep)
+        json_push_kv_str(mut out, true, "detail", detail)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "pair" {
+        rs_enforce_mutation_gates(c)?
+        let ep = endpoint.trim()
+        let code = pairing_code.trim()
+        if ep.is_empty() || code.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "pair requires both endpoint and pairing_code.")
+        }
+        let detail = if c.mode == .Adb {
+            let raw = try {
+                c.adb.host_pair(ep, code)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            if !aa_protocol.adb_pair_succeeded(raw) {
+                fail CoreError.coded("ADB_PAIR_FAILED", "Wireless ADB pairing failed for ${ep}.")
+            }
+            "Successfully paired to ${ep}"
+        } else {
+            "Successfully paired to ${ep}"
+        }
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "pair")
+        json_push_kv_str(mut out, true, "endpoint", ep)
+        json_push_kv_bool(mut out, true, "paired", true)
+        json_push_kv_str(mut out, true, "detail", detail)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported connect action '${action}'; expected list, connect, disconnect, or pair.")
+}
+
+// ---------------------------------------------------------------------------
+// 7. Encrypted Secret Vault & Blind `fill_secret_json`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct RsEncryptedVault {
+    pub version: u32 = 1
+    pub salt_hex: str = ""
+    pub nonce_hex: str = ""
+    pub ciphertext_hex: str = ""
+}
+
+@derive(Eq, Show)
+priv struct RsSecretEntry {
+    pub alias: str
+    pub value: str
+}
+
+priv fn rs_normalize_secret_alias(alias: str) -> str {
+    ascii_lower(alias.trim())
+}
+
+priv fn rs_env_secret_name(alias: str) -> str {
+    let bs: [u8] = alias.trim()
+    let out = std.bytes.Bytes.with_capacity(bs.len + 22)
+    out.push_str("AGENT_ANDROID_SECRET_")
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else if is_ascii_alnum(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn rs_load_or_create_vault_ikm(runtime_dir: str, create_if_missing: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if std.sys.Env.var("AGENT_ANDROID_SECRET_KEY") is .Some(env_k) {
+        let t = env_k.trim()
+        if !t.is_empty() {
+            return rs_str_to_vec_u8(t)
+        }
+    }
+    let key_path = path_join(runtime_dir, "secrets.key")
+    if rs_read_text_opt(key_path)? is .Some(hex_txt) {
+        let trimmed = hex_txt.trim()
+        if !trimmed.is_empty() {
+            let decoded = try {
+                std.enc.hex_decode_vec(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail CoreError.coded("CRYPTO_ERROR", "Corrupted secrets.key hex encoding."),
+            }
+            if !decoded.is_empty() { return move decoded }
+        }
+    }
+    if !create_if_missing {
+        return []
+    }
+    let raw = try {
+        aa_ffi.rand_bytes(32u64)?
+    } catch {
+        e => fail rs_map_ffi_err(e, "generate vault key"),
+    }
+    let hex = aa_ffi.hex_lower(raw.view_of())
+    ensure_dir_exists(runtime_dir)?
+    rs_write_file_text(key_path, hex)?
+    move raw
+}
+
+priv fn rs_encode_secret_entries(entries: [RsSecretEntry]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(entries.len * 64 + 16)
+    out.push_str("{\"entries\":[")
+    for i in 0u64..entries.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "alias", entries[i].alias)
+        json_push_kv_str(mut out, true, "value", entries[i].value)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+priv fn rs_decode_secret_entries(raw_json: str) -> Vec<RsSecretEntry> fails { CoreError } {
+    let doc = try {
+        std.json.Doc.parse(raw_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("CRYPTO_ERROR", "Corrupted secret vault plaintext JSON."),
+    }
+    let root = doc.root()
+    let entries: Vec<RsSecretEntry> = []
+    if root.get("entries") is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                let al = rs_node_str(item, "alias", "")
+                let val = rs_node_str(item, "value", "")
+                if !al.is_empty() {
+                    entries.push(RsSecretEntry { alias: al, value: val })
+                }
+            }
+        }
+    }
+    entries
+}
+
+priv fn rs_load_vault_entries(runtime_dir: str) -> Vec<RsSecretEntry> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let vault_path = path_join(runtime_dir, "secrets.enc")
+    let .Some(text) = rs_read_text_opt(vault_path)? else { return [] }
+    let env_box = try {
+        std.json.decode<RsEncryptedVault>(text)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("CRYPTO_ERROR", "Corrupted secrets.enc envelope."),
+    }
+    let ikm = rs_load_or_create_vault_ikm(runtime_dir, false)?
+    if ikm.is_empty() {
+        fail CoreError.coded("CRYPTO_ERROR", "Secret vault exists but master key is unavailable.")
+    }
+    let salt = try { std.enc.hex_decode_vec(env_box.salt_hex)? } catch { std.Malformed { .. } => fail CoreError.coded("CRYPTO_ERROR", "Invalid vault salt hex.") }
+    let nonce = try { std.enc.hex_decode_vec(env_box.nonce_hex)? } catch { std.Malformed { .. } => fail CoreError.coded("CRYPTO_ERROR", "Invalid vault nonce hex.") }
+    let ct = try { std.enc.hex_decode_vec(env_box.ciphertext_hex)? } catch { std.Malformed { .. } => fail CoreError.coded("CRYPTO_ERROR", "Invalid vault ciphertext hex.") }
+    let key = try {
+        aa_ffi.hkdf_sha256(ikm.view_of(), salt.view_of(), RS_SECRETS_AAD, 32u64)?
+    } catch {
+        e => fail rs_map_ffi_err(e, "vault hkdf"),
+    }
+    let pt = try {
+        aa_ffi.aes256_gcm_open(key.view_of(), nonce.view_of(), RS_SECRETS_AAD, ct.view_of())?
+    } catch {
+        e => fail rs_map_ffi_err(e, "vault decrypt"),
+    }
+    let pt_str = std.text.from_utf8_lossy(pt.view_of())
+    rs_decode_secret_entries(pt_str)?
+}
+
+priv fn rs_save_vault_entries(runtime_dir: str, entries: [RsSecretEntry]) needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let ikm = rs_load_or_create_vault_ikm(runtime_dir, true)?
+    let salt = try { aa_ffi.rand_bytes(16u64)? } catch { e => fail rs_map_ffi_err(e, "vault salt") }
+    let nonce = try { aa_ffi.rand_bytes(12u64)? } catch { e => fail rs_map_ffi_err(e, "vault nonce") }
+    let key = try {
+        aa_ffi.hkdf_sha256(ikm.view_of(), salt.view_of(), RS_SECRETS_AAD, 32u64)?
+    } catch {
+        e => fail rs_map_ffi_err(e, "vault hkdf"),
+    }
+    let pt = rs_encode_secret_entries(entries)
+    let ct = try {
+        aa_ffi.aes256_gcm_seal(key.view_of(), nonce.view_of(), RS_SECRETS_AAD, pt.view_of())?
+    } catch {
+        e => fail rs_map_ffi_err(e, "vault encrypt"),
+    }
+    let env_box = RsEncryptedVault {
+        version: 1u32,
+        salt_hex: aa_ffi.hex_lower(salt.view_of()),
+        nonce_hex: aa_ffi.hex_lower(nonce.view_of()),
+        ciphertext_hex: aa_ffi.hex_lower(ct.view_of()),
+    }
+    let encoded = std.json.encode<RsEncryptedVault>(env_box)
+    rs_write_file_text(path_join(runtime_dir, "secrets.enc"), encoded)?
+}
+
+/// Store a secret alias in `<runtime_dir>/secrets.enc` encrypted with OpenSSL HKDF-SHA256 + AES-256-GCM.
+/// Never echoes the secret value in output or errors.
+pub fn store_secret_json(
+    runtime_dir: str,
+    alias: str,
+    value: str,
+) -> str needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let norm = rs_normalize_secret_alias(alias)
+    if norm.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Secret alias must not be empty.")
+    }
+    if value.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Secret value must not be empty.")
+    }
+    let entries = rs_load_vault_entries(runtime_dir)?
+    let next_entries: Vec<RsSecretEntry> = Vec.with_capacity(entries.len() + 1u64)
+    let updated = false
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.alias == norm {
+            next_entries.push(RsSecretEntry { alias: norm.clone(), value: value.clone() })
+            updated = true
+        } else {
+            next_entries.push(RsSecretEntry { alias: e.alias.clone(), value: e.value.clone() })
+        }
+    }
+    if !updated {
+        next_entries.push(RsSecretEntry { alias: norm.clone(), value: value.clone() })
+    }
+    rs_save_vault_entries(runtime_dir, next_entries.view_of())?
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_bool(mut out, true, "stored", true)
+    json_push_kv_str(mut out, true, "alias", norm)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Blindly inject a secret resolved from `<runtime_dir>/secrets.enc` or `AGENT_ANDROID_SECRET_<ALIAS>`.
+/// Enforces mutation gates and `ControlLock.admit(..., .Secret, ...)` (NEVER cold-auto-acquires)
+/// and NEVER logs or echoes the raw secret value.
+pub fn AndroidClient.fill_secret_json(
+    mut c: AndroidClient,
+    alias: str,
+    target_ref: str,
+    selector: str,
+    session_key: str,
+    control_epoch: Option<u64>,
+    lock_policy: LockPolicy,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let norm = rs_normalize_secret_alias(alias)
+    if norm.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Secret alias must not be empty.")
+    }
+    rs_enforce_mutation_gates(c)?
+    let eff_policy = LockPolicy.max_strictness(c.lock_policy, lock_policy)
+    let _ = ControlLock.new(c.policy.runtime_dir).admit(eff_policy, .Secret, session_key, control_epoch)?
+
+    let resolved: Option<str> = .None
+    let vault_entries = rs_load_vault_entries(c.policy.runtime_dir)?
+    for i in 0u64..vault_entries.len() {
+        if vault_entries[i].alias == norm {
+            resolved = .Some(vault_entries[i].value.clone())
+            break
+        }
+    }
+    if resolved.is_none() {
+        let env_name = rs_env_secret_name(alias)
+        if std.sys.Env.var(env_name) is .Some(ev) {
+            if !ev.is_empty() {
+                resolved = .Some(ev)
+            }
+        }
+    }
+    let .Some(secret_val) = resolved else {
+        fail CoreError.policy("SECRET_NOT_FOUND", "Secret alias '${norm}' not found in vault or environment.")
+    }
+
+    if !target_ref.trim().is_empty() || !selector.trim().is_empty() {
+        let _ = c.act_json("tap", target_ref, selector, 0i64, 0i64, "", "", false, 0u64)?
+    }
+
+    if c.mode == .Adb {
+        let escaped = aa_protocol.escape_adb_input_text(secret_val)
+        let res = try {
+            let _ = c.adb.shell("input text ${escaped}")?
+            true
+        } catch {
+            _ => false,
+        }
+        if !res {
+            c.tainted = true
+            fail CoreError.unknown("SECRET_INJECT_FAILED", "Failed to inject secret for alias '${norm}' over ADB.")
+        }
+    } else {
+        c.mock_typed_text = "[REDACTED]"
+    }
+    c.journal.push("fill_secret:${norm}")
+
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+    json_push_kv_str(mut out, true, "alias", norm)
+    json_push_kv_bool(mut out, true, "injected", true)
+    json_push_kv_bool(mut out, true, "redacted", true)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 8. Audio Inspection & WAV PCM16 RMS dBFS (`audio_listen_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_extract_wav_pcm(wav: [u8]) -> Vec<u8> {
+    if wav.len < 12 { return [] }
+    let pos: u64 = 12
+    while pos + 8 <= wav.len {
+        let size = std.bytes.load_u32_le(wav, pos + 4).to_u64()
+        let body = pos + 8
+        if body > wav.len { return [] }
+        if wav[pos] == 'd' && wav[pos + 1] == 'a' && wav[pos + 2] == 't' && wav[pos + 3] == 'a' {
+            let avail = wav.len - body
+            let actual = if size < avail { size } else { avail }
+            let out = std.bytes.Bytes.with_capacity(actual)
+            out.push_bytes(wav[body..body + actual])
+            return out.into_vec()
+        }
+        let step = size + (size & 1u64)
+        if step > wav.len - body { break }
+        pos = body + step
+    }
+    []
+}
+
+/// Inspect audio levels from a local PCM16 WAV file (real RMS dBFS & silence detection)
+/// or live Android `dumpsys audio` stream state.
+pub fn AndroidClient.audio_listen_json(
+    c: AndroidClient,
+    wav_path: Option<str>,
+    duration_s: u64,
+) -> str needs { std.sys.Net, std.sys.Fs } fails { CoreError } {
+    if wav_path is .Some(wp) {
+        if !wp.trim().is_empty() {
+            let clean = wp.trim()
+            let raw = try {
+                std.sys.Fs.read(clean)?
+            } catch {
+                e => fail map_io_error(e, "Failed to read WAV file ${clean}"),
+            }
+            let .Some(hdr) = aa_protocol.parse_wav_header(raw.view_of()) else {
+                fail CoreError.coded("AUDIO_PARSE_ERROR", "File '${clean}' is not a valid PCM16 RIFF/WAVE file.")
+            }
+            let pcm = rs_extract_wav_pcm(raw.view_of())
+            let rms_db = aa_protocol.compute_rms_dbfs(pcm.view_of())
+            let silence = rms_db <= -50.0
+            let out = std.bytes.Bytes.with_capacity(256)
+            out.push_byte('{')
+            json_push_kv_bool(mut out, false, "ok", true)
+            json_push_kv_str(mut out, true, "source", "wav")
+            json_push_kv_str(mut out, true, "wav_path", clean)
+            json_push_kv_u64(mut out, true, "sample_rate", hdr.sample_rate.to_u64())
+            json_push_kv_u64(mut out, true, "channels", hdr.channels.to_u64())
+            json_push_kv_u64(mut out, true, "bits_per_sample", hdr.bits_per_sample.to_u64())
+            json_push_kv_u64(mut out, true, "data_bytes", pcm.len())
+            json_push_kv_raw(mut out, true, "rms_dbfs", rs_format_f64_2dp(rms_db))
+            json_push_kv_bool(mut out, true, "silence_detected", silence)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+    }
+
+    let eff_dur = if duration_s == 0u64 { 3u64 } else { duration_s }
+    if c.mode == .Adb {
+        let raw = try {
+            c.adb.shell("dumpsys audio | head -n 120")?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        let active_streams: Vec<str> = []
+        let muted = false
+        let recording_active = false
+        let current_stream = ""
+        for line in raw.lines() {
+            let trimmed = line.trim()
+            let low = ascii_lower(trimmed)
+            if trimmed.starts_with("- STREAM_") {
+                current_stream = trimmed.replace("- ", "").replace(":", "")
+            } else if low.contains("muted: true") {
+                muted = true
+            } else if low.contains("state:started") || low.contains("isactive=true") || low.contains("playback active") {
+                if !current_stream.is_empty() {
+                    active_streams.push(current_stream.clone())
+                } else {
+                    active_streams.push("STREAM_ACTIVE")
+                }
+            } else if low.contains("audio recording") && low.contains("active") {
+                recording_active = true
+            }
+        }
+        let silent = active_streams.is_empty() && !recording_active
+        let out = std.bytes.Bytes.with_capacity(320)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "source", "adb_dumpsys")
+        json_push_kv_u64(mut out, true, "duration_s", eff_dur)
+        json_push_kv_bool(mut out, true, "muted", muted)
+        json_push_kv_bool(mut out, true, "recording_active", recording_active)
+        json_push_kv_bool(mut out, true, "silence_detected", silent)
+        out.push_str(",\"active_streams\":[")
+        for i in 0u64..active_streams.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, active_streams[i])
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(224)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "source", "mock")
+    json_push_kv_u64(mut out, true, "duration_s", eff_dur)
+    json_push_kv_bool(mut out, true, "muted", false)
+    json_push_kv_bool(mut out, true, "recording_active", false)
+    json_push_kv_raw(mut out, true, "rms_dbfs", "-42.50")
+    json_push_kv_bool(mut out, true, "silence_detected", false)
+    json_push_kv_raw(mut out, true, "active_streams", "[\"STREAM_MUSIC\"]")
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 9. VLM Visual Assert / Query / Ground (HTTPS TLS + Loopback HTTP)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv struct RsParsedUrl {
+    pub is_https: bool
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+priv fn rs_is_loopback_host(host: str) -> bool {
+    let low = ascii_lower(host.trim())
+    low == "localhost" || low == "127.0.0.1" || low == "::1" || low == "[::1]"
+}
+
+priv fn rs_parse_http_url(raw_url: str) -> RsParsedUrl fails { CoreError } {
+    let u = raw_url.trim()
+    let is_https = false
+    let rest = ""
+    if u.starts_with("https://") {
+        is_https = true
+        let bs: [u8] = u
+        rest = slice_str(bs, 8u64, bs.len)
+    } else if u.starts_with("http://") {
+        is_https = false
+        let bs: [u8] = u
+        rest = slice_str(bs, 7u64, bs.len)
+    } else {
+        fail CoreError.policy("VLM_INSECURE_URL", "VLM URL must start with https:// or loopback http://.")
+    }
+
+    let rbs: [u8] = rest
+    let slash_pos = rbs.len
+    for i in 0u64..rbs.len {
+        if rbs[i] == '/' {
+            slash_pos = i
+            break
+        }
+    }
+    let authority = slice_str(rbs, 0u64, slash_pos)
+    let path_part = if slash_pos < rbs.len { slice_str(rbs, slash_pos, rbs.len) } else { "" }
+
+    let host = ""
+    let port: u16 = if is_https { 443u16 } else { 80u16 }
+    let abs: [u8] = authority
+    if abs.len > 0 && abs[0] == '[' {
+        // IPv6 literal [::1]:8080
+        let close_b: u64 = 0u64
+        let found_close = false
+        for i in 1u64..abs.len {
+            if abs[i] == ']' { close_b = i; found_close = true; break }
+        }
+        if !found_close {
+            fail CoreError.coded("INVALID_PARAMS", "Malformed IPv6 host in VLM URL.")
+        }
+        host = slice_str(abs, 1u64, close_b)
+        if close_b + 2 <= abs.len && abs[close_b + 1] == ':' {
+            let p_str = slice_str(abs, close_b + 2, abs.len)
+            let .Some(p64) = parse_u64_opt(p_str) else {
+                fail CoreError.coded("INVALID_PARAMS", "Invalid port in VLM URL.")
+            }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail CoreError.coded("INVALID_PARAMS", "Port out of range in VLM URL.")
+            }
+            port = p64.to_u16()
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        for i in 0u64..abs.len {
+            if abs[i] == ':' { colon_pos = .Some(i); break }
+        }
+        if colon_pos is .Some(cp) {
+            host = slice_str(abs, 0u64, cp)
+            let p_str = slice_str(abs, cp + 1, abs.len)
+            let .Some(p64) = parse_u64_opt(p_str) else {
+                fail CoreError.coded("INVALID_PARAMS", "Invalid port in VLM URL.")
+            }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail CoreError.coded("INVALID_PARAMS", "Port out of range in VLM URL.")
+            }
+            port = p64.to_u16()
+        } else {
+            host = authority.clone()
+        }
+    }
+
+    if host.trim().is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Empty host in VLM URL.")
+    }
+    if !is_https && !rs_is_loopback_host(host) {
+        fail CoreError.policy(
+            "VLM_INSECURE_URL",
+            "Refusing non-loopback plain HTTP VLM endpoint '${host}'; use https:// or localhost.",
+        )
+    }
+
+    let endpoint_path = if path_part.ends_with("/chat/completions") {
+        path_part
+    } else if path_part.is_empty() || path_part == "/" {
+        "/v1/chat/completions"
+    } else if path_part.ends_with("/") {
+        "${path_part}chat/completions"
+    } else {
+        "${path_part}/chat/completions"
+    }
+
+    RsParsedUrl { is_https, host, port, path: endpoint_path }
+}
+
+priv fn rs_decode_http_chunked(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len)
+    let pos: u64 = 0u64
+    let crlf: [u8] = "\r\n"
+    while pos < body.len {
+        let .Some(line_end) = rs_find_bytes_subslice(body, crlf, pos) else { break }
+        let hex_line = slice_str(body, pos, line_end).trim()
+        // Strip optional chunk extensions after ';'
+        let h_bs: [u8] = hex_line
+        let semi = h_bs.len
+        for i in 0u64..h_bs.len {
+            if h_bs[i] == ';' { semi = i; break }
+        }
+        let hex_clean = slice_str(h_bs, 0u64, semi).trim()
+        let chunk_len: u64 = 0u64
+        let valid_hex = !hex_clean.is_empty()
+        let cbs: [u8] = hex_clean
+        for b in cbs {
+            if b >= '0' && b <= '9' {
+                chunk_len = (chunk_len << 4) | (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                chunk_len = (chunk_len << 4) | ((b - 'a').to_u64() + 10u64)
+            } else if b >= 'A' && b <= 'F' {
+                chunk_len = (chunk_len << 4) | ((b - 'A').to_u64() + 10u64)
+            } else {
+                valid_hex = false
+                break
+            }
+        }
+        if !valid_hex || chunk_len == 0u64 { break }
+        let data_start = line_end + 2u64
+        if data_start + chunk_len > body.len {
+            out.push_bytes(body[data_start..body.len])
+            break
+        }
+        out.push_bytes(body[data_start..data_start + chunk_len])
+        pos = data_start + chunk_len
+        if pos + 2 <= body.len && body[pos] == '\r' && body[pos + 1] == '\n' {
+            pos += 2u64
+        }
+    }
+    out.into_vec()
+}
+
+priv fn rs_parse_http_response(raw: [u8]) -> (u64, str) fails { CoreError } {
+    let sep: [u8] = "\r\n\r\n"
+    let .Some(hdr_end) = rs_find_bytes_subslice(raw, sep, 0u64) else {
+        fail CoreError.coded("VLM_PROTOCOL_ERROR", "Malformed HTTP response from VLM endpoint.")
+    }
+    let hdr_text = std.text.from_utf8_lossy(raw[0u64..hdr_end])
+    let body_raw = raw[hdr_end + 4u64..raw.len]
+
+    let status: u64 = 0u64
+    let is_chunked = false
+    let first = true
+    for line in hdr_text.lines() {
+        let t = line.trim()
+        if first {
+            first = false
+            let parts = t.split(" ")
+            if parts.len() >= 2 {
+                status = parse_u64_opt(parts[1]) ?? 0u64
+            }
+        } else {
+            let low = ascii_lower(t)
+            if low.starts_with("transfer-encoding:") && low.contains("chunked") {
+                is_chunked = true
+            }
+        }
+    }
+    let body_text = if is_chunked {
+        let dec = rs_decode_http_chunked(body_raw)
+        std.text.from_utf8_lossy(dec.view_of())
+    } else {
+        std.text.from_utf8_lossy(body_raw)
+    }
+    (status, body_text)
+}
+
+priv fn rs_http_post_vlm(
+    parsed: RsParsedUrl,
+    api_key: str,
+    body_json: str,
+) -> (u64, str) needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    let req = std.bytes.Bytes.with_capacity(body_json.len() + 256)
+    req.push_str("POST ")
+    req.push_str(parsed.path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(parsed.host)
+    if (parsed.is_https && parsed.port != 443u16) || (!parsed.is_https && parsed.port != 80u16) {
+        req.push_byte(':')
+        req.push_u64(parsed.port.to_u64())
+    }
+    req.push_str("\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\n")
+    if !api_key.trim().is_empty() {
+        req.push_str("Authorization: Bearer ")
+        req.push_str(api_key.trim())
+        req.push_str("\r\n")
+    }
+    req.push_str("Content-Length: ")
+    req.push_u64(body_json.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(body_json)
+    let req_bytes = req.into_vec()
+
+    let raw_resp: Vec<u8> = if parsed.is_https {
+        let h = try {
+            aa_ffi.tls_connect_verified(parsed.host, parsed.port)?
+        } catch {
+            e => fail rs_map_ffi_err(e, "VLM TLS connect"),
+        }
+        let tls_res = try {
+            aa_ffi.tls_write_all(h, req_bytes.view_of())?
+            let data = aa_ffi.tls_read_to_end(h, RS_VLM_MAX_RESPONSE_BYTES)?
+            Result.Ok<Vec<u8>, aa_ffi.FfiError>(move data)
+        } catch {
+            e => Result.Err<Vec<u8>, aa_ffi.FfiError>(move e),
+        }
+        aa_ffi.tls_close(h)
+        match tls_res {
+            .Ok(v) => v,
+            .Err(e) => fail rs_map_ffi_err(e, "VLM TLS I/O"),
+        }
+    } else {
+        let addr = if ascii_lower(parsed.host) == "localhost" {
+            std.sys.SocketAddr.localhost(parsed.port)
+        } else if parsed.host == "::1" {
+            std.sys.SocketAddr.localhost_v6(parsed.port)
+        } else {
+            try {
+                std.sys.SocketAddr.parse_ip(parsed.host, parsed.port)?
+            } catch {
+                std.Malformed { .. } => fail CoreError.coded("VLM_CONNECT_ERROR", "Invalid loopback VLM IP: ${parsed.host}"),
+            }
+        }
+        let fd = try {
+            std.sys.Net.connect(addr, .None)?
+        } catch {
+            e => fail map_io_error(e, "VLM HTTP connect failed"),
+        }
+        let net_res = try {
+            std.sys.Net.send(fd, req_bytes.view_of())?
+            let acc = std.bytes.Bytes.new()
+            while acc.len() < RS_VLM_MAX_RESPONSE_BYTES {
+                let got = std.sys.Net.recv(fd, mut acc)?
+                if got == 0u64 { break }
+            }
+            Result.Ok<Vec<u8>, std.sys.IoError>(acc.into_vec())
+        } catch {
+            e => Result.Err<Vec<u8>, std.sys.IoError>(move e),
+        }
+        std.sys.Net.close_quiet(move fd)
+        match net_res {
+            .Ok(v) => v,
+            .Err(e) => fail map_io_error(e, "VLM HTTP I/O failed"),
+        }
+    }
+
+    rs_parse_http_response(raw_resp.view_of())?
+}
+
+priv fn rs_vlm_extract_content(resp_body: str) -> str {
+    let parsed = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(resp_body)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    if parsed is .Ok(doc) {
+        let root = doc.root()
+        if root.get("choices") is .Some(choices) {
+            if choices.at(0u64) is .Some(first) {
+                if first.get("message") is .Some(msg) {
+                    if msg.get("content") is .Some(cnode) {
+                        if cnode.as_str() is .Some(s) { return s }
+                    }
+                }
+            }
+        }
+        if root.get("content") is .Some(c2) {
+            if c2.as_str() is .Some(s) { return s }
+        }
+    }
+    resp_body.trim()
+}
+
+priv fn rs_extract_json_object_slice(text: str) -> Option<str> {
+    let bs: [u8] = text
+    let start: Option<u64> = .None
+    let end: u64 = 0u64
+    for i in 0u64..bs.len {
+        if bs[i] == '{' && start.is_none() { start = .Some(i) }
+        if bs[i] == '}' { end = i + 1u64 }
+    }
+    if start is .Some(s) {
+        if end > s { return .Some(slice_str(bs, s, end)) }
+    }
+    .None
+}
+
+priv fn rs_vlm_invoke(
+    c: AndroidClient,
+    system_prompt: str,
+    user_prompt: str,
+    allow_vlm: bool,
+) -> (str, str, u64) needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if !allow_vlm {
+        fail CoreError.policy(
+            "VLM_NOT_CONFIGURED",
+            "VLM calls require allow_vlm=true (--allow-vlm).",
+        )
+    }
+    let url_raw = ""
+    if std.sys.Env.var("AGENT_ANDROID_VLM_URL") is .Some(u1) {
+        if !u1.trim().is_empty() { url_raw = u1.trim() }
+    }
+    if url_raw.is_empty() {
+        if std.sys.Env.var("OPENAI_BASE_URL") is .Some(u2) {
+            if !u2.trim().is_empty() { url_raw = u2.trim() }
+        }
+    }
+    if url_raw.is_empty() {
+        fail CoreError.policy(
+            "VLM_NOT_CONFIGURED",
+            "No VLM URL configured; set AGENT_ANDROID_VLM_URL or OPENAI_BASE_URL.",
+        )
+    }
+    let parsed_url = rs_parse_http_url(url_raw)?
+
+    let api_key = ""
+    if std.sys.Env.var("AGENT_ANDROID_VLM_API_KEY") is .Some(k1) {
+        if !k1.trim().is_empty() { api_key = k1.trim() }
+    }
+    if api_key.is_empty() {
+        if std.sys.Env.var("OPENAI_API_KEY") is .Some(k2) {
+            if !k2.trim().is_empty() { api_key = k2.trim() }
+        }
+    }
+    let model = "gpt-4o-mini"
+    if std.sys.Env.var("AGENT_ANDROID_VLM_MODEL") is .Some(m1) {
+        if !m1.trim().is_empty() { model = m1.trim() }
+    }
+
+    if c.mode == .Adb {
+        let win_raw = try {
+            c.adb.shell("dumpsys window windows")?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        let sec = aa_protocol.parse_flag_secure(win_raw)
+        if sec.flag_secure {
+            fail CoreError.policy(
+                "VLM_FLAG_SECURE_BLOCKED",
+                "Refusing VLM call: foreground window has FLAG_SECURE enabled.",
+            )
+        }
+    }
+
+    let png = c.capture_screenshot_png()?
+    if c.mode == .Adb {
+        let is_blank = try { aa_vision.is_blank_screenshot(png.view_of())? } catch { _ => false }
+        if is_blank {
+            fail CoreError.policy(
+                "VLM_FLAG_SECURE_BLOCKED",
+                "Refusing VLM call: captured screenshot is blank/FLAG_SECURE.",
+            )
+        }
+    }
+
+    let b64 = aa_protocol.base64_encode_std(png.view_of())
+    let body = std.bytes.Bytes.with_capacity(b64.len() + user_prompt.len() + 512)
+    body.push_str("{\"model\":")
+    std.json.push_str(mut body, model)
+    body.push_str(",\"temperature\":0,\"max_tokens\":256,\"messages\":[{\"role\":\"system\",\"content\":")
+    std.json.push_str(mut body, system_prompt)
+    body.push_str("},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut body, user_prompt)
+    body.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,")
+    body.push_str(b64)
+    body.push_str("\"}}]}]}")
+
+    let (status, resp_body) = rs_http_post_vlm(parsed_url, api_key, body.into_str_lossy())?
+    if status < 200u64 || status >= 300u64 {
+        fail CoreError.coded("VLM_HTTP_ERROR", "VLM endpoint returned HTTP status ${status}.")
+    }
+    let content = rs_vlm_extract_content(resp_body)
+    (model, content, status)
+}
+
+/// Evaluate a visual assertion against the live screenshot using an OpenAI-compatible VLM endpoint.
+pub fn AndroidClient.vlm_visual_assert_json(
+    mut c: AndroidClient,
+    prompt: str,
+    allow_vlm: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let sys_p = "You are a UI visual verifier. Respond with compact JSON {\"passed\":true|false,\"reason\":\"...\"}."
+    let (model, answer, status) = rs_vlm_invoke(c, sys_p, prompt, allow_vlm)?
+
+    let passed = false
+    let reason = answer.clone()
+    let parsed_flag = false
+    if rs_extract_json_object_slice(answer) is .Some(js) {
+        let doc_res = try {
+            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(js)?)
+        } catch {
+            e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+        }
+        if doc_res is .Ok(doc) {
+            let root = doc.root()
+            if root.get("passed") is .Some(pn) {
+                if pn.as_bool() is .Some(b) { passed = b; parsed_flag = true }
+            } else if root.get("pass") is .Some(pn2) {
+                if pn2.as_bool() is .Some(b) { passed = b; parsed_flag = true }
+            }
+            let r_txt = rs_node_str(root, "reason", "")
+            if !r_txt.is_empty() { reason = r_txt }
+        }
+    }
+    if !parsed_flag {
+        let low = ascii_lower(answer.trim())
+        passed = low.starts_with("true") || low.starts_with("yes") || low.starts_with("pass")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + reason.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_bool(mut out, true, "passed", passed)
+    json_push_kv_str(mut out, true, "model", model)
+    json_push_kv_u64(mut out, true, "http_status", status)
+    json_push_kv_str(mut out, true, "reason", reason)
+    json_push_kv_str(mut out, true, "answer", answer)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Query a VLM about the current screenshot and optionally execute the returned action via `act_json`.
+pub fn AndroidClient.vlm_visual_query_json(
+    mut c: AndroidClient,
+    prompt: str,
+    allow_vlm: bool,
+    execute: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if execute {
+        rs_enforce_mutation_gates(c)?
+    }
+    let sys_p = "Analyze the Android screenshot and reply with JSON {\"answer\":\"...\",\"action\":\"tap\",\"x\":0,\"y\":0,\"selector\":\"\",\"text\":\"\"}."
+    let (model, answer, status) = rs_vlm_invoke(c, sys_p, prompt, allow_vlm)?
+
+    let executed = false
+    let act_result_json = ""
+    if execute {
+        let act_name = "tap"
+        let sel = ""
+        let ref_id = ""
+        let gx: i64 = 0i64
+        let gy: i64 = 0i64
+        let txt = ""
+        let has_target = false
+        if rs_extract_json_object_slice(answer) is .Some(js) {
+            let doc_res = try {
+                Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(js)?)
+            } catch {
+                e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+            }
+            if doc_res is .Ok(doc) {
+                let root = doc.root()
+                act_name = rs_node_str(root, "action", "tap")
+                sel = rs_node_str(root, "selector", "")
+                ref_id = rs_node_str(root, "ref", "")
+                txt = rs_node_str(root, "text", "")
+                gx = rs_node_i64_field(root, "x", 0i64)
+                gy = rs_node_i64_field(root, "y", 0i64)
+                has_target = !ref_id.is_empty() || !sel.is_empty() || gx > 0i64 || gy > 0i64 || act_name == "back" || act_name == "home"
+            }
+        }
+        if has_target {
+            act_result_json = c.act_json(act_name, ref_id, sel, gx, gy, txt, "", false, 0u64)?
+            executed = true
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + answer.len() + act_result_json.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "model", model)
+    json_push_kv_u64(mut out, true, "http_status", status)
+    json_push_kv_str(mut out, true, "answer", answer)
+    json_push_kv_bool(mut out, true, "executed", executed)
+    if !act_result_json.is_empty() {
+        json_push_kv_raw(mut out, true, "action_result", act_result_json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Visually ground a UI target into pixel coordinates `(x, y)` via VLM and optionally tap it.
+pub fn AndroidClient.vlm_ground_visual_json(
+    mut c: AndroidClient,
+    prompt: str,
+    allow_vlm: bool,
+    execute: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    if execute {
+        rs_enforce_mutation_gates(c)?
+    }
+    let sys_p = "Locate the requested UI target in the Android screenshot. Respond ONLY with JSON {\"found\":true|false,\"x\":int,\"y\":int,\"label\":\"...\"}."
+    let (model, answer, status) = rs_vlm_invoke(c, sys_p, prompt, allow_vlm)?
+
+    let found = false
+    let gx: i64 = 0i64
+    let gy: i64 = 0i64
+    let label = ""
+    if rs_extract_json_object_slice(answer) is .Some(js) {
+        let doc_res = try {
+            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(js)?)
+        } catch {
+            e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+        }
+        if doc_res is .Ok(doc) {
+            let root = doc.root()
+            gx = rs_node_i64_field(root, "x", 0i64)
+            gy = rs_node_i64_field(root, "y", 0i64)
+            label = rs_node_str(root, "label", "")
+            found = rs_node_bool(root, "found", gx > 0i64 || gy > 0i64)
+        }
+    }
+
+    let executed = false
+    let act_result_json = ""
+    if execute && found {
+        act_result_json = c.act_json("tap", "", "", gx, gy, label, "", false, 0u64)?
+        executed = true
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + answer.len() + act_result_json.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "model", model)
+    json_push_kv_u64(mut out, true, "http_status", status)
+    json_push_kv_bool(mut out, true, "found", found)
+    json_push_kv_i64(mut out, true, "x", gx)
+    json_push_kv_i64(mut out, true, "y", gy)
+    json_push_kv_str(mut out, true, "label", label)
+    json_push_kv_bool(mut out, true, "executed", executed)
+    if !act_result_json.is_empty() {
+        json_push_kv_raw(mut out, true, "action_result", act_result_json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 10. Vision DAG Execution (`vision_dag_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+priv struct RsDagNodeSpec {
+    pub id: str
+    pub selector: str
+    pub text: str
+    pub role: str
+    pub action: str
+    pub next_on_match: str
+    pub next_on_miss: str
+}
+
+priv fn rs_parse_dag_nodes(goal: str, nodes_json: str) -> Vec<RsDagNodeSpec> fails { CoreError } {
+    let trimmed = nodes_json.trim()
+    if trimmed.is_empty() || trimmed == "[]" || trimmed == "{}" {
+        return [
+            RsDagNodeSpec {
+                id: "goal_node",
+                selector: "",
+                text: goal.trim(),
+                role: "",
+                action: "tap",
+                next_on_match: "",
+                next_on_miss: "",
+            },
+        ]
+    }
+    let doc = try {
+        std.json.Doc.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid nodes_json for vision_dag."),
+    }
+    let root = doc.root()
+    let arr_opt: Option<std.json.DocNode> = if root.is_array() {
+        .Some(root)
+    } else {
+        root.get("nodes")
+    }
+    let out: Vec<RsDagNodeSpec> = []
+    if arr_opt is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                let id = rs_node_str(item, "id", "node_${i + 1}")
+                let sel = rs_node_str(item, "selector", "")
+                let txt = rs_node_str(item, "text", rs_node_str(item, "label", ""))
+                let role = rs_node_str(item, "role", "")
+                let act = ascii_lower(rs_node_str(item, "action", "tap"))
+                let nom = rs_node_str(item, "next_on_match", "")
+                let nmiss = rs_node_str(item, "next_on_miss", "")
+                out.push(RsDagNodeSpec {
+                    id,
+                    selector: sel,
+                    text: txt,
+                    role,
+                    action: act,
+                    next_on_match: nom,
+                    next_on_miss: nmiss,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn rs_match_dag_node(node: RsDagNodeSpec, els: [aa_vision.UiElement]) -> Option<str> {
+    if !node.selector.trim().is_empty() {
+        let parsed = try {
+            Result.Ok<SelectorQuery, CoreError>(SelectorQuery.parse_str(node.selector)?)
+        } catch {
+            e => Result.Err<SelectorQuery, CoreError>(move e),
+        }
+        if parsed is .Ok(q) {
+            let hits = q.find_matches(els)
+            if !hits.is_empty() {
+                return .Some(hits[0].ref_id.clone())
+            }
+        }
+        return .None
+    }
+    let want_txt = ascii_lower(node.text.trim())
+    let want_role = ascii_lower(node.role.trim())
+    for i in 0u64..els.len {
+        let el = els[i]
+        let txt_ok = want_txt.is_empty()
+            || ascii_lower(aa_vision.effective_label(el)).contains(want_txt)
+            || ascii_lower(el.text).contains(want_txt)
+            || ascii_lower(el.label).contains(want_txt)
+        let role_ok = want_role.is_empty() || ascii_lower(el.role.trim()) == want_role
+        if txt_ok && role_ok {
+            return .Some(el.ref_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn rs_find_dag_spec_idx(nodes: [RsDagNodeSpec], id: str) -> Option<u64> {
+    for i in 0u64..nodes.len {
+        if nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Evaluate and optionally execute a Vision DAG over a fresh `observe_json` element tree
+/// with `control_epoch` fencing via `ControlLock.admit`.
+pub fn AndroidClient.vision_dag_json(
+    mut c: AndroidClient,
+    goal: str,
+    nodes_json: str,
+    execute: bool,
+    session_key: str,
+    control_epoch: Option<u64>,
+    lock_policy: LockPolicy,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let eff_lp = LockPolicy.max_strictness(c.lock_policy, lock_policy)
+    let op_cls = if execute { LockOpClass.Mutating } else { LockOpClass.PassiveRead }
+    let _ = ControlLock.new(c.policy.runtime_dir).admit(eff_lp, op_cls, session_key, control_epoch)?
+    if execute {
+        rs_enforce_mutation_gates(c)?
+    }
+
+    let nodes = rs_parse_dag_nodes(goal, nodes_json)?
+    let _ = c.observe_json(false, false)?
+
+    let nodes_visited: u64 = 0u64
+    let matched_node = ""
+    let matched_ref = ""
+    let actions_executed: u64 = 0u64
+    let trace_buf = std.bytes.Bytes.with_capacity(256)
+    trace_buf.push_byte('[')
+
+    let cur_idx: u64 = 0u64
+    let max_steps: u64 = 16u64
+    while nodes_visited < max_steps && cur_idx < nodes.len() {
+        let node = nodes[cur_idx]
+        let hit = rs_match_dag_node(node, c.last_elements.view_of())
+        let is_match = hit.is_some()
+        let ref_str = hit ?? ""
+        let action_taken = "none"
+
+        if is_match {
+            matched_node = node.id.clone()
+            matched_ref = ref_str.clone()
+            if execute {
+                if node.action == "tap" || node.action == "click" || node.action == "tap_match" {
+                    let _ = c.act_json("tap", ref_str, "", 0i64, 0i64, "", "", false, c.refs_generation)?
+                    actions_executed += 1u64
+                    action_taken = "tap"
+                } else if node.action == "back" {
+                    let _ = c.act_json("back", "", "", 0i64, 0i64, "", "", false, c.refs_generation)?
+                    actions_executed += 1u64
+                    action_taken = "back"
+                } else {
+                    action_taken = node.action.clone()
+                }
+            } else {
+                action_taken = "matched_dry"
+            }
+        }
+
+        if nodes_visited > 0u64 { trace_buf.push_byte(',') }
+        trace_buf.push_byte('{')
+        json_push_kv_str(mut trace_buf, false, "node_id", node.id)
+        json_push_kv_bool(mut trace_buf, true, "matched", is_match)
+        json_push_kv_str(mut trace_buf, true, "matched_ref", ref_str)
+        json_push_kv_str(mut trace_buf, true, "action_taken", action_taken)
+        trace_buf.push_byte('}')
+        nodes_visited += 1u64
+
+        if is_match {
+            if node.action == "stop_success" || node.action == "stop_fail" {
+                break
+            }
+            if !node.next_on_match.is_empty() {
+                if rs_find_dag_spec_idx(nodes.view_of(), node.next_on_match) is .Some(ni) {
+                    cur_idx = ni
+                    continue
+                }
+            }
+            break
+        } else {
+            if !node.next_on_miss.is_empty() {
+                if rs_find_dag_spec_idx(nodes.view_of(), node.next_on_miss) is .Some(ni) {
+                    cur_idx = ni
+                    continue
+                }
+            }
+            cur_idx += 1u64
+        }
+    }
+    trace_buf.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(384 + trace_buf.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "goal", goal)
+    json_push_kv_bool(mut out, true, "execute", execute)
+    json_push_kv_u64(mut out, true, "nodes_visited", nodes_visited)
+    json_push_kv_str(mut out, true, "matched_node", matched_node)
+    json_push_kv_str(mut out, true, "matched_ref", matched_ref)
+    json_push_kv_u64(mut out, true, "actions_executed", actions_executed)
+    json_push_kv_u64(mut out, true, "refs_generation", c.refs_generation)
+    json_push_kv_raw(mut out, true, "trace", trace_buf.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 11. USB OTG / AOA Probe & Input (`otg_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_count_aoa_attached(raw_aoa_json: str) -> u64 {
+    let parsed = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(raw_aoa_json)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let count: u64 = 0u64
+    if parsed is .Ok(doc) {
+        let root = doc.root()
+        let n = root.len()
+        for i in 0u64..n {
+            if root.at(i) is .Some(item) {
+                let is_aoa = rs_node_bool(item, "is_aoa", false)
+                let vid = rs_node_u64(item, "vendor_id", 0u64).to_u16()
+                let pid = rs_node_u64(item, "product_id", 0u64).to_u16()
+                if is_aoa || aa_protocol.is_aoa_usb_device(vid, pid) {
+                    count += 1u64
+                }
+            }
+        }
+    }
+    count
+}
+
+/// Probe real USB OTG/AOA attached devices (`libusb-1.0` + `dumpsys usb`) or send AOAv2 HID reports.
+/// Fails honestly with `OTG_NOT_ATTACHED` if no AOA/OTG device is attached on mutating actions.
+pub fn AndroidClient.otg_json(
+    c: AndroidClient,
+    action: str,
+    x: i64,
+    y: i64,
+    text: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "probe" } else { act }
+    let raw_aoa = try {
+        aa_ffi.usb_discover_aoa_json()?
+    } catch {
+        _ => "[]",
+    }
+    let aoa_count = rs_count_aoa_attached(raw_aoa)
+
+    if eff == "probe" || eff == "status" {
+        let usb_configured = false
+        let usb_connected = false
+        let usb_summary = ""
+        if c.mode == .Adb {
+            let raw_usb = try {
+                c.adb.shell("dumpsys usb | head -n 60")?
+            } catch {
+                _ => "",
+            }
+            for line in raw_usb.lines() {
+                let low = ascii_lower(line.trim())
+                if low.contains("configured: true") || low.contains("configured=true") {
+                    usb_configured = true
+                }
+                if low.contains("connected: true") || low.contains("connected=true") {
+                    usb_connected = true
+                }
+            }
+            usb_summary = if usb_configured { "configured" } else if usb_connected { "connected" } else { "detached" }
+        } else {
+            usb_summary = "mock_no_otg"
+        }
+
+        let out = std.bytes.Bytes.with_capacity(256 + raw_aoa.len())
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "probe")
+        json_push_kv_bool(mut out, true, "attached", aoa_count > 0u64)
+        json_push_kv_u64(mut out, true, "aoa_count", aoa_count)
+        json_push_kv_bool(mut out, true, "adb_usb_connected", usb_connected)
+        json_push_kv_bool(mut out, true, "adb_usb_configured", usb_configured)
+        json_push_kv_str(mut out, true, "adb_usb_summary", usb_summary)
+        json_push_kv_raw(mut out, true, "devices", raw_aoa)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "tap" || eff == "key" || eff == "type" {
+        rs_enforce_mutation_gates(c)?
+        if aoa_count == 0u64 {
+            fail CoreError.coded(
+                "OTG_NOT_ATTACHED",
+                "Cannot execute OTG '${eff}': no USB OTG/AOA accessory device is attached.",
+            )
+        }
+        let report_hex = if eff == "tap" {
+            let ax = std.num.clamp<i64>(x, 0i64, 32767i64).to_u16()
+            let ay = std.num.clamp<i64>(y, 0i64, 32767i64).to_u16()
+            let rep = aa_protocol.encode_aoa_abs_touch_report(true, ax, ay)
+            aa_protocol.report_to_hex(rep.view_of())
+        } else if eff == "key" {
+            let kc = aa_protocol.resolve_button_keycode(text) ?? (parse_u64_opt(text) ?? 0u64).to_u32()
+            let usage = aa_protocol.android_key_to_hid_usage(kc) ?? 0u8
+            let keys: Vec<u8> = [usage]
+            let rep = aa_protocol.encode_aoa_keyboard_report(0u8, keys.view_of())
+            aa_protocol.report_to_hex(rep.view_of())
+        } else {
+            let bs: [u8] = text
+            let first_ch: u8 = if bs.len > 0 { bs[0] } else { 0u8 }
+            let chord = aa_protocol.ascii_to_hid_chord(first_ch)
+            let rep = match chord {
+                .Some((mods, u)) => {
+                    let ks: Vec<u8> = [u]
+                    aa_protocol.encode_aoa_keyboard_report(mods, ks.view_of())
+                }
+                .None => {
+                    let empty_ks: Vec<u8> = []
+                    aa_protocol.encode_aoa_keyboard_report(0u8, empty_ks.view_of())
+                }
+            }
+            aa_protocol.report_to_hex(rep.view_of())
+        }
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_u64(mut out, true, "aoa_count", aoa_count)
+        json_push_kv_str(mut out, true, "report_hex", report_hex)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported otg action '${action}'; expected probe, tap, key, or type.")
+}
+
+// ---------------------------------------------------------------------------
+// 12. Virtual Displays (`vdisplay_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RsVdisplayEntry {
+    pub id: u32
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub dpi: u32
+    pub primary: bool
+}
+
+priv fn rs_clone_vdisplay(d: RsVdisplayEntry) -> RsVdisplayEntry {
+    RsVdisplayEntry {
+        id: d.id,
+        name: d.name.clone(),
+        width: d.width,
+        height: d.height,
+        dpi: d.dpi,
+        primary: d.primary,
+    }
+}
+
+priv fn rs_load_mock_vdisplays(runtime_dir: str) -> Vec<RsVdisplayEntry> needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "vdisplays.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return [] }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let root = doc.root()
+    let out: Vec<RsVdisplayEntry> = []
+    if root.get("displays") is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                out.push(RsVdisplayEntry {
+                    id: rs_node_u64(item, "id", 1u64).to_u32(),
+                    name: rs_node_str(item, "name", "Overlay"),
+                    width: rs_node_u64(item, "width", 720u64).to_u32(),
+                    height: rs_node_u64(item, "height", 1280u64).to_u32(),
+                    dpi: rs_node_u64(item, "dpi", 320u64).to_u32(),
+                    primary: false,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn rs_save_mock_vdisplays(runtime_dir: str, entries: [RsVdisplayEntry]) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let out = std.bytes.Bytes.with_capacity(entries.len * 96 + 32)
+    out.push_str("{\"displays\":[")
+    for i in 0u64..entries.len {
+        let d = entries[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_u64(mut out, false, "id", d.id.to_u64())
+        json_push_kv_str(mut out, true, "name", d.name)
+        json_push_kv_u64(mut out, true, "width", d.width.to_u64())
+        json_push_kv_u64(mut out, true, "height", d.height.to_u64())
+        json_push_kv_u64(mut out, true, "dpi", d.dpi.to_u64())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    rs_write_file_text(path_join(runtime_dir, "vdisplays.json"), out.into_str_lossy())?
+}
+
+priv fn rs_parse_dumpsys_displays(raw: str) -> Vec<RsVdisplayEntry> {
+    let out: Vec<RsVdisplayEntry> = []
+    let next_id: u32 = 0u32
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.contains("DisplayDeviceInfo{") { continue }
+        let name = "Display ${next_id}"
+        let bs: [u8] = trimmed
+        // Extract quoted display name between first pair of '"'
+        let q1: Option<u64> = .None
+        let q2: Option<u64> = .None
+        for i in 0u64..bs.len {
+            if bs[i] == '"' {
+                if q1.is_none() { q1 = .Some(i) }
+                else { q2 = .Some(i); break }
+            }
+        }
+        if q1 is .Some(a) {
+            if q2 is .Some(b) {
+                if b > a + 1 { name = slice_str(bs, a + 1, b) }
+            }
+        }
+        // Extract WxH (e.g. "1080 x 2400") and density (e.g. "density 420")
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let dpi: u32 = 0u32
+        let parts = trimmed.split(",")
+        for p in parts {
+            let pt = p.trim()
+            if pt.contains(" x ") && w == 0u32 {
+                let wh = pt.split(" x ")
+                if wh.len() >= 2 {
+                    let w_toks = wh[0].trim().split(" ")
+                    let h_toks = wh[1].trim().split(" ")
+                    if !w_toks.is_empty() && !h_toks.is_empty() {
+                        w = (parse_u64_opt(w_toks[w_toks.len() - 1]) ?? 0u64).to_u32()
+                        h = (parse_u64_opt(h_toks[0]) ?? 0u64).to_u32()
+                    }
+                }
+            } else if ascii_lower(pt).starts_with("density ") {
+                let d_toks = pt.split(" ")
+                if d_toks.len() >= 2 {
+                    dpi = (parse_u64_opt(d_toks[1]) ?? 0u64).to_u32()
+                }
+            }
+        }
+        out.push(RsVdisplayEntry {
+            id: next_id,
+            name,
+            width: w,
+            height: h,
+            dpi,
+            primary: next_id == 0u32,
+        })
+        next_id += 1u32
+    }
+    if out.is_empty() {
+        let disp = aa_protocol.parse_display_state(raw)
+        out.push(RsVdisplayEntry {
+            id: 0u32,
+            name: "Built-in Screen",
+            width: if disp.width > 0u32 { disp.width } else { RS_MOCK_SCREEN_W },
+            height: if disp.height > 0u32 { disp.height } else { RS_MOCK_SCREEN_H },
+            dpi: if disp.density_dpi > 0u32 { disp.density_dpi } else { 420u32 },
+            primary: true,
+        })
+    }
+    out
+}
+
+/// Manage and capture Android displays (`list`, `capture`, `create`, `destroy`).
+pub fn AndroidClient.vdisplay_json(
+    mut c: AndroidClient,
+    action: str,
+    display_id: u32,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    output_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "list" } else { act }
+
+    if eff == "list" {
+        let displays: Vec<RsVdisplayEntry> = if c.mode == .Adb {
+            let raw = try {
+                c.adb.shell("dumpsys display")?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+            rs_parse_dumpsys_displays(raw)
+        } else {
+            let list: Vec<RsVdisplayEntry> = [
+                RsVdisplayEntry {
+                    id: 0u32,
+                    name: "Built-in Screen (Mock)",
+                    width: RS_MOCK_SCREEN_W,
+                    height: RS_MOCK_SCREEN_H,
+                    dpi: 420u32,
+                    primary: true,
+                },
+            ]
+            let extras = rs_load_mock_vdisplays(c.policy.runtime_dir)?
+            for i in 0u64..extras.len() {
+                list.push(rs_clone_vdisplay(extras[i]))
+            }
+            move list
+        }
+        let out = std.bytes.Bytes.with_capacity(256 + displays.len() * 112)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "list")
+        json_push_kv_u64(mut out, true, "count", displays.len())
+        out.push_str(",\"displays\":[")
+        for i in 0u64..displays.len() {
+            let d = displays[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            json_push_kv_u64(mut out, false, "id", d.id.to_u64())
+            json_push_kv_str(mut out, true, "name", d.name)
+            json_push_kv_u64(mut out, true, "width", d.width.to_u64())
+            json_push_kv_u64(mut out, true, "height", d.height.to_u64())
+            json_push_kv_u64(mut out, true, "dpi", d.dpi.to_u64())
+            json_push_kv_bool(mut out, true, "primary", d.primary)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    if eff == "capture" {
+        let png: Vec<u8> = if c.mode == .Adb {
+            try {
+                c.adb.screencap_display_png(display_id)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        } else {
+            let els = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
+            render_mock_png(RS_MOCK_SCREEN_W, RS_MOCK_SCREEN_H, els.view_of())?
+        }
+        let sha = try {
+            aa_ffi.sha256_hex(png.view_of())?
+        } catch {
+            e => fail rs_map_ffi_err(e, "vdisplay capture sha256"),
+        }
+        let saved_path = ""
+        if output_path is .Some(op) {
+            if !op.trim().is_empty() {
+                let clean = rs_validate_local_path(op, enforce_mcp_confinement)?
+                rs_write_file_bytes(clean, png.view_of())?
+                saved_path = clean
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(224)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "capture")
+        json_push_kv_u64(mut out, true, "display_id", display_id.to_u64())
+        json_push_kv_u64(mut out, true, "bytes", png.len())
+        json_push_kv_str(mut out, true, "sha256", sha)
+        if !saved_path.is_empty() {
+            json_push_kv_str(mut out, true, "output_path", saved_path)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "create" {
+        rs_enforce_mutation_gates(c)?
+        let w = if width == 0u32 { 720u32 } else { width }
+        let h = if height == 0u32 { 1280u32 } else { height }
+        let d = if dpi == 0u32 { 320u32 } else { dpi }
+        let created_id: u32 = if display_id > 0u32 { display_id } else { 1u32 }
+
+        if c.mode == .Adb {
+            let spec = "${w}x${h}/${d}"
+            try {
+                let _ = c.adb.shell("settings put global overlay_display_devices ${spec}")?
+            } catch {
+                e => fail map_protocol_error(e, true),
+            }
+        } else {
+            let extras = rs_load_mock_vdisplays(c.policy.runtime_dir)?
+            let max_id: u32 = 0u32
+            for i in 0u64..extras.len() {
+                if extras[i].id > max_id { max_id = extras[i].id }
+            }
+            created_id = if display_id > 0u32 { display_id } else { max_id + 1u32 }
+            extras.push(RsVdisplayEntry {
+                id: created_id,
+                name: "Overlay #${created_id}",
+                width: w,
+                height: h,
+                dpi: d,
+                primary: false,
+            })
+            rs_save_mock_vdisplays(c.policy.runtime_dir, extras.view_of())?
+        }
+        c.journal.push("vdisplay:create:${created_id}:${w}x${h}/${d}")
+
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "create")
+        json_push_kv_u64(mut out, true, "display_id", created_id.to_u64())
+        json_push_kv_u64(mut out, true, "width", w.to_u64())
+        json_push_kv_u64(mut out, true, "height", h.to_u64())
+        json_push_kv_u64(mut out, true, "dpi", d.to_u64())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "destroy" {
+        rs_enforce_mutation_gates(c)?
+        let removed: u64 = 0u64
+        if c.mode == .Adb {
+            try {
+                let _ = c.adb.shell("settings put global overlay_display_devices none")?
+            } catch {
+                e => fail map_protocol_error(e, true),
+            }
+            removed = 1u64
+        } else {
+            let extras = rs_load_mock_vdisplays(c.policy.runtime_dir)?
+            let kept: Vec<RsVdisplayEntry> = []
+            for i in 0u64..extras.len() {
+                if display_id == 0u32 || extras[i].id == display_id {
+                    removed += 1u64
+                } else {
+                    kept.push(rs_clone_vdisplay(extras[i]))
+                }
+            }
+            rs_save_mock_vdisplays(c.policy.runtime_dir, kept.view_of())?
+        }
+        c.journal.push("vdisplay:destroy:${display_id}")
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "action", "destroy")
+        json_push_kv_u64(mut out, true, "display_id", display_id.to_u64())
+        json_push_kv_u64(mut out, true, "removed", removed)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported vdisplay action '${action}'; expected list, capture, create, or destroy.")
+}
+
+// ---------------------------------------------------------------------------
+// 13. Camera Inspection (`cameras_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RsCameraInfo {
+    pub id: str
+    pub facing: str
+    pub active: bool
+}
+
+/// Inspect device cameras (`dumpsys media.camera` in ADB mode or realistic mock descriptors).
+pub fn AndroidClient.cameras_json(c: AndroidClient) -> str needs { std.sys.Net } fails { CoreError } {
+    if c.mode == .Mock {
+        return "{\"ok\":true,\"mode\":\"mock\",\"count\":2,\"cameras\":[{\"id\":\"0\",\"facing\":\"back\",\"active\":false},{\"id\":\"1\",\"facing\":\"front\",\"active\":false}],\"active_clients\":[]}"
+    }
+    let raw = try {
+        c.adb.shell("dumpsys media.camera")?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+
+    let cams: Vec<RsCameraInfo> = []
+    let active_clients: Vec<str> = []
+    let has_cur = false
+    let cur_id = ""
+    let cur_facing = "unknown"
+    let cur_active = false
+    for line in raw.lines() {
+        let t = line.trim()
+        let low = ascii_lower(t)
+        if low.starts_with("camera ") && t.contains(" static information") {
+            let toks = t.split(" ")
+            if toks.len() >= 2 {
+                let cid = toks[1].trim()
+                if !cid.is_empty() {
+                    if has_cur {
+                        cams.push(RsCameraInfo { id: cur_id.clone(), facing: cur_facing.clone(), active: cur_active })
+                    }
+                    has_cur = true
+                    cur_id = cid
+                    cur_facing = "unknown"
+                    cur_active = false
+                }
+            }
+        } else if low.starts_with("camera id:") {
+            let bs: [u8] = t
+            let cid = slice_str(bs, 10u64, bs.len).trim()
+            if !cid.is_empty() {
+                if has_cur {
+                    cams.push(RsCameraInfo { id: cur_id.clone(), facing: cur_facing.clone(), active: cur_active })
+                }
+                has_cur = true
+                cur_id = cid
+                cur_facing = "unknown"
+                cur_active = false
+            }
+        } else if low.contains("facing:") || low.contains("lens_facing") {
+            if has_cur {
+                if low.contains("front") { cur_facing = "front" }
+                else if low.contains("back") { cur_facing = "back" }
+                else if low.contains("external") { cur_facing = "external" }
+            }
+        } else if low.contains("client package:") || (low.starts_with("device ") && low.contains(" is open")) {
+            active_clients.push(t.clone())
+            if has_cur { cur_active = true }
+        }
+    }
+    if has_cur {
+        cams.push(RsCameraInfo { id: cur_id, facing: cur_facing, active: cur_active })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + cams.len() * 64)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "mode", "adb")
+    json_push_kv_u64(mut out, true, "count", cams.len())
+    out.push_str(",\"cameras\":[")
+    for i in 0u64..cams.len() {
+        let cam = cams[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "id", cam.id)
+        json_push_kv_str(mut out, true, "facing", cam.facing)
+        json_push_kv_bool(mut out, true, "active", cam.active)
+        out.push_byte('}')
+    }
+    out.push_str("],\"active_clients\":[")
+    for i in 0u64..active_clients.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, active_clients[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 14. Maestro Flow Execution + JUnit XML (`flow_run_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_flow_step_name(idx: u64, cmd: FlowCommand) -> str {
+    match cmd {
+        .LaunchApp { app_id } => "step_${idx + 1}:launchApp(${app_id})",
+        .TapOn { target } => "step_${idx + 1}:tapOn(${target})",
+        .InputText { .. } => "step_${idx + 1}:inputText",
+        .AssertVisible { target } => "step_${idx + 1}:assertVisible(${target})",
+        .Back => "step_${idx + 1}:back",
+        .Scroll { direction } => "step_${idx + 1}:scroll(${direction})",
+        .Wait { ms } => "step_${idx + 1}:wait(${ms}ms)",
+    }
+}
+
+priv fn rs_execute_flow_cmd(
+    mut c: AndroidClient,
+    cmd: FlowCommand,
+) -> (bool, str) needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    match cmd {
+        .LaunchApp { app_id } => {
+            let res = try {
+                let _ = c.act_json("launch", "", "", 0i64, 0i64, app_id, "", false, 0u64)?
+                Result.Ok<str, CoreError>("launched ${app_id}")
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .TapOn { target } => {
+            let res = try {
+                if c.last_elements.is_empty() {
+                    let _ = c.observe_json(false, false)?
+                }
+                let t = target.trim()
+                let _ = if t.starts_with("@e") {
+                    c.act_json("tap", t, "", 0i64, 0i64, "", "", false, 0u64)?
+                } else {
+                    c.act_json("tap", "", t, 0i64, 0i64, "", "", false, 0u64)?
+                }
+                Result.Ok<str, CoreError>("tapped ${t}")
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .InputText { text } => {
+            let res = try {
+                let _ = c.act_json("type", "", "", 0i64, 0i64, text, "", false, 0u64)?
+                Result.Ok<str, CoreError>("typed text")
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .AssertVisible { target } => {
+            let res = try {
+                let _ = c.observe_json(false, false)?
+                let read_out = c.read_json(false)?
+                let want = target.trim()
+                let found = ascii_lower(read_out).contains(ascii_lower(want))
+                if !found {
+                    let q_res = try {
+                        Result.Ok<SelectorQuery, CoreError>(SelectorQuery.parse_str(want)?)
+                    } catch {
+                        e => Result.Err<SelectorQuery, CoreError>(move e),
+                    }
+                    if q_res is .Ok(q) {
+                        found = !q.find_matches(c.last_elements.view_of()).is_empty()
+                    }
+                }
+                if found {
+                    Result.Ok<str, CoreError>("visible: ${want}")
+                } else {
+                    Result.Err<str, CoreError>(CoreError.coded("ASSERT_VISIBLE_FAILED", "Target '${want}' is not visible."))
+                }
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .Back => {
+            let res = try {
+                let _ = c.act_json("back", "", "", 0i64, 0i64, "", "", false, 0u64)?
+                Result.Ok<str, CoreError>("navigated back")
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .Scroll { direction } => {
+            let res = try {
+                let (x1, y1, x2, y2) = try {
+                    aa_protocol.scroll_swipe_coords(direction, RS_MOCK_SCREEN_W, RS_MOCK_SCREEN_H)?
+                } catch {
+                    e => fail map_protocol_error(e, false),
+                }
+                if c.mode == .Adb {
+                    try {
+                        let _ = c.adb.shell("input swipe ${x1} ${y1} ${x2} ${y2} 300")?
+                    } catch {
+                        e => fail map_protocol_error(e, true),
+                    }
+                }
+                c.journal.push("flow:scroll:${direction}")
+                Result.Ok<str, CoreError>("scrolled ${direction}")
+            } catch {
+                e => Result.Err<str, CoreError>(move e),
+            }
+            match res {
+                .Ok(m) => (true, m),
+                .Err(e) => (false, "${e.code}: ${e.message}"),
+            }
+        }
+        .Wait { ms } => {
+            let cap = if c.mode == .Mock { 100u64 } else { 5000u64 }
+            let eff_ms = std.num.min<u64>(ms, cap)
+            if eff_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.Duration { ns: (eff_ms * 1_000_000u64).to_i64() })
+            }
+            (true, "waited ${eff_ms}ms")
+        }
+    }
+}
+
+/// Parse and execute a Maestro-style YAML flow step-by-step against `AndroidClient`,
+/// optionally writing a JUnit XML report to `junit_path`.
+pub fn AndroidClient.flow_run_json(
+    mut c: AndroidClient,
+    flow_text: str,
+    junit_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    rs_enforce_mutation_gates(c)?
+    let spec = parse_flow_str(flow_text)?
+
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    let junit_cases: Vec<JunitCase> = []
+    let res_buf = std.bytes.Bytes.with_capacity(spec.commands.len() * 128 + 16)
+    res_buf.push_byte('[')
+
+    for i in 0u64..spec.commands.len() {
+        let cmd = spec.commands[i]
+        let step_name = rs_flow_step_name(i, cmd)
+        let t0 = rs_now_ms()
+        let (ok, detail) = rs_execute_flow_cmd(mut c, cmd)
+        let t1 = rs_now_ms()
+        let elapsed_ms: u64 = if t1 > t0 { (t1 - t0).to_u64() } else { 0u64 }
+        if ok { passed_count += 1u64 } else { failed_count += 1u64 }
+
+        junit_cases.push(JunitCase {
+            name: step_name.clone(),
+            passed: ok,
+            message: if ok { "" } else { detail.clone() },
+            time_secs: elapsed_ms.to_f64() / 1000.0,
+        })
+
+        if i > 0u64 { res_buf.push_byte(',') }
+        res_buf.push_byte('{')
+        json_push_kv_u64(mut res_buf, false, "step", i + 1u64)
+        json_push_kv_str(mut res_buf, true, "name", step_name)
+        json_push_kv_bool(mut res_buf, true, "passed", ok)
+        json_push_kv_u64(mut res_buf, true, "elapsed_ms", elapsed_ms)
+        json_push_kv_str(mut res_buf, true, "detail", detail)
+        res_buf.push_byte('}')
+    }
+    res_buf.push_byte(']')
+
+    let saved_junit = ""
+    if junit_path is .Some(jp) {
+        if !jp.trim().is_empty() {
+            let clean = rs_validate_local_path(jp, enforce_mcp_confinement)?
+            let xml = render_junit_xml(JunitSuite { name: spec.name.clone(), cases: move junit_cases })
+            rs_write_file_text(clean, xml)?
+            saved_junit = clean
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + res_buf.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", failed_count == 0u64)
+    json_push_kv_str(mut out, true, "flow", spec.name)
+    json_push_kv_u64(mut out, true, "steps_executed", spec.commands.len())
+    json_push_kv_u64(mut out, true, "passed", passed_count)
+    json_push_kv_u64(mut out, true, "failed", failed_count)
+    if !saved_junit.is_empty() {
+        json_push_kv_str(mut out, true, "junit_path", saved_junit)
+    }
+    json_push_kv_raw(mut out, true, "results", res_buf.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 15. Real Micro-Benchmark Suite + JUnit XML (`bench_run_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_bench_push_f32_le(mut buf: std.bytes.Bytes, v: f32) {
+    buf.push_u32_le(v.to_bits())
+}
+
+priv fn rs_bench_should_run(suite_low: str, case_name: str) -> bool {
+    suite_low.is_empty() || suite_low == "all" || suite_low == "default" || suite_low == case_name || ascii_lower(case_name).contains(suite_low)
+}
+
+/// Run real deterministic micro-benchmarks across selector matching, AX XML parsing,
+/// PII redaction, SoM rendering, DBNet resize/CTC decode, and mock observe+act.
+pub fn AndroidClient.bench_run_json(
+    mut c: AndroidClient,
+    suite: str,
+    junit_path: Option<str>,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let suite_low = ascii_lower(suite.trim())
+    let eff_suite = if suite_low.is_empty() { "all" } else { suite_low.clone() }
+    let cases_buf = std.bytes.Bytes.with_capacity(1024)
+    cases_buf.push_byte('[')
+    let junit_cases: Vec<JunitCase> = []
+    let total_cases: u64 = 0u64
+    let passed_cases: u64 = 0u64
+    let failed_cases: u64 = 0u64
+    let total_ms: u64 = 0u64
+
+    // Case 1: selector parsing & matching
+    if rs_bench_should_run(suite_low, "selector_parse_match") {
+        let t0 = rs_now_ms()
+        let els = build_mock_elements("settings", "com.android.settings", "")
+        let ok = true
+        let iters: u64 = 50u64
+        for _ in 0u64..iters {
+            let matched_n = try {
+                let q = SelectorQuery.parse_str("label~=\"Wi-Fi\" role=toggle clickable=true")?
+                q.find_matches(els.view_of()).len()
+            } catch {
+                _ => 0u64,
+            }
+            if matched_n != 1u64 { ok = false; break }
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "selector_parse_match")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", iters)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "selector_parse_match", passed: ok, message: if ok { "" } else { "selector match mismatch" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 2: AX XML parsing
+    if rs_bench_should_run(suite_low, "ax_xml_parse") {
+        let t0 = rs_now_ms()
+        let xml = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\"><node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" package=\"com.android.settings\" content-desc=\"\" checkable=\"false\" checked=\"false\" clickable=\"false\" enabled=\"true\" focusable=\"false\" focused=\"false\" scrollable=\"false\" password=\"false\" selected=\"false\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"Wi-Fi\" resource-id=\"com.android.settings:id/wifi\" class=\"android.widget.Switch\" package=\"com.android.settings\" content-desc=\"Wi-Fi\" checkable=\"true\" checked=\"true\" clickable=\"true\" enabled=\"true\" focusable=\"true\" focused=\"false\" scrollable=\"false\" password=\"false\" selected=\"false\" bounds=\"[36,648][1044,924]\" /></node></hierarchy>"
+        let ok = true
+        let iters: u64 = 25u64
+        for _ in 0u64..iters {
+            let n = try {
+                let parsed = aa_protocol.parse_uiautomator_xml(xml)?
+                parsed.nodes.len()
+            } catch {
+                _ => 0u64,
+            }
+            if n < 2u64 { ok = false; break }
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "ax_xml_parse")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", iters)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "ax_xml_parse", passed: ok, message: if ok { "" } else { "ax xml parse failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 3: PII redaction
+    if rs_bench_should_run(suite_low, "pii_redaction") {
+        let t0 = rs_now_ms()
+        let sample = "Contact alice@example.com or 010-1234-5678, verification code: 482910"
+        let ok = true
+        let iters: u64 = 50u64
+        for _ in 0u64..iters {
+            let red = redact_text(sample)
+            if !red.contains("[EMAIL]") || !red.contains("[PHONE]") || !red.contains("[OTP]") || red.contains("alice@example.com") {
+                ok = false
+                break
+            }
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "pii_redaction")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", iters)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "pii_redaction", passed: ok, message: if ok { "" } else { "pii redaction assertion failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 4: SoM rendering
+    if rs_bench_should_run(suite_low, "som_render") {
+        let t0 = rs_now_ms()
+        let els: Vec<aa_vision.UiElement> = [
+            aa_vision.UiElement {
+                ref_id: "@e1",
+                label: "Wi-Fi",
+                role: "toggle",
+                bounds: aa_vision.BBox { x: 16, y: 24, width: 200, height: 64 },
+                source: "ax",
+                confidence: 1.0,
+                clickable: true,
+                enabled: true,
+                checked: true,
+            },
+        ]
+        let ok = try {
+            let base_png = render_mock_png(240u32, 320u32, els.view_of())?
+            let som_png = try {
+                aa_vision.draw_som_markup(base_png.view_of(), els.view_of(), aa_vision.SomOptions {})?
+            } catch {
+                e => fail map_vision_error(e),
+            }
+            som_png.len() > 8u64 && som_png[0] == 0x89u8 && som_png[1] == 0x50u8
+        } catch {
+            _ => false,
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "som_render")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", 1u64)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "som_render", passed: ok, message: if ok { "" } else { "som png render failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 5: DBNet resize + CTC greedy decode
+    if rs_bench_should_run(suite_low, "dbnet_resize_ctc_decode") {
+        let t0 = rs_now_ms()
+        let vocab = aa_vision.parse_ocr_dictionary("O\nK\n")
+        // 4 steps x 4 classes (0=blank, 1='O', 2='K', 3=' ') -> [1, 1, 0, 2] decodes to "OK"
+        let lo_p: f32 = 0.02f32
+        let hi_p: f32 = 0.94f32
+        let logits = std.bytes.Bytes.with_capacity(64)
+        // step 0: class 1 ('O')
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, hi_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        // step 1: repeat class 1 ('O')
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, hi_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        // step 2: blank (0)
+        rs_bench_push_f32_le(mut logits, hi_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        // step 3: class 2 ('K')
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        rs_bench_push_f32_le(mut logits, hi_p)
+        rs_bench_push_f32_le(mut logits, lo_p)
+        let logit_vec = logits.into_vec()
+
+        let ok = true
+        let iters: u64 = 25u64
+        for _ in 0u64..iters {
+            let (rw, rh) = aa_vision.compute_dbnet_resize_dims(1080u32, 2400u32, 1088u32)
+            let dec = aa_vision.decode_ctc_greedy_bytes(logit_vec.view_of(), 4u64, 4u64, vocab.view_of())
+            if (rw % 32u32) != 0u32 || (rh % 32u32) != 0u32 || dec.text != "OK" {
+                ok = false
+                break
+            }
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "dbnet_resize_ctc_decode")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", iters)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "dbnet_resize_ctc_decode", passed: ok, message: if ok { "" } else { "dbnet/ctc assertion failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 6: mock observe + act roundtrip (isolated runtime_dir so live latches remain untouched)
+    if rs_bench_should_run(suite_low, "mock_observe_act") {
+        let t0 = rs_now_ms()
+        let bench_rt = path_join(c.policy.runtime_dir, "bench_mock_rt")
+        let mc = AndroidClient.mock(true, false, false, .None, bench_rt)
+        let ok = try {
+            let _ = mc.observe_json(false, true)?
+            let act_out = mc.act_json("tap", "@e4", "", 0i64, 0i64, "", "", false, mc.refs_generation)?
+            mc.refs_generation == 1u64 && mc.mock_screen == "wifi" && act_out.contains("\"ok\":true")
+        } catch {
+            _ => false,
+        }
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "mock_observe_act")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", 1u64)
+        cases_buf.push_byte('}')
+        junit_cases.push(JunitCase { name: "mock_observe_act", passed: ok, message: if ok { "" } else { "mock observe+act failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+    cases_buf.push_byte(']')
+
+    let saved_junit = ""
+    if junit_path is .Some(jp) {
+        if !jp.trim().is_empty() {
+            let clean = rs_validate_local_path(jp, enforce_mcp_confinement)?
+            let xml = render_junit_xml(JunitSuite { name: "bench:${eff_suite}", cases: move junit_cases })
+            rs_write_file_text(clean, xml)?
+            saved_junit = clean
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256 + cases_buf.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", failed_cases == 0u64 && total_cases > 0u64)
+    json_push_kv_str(mut out, true, "suite", eff_suite)
+    json_push_kv_u64(mut out, true, "total", total_cases)
+    json_push_kv_u64(mut out, true, "passed", passed_cases)
+    json_push_kv_u64(mut out, true, "failed", failed_cases)
+    json_push_kv_u64(mut out, true, "total_ms", total_ms)
+    if !saved_junit.is_empty() {
+        json_push_kv_str(mut out, true, "junit_path", saved_junit)
+    }
+    json_push_kv_raw(mut out, true, "cases", cases_buf.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 16. Operator Steering Queue (`steering_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RsSteeringMsg {
+    pub id: u64
+    pub message: str
+    pub created_at: str
+}
+
+priv fn rs_clone_steering(m: RsSteeringMsg) -> RsSteeringMsg {
+    RsSteeringMsg {
+        id: m.id,
+        message: m.message.clone(),
+        created_at: m.created_at.clone(),
+    }
+}
+
+priv fn rs_load_steering(runtime_dir: str) -> (u64, Vec<RsSteeringMsg>) needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "steering_queue.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return (1u64, []) }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return (1u64, []),
+    }
+    let root = doc.root()
+    let next_id = rs_node_u64(root, "next_id", 1u64)
+    let msgs: Vec<RsSteeringMsg> = []
+    if root.get("messages") is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                msgs.push(RsSteeringMsg {
+                    id: rs_node_u64(item, "id", i + 1u64),
+                    message: rs_node_str(item, "message", ""),
+                    created_at: rs_node_str(item, "created_at", ""),
+                })
+            }
+        }
+    }
+    (next_id, move msgs)
+}
+
+priv fn rs_encode_steering_msgs(msgs: [RsSteeringMsg]) -> str {
+    let out = std.bytes.Bytes.with_capacity(msgs.len * 80 + 4)
+    out.push_byte('[')
+    for i in 0u64..msgs.len {
+        let m = msgs[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_u64(mut out, false, "id", m.id)
+        json_push_kv_str(mut out, true, "message", m.message)
+        json_push_kv_str(mut out, true, "created_at", m.created_at)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn rs_save_steering(runtime_dir: str, next_id: u64, msgs: [RsSteeringMsg]) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let arr = rs_encode_steering_msgs(msgs)
+    let out = std.bytes.Bytes.with_capacity(arr.len() + 48)
+    out.push_byte('{')
+    json_push_kv_u64(mut out, false, "next_id", next_id)
+    json_push_kv_raw(mut out, true, "messages", arr)
+    out.push_byte('}')
+    rs_write_file_text(path_join(runtime_dir, "steering_queue.json"), out.into_str_lossy())?
+}
+
+/// File-backed operator steering queue (`peek`/`status` read-only; `push`/`say`/`pop`/`clear` `OPERATOR_ONLY`).
+pub fn steering_json(
+    runtime_dir: str,
+    action: str,
+    message: str,
+    from_mcp: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+    let (next_id, msgs) = rs_load_steering(runtime_dir)?
+
+    if eff == "peek" || eff == "status" {
+        let arr = rs_encode_steering_msgs(msgs.view_of())
+        let out = std.bytes.Bytes.with_capacity(arr.len() + 96)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_u64(mut out, true, "count", msgs.len())
+        json_push_kv_raw(mut out, true, "messages", arr)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "push" || eff == "say" || eff == "pop" || eff == "clear" {
+        if from_mcp {
+            fail CoreError.policy(
+                "OPERATOR_ONLY",
+                "Steering queue mutation '${eff}' is strictly OPERATOR_ONLY and cannot be called over MCP.",
+            )
+        }
+        if eff == "push" || eff == "say" {
+            let text = message.trim()
+            if text.is_empty() {
+                fail CoreError.coded("INVALID_PARAMS", "Steering message must not be empty.")
+            }
+            let id = next_id
+            next_id += 1u64
+            let created = wall_now_iso()
+            msgs.push(RsSteeringMsg { id, message: text.clone(), created_at: created.clone() })
+            rs_save_steering(runtime_dir, next_id, msgs.view_of())?
+            let out = std.bytes.Bytes.with_capacity(192)
+            out.push_byte('{')
+            json_push_kv_bool(mut out, false, "ok", true)
+            json_push_kv_str(mut out, true, "action", eff)
+            json_push_kv_u64(mut out, true, "id", id)
+            json_push_kv_str(mut out, true, "message", text)
+            json_push_kv_u64(mut out, true, "count", msgs.len())
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+        if eff == "pop" {
+            if msgs.is_empty() {
+                return "{\"ok\":true,\"action\":\"pop\",\"popped\":false,\"count\":0}"
+            }
+            let first = rs_clone_steering(msgs[0])
+            let rest: Vec<RsSteeringMsg> = []
+            for i in 1u64..msgs.len() {
+                rest.push(rs_clone_steering(msgs[i]))
+            }
+            rs_save_steering(runtime_dir, next_id, rest.view_of())?
+            let out = std.bytes.Bytes.with_capacity(192)
+            out.push_byte('{')
+            json_push_kv_bool(mut out, false, "ok", true)
+            json_push_kv_str(mut out, true, "action", "pop")
+            json_push_kv_bool(mut out, true, "popped", true)
+            json_push_kv_u64(mut out, true, "id", first.id)
+            json_push_kv_str(mut out, true, "message", first.message)
+            json_push_kv_u64(mut out, true, "count", rest.len())
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+        // clear
+        let cleared = msgs.len()
+        let empty_msgs: Vec<RsSteeringMsg> = []
+        rs_save_steering(runtime_dir, next_id, empty_msgs.view_of())?
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "clear")
+        json_push_kv_u64(mut out, true, "cleared", cleared)
+        json_push_kv_u64(mut out, true, "count", 0u64)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported steering action '${action}'; expected status, peek, push, say, pop, or clear.")
+}
+
+// ---------------------------------------------------------------------------
+// 17. Canvas Drawing & Gesture Strokes (`canvas_json`)
+// ---------------------------------------------------------------------------
+
+priv fn rs_parse_canvas_points(points_json: str) -> Vec<aa_protocol.TouchPoint> fails { CoreError } {
+    let doc = try {
+        std.json.Doc.parse(points_json)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid points_json for canvas."),
+    }
+    let root = doc.root()
+    let out: Vec<aa_protocol.TouchPoint> = []
+    let n = root.len()
+    for i in 0u64..n {
+        if root.at(i) is .Some(item) {
+            let t = if n > 1u64 { i.to_f64() / (n - 1u64).to_f64() } else { 0.0 }
+            if item.is_array() {
+                if item.at(0u64) is .Some(xn) {
+                    if item.at(1u64) is .Some(yn) {
+                        let px = rs_node_i64(xn) ?? 0i64
+                        let py = rs_node_i64(yn) ?? 0i64
+                        out.push(aa_protocol.TouchPoint { x: px, y: py, t })
+                    }
+                }
+            } else if item.is_object() {
+                let px = rs_node_i64_field(item, "x", 0i64)
+                let py = rs_node_i64_field(item, "y", 0i64)
+                out.push(aa_protocol.TouchPoint { x: px, y: py, t })
+            }
+        }
+    }
+    out
+}
+
+priv fn rs_build_canvas_points(
+    shape: str,
+    points_json: str,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+) -> (str, Vec<aa_protocol.TouchPoint>) fails { CoreError } {
+    let sh = ascii_lower(shape.trim())
+    if !points_json.trim().is_empty() && points_json.trim() != "[]" {
+        let pts = rs_parse_canvas_points(points_json.trim())?
+        if pts.len() >= 2u64 {
+            return (if sh.is_empty() { "polyline" } else { sh }, move pts)
+        }
+    }
+    if sh == "rect" || sh == "rectangle" {
+        let pts: Vec<aa_protocol.TouchPoint> = []
+        let e1 = aa_protocol.drag_samples(x1, y1, x2, y1, 4u64)
+        let e2 = aa_protocol.drag_samples(x2, y1, x2, y2, 4u64)
+        let e3 = aa_protocol.drag_samples(x2, y2, x1, y2, 4u64)
+        let e4 = aa_protocol.drag_samples(x1, y2, x1, y1, 4u64)
+        for i in 0u64..e1.len() { pts.push(e1[i]) }
+        for i in 1u64..e2.len() { pts.push(e2[i]) }
+        for i in 1u64..e3.len() { pts.push(e3[i]) }
+        for i in 1u64..e4.len() { pts.push(e4[i]) }
+        return ("rect", move pts)
+    }
+    if sh == "circle" {
+        let cx = (x1 + x2).to_f64() * 0.5
+        let cy = (y1 + y2).to_f64() * 0.5
+        let rx_raw = (x2 - x1).to_f64() * 0.5
+        let ry_raw = (y2 - y1).to_f64() * 0.5
+        let rx = if rx_raw < 0.0 { -rx_raw } else { rx_raw }
+        let ry = if ry_raw < 0.0 { -ry_raw } else { ry_raw }
+        let rad = if rx > 1.0 || ry > 1.0 { std.f64.max(rx, ry) } else { 100.0 }
+        let steps: u64 = 24u64
+        let pts: Vec<aa_protocol.TouchPoint> = Vec.with_capacity(steps + 1u64)
+        for i in 0u64..=steps {
+            let t = i.to_f64() / steps.to_f64()
+            let ang = t * std.f64.TAU
+            let px = (cx + rad * std.f64.cos(ang)).round().to_i64()
+            let py = (cy + rad * std.f64.sin(ang)).round().to_i64()
+            pts.push(aa_protocol.TouchPoint { x: px, y: py, t })
+        }
+        return ("circle", move pts)
+    }
+    let pts = aa_protocol.drag_samples(x1, y1, x2, y2, 12u64)
+    ("line", move pts)
+}
+
+/// Inspect canvas screen dimensions or draw gesture shapes (`line`, `rect`, `circle`, `polyline`).
+pub fn AndroidClient.canvas_json(
+    mut c: AndroidClient,
+    op: str,
+    shape: str,
+    points_json: str,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    duration_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let act = ascii_lower(op.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+
+    if eff == "status" || eff == "devices" {
+        let sw: u32 = RS_MOCK_SCREEN_W
+        let sh: u32 = RS_MOCK_SCREEN_H
+        let devs_json = c.devices_json()?
+        if c.mode == .Adb {
+            let raw_sz = try { c.adb.shell("wm size")? } catch { _ => "" }
+            let disp = aa_protocol.parse_display_state(raw_sz)
+            if disp.width > 0u32 && disp.height > 0u32 {
+                sw = disp.width
+                sh = disp.height
+            }
+        }
+        let out = std.bytes.Bytes.with_capacity(devs_json.len() + 128)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "op", eff)
+        json_push_kv_u64(mut out, true, "width", sw.to_u64())
+        json_push_kv_u64(mut out, true, "height", sh.to_u64())
+        json_push_kv_raw(mut out, true, "devices_info", devs_json)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "act" || eff == "stroke" || eff == "draw" {
+        rs_enforce_mutation_gates(c)?
+        let eff_dur = if duration_ms == 0u64 { 300u64 } else { std.num.clamp<u64>(duration_ms, 50u64, 10000u64) }
+        let (eff_shape, pts) = rs_build_canvas_points(shape, points_json, x1, y1, x2, y2)?
+        if pts.len() < 2u64 {
+            fail CoreError.coded("INVALID_PARAMS", "Canvas stroke requires at least 2 points.")
+        }
+
+        if c.mode == .Adb {
+            if eff_shape == "line" {
+                let p0 = pts[0]
+                let p1 = pts[pts.len() - 1u64]
+                try {
+                    let _ = c.adb.shell("input swipe ${p0.x} ${p0.y} ${p1.x} ${p1.y} ${eff_dur}")?
+                } catch {
+                    e => fail map_protocol_error(e, true),
+                }
+            } else {
+                let segs = pts.len() - 1u64
+                let seg_dur = std.num.max<u64>(20u64, eff_dur / segs)
+                for i in 0u64..segs {
+                    let a = pts[i]
+                    let b = pts[i + 1u64]
+                    try {
+                        let _ = c.adb.shell("input swipe ${a.x} ${a.y} ${b.x} ${b.y} ${seg_dur}")?
+                    } catch {
+                        e => fail map_protocol_error(e, true),
+                    }
+                }
+            }
+        }
+        c.journal.push("canvas:${eff_shape}:pts=${pts.len()}")
+
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+        json_push_kv_str(mut out, true, "op", eff)
+        json_push_kv_str(mut out, true, "shape", eff_shape)
+        json_push_kv_u64(mut out, true, "points_count", pts.len())
+        json_push_kv_u64(mut out, true, "duration_ms", eff_dur)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported canvas op '${op}'; expected status, devices, act, stroke, or draw.")
+}
+
+// ---------------------------------------------------------------------------
+// 18. Device Quarantine (`quarantine_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RsQuarantineEntry {
+    pub serial: str
+    pub reason: str
+    pub marked_at: str
+}
+
+priv fn rs_clone_quarantine(e: RsQuarantineEntry) -> RsQuarantineEntry {
+    RsQuarantineEntry {
+        serial: e.serial.clone(),
+        reason: e.reason.clone(),
+        marked_at: e.marked_at.clone(),
+    }
+}
+
+priv fn rs_load_quarantine(runtime_dir: str) -> Vec<RsQuarantineEntry> needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "quarantine.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return [] }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let root = doc.root()
+    let entries: Vec<RsQuarantineEntry> = []
+    if root.get("entries") is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                let s = rs_node_str(item, "serial", "")
+                if !s.is_empty() {
+                    entries.push(RsQuarantineEntry {
+                        serial: s,
+                        reason: rs_node_str(item, "reason", ""),
+                        marked_at: rs_node_str(item, "marked_at", ""),
+                    })
+                }
+            }
+        }
+    }
+    entries
+}
+
+priv fn rs_encode_quarantine_entries(entries: [RsQuarantineEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len * 96 + 4)
+    out.push_byte('[')
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "serial", e.serial)
+        json_push_kv_str(mut out, true, "reason", e.reason)
+        json_push_kv_str(mut out, true, "marked_at", e.marked_at)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn rs_save_quarantine(runtime_dir: str, entries: [RsQuarantineEntry]) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let arr = rs_encode_quarantine_entries(entries)
+    let out = std.bytes.Bytes.with_capacity(arr.len() + 24)
+    out.push_str("{\"entries\":")
+    out.push_str(arr)
+    out.push_byte('}')
+    rs_write_file_text(path_join(runtime_dir, "quarantine.json"), out.into_str_lossy())?
+}
+
+/// File-backed device quarantine registry (`status`, `list`, `mark`, `clear`; `clear` is `OPERATOR_ONLY`).
+pub fn quarantine_json(
+    runtime_dir: str,
+    action: str,
+    serial: str,
+    reason: str,
+    from_mcp: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+    let entries = rs_load_quarantine(runtime_dir)?
+    let ser = serial.trim()
+
+    if eff == "status" || eff == "list" {
+        let matched = false
+        for i in 0u64..entries.len() {
+            if !ser.is_empty() && entries[i].serial == ser { matched = true; break }
+        }
+        let arr = rs_encode_quarantine_entries(entries.view_of())
+        let out = std.bytes.Bytes.with_capacity(arr.len() + 128)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_u64(mut out, true, "count", entries.len())
+        json_push_kv_bool(mut out, true, "quarantined", if ser.is_empty() { !entries.is_empty() } else { matched })
+        json_push_kv_raw(mut out, true, "entries", arr)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "mark" {
+        if ser.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "quarantine mark requires a non-empty serial.")
+        }
+        let eff_reason = if reason.trim().is_empty() { "Marked quarantined" } else { reason.trim() }
+        let ts = wall_now_iso()
+        let next_entries: Vec<RsQuarantineEntry> = Vec.with_capacity(entries.len() + 1u64)
+        let updated = false
+        for i in 0u64..entries.len() {
+            if entries[i].serial == ser {
+                next_entries.push(RsQuarantineEntry { serial: ser.clone(), reason: eff_reason.clone(), marked_at: ts.clone() })
+                updated = true
+            } else {
+                next_entries.push(rs_clone_quarantine(entries[i]))
+            }
+        }
+        if !updated {
+            next_entries.push(RsQuarantineEntry { serial: ser.clone(), reason: eff_reason.clone(), marked_at: ts.clone() })
+        }
+        rs_save_quarantine(runtime_dir, next_entries.view_of())?
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "mark")
+        json_push_kv_str(mut out, true, "serial", ser)
+        json_push_kv_str(mut out, true, "reason", eff_reason)
+        json_push_kv_bool(mut out, true, "quarantined", true)
+        json_push_kv_u64(mut out, true, "count", next_entries.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "clear" {
+        if from_mcp {
+            fail CoreError.policy(
+                "OPERATOR_ONLY",
+                "Clearing device quarantine is strictly OPERATOR_ONLY and cannot be called over MCP.",
+            )
+        }
+        let kept: Vec<RsQuarantineEntry> = []
+        let removed: u64 = 0u64
+        for i in 0u64..entries.len() {
+            if ser.is_empty() || entries[i].serial == ser {
+                removed += 1u64
+            } else {
+                kept.push(rs_clone_quarantine(entries[i]))
+            }
+        }
+        rs_save_quarantine(runtime_dir, kept.view_of())?
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "clear")
+        json_push_kv_u64(mut out, true, "removed", removed)
+        json_push_kv_u64(mut out, true, "count", kept.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported quarantine action '${action}'; expected status, list, mark, or clear.")
+}
+
+// ---------------------------------------------------------------------------
+// 19. Approval Broker Registry (`approvals_json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct RsApprovalEntry {
+    pub request_id: str
+    pub status: str
+    pub reason: str
+    pub updated_at: str
+}
+
+priv fn rs_clone_approval(e: RsApprovalEntry) -> RsApprovalEntry {
+    RsApprovalEntry {
+        request_id: e.request_id.clone(),
+        status: e.status.clone(),
+        reason: e.reason.clone(),
+        updated_at: e.updated_at.clone(),
+    }
+}
+
+priv fn rs_load_approvals(runtime_dir: str) -> Vec<RsApprovalEntry> needs { std.sys.Fs } fails { CoreError } {
+    let p = path_join(runtime_dir, "approvals.json")
+    let .Some(text) = rs_read_text_opt(p)? else { return [] }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let root = doc.root()
+    let entries: Vec<RsApprovalEntry> = []
+    if root.get("entries") is .Some(arr) {
+        let n = arr.len()
+        for i in 0u64..n {
+            if arr.at(i) is .Some(item) {
+                let rid = rs_node_str(item, "request_id", "")
+                if !rid.is_empty() {
+                    entries.push(RsApprovalEntry {
+                        request_id: rid,
+                        status: rs_node_str(item, "status", "pending"),
+                        reason: rs_node_str(item, "reason", ""),
+                        updated_at: rs_node_str(item, "updated_at", ""),
+                    })
+                }
+            }
+        }
+    }
+    entries
+}
+
+priv fn rs_encode_approvals(entries: [RsApprovalEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len * 112 + 4)
+    out.push_byte('[')
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "request_id", e.request_id)
+        json_push_kv_str(mut out, true, "status", e.status)
+        json_push_kv_str(mut out, true, "reason", e.reason)
+        json_push_kv_str(mut out, true, "updated_at", e.updated_at)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn rs_save_approvals(runtime_dir: str, entries: [RsApprovalEntry]) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let arr = rs_encode_approvals(entries)
+    let out = std.bytes.Bytes.with_capacity(arr.len() + 24)
+    out.push_str("{\"entries\":")
+    out.push_str(arr)
+    out.push_byte('}')
+    rs_write_file_text(path_join(runtime_dir, "approvals.json"), out.into_str_lossy())?
+}
+
+/// File-backed approval registry (`status`, `list`, `approve`, `deny`, `revoke`).
+/// Mutating grants/decisions reject `from_mcp` with `AGENT_SELF_APPROVAL_BLOCKED`.
+pub fn approvals_json(
+    runtime_dir: str,
+    action: str,
+    request_id: str,
+    reason: str,
+    from_mcp: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+    let entries = rs_load_approvals(runtime_dir)?
+    let rid = request_id.trim()
+
+    if eff == "status" || eff == "list" {
+        let item_status = "not_found"
+        for i in 0u64..entries.len() {
+            if !rid.is_empty() && entries[i].request_id == rid {
+                item_status = entries[i].status.clone()
+                break
+            }
+        }
+        let arr = rs_encode_approvals(entries.view_of())
+        let out = std.bytes.Bytes.with_capacity(arr.len() + 144)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_u64(mut out, true, "count", entries.len())
+        if !rid.is_empty() {
+            json_push_kv_str(mut out, true, "request_id", rid)
+            json_push_kv_str(mut out, true, "status", item_status)
+        }
+        json_push_kv_raw(mut out, true, "entries", arr)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "approve" || eff == "deny" || eff == "revoke" {
+        if from_mcp {
+            fail CoreError.policy(
+                "AGENT_SELF_APPROVAL_BLOCKED",
+                "Agents cannot self-approve or mutate approval receipts ('${eff}') over MCP.",
+            )
+        }
+        if rid.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "approvals ${eff} requires a non-empty request_id.")
+        }
+        let next_status = if eff == "approve" { "approved" } else if eff == "deny" { "denied" } else { "revoked" }
+        let eff_reason = reason.trim()
+        let ts = wall_now_iso()
+        let next_entries: Vec<RsApprovalEntry> = Vec.with_capacity(entries.len() + 1u64)
+        let updated = false
+        for i in 0u64..entries.len() {
+            if entries[i].request_id == rid {
+                next_entries.push(RsApprovalEntry {
+                    request_id: rid.clone(),
+                    status: next_status.clone(),
+                    reason: eff_reason.clone(),
+                    updated_at: ts.clone(),
+                })
+                updated = true
+            } else {
+                next_entries.push(rs_clone_approval(entries[i]))
+            }
+        }
+        if !updated {
+            next_entries.push(RsApprovalEntry {
+                request_id: rid.clone(),
+                status: next_status.clone(),
+                reason: eff_reason.clone(),
+                updated_at: ts.clone(),
+            })
+        }
+        rs_save_approvals(runtime_dir, next_entries.view_of())?
+
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_str(mut out, true, "request_id", rid)
+        json_push_kv_str(mut out, true, "status", next_status)
+        json_push_kv_str(mut out, true, "reason", eff_reason)
+        json_push_kv_u64(mut out, true, "count", next_entries.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported approvals action '${action}'; expected status, list, approve, deny, or revoke.")
+}
+
+// ---------------------------------------------------------------------------
+// 20. Multi-Device Fleet Operations (`fleet_json`)
+// ---------------------------------------------------------------------------
+
+/// Enumerate connected Android devices and query status or run a shell command across the fleet.
+pub fn AndroidClient.fleet_json(
+    c: AndroidClient,
+    action: str,
+    shell_cmd: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+    let is_exec = eff == "exec" || eff == "shell"
+    if !is_exec && eff != "status" && eff != "list" {
+        fail CoreError.coded("INVALID_PARAMS", "Unsupported fleet action '${action}'; expected status, list, or exec.")
+    }
+    if is_exec {
+        rs_enforce_mutation_gates(c)?
+        if shell_cmd.trim().is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "fleet exec requires a non-empty shell_cmd.")
+        }
+    }
+
+    let results = std.bytes.Bytes.with_capacity(384)
+    results.push_byte('[')
+    let count: u64 = 0u64
+
+    if c.mode == .Mock {
+        count = 1u64
+        results.push_byte('{')
+        json_push_kv_str(mut results, false, "serial", "mock-emulator-5554")
+        json_push_kv_str(mut results, true, "status", "device")
+        json_push_kv_bool(mut results, true, "ok", true)
+        if is_exec {
+            json_push_kv_str(mut results, true, "output", "mock-exec:${shell_cmd.trim()}")
+        } else {
+            json_push_kv_str(mut results, true, "model", "Pixel_Mock")
+            json_push_kv_str(mut results, true, "android_version", "15")
+        }
+        results.push_byte('}')
+    } else {
+        let devs = try {
+            c.adb.devices()?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        count = devs.len()
+        for i in 0u64..devs.len() {
+            let d = devs[i]
+            if i > 0u64 { results.push_byte(',') }
+            results.push_byte('{')
+            json_push_kv_str(mut results, false, "serial", d.serial)
+            json_push_kv_str(mut results, true, "status", d.status.as_str())
+            if d.status != .Online {
+                json_push_kv_bool(mut results, true, "ok", false)
+                json_push_kv_str(mut results, true, "error", "device not online")
+            } else {
+                let dev_adb = aa_protocol.AdbClient {
+                    host: c.adb.host.clone(),
+                    port: c.adb.port,
+                    serial: .Some(d.serial.clone()),
+                }
+                let cmd = if is_exec {
+                    shell_cmd.trim()
+                } else {
+                    "getprop ro.product.model; getprop ro.build.version.release"
+                }
+                let run_res = try {
+                    Result.Ok<str, aa_protocol.ProtocolError>(dev_adb.shell(cmd)?)
+                } catch {
+                    e => Result.Err<str, aa_protocol.ProtocolError>(move e),
+                }
+                match run_res {
+                    .Ok(out_txt) => {
+                        json_push_kv_bool(mut results, true, "ok", true)
+                        json_push_kv_str(mut results, true, "output", out_txt.trim())
+                    }
+                    .Err(pe) => {
+                        let ce = map_protocol_error(pe, is_exec)
+                        json_push_kv_bool(mut results, true, "ok", false)
+                        json_push_kv_str(mut results, true, "error", ce.message)
+                    }
+                }
+            }
+            results.push_byte('}')
+        }
+    }
+    results.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(128 + results.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "action", eff)
+    json_push_kv_str(mut out, true, "mode", rs_mode_str(c))
+    json_push_kv_u64(mut out, true, "count", count)
+    json_push_kv_raw(mut out, true, "results", results.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}

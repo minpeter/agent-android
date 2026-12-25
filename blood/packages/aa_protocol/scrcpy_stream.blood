@@ -1,13 +1,17 @@
-/// Clean-room `scrcpy-server` v5.1 stream metadata parser, launch command builder, and
-/// lazy-`dlopen` FFmpeg `libavcodec` H.264 Annex-B -> RGB24 frame decoder pump.
+/// Clean-room `scrcpy-server` v5.1 stream metadata parser, launch command builder,
+/// lazy-`dlopen` FFmpeg `libavcodec` H.264 Annex-B -> RGB24 decoder pump, and
+/// real-time TCP socket stream client (`ScrcpyTcpSession`: handshake + demux + control + capture).
 namespace aa_protocol;
 
 pub const SCRCPY_SERVER_VERSION: str = "5.1"
+pub const SCRCPY_SERVER_SHA256: str =
+    "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739"
 pub const SCRCPY_REMOTE_SERVER_JAR: str = "/data/local/tmp/agent-android-scrcpy-server.jar"
 pub const SCRCPY_NICE_NAME: str = "agent-android-scrcpy"
 pub const SCRCPY_BASELINE_CODEC_OPTIONS: str = "profile:int=1,level:int=2048"
 pub const SCRCPY_LOW_LATENCY_CODEC_OPTIONS: str =
     "profile:int=1,level:int=2048,i-frame-interval=0,repeat-previous-frame-after=0,max-bframes=0"
+pub const MAX_SCRCPY_PACKET_BYTES: u64 = 16777216u64
 
 @derive(Eq, Show)
 pub struct ScrcpyStreamConfig {
@@ -28,6 +32,31 @@ pub fn build_scrcpy_server_cmd(remote_jar: str, cfg: ScrcpyStreamConfig) -> str 
     "CLASSPATH=${remote_jar} app_process / --nice-name=${SCRCPY_NICE_NAME} com.genymobile.scrcpy.Server ${SCRCPY_SERVER_VERSION} scid=${cfg.scid} log_level=warn video=true audio=${cfg.audio} control=${cfg.control} video_codec=${cfg.video_codec} max_size=${cfg.max_size} max_fps=${cfg.max_fps} video_bit_rate=${cfg.video_bit_rate} video_codec_options=${codec_opts} tunnel_forward=${cfg.tunnel_forward} send_device_meta=true send_frame_meta=true send_dummy_byte=true send_codec_meta=true cleanup=true"
 }
 
+/// Resolve an installed or cached `scrcpy-server` JAR from `AGENT_ANDROID_SCRCPY_SERVER`
+/// or standard host/cache paths.
+pub fn resolve_scrcpy_server_jar() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("AGENT_ANDROID_SCRCPY_SERVER") is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            let ok = try { std.sys.Fs.exists(t)? } catch { _ => false }
+            if ok { return .Some(t) }
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let candidates: Vec<str> = [
+        "${home}/.cache/agent-android/scrcpy-server-v${SCRCPY_SERVER_VERSION}",
+        "${home}/.local/share/agent-android/scrcpy-server-v${SCRCPY_SERVER_VERSION}",
+        "/usr/local/share/scrcpy/scrcpy-server",
+        "/usr/share/scrcpy/scrcpy-server",
+        "${home}/.local/opt/simlock/vendor/scrcpy/scrcpy-server-v5.0.1",
+    ]
+    for path in candidates {
+        let ok = try { std.sys.Fs.exists(path)? } catch { _ => false }
+        if ok { return .Some(path.clone()) }
+    }
+    .None
+}
+
 /// Decoded scrcpy v4/v5 stream handshake metadata: 1 dummy byte + 64B device name + 12B codec/w/h.
 @derive(Eq, Show)
 pub struct ScrcpyDeviceMeta {
@@ -43,7 +72,6 @@ pub fn parse_scrcpy_device_meta(raw: [u8]) -> ScrcpyDeviceMeta fails { ProtocolE
     if raw.len < 77 {
         fail ProtocolError.InvalidFrame
     }
-    // Skip raw[0] dummy byte; name occupies raw[1..65]
     let name_end: u64 = 1
     while name_end < 65 && raw[name_end] != 0u8 {
         name_end += 1
@@ -60,6 +88,47 @@ pub fn parse_scrcpy_device_meta(raw: [u8]) -> ScrcpyDeviceMeta fails { ProtocolE
         width,
         height,
     }
+}
+
+/// Encode a 77-byte scrcpy device metadata header (used by loopback/mock servers & tests).
+pub fn encode_scrcpy_device_meta(device_name: str, codec_id: u32, width: u32, height: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(77)
+    out.push_byte(0u8)
+    let nbs: [u8] = device_name
+    let nlen = if nbs.len > 63 { 63u64 } else { nbs.len }
+    if nlen > 0 { out.push_bytes(nbs[0..nlen]) }
+    for _ in nlen..64u64 { out.push_byte(0u8) }
+    out.push_u32_be(codec_id)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.into_vec()
+}
+
+/// Encode a 12-byte scrcpy v5 media packet header followed by `payload`.
+pub fn encode_scrcpy_v5_media_packet(
+    is_config: bool,
+    is_keyframe: bool,
+    pts_us: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let flags: u64 = pts_us & ((1u64 << 61) - 1u64)
+    if is_config { flags = flags | (1u64 << 62) }
+    if is_keyframe { flags = flags | (1u64 << 61) }
+    let out = std.bytes.Bytes.with_capacity(12 + payload.len)
+    out.push_u64_be(flags)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encode a 12-byte scrcpy v5 session resize packet header (`bit 63 == 1`).
+pub fn encode_scrcpy_v5_session_packet(is_client_resize: bool, width: u32, height: u32) -> Vec<u8> {
+    let flags_word: u32 = 0x8000_0000u32 | (if is_client_resize { 1u32 } else { 0u32 })
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_u32_be(flags_word)
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.into_vec()
 }
 
 /// Decoded RGB24 video frame produced by `ScrcpyH264Pump`.
@@ -89,7 +158,6 @@ pub fn ScrcpyH264Pump.new() -> ScrcpyH264Pump needs { aa_ffi.Native } fails { Pr
 
 /// Feed one scrcpy media packet (config or frame) into the H.264 decoder.
 /// Caches SPS/PPS config packets and prepends them to subsequent keyframes.
-/// Returns `Some(DecodedRgbFrame)` when a full RGB24 frame is decoded, or `None` if buffering.
 pub fn ScrcpyH264Pump.feed_packet(
     mut pump: ScrcpyH264Pump,
     is_config: bool,
@@ -152,4 +220,206 @@ pub fn rgb24_to_rgba32(rgb24: [u8]) -> Vec<u8> {
         i += 3
     }
     out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Live Real-Time Scrcpy TCP Socket Stream Session (`video_fd` + optional `control_fd`)
+// ---------------------------------------------------------------------------
+
+/// One demuxed scrcpy packet read from a live TCP stream socket.
+@derive(Show)
+pub struct ScrcpyStreamPacket {
+    pub is_session: bool = false
+    pub is_client_resize: bool = false
+    pub is_config: bool = false
+    pub is_keyframe: bool = false
+    pub pts_us: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub payload: Vec<u8> = []
+}
+
+/// Live TCP client session connected to a forwarded `scrcpy-server` (`video` + optional `control` socket).
+pub struct ScrcpyTcpSession {
+    pub video_fd: std.os.Fd
+    pub control_fd: Option<std.os.Fd>
+    pub meta: ScrcpyDeviceMeta
+    pub current_width: u32
+    pub current_height: u32
+    pub packets_read: u64 = 0
+    pub control_sent: u64 = 0
+    pub pump: ScrcpyH264Pump
+}
+
+/// Connect to a `scrcpy-server` TCP endpoint (`host:port`), read & validate the 77-byte
+/// device/codec metadata handshake, optionally connect the second control socket, and initialize
+/// the lazy-`dlopen` H.264 decoder pump.
+pub fn ScrcpyTcpSession.connect(
+    host: str,
+    port: u16,
+    open_control: bool,
+) -> ScrcpyTcpSession needs { std.sys.Net, aa_ffi.Native } fails { ProtocolError } {
+    let addr = adb_resolve_addr(host, port)?
+    let vfd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Failed to connect scrcpy video socket at ${host}:${port}" },
+    }
+
+    let meta_res = try {
+        let hdr77 = net_read_exact(vfd, 77u64)?
+        Result.Ok<ScrcpyDeviceMeta, ProtocolError>(parse_scrcpy_device_meta(hdr77)?)
+    } catch {
+        e => Result.Err<ScrcpyDeviceMeta, ProtocolError>(move e),
+    }
+    let meta = match meta_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move vfd)
+            fail e
+        },
+    }
+
+    let cfd: Option<std.os.Fd> = if open_control {
+        let cres = try {
+            Result.Ok<std.os.Fd, ProtocolError>(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            _ => Result.Err<std.os.Fd, ProtocolError>(ProtocolError.Io { msg: "Failed to connect scrcpy control socket" }),
+        }
+        match cres {
+            .Ok(fd) => .Some(move fd),
+            .Err(e) => {
+                std.sys.Net.close_quiet(move vfd)
+                fail e
+            },
+        }
+    } else {
+        .None
+    }
+
+    let pump_res = try {
+        Result.Ok<ScrcpyH264Pump, ProtocolError>(ScrcpyH264Pump.new()?)
+    } catch {
+        e => Result.Err<ScrcpyH264Pump, ProtocolError>(move e),
+    }
+    let pump = match pump_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move vfd)
+            match move cfd {
+                .Some(cf) => std.sys.Net.close_quiet(move cf),
+                .None => {}
+            }
+            fail e
+        },
+    }
+
+    let w = meta.width
+    let h = meta.height
+    ScrcpyTcpSession {
+        video_fd: move vfd,
+        control_fd: move cfd,
+        meta,
+        current_width: w,
+        current_height: h,
+        packets_read: 0,
+        control_sent: 0,
+        pump,
+    }
+}
+
+/// Read and demux the next 12-byte scrcpy v5 header (+ media payload if `Media`) from `video_fd`.
+pub fn ScrcpyTcpSession.read_next_packet(
+    mut sess: ScrcpyTcpSession,
+) -> ScrcpyStreamPacket needs { std.sys.Net } fails { ProtocolError } {
+    let hdr12 = net_read_exact(sess.video_fd, 12u64)?
+    let parsed = parse_scrcpy_frame_header(hdr12)?
+    sess.packets_read += 1
+    match parsed {
+        .Session { is_client_resize, width, height } => {
+            sess.current_width = width
+            sess.current_height = height
+            ScrcpyStreamPacket {
+                is_session: true,
+                is_client_resize,
+                width,
+                height,
+            }
+        }
+        .Media { is_config, is_keyframe, pts_us, size } => {
+            let sz = size.to_u64()
+            if sz > MAX_SCRCPY_PACKET_BYTES {
+                fail ProtocolError.InvalidFrame
+            }
+            let payload = if sz > 0 { net_read_exact(sess.video_fd, sz)? } else { [] }
+            ScrcpyStreamPacket {
+                is_session: false,
+                is_config,
+                is_keyframe,
+                pts_us,
+                width: sess.current_width,
+                height: sess.current_height,
+                payload: move payload,
+            }
+        }
+    }
+}
+
+/// Pump packets from the live TCP stream until a full RGB24 video frame is decoded (up to `max_packets`).
+pub fn ScrcpyTcpSession.capture_next_rgb_frame(
+    mut sess: ScrcpyTcpSession,
+    max_packets: u64,
+) -> DecodedRgbFrame needs { std.sys.Net, aa_ffi.Native } fails { ProtocolError } {
+    let limit = if max_packets == 0 { 64u64 } else { max_packets }
+    for _ in 0u64..limit {
+        let pkt = sess.read_next_packet()?
+        if pkt.is_session || pkt.payload.is_empty() { continue }
+        let dec = sess.pump.feed_packet(pkt.is_config, pkt.is_keyframe, pkt.payload.view_of(), 16777216u64)?
+        if dec is .Some(frame) {
+            return frame
+        }
+    }
+    fail ProtocolError.Io { msg: "No decodable scrcpy video frame received within ${limit} packets" }
+}
+
+/// Send raw scrcpy control message bytes (e.g. `encode_inject_touch`, `encode_inject_keycode`)
+/// over the open control socket.
+pub fn ScrcpyTcpSession.send_control_bytes(
+    mut sess: ScrcpyTcpSession,
+    msg: [u8],
+) needs { std.sys.Net } fails { ProtocolError } {
+    let .Some(cfd) = sess.control_fd else {
+        fail ProtocolError.Unsupported { msg: "Scrcpy control socket is not open" }
+    }
+    try {
+        std.sys.Net.send(cfd, msg)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Scrcpy control socket write failed" },
+    }
+    sess.control_sent += 1
+}
+
+/// Send an `INJECT_TOUCH_EVENT` tap (DOWN + UP) at `(x, y)` using current stream dimensions.
+pub fn ScrcpyTcpSession.send_tap(
+    mut sess: ScrcpyTcpSession,
+    x: i32,
+    y: i32,
+) needs { std.sys.Net } fails { ProtocolError } {
+    let sw = sess.current_width.to_u16()
+    let sh = sess.current_height.to_u16()
+    let down = encode_inject_touch(0u8, -1i64, x, y, sw, sh, 1.0f32, 0i32, 0i32)
+    let up = encode_inject_touch(1u8, -1i64, x, y, sw, sh, 0.0f32, 0i32, 0i32)
+    sess.send_control_bytes(down.view_of())?
+    sess.send_control_bytes(up.view_of())?
+}
+
+/// Close video & control sockets and release the H.264 decoder handle (consumes session).
+pub fn ScrcpyTcpSession.close(move sess: ScrcpyTcpSession) needs { std.sys.Net, aa_ffi.Native } {
+    let ScrcpyTcpSession { video_fd, control_fd, pump, .. } = move sess
+    pump.close()
+    std.sys.Net.close_quiet(move video_fd)
+    match move control_fd {
+        .Some(cfd) => std.sys.Net.close_quiet(move cfd),
+        .None => {}
+    }
 }

@@ -185,9 +185,47 @@ pub fn ControlLock.current_epoch(l: ControlLock) -> u64 needs { std.sys.Fs } fai
     st.control_epoch
 }
 
+/// Validate lock acquire/preempt/wait(auto_acquire) parameters per PR #19 (`6760059`):
+/// - non-empty `session_key`
+/// - non-empty `reason` (1..=512 bytes after trim)
+/// - `owner` at most 128 bytes (defaults to `session_key` when omitted)
+/// - `ttl_s` within `1..=MAX_LOCK_TTL_S` (defaults to `DEFAULT_LOCK_TTL_S` when 0)
+pub fn ControlLock.validate_acquire_params(
+    session_key: str,
+    owner: str,
+    reason: str,
+    ttl_s: u64,
+) -> (str, str, str, u64) fails { CoreError } {
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "session_key must not be empty to acquire control lock.")
+    }
+    let reason_trimmed = reason.trim()
+    if reason_trimmed.is_empty() || reason_trimmed.len() > 512u64 {
+        fail CoreError.with_hint(
+            "INVALID_PARAMS",
+            "Provide a non-empty lock reason (1-512 characters) describing the task so competing sessions know why the device is locked.",
+            "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP), e.g. `agent-android --allow-control lock acquire --reason \"...\"`.",
+        )
+    }
+    let eff_ttl = if ttl_s == 0u64 { DEFAULT_LOCK_TTL_S } else { ttl_s }
+    if eff_ttl > MAX_LOCK_TTL_S {
+        fail CoreError.coded(
+            "INVALID_PARAMS",
+            "Control lock ttl_s must be within 1..=${MAX_LOCK_TTL_S} seconds.",
+        )
+    }
+    let eff_owner = if owner.trim().is_empty() { sk.clone() } else { owner.trim() }
+    if eff_owner.len() > 128u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Owner label must be at most 128 characters.")
+    }
+    (sk, eff_owner, reason_trimmed, eff_ttl)
+}
+
 /// Explicitly acquire the control lock for `session_key`.
 /// Upgrades an existing same-session `Auto` lease in-place without bumping `control_epoch`;
 /// fresh acquisition bumps `control_epoch`. Rejects competing active sessions with `CONTROL_LOCKED`.
+/// Requires a non-empty descriptive `reason` (1-512 chars) per PR #19.
 pub fn ControlLock.acquire(
     l: ControlLock,
     owner: str,
@@ -195,25 +233,22 @@ pub fn ControlLock.acquire(
     session_key: str,
     ttl_s: u64,
 ) -> PublicLease needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
-    let sk = session_key.trim()
-    if sk.is_empty() {
-        fail CoreError.coded("INVALID_PARAMS", "session_key must not be empty to acquire control lock.")
-    }
+    let (sk, eff_owner, eff_reason, ttl) = ControlLock.validate_acquire_params(session_key, owner, reason, ttl_s)?
     let st = l.load_state()?
     let now_s = wall_now_secs()
-    let ttl = clamp_ttl(ttl_s)
     if state_is_active(st, now_s) {
         if st.session_key != sk {
-            fail CoreError.policy(
+            fail CoreError.policy_with_hint(
                 "CONTROL_LOCKED",
-                "Control lock is held by '${st.owner}' (epoch ${st.control_epoch}).",
+                "Control is held by ${st.owner}: ${st.reason} (epoch ${st.control_epoch}).",
+                "Wait via `android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")` or `agent-android --allow-control lock wait --auto-acquire --reason \"...\"`.",
             )
         }
         // Same session: renew / upgrade Auto -> Explicit keeping epoch
         let updated = LockDiskState {
             active: true,
-            owner: if owner.trim().is_empty() { st.owner.clone() } else { owner.trim() },
-            reason: if reason.trim().is_empty() { st.reason.clone() } else { reason.trim() },
+            owner: eff_owner,
+            reason: eff_reason,
             session_key: sk,
             mode: "explicit",
             control_epoch: st.control_epoch,
@@ -227,8 +262,8 @@ pub fn ControlLock.acquire(
     let next_epoch = st.control_epoch + 1
     let fresh = LockDiskState {
         active: true,
-        owner: if owner.trim().is_empty() { sk.clone() } else { owner.trim() },
-        reason: if reason.trim().is_empty() { "explicit acquire" } else { reason.trim() },
+        owner: eff_owner,
+        reason: eff_reason,
         session_key: sk,
         mode: "explicit",
         control_epoch: next_epoch,
@@ -273,6 +308,7 @@ pub fn ControlLock.renew(
 }
 
 /// Preempt any existing lease (always bumping `control_epoch` to fence the previous owner).
+/// Requires a non-empty descriptive `reason` (1-512 chars) per PR #19.
 pub fn ControlLock.preempt(
     l: ControlLock,
     owner: str,
@@ -280,18 +316,14 @@ pub fn ControlLock.preempt(
     session_key: str,
     ttl_s: u64,
 ) -> PublicLease needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
-    let sk = session_key.trim()
-    if sk.is_empty() {
-        fail CoreError.coded("INVALID_PARAMS", "session_key must not be empty to preempt control lock.")
-    }
+    let (sk, eff_owner, eff_reason, ttl) = ControlLock.validate_acquire_params(session_key, owner, reason, ttl_s)?
     let st = l.load_state()?
     let now_s = wall_now_secs()
-    let ttl = clamp_ttl(ttl_s)
     let next_epoch = st.control_epoch + 1
     let fresh = LockDiskState {
         active: true,
-        owner: if owner.trim().is_empty() { sk.clone() } else { owner.trim() },
-        reason: if reason.trim().is_empty() { "preempted" } else { reason.trim() },
+        owner: eff_owner,
+        reason: eff_reason,
         session_key: sk,
         mode: "explicit",
         control_epoch: next_epoch,
@@ -406,9 +438,10 @@ pub fn ControlLock.admit(
     }
 
     match policy {
-        .Strict => fail CoreError.policy(
+        .Strict => fail CoreError.policy_with_hint(
             "CONTROL_LOCK_NOT_HELD",
-            "Lock policy is strict: acquire the control lock before invoking device operations.",
+            "Active control lock required before executing device operations (lock_policy=strict).",
+            "Acquire the lock first with a descriptive reason: `android_control_lock(operation=\"acquire\", reason=\"...\")` or `agent-android --allow-control lock acquire --reason \"...\"`.",
         ),
         .Advisory => .None,
         .Auto => {

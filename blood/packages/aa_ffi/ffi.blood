@@ -55,6 +55,14 @@ pub shareable extern service Native {
     ) -> i32 = "aa_crypto_ecdsa_p256_verify";
 
     fn tls_client_connect(host: [u8], port: u16) -> u64 = "aa_tls_client_connect";
+    fn tls_client_connect_adb(
+        host: [u8],
+        port: u16,
+        pin_sha256: [u8],
+        client_cert_pem: [u8],
+        client_key_pem: [u8],
+    ) -> u64 = "aa_tls_client_connect_adb";
+    fn tls_peer_cert_sha256(handle: u64, mut out: [u8]) -> i32 = "aa_tls_peer_cert_sha256";
     fn tls_export_keying_material(handle: u64, label: [u8], mut out: [u8]) -> i32 = "aa_tls_export_keying_material";
     fn tls_read(handle: u64, mut buf: [u8]) -> i32 = "aa_tls_read";
     fn tls_write(handle: u64, buf: [u8]) -> i32 = "aa_tls_write";
@@ -295,6 +303,81 @@ pub fn qjs_eval(
     out.truncate(rc.to_u64())
     let b = std.bytes.Bytes.from_vec(move out)
     try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"code\":\"SCRIPT_UTF8\",\"message\":\"non-utf8 output\"}" }
+}
+
+/// Strict HTTPS / TLS client connection (`SSL_VERIFY_PEER` + system root CAs + hostname/IP check).
+pub fn tls_connect_verified(host: str, port: u16) -> u64 needs { Native } fails { FfiError } {
+    if host.trim().is_empty() || port == 0u16 { fail FfiError.InvalidInput }
+    let h = Native.tls_client_connect(host.trim(), port)
+    if h == 0u64 { fail FfiError.TlsFailed { code: -1 } }
+    h
+}
+
+/// Dedicated ADB TLS 1.3 connection (`SSL_VERIFY_PEER` + optional 32-byte SHA-256 cert pin + optional mutual TLS client cert/key PEM).
+pub fn tls_connect_adb(
+    host: str,
+    port: u16,
+    pin_sha256: [u8],
+    client_cert_pem: [u8],
+    client_key_pem: [u8],
+) -> u64 needs { Native } fails { FfiError } {
+    if host.trim().is_empty() || port == 0u16 { fail FfiError.InvalidInput }
+    if pin_sha256.len != 0u64 && pin_sha256.len != 32u64 { fail FfiError.InvalidInput }
+    let h = Native.tls_client_connect_adb(host.trim(), port, pin_sha256, client_cert_pem, client_key_pem)
+    if h == 0u64 { fail FfiError.TlsFailed { code: -2 } }
+    h
+}
+
+/// Read the verified peer leaf certificate's SHA-256 fingerprint (32 raw bytes).
+pub fn tls_peer_cert_sha256(handle: u64) -> Vec<u8> needs { Native } fails { FfiError } {
+    if handle == 0u64 { fail FfiError.InvalidInput }
+    let out = std.Vec.with_capacity<u8>(32)
+    for _ in 0..32 { out.push(0u8) }
+    let rc = Native.tls_peer_cert_sha256(handle, mut out)
+    if rc != 32 { fail FfiError.TlsFailed { code: rc } }
+    out
+}
+
+/// Read the verified peer leaf certificate's SHA-256 fingerprint as lowercase hex.
+pub fn tls_peer_cert_sha256_hex(handle: u64) -> str needs { Native } fails { FfiError } {
+    let raw = tls_peer_cert_sha256(handle)?
+    hex_lower(raw)
+}
+
+/// Write bytes to an open TLS handle.
+pub fn tls_write_all(handle: u64, data: [u8]) needs { Native } fails { FfiError } {
+    if handle == 0u64 { fail FfiError.InvalidInput }
+    let pos: u64 = 0
+    while pos < data.len {
+        let rc = Native.tls_write(handle, data[pos..data.len])
+        if rc <= 0 { fail FfiError.TlsFailed { code: rc } }
+        pos += rc.to_u64()
+    }
+}
+
+/// Read up to `max_bytes` from an open TLS handle (reads until EOF or `max_bytes`).
+pub fn tls_read_to_end(handle: u64, max_bytes: u64) -> Vec<u8> needs { Native } fails { FfiError } {
+    if handle == 0u64 { fail FfiError.InvalidInput }
+    let cap = if max_bytes == 0u64 { 2097152u64 } else { max_bytes }
+    let out = std.bytes.Bytes.new()
+    let chunk = std.Vec.with_capacity<u8>(16384)
+    for _ in 0..16384 { chunk.push(0u8) }
+    while out.len() < cap {
+        let rc = Native.tls_read(handle, mut chunk)
+        if rc == 0 { break }
+        if rc < 0 { break }
+        let n = rc.to_u64()
+        let take = if out.len() + n > cap { cap - out.len() } else { n }
+        out.push_bytes(chunk[0..take])
+    }
+    out.into_vec()
+}
+
+/// Close an open TLS handle safely.
+pub fn tls_close(handle: u64) needs { Native } {
+    if handle != 0u64 {
+        Native.tls_close(handle)
+    }
 }
 
 /// Return dynamically loaded ONNX Runtime version string, or empty string if unavailable.

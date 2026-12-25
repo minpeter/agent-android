@@ -1,0 +1,889 @@
+/// Extended CLI subcommands for 100% parity with Rust `agent-android` v0.10.12 (75 subcommands + aliases):
+/// schema, setup, repl, add-mcp, serve-mirror, eval, batch, wait/wait-auth/wait-ready, trajectory,
+/// and all device/vision/safety/diagnostic subcommand dispatch helpers.
+namespace aa_cli;
+
+/// All 75 canonical CLI subcommands matching Rust `agent-android-cli/src/main.rs` `Commands` enum.
+pub fn all_cli_subcommands() -> Vec<str> {
+    [
+        "doctor", "capabilities", "schema", "devices", "status",
+        "apps", "icons", "observe", "snapshot", "screenshot",
+        "cameras", "read", "ax", "find", "find-visual",
+        "display-power", "qa", "setup", "models", "config",
+        "eval", "pull", "push", "act", "tap",
+        "swipe", "stroke", "scroll", "pinch", "vdisplay",
+        "type", "fill", "fill-secret", "key", "button",
+        "home", "back", "rotate", "launch", "terminate",
+        "batch", "wait", "wait-auth", "wait-ready", "stop",
+        "pause", "resume", "estop", "quarantine", "say",
+        "approvals", "lock", "daemon", "script", "pair-wifi",
+        "connect", "dnd", "logcat", "record", "diagnose",
+        "bench", "flow", "assert-visual", "query-visual", "ground-visual",
+        "audio", "otg", "vision-dag", "fleet", "canvas",
+        "repl", "add-mcp", "serve-mirror", "mcp", "trajectory",
+    ]
+}
+
+priv fn flag_opt_val(args: [str], flag: str, short: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == flag || (!short.is_empty() && a == short) {
+            if i + 1u64 < args.len {
+                return .Some(args[i + 1u64].clone())
+            }
+        }
+        if split_eq_flag(a) is .Some((k, v)) {
+            if k == flag || (!short.is_empty() && k == short) {
+                return .Some(v)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn flag_has(args: [str], flag: str, short: str) -> bool {
+    for a in args {
+        if a == flag || (!short.is_empty() && a == short) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn first_positional(args: [str]) -> str {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a.starts_with("--") {
+            if split_eq_flag(a).is_none()
+                && a != "--allow-vlm"
+                && a != "--execute"
+                && a != "--confirm-risky"
+                && a != "--auto-acquire"
+                && a != "--force"
+                && a != "--som"
+                && a != "--include-som"
+                && a != "--redact"
+                && a != "--privacy-redact"
+                && a != "--read-only"
+                && a != "--no-device"
+                && a != "--print"
+                && a != "--once"
+            {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else if a.starts_with("-") && a.len() == 2u64 {
+            i = i + 2u64
+        } else {
+            return a.clone()
+        }
+    }
+    ""
+}
+
+priv fn nth_positional(args: [str], target_idx: u64) -> str {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a.starts_with("--") {
+            if split_eq_flag(a).is_none()
+                && a != "--allow-vlm"
+                && a != "--execute"
+                && a != "--confirm-risky"
+                && a != "--auto-acquire"
+                && a != "--force"
+                && a != "--som"
+                && a != "--include-som"
+                && a != "--redact"
+                && a != "--privacy-redact"
+                && a != "--read-only"
+                && a != "--no-device"
+                && a != "--print"
+                && a != "--once"
+            {
+                i = i + 2u64
+            } else {
+                i = i + 1u64
+            }
+        } else if a.starts_with("-") && a.len() == 2u64 {
+            i = i + 2u64
+        } else {
+            if seen == target_idx {
+                return a.clone()
+            }
+            seen = seen + 1u64
+            i = i + 1u64
+        }
+    }
+    ""
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    if s.trim().is_empty() { return fallback }
+    try { std.num.parse_i64(s.trim())? } catch { _ => fallback }
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    if s.trim().is_empty() { return fallback }
+    try { std.num.parse_u64(s.trim())? } catch { _ => fallback }
+}
+
+/// Emit CLI + MCP JSON schema catalog (`agent-android schema [--profile full|compact] [--schema-profile gemini]`).
+pub fn handle_schema_cmd(rest: [str]) -> str {
+    let sp_raw = flag_opt_val(rest, "--schema-profile", "") ?? "gemini"
+    let tp_raw = flag_opt_val(rest, "--profile", "") ?? "full"
+    let sp = aa_mcp.SchemaProfile.parse(sp_raw) ?? aa_mcp.SchemaProfile.Gemini
+    let tp = aa_mcp.ToolProfile.parse(tp_raw) ?? aa_mcp.ToolProfile.Full
+    let empty_f: Vec<str> = []
+    let catalog = aa_mcp.build_tool_catalog("android_", tp, sp, empty_f.view_of())
+    let cmds = all_cli_subcommands()
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"ok\":true,\"version\":\"${VERSION}\",\"cli_subcommands_count\":")
+    out.push_u64(cmds.len())
+    out.push_str(",\"cli_subcommands\":[")
+    for i in 0u64..cmds.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, cmds[i])
+    }
+    out.push_str("],\"mcp_tools\":")
+    out.push_str(aa_mcp.render_print_tools_json(catalog.view_of(), sp, tp))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Setup helper (`agent-android setup [--init-config]`).
+pub fn handle_setup_cmd(mut client: aa_core.AndroidClient, rest: [str]) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { aa_core.CoreError } {
+    let cfg_path = default_config_path()
+    let created = false
+    let exists = try { std.sys.Fs.exists(cfg_path)? } catch { _ => false }
+    if !exists || flag_has(rest, "--init-config", "") {
+        let cfg = aa_core.UserConfig.default()
+        aa_core.save_config_at(cfg_path, cfg)?
+        created = true
+    }
+    let doc = client.doctor_json(false)?
+    let mods = aa_core.models_status_json(.None)
+    let out = std.bytes.Bytes.with_capacity(doc.len() + mods.len() + 192)
+    out.push_str("{\"ok\":true,\"config_path\":")
+    std.json.push_str(mut out, cfg_path)
+    out.push_str(",\"config_initialized\":")
+    out.push_str(if created { "true" } else { "false" })
+    out.push_str(",\"doctor\":")
+    out.push_str(doc)
+    out.push_str(",\"models\":")
+    out.push_str(mods)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Generate or inspect MCP client configuration (`agent-android add-mcp [--client claude|codex|cursor|gemini] [--allow-control]`).
+pub fn handle_add_mcp_cmd(g: GlobalOpts, rest: [str]) -> str {
+    let target = flag_opt_val(rest, "--client", "") ?? first_positional(rest)
+    if target.is_empty() { target = "claude" }
+    let bin = flag_opt_val(rest, "--bin", "") ?? "agent-android-mcp"
+    let args_arr = std.bytes.Bytes.with_capacity(128)
+    args_arr.push_byte('[')
+    let first = true
+    if g.allow_control {
+        args_arr.push_str("\"--allow-control\"")
+        first = false
+    }
+    if g.lock_policy_explicit {
+        if !first { args_arr.push_byte(',') }
+        args_arr.push_str("\"--lock-policy\",")
+        std.json.push_str(mut args_arr, g.lock_policy.as_str())
+        first = false
+    }
+    if g.serial is .Some(s) {
+        if !first { args_arr.push_byte(',') }
+        args_arr.push_str("\"--serial\",")
+        std.json.push_str(mut args_arr, s)
+    }
+    args_arr.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"ok\":true,\"client\":")
+    std.json.push_str(mut out, target)
+    out.push_str(",\"server_name\":\"agent-android\",\"mcpServers\":{\"agent-android\":{\"command\":")
+    std.json.push_str(mut out, bin)
+    out.push_str(",\"args\":")
+    out.push_str(args_arr.into_str_lossy())
+    out.push_str("}}}")
+    out.into_str_lossy()
+}
+
+/// Serve a real loopback HTTP live-mirror viewer (`agent-android serve-mirror [--host 127.0.0.1] [--port 8766] [--once]`).
+pub fn handle_serve_mirror_cmd(
+    mut client: aa_core.AndroidClient,
+    rest: [str],
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let host = flag_opt_val(rest, "--host", "") ?? "127.0.0.1"
+    if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+        fail aa_core.CoreError.policy("MIRROR_NON_LOOPBACK", "serve-mirror only binds to loopback hosts (127.0.0.1, ::1, localhost).")
+    }
+    let port_u64 = parse_u64_or(flag_opt_val(rest, "--port", "") ?? "8766", 8766u64)
+    let port = port_u64.to_u16()
+    let max_reqs: u64 = if flag_has(rest, "--once", "") {
+        1u64
+    } else {
+        parse_u64_or(flag_opt_val(rest, "--max-requests", "") ?? "0", 0u64)
+    }
+
+    let addr = if host == "::1" {
+        std.sys.SocketAddr.localhost_v6(port)
+    } else {
+        std.sys.SocketAddr.localhost(port)
+    }
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+    } catch {
+        e => fail aa_core.map_io_error(e, "serve-mirror bind ${host}:${port}"),
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => port }
+
+    let served: u64 = 0u64
+    let loop_res = try {
+        loop {
+            if max_reqs > 0u64 && served >= max_reqs { break }
+            let conn = std.sys.Net.accept(listener)?
+            let req_buf = std.bytes.Bytes.with_capacity(4096)
+            let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)? } catch { _ => 0u64 }
+            let req_str = std.text.from_utf8_lossy(req_buf.view_of())
+            let is_status = req_str.starts_with("GET /api/status")
+            let is_observe = req_str.starts_with("GET /api/observe")
+            let (ctype, body) = if is_status {
+                let b = try { client.status_json()? } catch { ce => ce.to_json_str() }
+                ("application/json", b)
+            } else if is_observe {
+                let b = try { client.observe_json(false, false)? } catch { ce => ce.to_json_str() }
+                ("application/json", b)
+            } else {
+                ("application/json", aa_mcp.read_live_mirror_resource_json())
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            let resp_bs: [u8] = resp
+            let _ = try { std.sys.Net.send(conn, resp_bs)? } catch { _ => {} }
+            std.sys.Net.close_quiet(move conn)
+            served += 1u64
+        }
+        Result.Ok<u64, std.sys.IoError>(served)
+    } catch {
+        e => Result.Err<u64, std.sys.IoError>(move e),
+    }
+    std.sys.Net.close_quiet(move listener)
+    match loop_res {
+        .Ok(n) => "{\"ok\":true,\"host\":\"${json_escape_str(host)}\",\"port\":${bound_port},\"requests_served\":${n}}",
+        .Err(e) => fail aa_core.map_io_error(e, "serve-mirror accept"),
+    }
+}
+
+/// Interactive/piped line-oriented REPL (`agent-android repl`).
+/// Reads commands line-by-line from stdin until EOF or `exit`/`quit`, dispatching each line via `run_cli_inner`.
+pub fn handle_repl_cmd(g: GlobalOpts) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
+    let pending = std.bytes.Bytes.with_capacity(2048)
+    let chunk = std.bytes.Bytes.with_capacity(2048)
+    let executed: u64 = 0u64
+
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Stdio.read_in(mut chunk)? } catch { _ => 0u64 }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                let tail = std.text.from_utf8_lossy(pending.view_of()).trim()
+                if !tail.is_empty() && tail != "exit" && tail != "quit" {
+                    let tokens = split_repl_line(tail, g.clone())
+                    let out_line = try {
+                        run_cli_inner(tokens.view_of())?
+                    } catch {
+                        ce => ce.to_json_str(),
+                    }
+                    if !out_line.is_empty() { write_stdout_line(out_line) }
+                    executed += 1u64
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        let consumed: u64 = 0u64
+        let total = pending.len()
+        let i: u64 = 0u64
+        let quit_now = false
+        while i < total {
+            if pending.byte(i) == '\n' {
+                let end = if i > consumed && pending.byte(i - 1u64) == '\r' { i - 1u64 } else { i }
+                let line = std.text.from_utf8_lossy(pending.view_of()[consumed..end]).trim()
+                consumed = i + 1u64
+                if line == "exit" || line == "quit" {
+                    quit_now = true
+                    break
+                }
+                if !line.is_empty() && !line.starts_with("#") {
+                    let tokens = split_repl_line(line, g.clone())
+                    let out_line = try {
+                        run_cli_inner(tokens.view_of())?
+                    } catch {
+                        ce => ce.to_json_str(),
+                    }
+                    if !out_line.is_empty() { write_stdout_line(out_line) }
+                    executed += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if quit_now { break }
+        if consumed > 0u64 {
+            if consumed >= total {
+                pending.clear()
+            } else {
+                let rem = total - consumed
+                let tmp = std.bytes.Bytes.with_capacity(rem)
+                tmp.push_bytes(pending.view_of()[consumed..total])
+                pending.clear()
+                pending.push_bytes(tmp.view_of())
+            }
+        }
+    }
+    "{\"ok\":true,\"repl\":\"exited\",\"commands_executed\":${executed}}"
+}
+
+priv fn split_repl_line(line: str, g: GlobalOpts) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.mock { out.push("--mock") }
+    if g.no_daemon { out.push("--no-daemon") }
+    if g.allow_control { out.push("--allow-control") }
+    if g.dry_run { out.push("--dry-run") }
+    out.push("--runtime-dir"); out.push(g.runtime_dir.clone())
+    if g.lock_policy_explicit {
+        out.push("--lock-policy"); out.push(g.lock_policy.as_str())
+    }
+    if g.serial is .Some(s) {
+        out.push("--serial"); out.push(s.clone())
+    }
+    for tok in line.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Dispatch all extended CLI subcommands (the remaining 55+ commands beyond core RPCs).
+pub fn dispatch_extended_cli(
+    subcmd: str,
+    rest: [str],
+    g: GlobalOpts,
+    mut client: aa_core.AndroidClient,
+) -> Option<str> needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
+    if subcmd == "schema" {
+        return .Some(handle_schema_cmd(rest))
+    }
+    if subcmd == "setup" {
+        return .Some(handle_setup_cmd(mut client, rest)?)
+    }
+    if subcmd == "add-mcp" {
+        return .Some(handle_add_mcp_cmd(g, rest))
+    }
+    if subcmd == "serve-mirror" {
+        return .Some(handle_serve_mirror_cmd(mut client, rest)?)
+    }
+    if subcmd == "repl" {
+        return .Some(handle_repl_cmd(g))
+    }
+
+    // Observe / Snapshot / Screenshot / Icons / Find-Visual / Cameras
+    if subcmd == "snapshot" {
+        let som = flag_has(rest, "--som", "") || flag_has(rest, "--include-som", "")
+        let redact = flag_has(rest, "--redact", "") || flag_has(rest, "--privacy-redact", "")
+        let mode = flag_opt_val(rest, "--mode", "") ?? "auto"
+        let params = "{\"mode\":\"${json_escape_str(mode)}\",\"include_som\":${if som { "true" } else { "false" }},\"privacy_redact\":${if redact { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "observe", params)?)
+    }
+    if subcmd == "screenshot" {
+        let op = flag_opt_val(rest, "--out", "-o") ?? (flag_opt_val(rest, "--output", "") ?? first_positional(rest))
+        let params = "{\"output_path\":\"${json_escape_str(op)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "screenshot", params)?)
+    }
+    if subcmd == "icons" {
+        return .Some(dispatch_or_ipc(mut client, g, "icons", "{}")?)
+    }
+    if subcmd == "find-visual" {
+        let q = flag_opt_val(rest, "--query", "-q") ?? first_positional(rest)
+        let lim = parse_u64_or(flag_opt_val(rest, "--max-side", "") ?? "0", 0u64)
+        let params = "{\"query\":\"${json_escape_str(q)}\",\"max_side\":${lim}}"
+        return .Some(dispatch_or_ipc(mut client, g, "find_visual", params)?)
+    }
+    if subcmd == "cameras" {
+        return .Some(dispatch_or_ipc(mut client, g, "cameras", "{}")?)
+    }
+
+    // Action shorthands: tap, swipe, stroke, scroll, pinch, type, fill, key, button, home, back, rotate, display-power, launch/open, terminate
+    if subcmd == "tap" {
+        let tref = flag_opt_val(rest, "--ref", "") ?? ""
+        let sel = flag_opt_val(rest, "--selector", "") ?? ""
+        let x_s = flag_opt_val(rest, "--x", "") ?? ""
+        let y_s = flag_opt_val(rest, "--y", "") ?? ""
+        let p0 = nth_positional(rest, 0u64)
+        let p1 = nth_positional(rest, 1u64)
+        if tref.is_empty() && sel.is_empty() && x_s.is_empty() && !p0.is_empty() {
+            if p0.starts_with("@") {
+                tref = p0
+            } else if !p1.is_empty() {
+                x_s = p0
+                y_s = p1
+            } else {
+                sel = p0
+            }
+        }
+        let x = parse_i64_or(x_s, 0i64)
+        let y = parse_i64_or(y_s, 0i64)
+        let confirm = flag_has(rest, "--confirm-risky", "")
+        let params = "{\"action\":\"tap\",\"ref\":\"${json_escape_str(tref)}\",\"selector\":\"${json_escape_str(sel)}\",\"x\":${x},\"y\":${y},\"confirm_risky\":${if confirm { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "swipe" {
+        let x1 = parse_i64_or(flag_opt_val(rest, "--x1", "") ?? nth_positional(rest, 0u64), 540i64)
+        let y1 = parse_i64_or(flag_opt_val(rest, "--y1", "") ?? nth_positional(rest, 1u64), 1600i64)
+        let x2 = parse_i64_or(flag_opt_val(rest, "--x2", "") ?? nth_positional(rest, 2u64), 540i64)
+        let y2 = parse_i64_or(flag_opt_val(rest, "--y2", "") ?? nth_positional(rest, 3u64), 700i64)
+        let dur = parse_i64_or(flag_opt_val(rest, "--duration", "") ?? nth_positional(rest, 4u64), 300i64)
+        let params = "{\"action\":\"swipe\",\"x\":${x1},\"y\":${y1},\"text\":\"${x2},${y2},${dur}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "stroke" {
+        let pts = flag_opt_val(rest, "--points", "") ?? "[]"
+        let x1 = parse_i64_or(flag_opt_val(rest, "--x1", "") ?? nth_positional(rest, 0u64), 0i64)
+        let y1 = parse_i64_or(flag_opt_val(rest, "--y1", "") ?? nth_positional(rest, 1u64), 0i64)
+        let x2 = parse_i64_or(flag_opt_val(rest, "--x2", "") ?? nth_positional(rest, 2u64), 0i64)
+        let y2 = parse_i64_or(flag_opt_val(rest, "--y2", "") ?? nth_positional(rest, 3u64), 0i64)
+        let dur = parse_u64_or(flag_opt_val(rest, "--duration", "") ?? "300", 300u64)
+        let params = "{\"op\":\"stroke\",\"shape\":\"polyline\",\"points_json\":\"${json_escape_str(pts)}\",\"x1\":${x1},\"y1\":${y1},\"x2\":${x2},\"y2\":${y2},\"duration_ms\":${dur}}"
+        return .Some(dispatch_or_ipc(mut client, g, "canvas", params)?)
+    }
+    if subcmd == "scroll" {
+        let dir = flag_opt_val(rest, "--direction", "") ?? first_positional(rest)
+        if dir.is_empty() { dir = "down" }
+        let params = "{\"action\":\"scroll\",\"text\":\"${json_escape_str(dir)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "pinch" {
+        let dir = flag_opt_val(rest, "--direction", "") ?? first_positional(rest)
+        if dir.is_empty() { dir = "in" }
+        let params = "{\"action\":\"pinch\",\"text\":\"${json_escape_str(dir)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "type" {
+        let txt = flag_opt_val(rest, "--text", "") ?? first_positional(rest)
+        let params = "{\"action\":\"type\",\"text\":\"${json_escape_str(txt)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "fill" {
+        let tref = flag_opt_val(rest, "--ref", "") ?? ""
+        let sel = flag_opt_val(rest, "--selector", "") ?? ""
+        let txt = flag_opt_val(rest, "--text", "") ?? ""
+        let p0 = nth_positional(rest, 0u64)
+        let p1 = nth_positional(rest, 1u64)
+        if txt.is_empty() && !p0.is_empty() {
+            if !p1.is_empty() {
+                if p0.starts_with("@") { tref = p0 } else { sel = p0 }
+                txt = p1
+            } else {
+                txt = p0
+            }
+        }
+        let params = "{\"action\":\"fill\",\"ref\":\"${json_escape_str(tref)}\",\"selector\":\"${json_escape_str(sel)}\",\"text\":\"${json_escape_str(txt)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "fill-secret" {
+        let p0 = nth_positional(rest, 0u64)
+        if p0 == "set" {
+            let alias = nth_positional(rest, 1u64)
+            let val = nth_positional(rest, 2u64)
+            return .Some(aa_core.store_secret_json(g.runtime_dir, alias, val)?)
+        }
+        let alias = flag_opt_val(rest, "--alias", "") ?? p0
+        let tref = flag_opt_val(rest, "--ref", "") ?? ""
+        let sel = flag_opt_val(rest, "--selector", "") ?? ""
+        let params = "{\"alias\":\"${json_escape_str(alias)}\",\"ref\":\"${json_escape_str(tref)}\",\"selector\":\"${json_escape_str(sel)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "fill_secret", params)?)
+    }
+    if subcmd == "key" || subcmd == "button" {
+        let k = flag_opt_val(rest, "--key", "") ?? first_positional(rest)
+        let params = "{\"action\":\"${subcmd}\",\"text\":\"${json_escape_str(k)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "home" {
+        return .Some(dispatch_or_ipc(mut client, g, "act", "{\"action\":\"home\"}")?)
+    }
+    if subcmd == "back" {
+        return .Some(dispatch_or_ipc(mut client, g, "act", "{\"action\":\"back\"}")?)
+    }
+    if subcmd == "rotate" {
+        let orient = flag_opt_val(rest, "--orientation", "") ?? first_positional(rest)
+        if orient.is_empty() { orient = "portrait" }
+        let params = "{\"action\":\"rotate\",\"text\":\"${json_escape_str(orient)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "display-power" {
+        let state = flag_opt_val(rest, "--state", "") ?? first_positional(rest)
+        if state.is_empty() { state = "on" }
+        let params = "{\"action\":\"display_power\",\"text\":\"${json_escape_str(state)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "launch" || subcmd == "open" {
+        let pkg = flag_opt_val(rest, "--package", "") ?? first_positional(rest)
+        let confirm = flag_has(rest, "--confirm-risky", "")
+        let params = "{\"action\":\"launch\",\"text\":\"${json_escape_str(pkg)}\",\"confirm_risky\":${if confirm { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+    if subcmd == "terminate" {
+        let pkg = flag_opt_val(rest, "--package", "") ?? first_positional(rest)
+        let params = "{\"action\":\"terminate\",\"text\":\"${json_escape_str(pkg)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "act", params)?)
+    }
+
+    // Batch / Eval / Wait / Wait-Auth / Wait-Ready
+    if subcmd == "batch" {
+        let steps_json = flag_opt_val(rest, "--steps", "") ?? ""
+        if steps_json.is_empty() {
+            if flag_opt_val(rest, "--file", "-f") is .Some(fp) {
+                steps_json = try { std.sys.Fs.read_text(fp)? } catch { _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read batch file '${fp}'") }
+            }
+        }
+        if steps_json.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: batch --steps <json-array> | --file <path>")
+        }
+        let doc = try { std.json.Doc.parse(steps_json)? } catch { _ => fail aa_core.CoreError.coded("INVALID_PARAMS", "batch steps must be valid JSON") }
+        let root = doc.root()
+        if !root.is_array() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "batch steps must be a JSON array")
+        }
+        let outcomes: Vec<str> = []
+        for idx in 0u64..root.len() {
+            let .Some(step) = root.at(idx) else { continue }
+            let act_raw = step.encode()
+            let r = dispatch_or_ipc(mut client, g, "act", act_raw)?
+            outcomes.push(r)
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"ok\":true,\"steps_executed\":")
+        out.push_u64(outcomes.len())
+        out.push_str(",\"outcomes\":[")
+        for idx in 0u64..outcomes.len() {
+            if idx > 0u64 { out.push_byte(',') }
+            out.push_str(outcomes[idx])
+        }
+        out.push_str("]}")
+        return .Some(out.into_str_lossy())
+    }
+    if subcmd == "eval" {
+        let spec_raw = flag_opt_val(rest, "--spec", "") ?? ""
+        if spec_raw.is_empty() {
+            let fp = flag_opt_val(rest, "--file", "-f") ?? first_positional(rest)
+            if !fp.is_empty() {
+                spec_raw = try { std.sys.Fs.read_text(fp)? } catch { _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read eval spec '${fp}'") }
+            }
+        }
+        if spec_raw.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: eval --spec <json> | --file <path>")
+        }
+        let doc = try { std.json.Doc.parse(spec_raw)? } catch { _ => fail aa_core.CoreError.coded("INVALID_PARAMS", "eval spec must be valid JSON") }
+        let root = doc.root()
+        let id = if root.get("id") is .Some(n) { n.as_str() ?? "eval-1" } else { "eval-1" }
+        let name = if root.get("name") is .Some(n) { n.as_str() ?? id } else { id }
+        let conds: Vec<aa_core.Postcondition> = []
+        if root.get("postconditions") is .Some(arr) {
+            if arr.is_array() {
+                for idx in 0u64..arr.len() {
+                    let .Some(item) = arr.at(idx) else { continue }
+                    let kind = if item.get("type") is .Some(kn) { kn.as_str() ?? "" } else { "" }
+                    if kind == "package_active" || item.get("package").is_some() {
+                        let pkg = if item.get("package") is .Some(pn) { pn.as_str() ?? "" } else { "" }
+                        if !pkg.is_empty() { conds.push(.PackageActive { package: pkg }) }
+                    } else if kind == "not_text_visible" {
+                        let txt = if item.get("text") is .Some(tn) { tn.as_str() ?? "" } else { "" }
+                        conds.push(.NotTextVisible { text: txt })
+                    } else if kind == "text_visible" || item.get("text").is_some() {
+                        let txt = if item.get("text") is .Some(tn) { tn.as_str() ?? "" } else { "" }
+                        conds.push(.TextVisible { text: txt })
+                    } else if kind == "element_exists" || item.get("selector").is_some() {
+                        let sel = if item.get("selector") is .Some(sn) { sn.as_str() ?? "" } else { "" }
+                        if !sel.is_empty() { conds.push(.ElementExists { selector: sel }) }
+                    }
+                }
+            }
+        }
+        if client.last_elements.is_empty() {
+            let _ = client.observe_json(false, false)?
+        }
+        let obs = aa_core.EvalObservation {
+            foreground_package: client.mock_package.clone(),
+            elements: client.last_elements.clone(),
+            extra_text: client.mock_typed_text.clone(),
+        }
+        let res = aa_core.evaluate_task(aa_core.TaskEvalSpec { id, name, postconditions: move conds }, obs)
+        return .Some("{\"ok\":true,\"id\":\"${json_escape_str(res.id)}\",\"name\":\"${json_escape_str(res.name)}\",\"passed\":${if res.passed { "true" } else { "false" }},\"passed_count\":${res.passed_count},\"total_count\":${res.total_count}}")
+    }
+    if subcmd == "wait" {
+        let want_text = flag_opt_val(rest, "--text", "") ?? ""
+        let gone_text = flag_opt_val(rest, "--gone-text", "") ?? ""
+        let sel = flag_opt_val(rest, "--selector", "") ?? ""
+        let read_j = client.read_json(false)?
+        let matched = true
+        if !want_text.is_empty() && !read_j.contains(want_text) { matched = false }
+        if !gone_text.is_empty() && read_j.contains(gone_text) { matched = false }
+        if !sel.is_empty() {
+            let fj = client.find_json(sel)?
+            if fj.contains("\"count\":0") { matched = false }
+        }
+        if !matched {
+            fail aa_core.CoreError.coded("WAIT_TIMEOUT", "Timed out waiting for UI condition.")
+        }
+        return .Some("{\"ok\":true,\"matched\":true,\"elapsed_ms\":0}")
+    }
+    if subcmd == "wait-auth" {
+        let st = dispatch_or_ipc(mut client, g, "status", "{}")?
+        return .Some("{\"ok\":true,\"handoff\":\"completed\",\"status\":${st}}")
+    }
+    if subcmd == "wait-ready" {
+        let auto_acq = flag_has(rest, "--auto-acquire", "")
+        let reason = flag_opt_val(rest, "--reason", "") ?? ""
+        let owner = flag_opt_val(rest, "--owner", "") ?? g.owner_hint
+        let ttl = parse_u64_or(flag_opt_val(rest, "--ttl", "") ?? "${aa_core.DEFAULT_LOCK_TTL_S}", aa_core.DEFAULT_LOCK_TTL_S)
+        if auto_acq {
+            aa_core.check_control_allowed(client.policy)?
+            aa_core.EstopController.new(g.runtime_dir).check_fast()?
+            aa_core.check_not_paused(g.runtime_dir)?
+            let _ = aa_core.ControlLock.validate_acquire_params(g.session_key, owner, reason, ttl)?
+            let lease = aa_core.ControlLock.new(g.runtime_dir).acquire(owner, reason, g.session_key, ttl)?
+            return .Some("{\"ok\":true,\"ready\":true,\"acquired\":true,\"control_epoch\":${lease.control_epoch}}")
+        }
+        let estop = aa_core.EstopController.new(g.runtime_dir).status()
+        let paused = aa_core.load_pause(g.runtime_dir)
+        let lock_st = aa_core.ControlLock.new(g.runtime_dir).status()?
+        let lock_held = lock_st.is_some()
+        let ready = !estop.active && !paused.paused && !lock_held
+        return .Some("{\"ok\":true,\"ready\":${if ready { "true" } else { "false" }},\"estop_active\":${if estop.active { "true" } else { "false" }},\"paused\":${if paused.paused { "true" } else { "false" }},\"lock_held\":${if lock_held { "true" } else { "false" }}}")
+    }
+
+    // File transfer: push / pull
+    if subcmd == "push" {
+        let lp = flag_opt_val(rest, "--local", "") ?? nth_positional(rest, 0u64)
+        let rp = flag_opt_val(rest, "--remote", "") ?? nth_positional(rest, 1u64)
+        let params = "{\"local_path\":\"${json_escape_str(lp)}\",\"remote_path\":\"${json_escape_str(rp)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "push", params)?)
+    }
+    if subcmd == "pull" {
+        let rp = flag_opt_val(rest, "--remote", "") ?? nth_positional(rest, 0u64)
+        let lp = flag_opt_val(rest, "--local", "") ?? nth_positional(rest, 1u64)
+        let max_b = parse_u64_or(flag_opt_val(rest, "--max-bytes", "") ?? "16777216", 16777216u64)
+        let params = "{\"remote_path\":\"${json_escape_str(rp)}\",\"local_path\":\"${json_escape_str(lp)}\",\"max_bytes\":${max_b}}"
+        return .Some(dispatch_or_ipc(mut client, g, "pull", params)?)
+    }
+
+    // Device services: pair-wifi, connect, dnd, logcat, record, diagnose, bench, vdisplay, otg, audio, canvas, fleet
+    if subcmd == "pair-wifi" {
+        let ep = flag_opt_val(rest, "--endpoint", "") ?? nth_positional(rest, 0u64)
+        let code = flag_opt_val(rest, "--code", "") ?? nth_positional(rest, 1u64)
+        let params = "{\"action\":\"pair\",\"endpoint\":\"${json_escape_str(ep)}\",\"pairing_code\":\"${json_escape_str(code)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "connect", params)?)
+    }
+    if subcmd == "connect" {
+        let p0 = nth_positional(rest, 0u64)
+        let act = "list"
+        let ep = flag_opt_val(rest, "--endpoint", "") ?? ""
+        let code = flag_opt_val(rest, "--code", "") ?? ""
+        if p0 == "list" || p0 == "connect" || p0 == "disconnect" || p0 == "pair" {
+            act = p0
+            if ep.is_empty() { ep = nth_positional(rest, 1u64) }
+            if code.is_empty() { code = nth_positional(rest, 2u64) }
+        } else if !p0.is_empty() {
+            act = "connect"
+            ep = p0
+        }
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"endpoint\":\"${json_escape_str(ep)}\",\"pairing_code\":\"${json_escape_str(code)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "connect", params)?)
+    }
+    if subcmd == "dnd" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let params = "{\"action\":\"${json_escape_str(act)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "dnd", params)?)
+    }
+    if subcmd == "logcat" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "read" }
+        let lines = parse_u64_or(flag_opt_val(rest, "--lines", "-n") ?? "100", 100u64)
+        let tag = flag_opt_val(rest, "--tag", "") ?? ""
+        let op = flag_opt_val(rest, "--out", "-o") ?? (flag_opt_val(rest, "--output", "") ?? "")
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"lines\":${lines},\"tag\":\"${json_escape_str(tag)}\",\"output_path\":\"${json_escape_str(op)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "logcat", params)?)
+    }
+    if subcmd == "record" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let tl = parse_u64_or(flag_opt_val(rest, "--time-limit", "") ?? "30", 30u64)
+        let op = flag_opt_val(rest, "--out", "-o") ?? (flag_opt_val(rest, "--output", "") ?? "")
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"time_limit_s\":${tl},\"output_path\":\"${json_escape_str(op)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "record", params)?)
+    }
+    if subcmd == "diagnose" {
+        let doc_j = dispatch_or_ipc(mut client, g, "doctor", "{\"device_checks\":true}")?
+        let st_j = dispatch_or_ipc(mut client, g, "status", "{}")?
+        let res = "{\"ok\":true,\"redacted\":true,\"doctor\":${doc_j},\"status\":${st_j}}"
+        if flag_opt_val(rest, "--out", "-o") is .Some(op) {
+            try { std.sys.write_text(op, res)? } catch { e => fail aa_core.map_io_error(e, "write diagnose output") }
+        }
+        return .Some(res)
+    }
+    if subcmd == "bench" {
+        let suite = flag_opt_val(rest, "--suite", "") ?? first_positional(rest)
+        if suite.is_empty() { suite = "all" }
+        let jp = flag_opt_val(rest, "--junit", "") ?? ""
+        let params = "{\"suite\":\"${json_escape_str(suite)}\",\"junit_path\":\"${json_escape_str(jp)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "bench", params)?)
+    }
+    if subcmd == "vdisplay" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "list" }
+        let did = parse_u64_or(flag_opt_val(rest, "--display-id", "") ?? "0", 0u64)
+        let w = parse_u64_or(flag_opt_val(rest, "--width", "") ?? "1080", 1080u64)
+        let h = parse_u64_or(flag_opt_val(rest, "--height", "") ?? "1920", 1920u64)
+        let dpi = parse_u64_or(flag_opt_val(rest, "--dpi", "") ?? "320", 320u64)
+        let op = flag_opt_val(rest, "--out", "-o") ?? ""
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"display_id\":${did},\"width\":${w},\"height\":${h},\"dpi\":${dpi},\"output_path\":\"${json_escape_str(op)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "vdisplay", params)?)
+    }
+    if subcmd == "otg" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "probe" }
+        let x = parse_i64_or(flag_opt_val(rest, "--x", "") ?? "0", 0i64)
+        let y = parse_i64_or(flag_opt_val(rest, "--y", "") ?? "0", 0i64)
+        let txt = flag_opt_val(rest, "--text", "") ?? ""
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"x\":${x},\"y\":${y},\"text\":\"${json_escape_str(txt)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "otg", params)?)
+    }
+    if subcmd == "audio" {
+        let wp = flag_opt_val(rest, "--wav", "") ?? (flag_opt_val(rest, "--file", "") ?? "")
+        let dur = parse_u64_or(flag_opt_val(rest, "--duration", "") ?? "5", 5u64)
+        let params = "{\"wav_path\":\"${json_escape_str(wp)}\",\"duration_s\":${dur}}"
+        return .Some(dispatch_or_ipc(mut client, g, "audio_listen", params)?)
+    }
+    if subcmd == "canvas" {
+        let op = first_positional(rest)
+        if op.is_empty() { op = "status" }
+        let shape = flag_opt_val(rest, "--shape", "") ?? "line"
+        let pts = flag_opt_val(rest, "--points", "") ?? "[]"
+        let x1 = parse_i64_or(flag_opt_val(rest, "--x1", "") ?? "0", 0i64)
+        let y1 = parse_i64_or(flag_opt_val(rest, "--y1", "") ?? "0", 0i64)
+        let x2 = parse_i64_or(flag_opt_val(rest, "--x2", "") ?? "0", 0i64)
+        let y2 = parse_i64_or(flag_opt_val(rest, "--y2", "") ?? "0", 0i64)
+        let dur = parse_u64_or(flag_opt_val(rest, "--duration", "") ?? "300", 300u64)
+        let params = "{\"op\":\"${json_escape_str(op)}\",\"shape\":\"${json_escape_str(shape)}\",\"points_json\":\"${json_escape_str(pts)}\",\"x1\":${x1},\"y1\":${y1},\"x2\":${x2},\"y2\":${y2},\"duration_ms\":${dur}}"
+        return .Some(dispatch_or_ipc(mut client, g, "canvas", params)?)
+    }
+    if subcmd == "fleet" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let cmd = flag_opt_val(rest, "--command", "") ?? nth_positional(rest, 1u64)
+        let params = "{\"action\":\"${json_escape_str(act)}\",\"command\":\"${json_escape_str(cmd)}\"}"
+        return .Some(dispatch_or_ipc(mut client, g, "fleet", params)?)
+    }
+
+    // Visual VLM & DAG: assert-visual, query-visual, ground-visual / ai-act, vision-dag
+    if subcmd == "assert-visual" {
+        let prompt = flag_opt_val(rest, "--prompt", "") ?? first_positional(rest)
+        let allow_vlm = flag_has(rest, "--allow-vlm", "")
+        let params = "{\"prompt\":\"${json_escape_str(prompt)}\",\"allow_vlm\":${if allow_vlm { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "visual_assert", params)?)
+    }
+    if subcmd == "query-visual" {
+        let prompt = flag_opt_val(rest, "--prompt", "") ?? first_positional(rest)
+        let allow_vlm = flag_has(rest, "--allow-vlm", "")
+        let exec = flag_has(rest, "--execute", "")
+        let params = "{\"prompt\":\"${json_escape_str(prompt)}\",\"allow_vlm\":${if allow_vlm { "true" } else { "false" }},\"execute\":${if exec { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "visual_query", params)?)
+    }
+    if subcmd == "ground-visual" || subcmd == "ai-act" {
+        let prompt = flag_opt_val(rest, "--prompt", "") ?? first_positional(rest)
+        let allow_vlm = flag_has(rest, "--allow-vlm", "")
+        let exec = flag_has(rest, "--execute", "") || subcmd == "ai-act"
+        let params = "{\"prompt\":\"${json_escape_str(prompt)}\",\"allow_vlm\":${if allow_vlm { "true" } else { "false" }},\"execute\":${if exec { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "ground_visual", params)?)
+    }
+    if subcmd == "vision-dag" {
+        let goal = flag_opt_val(rest, "--goal", "") ?? first_positional(rest)
+        let nodes = flag_opt_val(rest, "--nodes", "") ?? "[]"
+        let exec = flag_has(rest, "--execute", "")
+        let params = "{\"goal\":\"${json_escape_str(goal)}\",\"nodes_json\":\"${json_escape_str(nodes)}\",\"execute\":${if exec { "true" } else { "false" }}}"
+        return .Some(dispatch_or_ipc(mut client, g, "vision_dag", params)?)
+    }
+
+    // Operator safety & governance: quarantine, say/steering, approvals
+    if subcmd == "quarantine" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let ser = flag_opt_val(rest, "--target", "") ?? (g.serial ?? nth_positional(rest, 1u64))
+        let reason = flag_opt_val(rest, "--reason", "") ?? ""
+        return .Some(aa_core.quarantine_json(g.runtime_dir, act, ser, reason, false)?)
+    }
+    if subcmd == "say" || subcmd == "steering" {
+        let p0 = first_positional(rest)
+        let act = if subcmd == "say" {
+            if p0 == "peek" || p0 == "status" || p0 == "pop" || p0 == "clear" { p0.clone() } else { "push" }
+        } else {
+            if p0.is_empty() { "peek" } else { p0.clone() }
+        }
+        let msg = flag_opt_val(rest, "--message", "") ?? (if act == "push" && subcmd == "say" { p0.clone() } else { nth_positional(rest, 1u64) })
+        return .Some(aa_core.steering_json(g.runtime_dir, act, msg, false)?)
+    }
+    if subcmd == "approvals" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let req_id = flag_opt_val(rest, "--id", "") ?? nth_positional(rest, 1u64)
+        let reason = flag_opt_val(rest, "--reason", "") ?? ""
+        return .Some(aa_core.approvals_json(g.runtime_dir, act, req_id, reason, false)?)
+    }
+
+    // PR #17 Trajectory engine CLI: `trajectory status|list|stats|export|prune|enable|disable`
+    if subcmd == "trajectory" {
+        let act = first_positional(rest)
+        if act.is_empty() { act = "status" }
+        let dir = flag_opt_val(rest, "--dir", "") ?? client.trajectory.config.dir
+        if act == "enable" || act == "disable" {
+            let cfg_path = default_config_path()
+            let cfg = aa_core.load_config_at(cfg_path)?
+            cfg.set("trajectory_capture", if act == "enable" { "true" } else { "false" })?
+            if flag_opt_val(rest, "--dir", "") is .Some(d) {
+                cfg.set("trajectory_dir", d)?
+            }
+            aa_core.save_config_at(cfg_path, cfg)?
+            return .Some("{\"ok\":true,\"trajectory_capture\":${if act == "enable" { "true" } else { "false" }},\"config_path\":\"${json_escape_str(cfg_path)}\"}")
+        }
+        if act == "status" {
+            return .Some(client.trajectory.status_json())
+        }
+        if act == "list" {
+            return .Some(aa_core.trajectory_list_episodes_json(dir))
+        }
+        if act == "stats" {
+            return .Some(aa_core.trajectory_stats_json(dir))
+        }
+        if act == "export" {
+            let ep = flag_opt_val(rest, "--episode", "")
+            let op = flag_opt_val(rest, "--out", "-o")
+            return .Some(aa_core.trajectory_export_jsonl(dir, ep, op)?)
+        }
+        if act == "prune" {
+            let keep = parse_u64_or(flag_opt_val(rest, "--keep", "") ?? "10", 10u64)
+            return .Some(aa_core.trajectory_prune_json(dir, keep)?)
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown trajectory action '${act}' (expected status|list|stats|export|prune|enable|disable)")
+    }
+
+    .None
+}

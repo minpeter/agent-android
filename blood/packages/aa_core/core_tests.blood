@@ -965,7 +965,17 @@ test "27 dispatch_rpc enforces operator-only resume and handles stop pause lock"
         let _ = c.dispatch_rpc("resume", "{\"from_mcp\":false}")?
         let _ = c.dispatch_rpc("estop_clear", "{\"from_mcp\":false}")?
 
-        let acq = c.dispatch_rpc("control_lock", "{\"action\":\"acquire\",\"session_key\":\"rpc-1\",\"owner\":\"cli\"}")?
+        // PR #19: acquire without reason must fail with INVALID_PARAMS
+        let r_blank = try {
+            let _ = c.dispatch_rpc("control_lock", "{\"action\":\"acquire\",\"session_key\":\"rpc-1\",\"owner\":\"cli\"}")?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_blank) = r_blank else { assert false; return }
+        assert e_blank.code == "INVALID_PARAMS"
+
+        let acq = c.dispatch_rpc("control_lock", "{\"action\":\"acquire\",\"session_key\":\"rpc-1\",\"owner\":\"cli\",\"reason\":\"rpc test acquire\"}")?
         assert acq.contains("\"acquired\":true")
         let rel = c.dispatch_rpc("control_lock", "{\"action\":\"release\",\"session_key\":\"rpc-1\"}")?
         assert rel.contains("\"released\":true")
@@ -1112,5 +1122,126 @@ test "29 quickjs live script ipc execution, read-only clamp, control mutation an
         assert doc.contains("\"onnx_runtime_available\":")
         let ms = models_status_json(.None)
         assert ms.contains("\"models\":[")
+    }
+}
+
+test "30 PR #19 default strict lock policy and mandatory non-empty reason" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-pr19-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        // Default lock_policy on AndroidClient must be Strict (PR #19)
+        let c = AndroidClient.mock(true, false, false, .None, rt.clone())
+        assert c.lock_policy == .Strict
+
+        // ControlLock acquire and preempt reject blank/whitespace reasons
+        let lock = ControlLock.new(rt)
+        let blank_acq = try {
+            let _ = lock.acquire("agent", "   ", "s1", 60u64)?
+            false
+        } catch {
+            ce => ce.code == "INVALID_PARAMS",
+        }
+        assert blank_acq
+
+        let blank_pre = try {
+            let _ = lock.preempt("agent", "", "s2", 60u64)?
+            false
+        } catch {
+            ce => ce.code == "INVALID_PARAMS",
+        }
+        assert blank_pre
+
+        // Valid reason succeeds
+        let ok_lease = lock.acquire("agent", "automated checkout verification", "s1", 60u64)?
+        assert ok_lease.reason == "automated checkout verification"
+        assert ok_lease.control_epoch == 1u64
+    }
+}
+
+test "31 PR #17 trajectory engine records episodes frames events and supports list stats export prune" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-traj-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+        let tdir = path_join(rt, "trajectories")
+
+        let cfg = TrajectoryConfig {
+            enabled: true,
+            dir: tdir.clone(),
+            dual_capture: false,
+            source: "test",
+        }
+        let c = AndroidClient.mock(true, false, false, .None, rt.clone())
+        c.trajectory = TrajectoryRecorder.new(cfg)
+
+        let _ = c.dispatch_rpc("observe", "{}")?
+        let _ = c.dispatch_rpc("act", "{\"action\":\"tap\",\"ref\":\"@e4\",\"expected_gen\":1}")?
+        let _ = c.dispatch_rpc("observe", "{}")?
+
+        let st = c.trajectory.status_json()
+        assert st.contains("\"enabled\":true")
+        assert st.contains("\"step_index\":3")
+        assert st.contains("\"episode_count\":1")
+
+        let listed = trajectory_list_episodes_json(tdir.clone())
+        assert listed.contains("\"count\":1")
+
+        let stats = trajectory_stats_json(tdir.clone())
+        assert stats.contains("\"episodes\":1")
+        assert stats.contains("\"events\":3")
+
+        let exp_file = path_join(rt, "exported.jsonl")
+        let exported = trajectory_export_jsonl(tdir.clone(), .None, .Some(exp_file.clone()))?
+        assert exported.contains("\"exported_events\":3")
+        assert exported.contains("\"episodes\":1")
+        let exp_text = std.sys.Fs.read_text(exp_file)?
+        assert exp_text.contains("\"kind\":\"observe\"")
+        assert exp_text.contains("\"kind\":\"act\"")
+
+        let pruned = trajectory_prune_json(tdir, 1u64)?
+        assert pruned.contains("\"kept\":1")
+        assert pruned.contains("\"removed\":0")
+    }
+}
+
+test "32 zero-stub runtime services push pull secrets logcat dnd vdisplay cameras flow bench steering approvals canvas" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-rs-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        let c = AndroidClient.mock(true, false, false, .None, rt.clone())
+
+        // 1. Push & pull roundtrip with SHA-256 verification
+        let src_path = path_join(rt, "upload.txt")
+        let dst_path = path_join(rt, "downloaded.txt")
+        std.sys.write_text(src_path.clone(), "hello-blood-android")?
+        let push_out = c.push_file_json(src_path, "/data/local/tmp/upload.txt", false)?
+        assert push_out.contains("\"ok\":true")
+        assert push_out.contains("\"bytes\":19")
+        let pull_out = c.pull_file_json("/data/local/tmp/upload.txt", dst_path.clone(), 0u64, false)?
+        assert pull_out.contains("\"ok\":true")
+        assert std.sys.Fs.read_text(dst_path)? == "hello-blood-android"
+
+        // 2. Secret store + fill_secret never leaks secret value
+        let _ = store_secret_json(rt.clone(), "test_code", "example-placeholder-4821")?
+        let _ = c.dispatch_rpc("control_lock", "{\"action\":\"acquire\",\"session_key\":\"sec-1\",\"owner\":\"tester\",\"reason\":\"fill test code\"}")?
+        let fill_out = c.fill_secret_json("test_code", "", "", "sec-1", .Some(1u64), .Strict)?
+        assert fill_out.contains("\"ok\":true")
+        assert fill_out.contains("\"redacted\":true")
+        assert !fill_out.contains("example-placeholder-4821")
+
+        // 3. Logcat, DND, vdisplay, cameras, bench, steering, quarantine, approvals, canvas
+        assert c.logcat_json("read", 10u64, "", .None, false)?.contains("\"ok\":true")
+        assert c.dnd_json("priority")?.contains("\"dnd\":\"priority\"")
+        assert c.vdisplay_json("list", 0u32, 0u32, 0u32, 0u32, .None, false)?.contains("\"ok\":true")
+        assert c.cameras_json()?.contains("\"ok\":true")
+        assert c.bench_run_json("all", .None, false)?.contains("\"ok\":true")
+        assert steering_json(rt.clone(), "push", "prefer settings", false)?.contains("\"ok\":true")
+        assert quarantine_json(rt.clone(), "status", "", "", false)?.contains("\"ok\":true")
+        assert approvals_json(rt.clone(), "list", "", "", false)?.contains("\"ok\":true")
+        assert c.canvas_json("status", "", "", 0, 0, 0, 0, 0u64)?.contains("\"ok\":true")
     }
 }

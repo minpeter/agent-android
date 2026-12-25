@@ -2,7 +2,7 @@ Package {
     name: "aa_protocol"
     src: "."
     caps: [.Net, .Fs, .Process, .Env, .Clock]
-    test_caps: [.Net, .Fs, .Process, .Env, .Clock]
+    test_caps: [.Net, .Fs, .Process, .Env, .Clock, .Scheduler]
     deps: [
         Dep { name: "aa_ffi", allow_ffi: true }
         Dep { name: "xml" }
