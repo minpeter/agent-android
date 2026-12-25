@@ -43,6 +43,36 @@ pub const TRAJECTORY_CAPTURE_ENV: &str = "AGENT_ANDROID_TRAJECTORY_CAPTURE";
 pub const TRAJECTORY_DIR_ENV: &str = "AGENT_ANDROID_TRAJECTORY_DIR";
 pub const TRAJECTORY_TRACE_ID_ENV: &str = "AGENT_ANDROID_TRAJECTORY_TRACE_ID";
 pub const TRAJECTORY_DUAL_CAPTURE_ENV: &str = "AGENT_ANDROID_TRAJECTORY_DUAL_CAPTURE";
+pub const TRAJECTORY_MAX_TOTAL_BYTES_ENV: &str = "AGENT_ANDROID_TRAJECTORY_MAX_TOTAL_BYTES";
+pub const TRAJECTORY_MAX_SESSIONS_ENV: &str = "AGENT_ANDROID_TRAJECTORY_MAX_SESSIONS";
+pub const DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_TRAJECTORY_MAX_SESSIONS: usize = 50;
+
+/// Resolve cross-session trajectory retention caps `(max_total_bytes, max_sessions)` from env
+/// (`AGENT_ANDROID_TRAJECTORY_MAX_TOTAL_BYTES`, `AGENT_ANDROID_TRAJECTORY_MAX_SESSIONS`),
+/// falling back to 2 GiB / 50 sessions.
+pub fn trajectory_retention_limits() -> (u64, usize) {
+    let max_bytes = std::env::var(TRAJECTORY_MAX_TOTAL_BYTES_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES);
+    let max_sessions = std::env::var(TRAJECTORY_MAX_SESSIONS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_TRAJECTORY_MAX_SESSIONS);
+    (max_bytes, max_sessions)
+}
+
+/// Summary of cross-session trajectory garbage collection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrajectoryGcReport {
+    pub removed_sessions: Vec<String>,
+    pub freed_bytes: u64,
+    pub remaining_sessions: usize,
+    pub remaining_bytes: u64,
+}
 
 /// Strictly opt-in (`"1"` or `"true"`, default `false`) background dual-capture toggle.
 /// When enabled alongside trajectory capture, AX-only `observe()` frames also run AetherUI
@@ -1746,7 +1776,10 @@ impl TrajectoryCollector {
         // Prepare redacted fields OUTSIDE `Mutex<CollectorState>`.
         let sanitized_req = sanitize_request_for_trajectory(&input.method, &input.request);
         let redacted_request = redact_trajectory_value(&sanitized_req);
-        let redacted_response = input.response.as_ref().map(redact_trajectory_value);
+        let redacted_response = input.response.as_ref().map(|resp| {
+            let sanitized_resp = sanitize_response_for_trajectory(&input.method, resp);
+            redact_trajectory_value(&sanitized_resp)
+        });
         let redacted_meta = input.mcp_meta.as_ref().map(redact_trajectory_value);
         let redacted_error_msg = input.error_message.as_deref().map(redact_trajectory_text);
 
@@ -1800,7 +1833,10 @@ impl TrajectoryCollector {
         let duration_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let sanitized_req = sanitize_request_for_trajectory(&input.method, &input.request);
         let redacted_request = redact_trajectory_value(&sanitized_req);
-        let redacted_response = input.response.as_ref().map(redact_trajectory_value);
+        let redacted_response = input.response.as_ref().map(|resp| {
+            let sanitized_resp = sanitize_response_for_trajectory(&input.method, resp);
+            redact_trajectory_value(&sanitized_resp)
+        });
         let redacted_meta = input.mcp_meta.as_ref().map(redact_trajectory_value);
         let redacted_error_msg = input.error_message.as_deref().map(redact_trajectory_text);
 
@@ -2369,8 +2405,110 @@ pub fn sanitize_request_for_trajectory(method: &str, request: &Value) -> Value {
         }
     } else if base == "fill_secret" {
         sanitize_fill_secret_object(&mut cloned);
+    } else if base == "script" {
+        sanitize_script_request_object(&mut cloned);
     }
     cloned
+}
+
+/// Sanitize sensitive response payloads (such as QuickJS `script` `logs` that may capture
+/// `console.log(...)` outputs of typed text, credentials, or PII) BEFORE recording in
+/// `trajectory.jsonl`.
+pub fn sanitize_response_for_trajectory(method: &str, response: &Value) -> Value {
+    let base = normalize_tool_method(method);
+    if base != "script" {
+        return response.clone();
+    }
+    let mut cloned = response.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        if let Some(logs) = obj.get_mut("logs").and_then(Value::as_array_mut) {
+            let count = logs.len();
+            for item in logs.iter_mut() {
+                if item.is_string() {
+                    *item = Value::String("<redacted:script_log>".into());
+                } else {
+                    *item = redact_trajectory_value(item);
+                }
+            }
+            obj.insert("logs_redacted_count".into(), Value::Number(count.into()));
+        }
+        if let Some(result) = obj.get_mut("result") {
+            sanitize_action_object(result);
+        }
+    }
+    cloned
+}
+
+fn sanitize_script_request_object(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    for code_key in ["code", "script"] {
+        if let Some(s) = obj.get(code_key).and_then(Value::as_str) {
+            let len = s.chars().count();
+            let mut hasher = Sha256::new();
+            hasher.update(s.as_bytes());
+            let hash_prefix: String = hasher
+                .finalize()
+                .iter()
+                .take(6)
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            obj.insert(
+                code_key.into(),
+                Value::String("<redacted:script_code>".into()),
+            );
+            obj.insert(format!("{code_key}_len"), Value::Number(len.into()));
+            obj.insert(
+                format!("{code_key}_sha256_prefix"),
+                Value::String(hash_prefix),
+            );
+        }
+    }
+    if let Some(args) = obj.get_mut("args") {
+        sanitize_script_args_value(args);
+    }
+}
+
+fn sanitize_script_args_value(val: &mut Value) {
+    sanitize_action_object(val);
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                let lower = k.to_ascii_lowercase();
+                if lower.contains("secret")
+                    || lower.contains("pass")
+                    || lower.contains("token")
+                    || lower.contains("auth")
+                    || lower.contains("cred")
+                    || lower.contains("pin")
+                    || lower.contains("otp")
+                    || lower.contains("key")
+                    || matches!(
+                        lower.as_str(),
+                        "text" | "value" | "input" | "body" | "query"
+                    )
+                {
+                    if let Some(s) = v.as_str() {
+                        if !s.starts_with("<redacted:") {
+                            *v = Value::String("<redacted:script_arg>".into());
+                        }
+                        continue;
+                    }
+                }
+                sanitize_script_args_value(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_script_args_value(item);
+            }
+        }
+        Value::String(s) => {
+            *s = redact_trajectory_text(s);
+        }
+        _ => {}
+    }
 }
 
 fn sanitize_tool_call_arguments(name: &str, raw: &Value) -> Value {
@@ -3000,6 +3138,8 @@ fn open_new_session(
     }
     let _ = write_active_pointer(&state.config.root_dir, &state.device_id, &active);
     state.active = Some(active);
+    let (max_bytes, max_sessions) = trajectory_retention_limits();
+    let _ = prune_trajectory_sessions(&state.config.root_dir, max_bytes, max_sessions);
     Ok(())
 }
 
@@ -3061,6 +3201,8 @@ fn finalize_active_session(
     active.manifest.lock.end_reason = Some(end_reason.to_string());
     let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
     let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
+    let (max_bytes, max_sessions) = trajectory_retention_limits();
+    let _ = prune_trajectory_sessions(&state.config.root_dir, max_bytes, max_sessions);
 }
 
 fn refresh_manifest_from_disk_locked(active: &mut ActiveSession) {
@@ -3888,6 +4030,144 @@ pub fn list_trajectory_sessions(root_dir: &Path) -> CoreResult<Vec<TrajectorySes
     }
     sessions.sort_by(|a, b| b.acquired_at_utc.cmp(&a.acquired_at_utc));
     Ok(sessions)
+}
+
+fn dir_size_bytes_no_symlink(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+/// Cross-session trajectory retention garbage collector.
+///
+/// Enforces `max_total_bytes` (default 2 GiB) and `max_sessions` (default 50) across all
+/// completed/expired/halted session directories under `root_dir`, evicting oldest non-active
+/// sessions first. Active sessions (either referenced in `.active_sessions/` or carrying
+/// `manifest.status == "active"`) are **never** deleted.
+pub fn prune_trajectory_sessions(
+    root_dir: &Path,
+    max_total_bytes: u64,
+    max_sessions: usize,
+) -> CoreResult<TrajectoryGcReport> {
+    if !root_dir.exists() {
+        return Ok(TrajectoryGcReport::default());
+    }
+    let root_meta = fs::symlink_metadata(root_dir)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(CoreError::coded(
+            "UNSAFE_PATH",
+            format!(
+                "Trajectory root is not a real directory: {}",
+                root_dir.display()
+            ),
+        ));
+    }
+
+    let active_ids: std::collections::HashSet<String> = scan_all_active_pointers(root_dir)
+        .into_iter()
+        .map(|p| p.session_id)
+        .collect();
+
+    struct SessionEntry {
+        session_id: String,
+        path: PathBuf,
+        bytes: u64,
+        sort_ts_ms: u64,
+        is_active: bool,
+    }
+
+    let mut all_entries: Vec<SessionEntry> = Vec::new();
+    for entry in fs::read_dir(root_dir)? {
+        let entry = entry?;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let manifest_path = path.join("manifest.json");
+        let manifest_opt = fs::symlink_metadata(&manifest_path)
+            .ok()
+            .filter(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+            .and_then(|_| fs::read_to_string(&manifest_path).ok())
+            .and_then(|raw| serde_json::from_str::<TrajectoryManifest>(&raw).ok());
+
+        let (session_id, status_active, sort_ts_ms) = if let Some(ref m) = manifest_opt {
+            let ts = m.lock.ended_at_ms.unwrap_or(m.lock.acquired_at_ms);
+            (m.session_id.clone(), m.status == "active", ts)
+        } else {
+            let mtime_ms = fs::symlink_metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (dir_name.clone(), false, mtime_ms)
+        };
+        let is_active =
+            status_active || active_ids.contains(&session_id) || active_ids.contains(&dir_name);
+        let bytes = dir_size_bytes_no_symlink(&path);
+        all_entries.push(SessionEntry {
+            session_id,
+            path,
+            bytes,
+            sort_ts_ms,
+            is_active,
+        });
+    }
+
+    let mut total_sessions = all_entries.len();
+    let mut total_bytes: u64 = all_entries.iter().map(|e| e.bytes).sum();
+
+    let mut candidates: Vec<SessionEntry> =
+        all_entries.into_iter().filter(|e| !e.is_active).collect();
+    candidates.sort_by(|a, b| {
+        a.sort_ts_ms
+            .cmp(&b.sort_ts_ms)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+
+    let mut report = TrajectoryGcReport::default();
+    for cand in candidates {
+        let over_sessions = max_sessions > 0 && total_sessions > max_sessions;
+        let over_bytes = max_total_bytes > 0 && total_bytes > max_total_bytes;
+        if !over_sessions && !over_bytes {
+            break;
+        }
+        if fs::remove_dir_all(&cand.path).is_ok() {
+            total_sessions = total_sessions.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(cand.bytes);
+            report.freed_bytes = report.freed_bytes.saturating_add(cand.bytes);
+            report.removed_sessions.push(cand.session_id);
+        }
+    }
+    report.remaining_sessions = total_sessions;
+    report.remaining_bytes = total_bytes;
+    Ok(report)
 }
 
 fn validate_session_dir_non_symlink(dir: &Path) -> CoreResult<()> {
@@ -5707,5 +5987,119 @@ mod tests {
             manifest.status, "active",
             "unrelated process shutdown must not interrupt active session on disk"
         );
+    }
+
+    #[test]
+    fn prune_trajectory_sessions_enforces_byte_and_count_caps_without_touching_active_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-gc");
+
+        let mk_session = |id: &str, status: &str, ts_ms: u64, payload_bytes: usize| {
+            let dir = root.join(id);
+            fs::create_dir_all(dir.join("artifacts")).unwrap();
+            let manifest = json!({
+                "schema_version": TRAJECTORY_SCHEMA_VERSION,
+                "session_id": id,
+                "tool": "agent-android",
+                "tool_version": "0.10.3",
+                "platform": "android",
+                "host_os": "linux",
+                "host_arch": "x86_64",
+                "mode": "ultimate",
+                "status": status,
+                "lock": {
+                    "owner": "qa",
+                    "owner_hash": "abcd",
+                    "reason": "gc test",
+                    "control_epoch": 1,
+                    "acquired_at_ms": ts_ms,
+                    "acquired_at_utc": format_utc_ms(ts_ms),
+                    "expires_at_ms": ts_ms + 60_000,
+                    "renew_count": 0,
+                    "ended_at_ms": if status == "active" { Value::Null } else { json!(ts_ms + 1000) }
+                },
+                "environment": {
+                    "runtime_mode": "daemon",
+                    "allow_control": true,
+                    "dry_run": false,
+                    "mock": true
+                },
+                "summary": {
+                    "step_count": 1,
+                    "error_count": 0,
+                    "artifact_count": 1,
+                    "screenshot_count": 1,
+                    "ax_snapshot_count": 0,
+                    "total_duration_ms": 10
+                }
+            });
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            fs::write(dir.join("artifacts/blob.bin"), vec![b'x'; payload_bytes]).unwrap();
+        };
+
+        mk_session("sess-oldest", "completed", 1_000, 4096);
+        mk_session("sess-middle", "completed", 2_000, 4096);
+        mk_session("sess-newest", "completed", 3_000, 4096);
+        mk_session("sess-active", "active", 500, 4096);
+
+        let report = prune_trajectory_sessions(&root, 12_000, 2).unwrap();
+        assert_eq!(
+            report.removed_sessions,
+            vec!["sess-oldest".to_string(), "sess-middle".to_string()]
+        );
+        assert!(report.freed_bytes >= 8192);
+        assert_eq!(report.remaining_sessions, 2);
+        assert!(!root.join("sess-oldest").exists());
+        assert!(!root.join("sess-middle").exists());
+        assert!(root.join("sess-newest").exists());
+        assert!(
+            root.join("sess-active").exists(),
+            "active session must never be evicted even if oldest"
+        );
+    }
+
+    #[test]
+    fn sanitize_script_request_and_response_redacts_code_args_and_logs() {
+        let req = json!({
+            "code": "android.type('example-test-placeholder'); console.log('abcd1239');",
+            "args": {
+                "text": "example-test-placeholder",
+                "user_note": "Call 010-1234-5678",
+                "count": 3
+            }
+        });
+        let san_req = sanitize_request_for_trajectory("android_script", &req);
+        assert_eq!(san_req["code"], "<redacted:script_code>");
+        assert!(san_req["code_len"].as_u64().unwrap() > 10);
+        assert_eq!(san_req["args"]["text"], "<redacted:text>");
+        assert!(
+            !san_req["args"]["user_note"]
+                .as_str()
+                .unwrap()
+                .contains("010-1234-5678")
+        );
+        assert_eq!(san_req["args"]["count"], 3);
+
+        let resp = json!({
+            "ok": true,
+            "logs": [
+                "typed example-test-placeholder into field",
+                "Bearer tok_live_abcd1239"
+            ],
+            "result": {
+                "text": "example-test-placeholder",
+                "status": "done"
+            }
+        });
+        let san_resp = sanitize_response_for_trajectory("script", &resp);
+        assert_eq!(san_resp["logs_redacted_count"], 2);
+        assert_eq!(san_resp["logs"][0], "<redacted:script_log>");
+        assert_eq!(san_resp["logs"][1], "<redacted:script_log>");
+        assert_eq!(san_resp["result"]["text"], "<redacted:text>");
+        assert_eq!(san_resp["result"]["status"], "done");
     }
 }

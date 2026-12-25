@@ -6,8 +6,9 @@
 //! surfaces and any user-configured `blocked_prefixes` (`BLOCKED_SENSITIVE_APP`, see
 //! `SECURITY.md`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -18,6 +19,12 @@ use serde_json::{Value, json};
 
 use crate::error::{CoreError, CoreResult};
 use crate::policy::DEFAULT_BLOCKED_PACKAGE_PREFIXES;
+
+/// Environment variable pointing to operator-owned `secret_bindings.toml`.
+pub const SECRET_BINDINGS_CONFIG_ENV: &str = "AGENT_ANDROID_SECRET_BINDINGS";
+
+/// Maximum secret byte size accepted from an `fd://<N>` handle (64 KiB).
+const MAX_FD_SECRET_BYTES: usize = 64 * 1024;
 
 /// System OS lockscreen/keyguard/biometric surfaces that are ALWAYS blocked for secret injection,
 /// even if a caller passes an empty `blocked_prefixes` slice (see `SECURITY.md`).
@@ -376,6 +383,376 @@ impl SecretAccessScope {
         blocked_prefixes: &[String],
     ) -> CoreResult<()> {
         self.validate_screen(fg_package, &[], flag_secure, blocked_prefixes, false)
+    }
+
+    /// Verify that the targeted UI element is a secure/password/OTP field (preventing secret
+    /// injection into ordinary chat/search/note text boxes unless explicitly overridden by
+    /// operator approval).
+    pub fn validate_target_field(
+        &self,
+        field: &TargetFieldMetadata,
+        allow_non_secure_override: bool,
+    ) -> CoreResult<()> {
+        if allow_non_secure_override || field.is_secure_input() {
+            return Ok(());
+        }
+        Err(CoreError::policy_with_details(
+            "INSECURE_SECRET_TARGET",
+            "Refusing fill_secret into a non-secure/non-password field; target a password/OTP input or supply explicit operator approval.",
+            json!({
+                "password": field.password,
+                "editable": field.editable,
+                "class_name": field.class_name,
+                "resource_id": field.resource_id,
+            }),
+        ))
+    }
+}
+
+/// AX/UI metadata describing the field targeted by `fill_secret`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetFieldMetadata {
+    pub password: bool,
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_desc: Option<String>,
+}
+
+impl TargetFieldMetadata {
+    /// Returns `true` when the target field is explicitly marked as a password/PIN/OTP/secure field.
+    pub fn is_secure_input(&self) -> bool {
+        if self.password {
+            return true;
+        }
+        let class_l = self
+            .class_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if class_l.contains("securetext") || class_l.contains("password") {
+            return true;
+        }
+        if !self.editable {
+            return false;
+        }
+        for field in [&self.resource_id, &self.hint, &self.content_desc] {
+            let text = field.as_deref().unwrap_or("").to_ascii_lowercase();
+            if text.contains("password")
+                || text.contains("passwd")
+                || text.contains("passcode")
+                || text.contains("otp")
+                || text.contains("onetimecode")
+                || text.contains("one_time_code")
+                || text.contains("2fa")
+                || text.contains("totp")
+                || text.contains("pin_input")
+                || text.contains("비밀번호")
+                || text.contains("인증번호")
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Operator-owned binding constraining which packages a specific secret alias may be injected into.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretBindingRule {
+    pub alias: String,
+    #[serde(default)]
+    pub allowed_packages: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub require_secure_field: bool,
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+/// Operator-owned secret handle-to-app policy (`<config_dir>/secret_bindings.toml`).
+///
+/// Prevents a prompt-injected agent from self-supplying arbitrary `allowed_packages` (e.g.
+/// Messages or Notes) to exfiltrate a bound secret alias.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretBindingsPolicy {
+    rules: HashMap<String, SecretBindingRule>,
+}
+
+impl SecretBindingsPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_rule(&mut self, rule: SecretBindingRule) {
+        self.rules
+            .insert(rule.alias.trim().to_ascii_lowercase(), rule);
+    }
+
+    pub fn rule_for(&self, alias: &str) -> Option<&SecretBindingRule> {
+        self.rules.get(&alias.trim().to_ascii_lowercase())
+    }
+
+    /// Parse a minimal operator-owned TOML policy file:
+    /// ```toml
+    /// [bindings.demo_login]
+    /// allowed_packages = ["com.example.shop"]
+    /// require_secure_field = true
+    /// ```
+    pub fn from_toml_str(raw: &str) -> CoreResult<Self> {
+        let mut policy = Self::default();
+        let mut cur_alias: Option<String> = None;
+        let mut cur_pkgs: Vec<String> = Vec::new();
+        let mut cur_req_secure = true;
+
+        let flush = |pol: &mut Self,
+                     alias: &mut Option<String>,
+                     pkgs: &mut Vec<String>,
+                     req_sec: &mut bool| {
+            if let Some(a) = alias.take() {
+                pol.insert_rule(SecretBindingRule {
+                    alias: a,
+                    allowed_packages: std::mem::take(pkgs),
+                    require_secure_field: *req_sec,
+                });
+                *req_sec = true;
+            }
+        };
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                flush(
+                    &mut policy,
+                    &mut cur_alias,
+                    &mut cur_pkgs,
+                    &mut cur_req_secure,
+                );
+                let header = trimmed[1..trimmed.len() - 1].trim();
+                let alias_part = header
+                    .strip_prefix("bindings.")
+                    .unwrap_or(header)
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'');
+                if !alias_part.is_empty() {
+                    cur_alias = Some(alias_part.to_string());
+                }
+                continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if cur_alias.is_none() {
+                continue;
+            }
+            match key {
+                "allowed_packages" => {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<String>>(val) {
+                        cur_pkgs = parsed;
+                    } else if val.starts_with('[') && val.ends_with(']') {
+                        cur_pkgs = val[1..val.len() - 1]
+                            .split(',')
+                            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                }
+                "require_secure_field" => {
+                    let low = val.trim_matches('"').to_ascii_lowercase();
+                    cur_req_secure = !matches!(low.as_str(), "false" | "0" | "no");
+                }
+                _ => {}
+            }
+        }
+        flush(
+            &mut policy,
+            &mut cur_alias,
+            &mut cur_pkgs,
+            &mut cur_req_secure,
+        );
+        Ok(policy)
+    }
+
+    pub fn load_from_toml(path: &Path) -> CoreResult<Self> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(CoreError::policy(
+                "SECRET_DENIED",
+                format!("Refusing symlink secret_bindings.toml: {}", path.display()),
+            ));
+        }
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Self::from_toml_str(&raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Compute the effective [`SecretAccessScope`] by intersecting any operator-bound rule with
+    /// the caller's requested scope. If an operator rule binds `alias`, the caller can NEVER
+    /// widen `allowed_packages` or bypass it with `allow_any_non_sensitive = true`.
+    pub fn resolve_effective_scope(
+        &self,
+        alias: &str,
+        caller: &SecretAccessScope,
+    ) -> (SecretAccessScope, bool) {
+        let Some(rule) = self.rule_for(alias) else {
+            let env_strict = std::env::var("AGENT_ANDROID_REQUIRE_SECURE_SECRET_FIELD")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            return (caller.clone(), env_strict);
+        };
+        let effective_packages = if caller.allowed_packages.is_empty() {
+            rule.allowed_packages.clone()
+        } else {
+            // Keep only caller packages that are explicitly permitted by the operator rule.
+            let op_scope = SecretAccessScope {
+                allowed_packages: rule.allowed_packages.clone(),
+                allow_any_non_sensitive: false,
+            };
+            caller
+                .allowed_packages
+                .iter()
+                .filter(|pkg| op_scope.is_explicitly_allowlisted(pkg))
+                .cloned()
+                .collect()
+        };
+        (
+            SecretAccessScope {
+                allowed_packages: effective_packages,
+                allow_any_non_sensitive: false,
+            },
+            rule.require_secure_field,
+        )
+    }
+}
+
+/// Parse an ephemeral read-once file-descriptor secret handle (`fd://<N>`).
+///
+/// Returns `Ok(None)` when `alias` does not use the `fd://` scheme, `Ok(Some(fd))` for valid
+/// non-stdio descriptors (`fd >= 3`), and `Err(SECRET_DENIED)` for malformed or stdio FDs.
+pub fn parse_fd_secret_handle(alias: &str) -> CoreResult<Option<u32>> {
+    let trimmed = alias.trim();
+    let Some(rest) = trimmed.strip_prefix("fd://") else {
+        return Ok(None);
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoreError::policy(
+            "SECRET_DENIED",
+            format!("Invalid fd:// secret handle '{trimmed}'."),
+        ));
+    }
+    let fd: u32 = rest.parse().map_err(|_| {
+        CoreError::policy(
+            "SECRET_DENIED",
+            format!("Out-of-range fd:// secret handle '{trimmed}'."),
+        )
+    })?;
+    if fd <= 2 {
+        return Err(CoreError::policy(
+            "SECRET_DENIED",
+            format!("Refusing stdio file descriptor fd://{fd} as secret handle."),
+        ));
+    }
+    Ok(Some(fd))
+}
+
+/// Read-once `fd://<N>` ephemeral secret provider (zero `/proc/<pid>/environ` exposure,
+/// pure Rust `#![forbid(unsafe_code)]`).
+#[derive(Debug, Default)]
+pub struct FdSecretProvider {
+    consumed_fds: Mutex<HashSet<u32>>,
+}
+
+impl FdSecretProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read_fd_bytes(&self, fd: u32) -> CoreResult<Vec<u8>> {
+        #[cfg(target_os = "linux")]
+        let fd_path = format!("/proc/self/fd/{fd}");
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let fd_path = format!("/dev/fd/{fd}");
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            return Err(CoreError::policy(
+                "SECRET_DENIED",
+                "fd:// secret handles are only supported on Unix hosts.",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let file = std::fs::File::open(&fd_path).map_err(|err| {
+                CoreError::policy(
+                    "SECRET_NOT_FOUND",
+                    format!("Failed to open fd://{fd} ({fd_path}): {err}"),
+                )
+            })?;
+            let mut buf = Vec::new();
+            let mut limited = file.take((MAX_FD_SECRET_BYTES as u64) + 1);
+            limited.read_to_end(&mut buf).map_err(|err| {
+                scrub_byte_buffer(&mut buf);
+                CoreError::policy(
+                    "SECRET_NOT_FOUND",
+                    format!("Failed to read fd://{fd}: {err}"),
+                )
+            })?;
+            if buf.len() > MAX_FD_SECRET_BYTES {
+                scrub_byte_buffer(&mut buf);
+                return Err(CoreError::policy(
+                    "SECRET_DENIED",
+                    format!("fd://{fd} payload exceeded {MAX_FD_SECRET_BYTES} byte limit."),
+                ));
+            }
+            Ok(buf)
+        }
+    }
+}
+
+impl SecretProvider for FdSecretProvider {
+    fn name(&self) -> &'static str {
+        "fd"
+    }
+
+    fn resolve(&self, alias: &str) -> CoreResult<ZeroizingSecret> {
+        let Some(fd) = parse_fd_secret_handle(alias)? else {
+            return Err(CoreError::policy(
+                "SECRET_NOT_FOUND",
+                "Alias is not an fd:// secret handle.",
+            ));
+        };
+        {
+            let mut guard = self.consumed_fds.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.insert(fd) {
+                return Err(CoreError::policy(
+                    "SECRET_FD_ALREADY_CONSUMED",
+                    format!(
+                        "Ephemeral secret handle fd://{fd} has already been consumed (read-once)."
+                    ),
+                ));
+            }
+        }
+        let bytes = self.read_fd_bytes(fd)?;
+        consume_secret_stdout(
+            bytes,
+            "fd:// secret handle returned non-UTF-8 bytes.",
+            format!("fd://{fd} secret handle was empty."),
+        )
     }
 }
 
@@ -829,10 +1206,11 @@ impl CompositeSecretProvider {
         Self { providers }
     }
 
-    /// Construct a default priority stack (`env -> keychain -> cli_vault`).
+    /// Construct a default priority stack (`fd -> env -> keychain -> cli_vault`).
     pub fn standard() -> Self {
         Self {
             providers: vec![
+                Box::new(FdSecretProvider::new()),
                 Box::new(EnvSecretProvider::default()),
                 Box::new(OsKeychainSecretProvider::default()),
                 Box::new(CliVaultSecretProvider::default()),
@@ -846,7 +1224,12 @@ impl CompositeSecretProvider {
 
     /// Resolve a [`SecretHandle`], respecting explicit `handle.provider` if specified.
     pub fn resolve_handle(&self, handle: &SecretHandle) -> CoreResult<ZeroizingSecret> {
-        let clean = validate_secret_alias(&handle.alias)?;
+        let clean = if handle.alias.trim().starts_with("fd://") {
+            let _ = parse_fd_secret_handle(&handle.alias)?;
+            handle.alias.trim()
+        } else {
+            validate_secret_alias(&handle.alias)?
+        };
         if let Some(ref requested) = handle.provider {
             let wanted = requested.trim();
             if wanted.is_empty() {
@@ -884,7 +1267,12 @@ impl SecretProvider for CompositeSecretProvider {
     }
 
     fn resolve(&self, alias: &str) -> CoreResult<ZeroizingSecret> {
-        let clean = validate_secret_alias(alias)?;
+        let clean = if alias.trim().starts_with("fd://") {
+            let _ = parse_fd_secret_handle(alias)?;
+            alias.trim()
+        } else {
+            validate_secret_alias(alias)?
+        };
         for provider in &self.providers {
             match provider.resolve(clean) {
                 Ok(secret) => return Ok(secret),
@@ -1180,5 +1568,98 @@ mod tests {
             consume_secret_stdout(vec![0xff, 0xfe, b'\n'], "non-utf8", "empty".into()).unwrap_err();
         assert_eq!(utf8_err.code(), "SECRET_DENIED");
         assert_eq!(utf8_err.exit_code(), EXIT_POLICY);
+    }
+
+    #[test]
+    fn operator_secret_bindings_prevent_agent_scope_widening_and_enforce_secure_field() {
+        let toml = r#"
+[bindings.shop_login]
+allowed_packages = ["com.example.shop"]
+require_secure_field = true
+"#;
+        let policy = SecretBindingsPolicy::from_toml_str(toml).unwrap();
+
+        // Prompt-injected agent tries to widen scope to com.example.notes and allow_any_non_sensitive=true.
+        let agent_scope = SecretAccessScope {
+            allowed_packages: vec!["com.example.notes".into(), "com.example.shop".into()],
+            allow_any_non_sensitive: true,
+        };
+        let (effective, require_secure) =
+            policy.resolve_effective_scope("shop_login", &agent_scope);
+        assert!(require_secure);
+        assert!(!effective.allow_any_non_sensitive);
+        assert_eq!(
+            effective.allowed_packages,
+            vec!["com.example.shop".to_string()]
+        );
+        effective.validate_package("com.example.shop", &[]).unwrap();
+        let err = effective
+            .validate_package("com.example.notes", &[])
+            .unwrap_err();
+        assert_eq!(err.code(), "SECRET_SCOPE_DENIED");
+
+        // Plain non-secure text box fails closed with INSECURE_SECRET_TARGET.
+        let plain_field = TargetFieldMetadata {
+            password: false,
+            editable: true,
+            class_name: Some("android.widget.EditText".into()),
+            resource_id: Some("com.example.notes:id/body".into()),
+            hint: Some("Write a note".into()),
+            content_desc: None,
+        };
+        let field_err = effective
+            .validate_target_field(&plain_field, false)
+            .unwrap_err();
+        assert_eq!(field_err.code(), "INSECURE_SECRET_TARGET");
+        assert_eq!(field_err.exit_code(), EXIT_POLICY);
+
+        // Password or OTP field passes.
+        let pw_field = TargetFieldMetadata {
+            password: true,
+            editable: true,
+            ..Default::default()
+        };
+        effective.validate_target_field(&pw_field, false).unwrap();
+
+        let otp_field = TargetFieldMetadata {
+            password: false,
+            editable: true,
+            hint: Some("Enter 6-digit OTP code".into()),
+            ..Default::default()
+        };
+        effective.validate_target_field(&otp_field, false).unwrap();
+    }
+
+    #[test]
+    fn fd_secret_provider_validates_handles_and_enforces_read_once() {
+        // Reject stdio and malformed fd:// handles.
+        for bad in ["fd://", "fd://0", "fd://1", "fd://2", "fd://-3", "fd://abc"] {
+            let err = parse_fd_secret_handle(bad).unwrap_err();
+            assert_eq!(err.code(), "SECRET_DENIED", "handle={bad}");
+        }
+        assert_eq!(parse_fd_secret_handle("plain_alias").unwrap(), None);
+        assert_eq!(parse_fd_secret_handle("fd://7").unwrap(), Some(7));
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+
+            // Open a readable handle at offset 0 for /proc/self/fd/<fd>
+            let tmp_dir = tempfile::tempdir().unwrap();
+            let p = tmp_dir.path().join("ephemeral.txt");
+            std::fs::write(&p, b"example-test-placeholder\n").unwrap();
+            let file = std::fs::File::open(&p).unwrap();
+            let fd = file.as_raw_fd() as u32;
+            let handle = format!("fd://{fd}");
+
+            let provider = FdSecretProvider::new();
+            let resolved = provider.resolve(&handle).unwrap();
+            assert_eq!(resolved.expose(), "example-test-placeholder");
+
+            // Second read of the same fd:// handle MUST fail closed (read-once).
+            let replay = provider.resolve(&handle).unwrap_err();
+            assert_eq!(replay.code(), "SECRET_FD_ALREADY_CONSUMED");
+            assert_eq!(replay.exit_code(), EXIT_POLICY);
+        }
     }
 }

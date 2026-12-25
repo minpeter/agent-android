@@ -22,7 +22,11 @@ use crate::policy::{
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
-use crate::secrets::{SecretAccessScope, ZeroizingSecret, validate_secret_alias};
+use crate::secrets::{
+    SecretAccessScope, TargetFieldMetadata, ZeroizingSecret, parse_fd_secret_handle,
+    validate_secret_alias,
+};
+use crate::security_binding::{ActionClass, ScreenContextSnapshot, TargetGeometry};
 use crate::selector::SelectorQuery;
 use crate::state_journal::zen_mode_to_dnd_name;
 use agent_android_protocol::DeviceStatus;
@@ -215,7 +219,7 @@ impl AndroidClient {
         let serial_opt = self.eff_serial(req.serial.as_deref());
 
         // Control lock admission check
-        self.control_lock
+        self.effective_lock_for_preflight(req.serial.as_deref())
             .check_admitted(req.session_key.as_deref())?;
 
         // Stale-screen & takeover-generation guard when caller pins `observation_id`
@@ -991,7 +995,8 @@ impl AndroidClient {
                 }
             }
         }
-        // Validate single-use human approval token when provided.
+        // Validate single-use human approval token (with live screen-context binding verification
+        // against TOCTOU / tapjacking drift) when provided.
         if policy_res.is_ok() {
             if let Some(token) = req
                 .approval_token
@@ -1006,10 +1011,56 @@ impl AndroidClient {
                 let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
                 let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
                 let sess_id = req.session_key.as_deref().unwrap_or("");
-                if let Err(e) = self
-                    .approval_broker
-                    .consume_token(token, sess_id, &dev_id, &lease_id, &act_name, &args_val)
-                {
+                let (cached_pkg, cached_sha, cached_bbox) = {
+                    let guard = self.last_obs.lock().unwrap();
+                    if let Some(ref obs) = *guard {
+                        let bbox = req
+                            .element_ref
+                            .as_deref()
+                            .map(|r| parse_generation_pinned_ref(r).0)
+                            .and_then(|base_ref| {
+                                obs.elements
+                                    .iter()
+                                    .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                                    .map(|e| [e.bounds.x, e.bounds.y, e.bounds.x2(), e.bounds.y2()])
+                            })
+                            .or_else(|| resolved_xy.map(|(x, y)| [x, y, x + 1, y + 1]));
+                        (
+                            obs.foreground_package.clone(),
+                            Some(obs.sha256.clone()),
+                            bbox,
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                };
+                let live_pkg = effective_fg_pkgs
+                    .first()
+                    .cloned()
+                    .or(cached_pkg)
+                    .or_else(|| req.package.clone())
+                    .unwrap_or_default();
+                let target_geom = TargetGeometry {
+                    target_ref: req.element_ref.clone(),
+                    bbox: cached_bbox,
+                    target_label_hash: None,
+                };
+                let screen_ctx = ScreenContextSnapshot::new(
+                    live_pkg,
+                    cached_sha.unwrap_or_default(),
+                    None,
+                    target_geom,
+                    ActionClass::classify(&act_name, req.label.as_deref(), req.uri.as_deref()),
+                );
+                if let Err(e) = self.approval_broker.consume_token_with_screen_context(
+                    token,
+                    sess_id,
+                    &dev_id,
+                    &lease_id,
+                    &act_name,
+                    &args_val,
+                    &screen_ctx,
+                ) {
                     policy_res = Err(e);
                 }
             }
@@ -2434,8 +2485,14 @@ impl AndroidClient {
                 json!({ "reason": self.policy.pause_reason() }),
             ));
         }
-        self.control_lock.assert_owner(req.session_key.as_deref())?;
-        let alias = validate_secret_alias(&req.alias)?.to_string();
+        let effective_lock = self.effective_lock_for_preflight(req.serial.as_deref());
+        effective_lock.assert_owner(req.session_key.as_deref())?;
+        let is_fd_handle = parse_fd_secret_handle(&req.alias)?.is_some();
+        let alias = if is_fd_handle {
+            req.alias.trim().to_string()
+        } else {
+            validate_secret_alias(&req.alias)?.to_string()
+        };
 
         let has_ref = req
             .target_ref
@@ -2473,10 +2530,13 @@ impl AndroidClient {
             .or_else(|| fg.primary_package.clone())
             .unwrap_or_default();
         *package_out = (!fg_pkg.trim().is_empty()).then(|| fg_pkg.clone());
-        let scope = SecretAccessScope {
+        let caller_scope = SecretAccessScope {
             allowed_packages: req.allowed_packages.clone(),
             allow_any_non_sensitive: req.allow_any_non_sensitive,
         };
+        let (scope, require_secure_field) = self
+            .secret_bindings
+            .resolve_effective_scope(&alias, &caller_scope);
         if let Err(err) = scope.validate_package(&fg_pkg, &self.policy.blocked_prefixes) {
             self.policy.record_policy_refusal();
             return Err(err);
@@ -2516,14 +2576,70 @@ impl AndroidClient {
             ));
         }
 
-        // Fresh observation & takeover generation requirement.
-        let (latest, obs_takeover_gen) = {
+        // Fresh observation & takeover generation requirement (plus optional target-field security
+        // validation when operator-bound secret policy requires a password/OTP input field).
+        let (latest, obs_takeover_gen, target_field_meta) = {
             let guard = self.last_obs.lock().unwrap();
+            let meta = guard.as_ref().and_then(|obs| {
+                let target_pt: Option<(i32, i32)> = if let Some(ref raw_ref) = req.target_ref {
+                    let base_ref = parse_generation_pinned_ref(raw_ref.trim()).0;
+                    obs.elements
+                        .iter()
+                        .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                        .map(|e| e.bounds.center())
+                } else if let (Some(x), Some(y)) = (req.x, req.y) {
+                    Some((x.round() as i32, y.round() as i32))
+                } else {
+                    None
+                };
+                let is_editable = |n: &agent_android_protocol::AxNode| {
+                    n.password
+                        || n.role.eq_ignore_ascii_case("textfield")
+                        || n.role.eq_ignore_ascii_case("edittext")
+                        || n.class_name.to_ascii_lowercase().contains("edittext")
+                        || (n.focusable && !n.hint.is_empty())
+                };
+                let matched_node = if let Some(ref sel_str) = req.selector {
+                    SelectorQuery::parse_value(&Value::String(sel_str.clone()))
+                        .ok()
+                        .and_then(|q| q.find_matches(&obs.ax_nodes).into_iter().next())
+                } else if let Some((px, py)) = target_pt {
+                    obs.ax_nodes
+                        .iter()
+                        .filter(|n| point_in_ax_bounds(px, py, n.bounds))
+                        .min_by_key(|n| (n.bounds.area(), !is_editable(n)))
+                } else {
+                    None
+                };
+                matched_node.map(|n| TargetFieldMetadata {
+                    password: n.password,
+                    editable: is_editable(n),
+                    class_name: (!n.class_name.is_empty()).then(|| n.class_name.clone()),
+                    resource_id: (!n.resource_id.is_empty()).then(|| n.resource_id.clone()),
+                    hint: (!n.hint.is_empty()).then(|| n.hint.clone()),
+                    content_desc: (!n.content_desc.is_empty()).then(|| n.content_desc.clone()),
+                })
+            });
             (
                 guard.as_ref().map(|o| o.observation_id.clone()),
                 guard.as_ref().map(|o| o.takeover_gen),
+                meta,
             )
         };
+        if require_secure_field {
+            if let Some(ref field_meta) = target_field_meta {
+                if let Err(err) = scope.validate_target_field(field_meta, false) {
+                    self.policy.record_policy_refusal();
+                    return Err(err);
+                }
+            } else if !has_selector && !has_ref {
+                self.policy.record_policy_refusal();
+                return Err(CoreError::policy(
+                    "INSECURE_SECRET_TARGET",
+                    "Cannot verify target field is a secure/password input without a matched accessibility node.",
+                ));
+            }
+        }
         match req.observation_id.as_deref() {
             Some(pinned) if latest.as_deref() != Some(pinned) => {
                 return Err(CoreError::with_details(
@@ -2578,6 +2694,9 @@ impl AndroidClient {
             .filter(|n| !n.is_empty())
             .map_or_else(|| self.secret_provider.name().to_string(), str::to_string);
         let secret_len = secret.expose().chars().count();
+        // Register the resolved value in the volatile RAM-only ephemeral scrubber so subsequent
+        // observations, logcat reads, or error payloads cannot echo the secret back to the LLM.
+        self.ephemeral_scrubber.register(&secret, None);
 
         let mut fill = AndroidAction {
             action: "fill".into(),

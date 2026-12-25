@@ -748,6 +748,48 @@ pub fn resolve_session_key(explicit: Option<&str>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Sanitize an Android device serial (USB serial, `emulator-5554`, or TCP `host:port`) into a
+/// collision-resistant single path component safe for `<runtime_dir>/devices/<serial>/`.
+pub fn sanitize_serial_for_path(serial: &str) -> String {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    let mut cleaned = String::with_capacity(trimmed.len().min(48));
+    let mut modified = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            if cleaned.len() < 48 {
+                cleaned.push(ch);
+            } else {
+                modified = true;
+            }
+        } else {
+            modified = true;
+            if cleaned.len() < 48 {
+                cleaned.push('_');
+            }
+        }
+    }
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_' || c == '.') {
+        cleaned = "device".to_string();
+        modified = true;
+    }
+    if modified {
+        let mut h = Sha256::new();
+        h.update(trimmed.as_bytes());
+        let suffix: String = h
+            .finalize()
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("{cleaned}-{suffix}")
+    } else {
+        cleaned
+    }
+}
+
 /// Cooperative exclusive Android control lock with `fs2` gate + monotonic `control_epoch` + FIFO `wait`.
 #[derive(Debug, Clone)]
 pub struct ControlLock {
@@ -766,6 +808,27 @@ impl ControlLock {
             "device-control"
         });
         Self::in_dir(dir)
+    }
+
+    /// Partition control locks by device serial under `<runtime_dir>/devices/<sanitized_serial>/`
+    /// so concurrent multi-device fleets/canvases never serialize unrelated devices on a single
+    /// global `lease.json`. Falls back to [`ControlLock::new`] when `serial` is `None`/empty to
+    /// preserve single-device backward compatibility.
+    pub fn for_serial(runtime_dir: &Path, mock: bool, serial: Option<&str>) -> Self {
+        let Some(raw) = serial.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::new(runtime_dir, mock);
+        };
+        let sanitized = sanitize_serial_for_path(raw);
+        let dir = runtime_dir.join("devices").join(sanitized).join(if mock {
+            "mock-control"
+        } else {
+            "device-control"
+        });
+        Self::in_dir(dir)
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     pub fn in_dir(directory: PathBuf) -> Self {
@@ -2756,5 +2819,56 @@ mod tests {
         let err_b = lock.check_admitted(Some("sess-b")).unwrap_err();
         assert_eq!(err_b.code(), "CONTROL_LOCKED");
         assert!(err_b.to_string().contains("coupon SMS check"));
+    }
+
+    #[test]
+    fn per_serial_control_locks_isolate_distinct_devices_and_serialize_same_device() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock_default = ControlLock::for_serial(tmp.path(), false, None);
+        assert_eq!(lock_default.directory(), tmp.path().join("device-control"));
+
+        let lock_a = ControlLock::for_serial(tmp.path(), false, Some("emulator-5554"));
+        let lock_b = ControlLock::for_serial(tmp.path(), false, Some("192.168.1.42:5555"));
+        let lock_c = ControlLock::for_serial(tmp.path(), false, Some("192.168.1.42_5555"));
+        assert_ne!(lock_a.directory(), lock_b.directory());
+        assert_ne!(lock_b.directory(), lock_c.directory());
+        assert!(lock_a.directory().starts_with(tmp.path().join("devices")));
+
+        // Agent A acquires device A; Agent B simultaneously acquires device B without blocking.
+        let acq_a = lock_a
+            .change(
+                "acquire",
+                Some("sess-a"),
+                Some("worker-a"),
+                Some("device A flow"),
+                Some(60),
+            )
+            .unwrap();
+        assert!(acq_a.ok);
+        let acq_b = lock_b
+            .change(
+                "acquire",
+                Some("sess-b"),
+                Some("worker-b"),
+                Some("device B flow"),
+                Some(60),
+            )
+            .unwrap();
+        assert!(acq_b.ok);
+
+        // Agent B is still excluded from device A (same-serial mutual exclusion intact).
+        let err = lock_a.check_admitted(Some("sess-b")).unwrap_err();
+        assert_eq!(err.code(), "CONTROL_LOCKED");
+        assert!(lock_b.check_admitted(Some("sess-b")).is_ok());
+
+        // Traversal-like serials are safely flattened under `<runtime_dir>/devices/`.
+        let sketchy = ControlLock::for_serial(tmp.path(), false, Some("../../etc/passwd"));
+        assert!(sketchy.directory().starts_with(tmp.path().join("devices")));
+        assert!(
+            !sketchy
+                .directory()
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        );
     }
 }

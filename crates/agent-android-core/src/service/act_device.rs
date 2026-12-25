@@ -262,6 +262,19 @@ impl AndroidClient {
         self.policy.pause(Some(format!("E-STOP: {}", rec.reason)));
         let takeover_gen = self.takeover_guard.increment()?;
         let control_epoch = self.control_lock.force_release_on_estop()?;
+        // Also force-release any per-serial locks tracked in this client.
+        let per_serial_locks: Vec<ControlLock> = self
+            .serial_states
+            .lock()
+            .unwrap()
+            .values()
+            .map(|st| st.control_lock.clone())
+            .collect();
+        for sl in per_serial_locks {
+            if sl.directory() != self.control_lock.directory() {
+                let _ = sl.force_release_on_estop();
+            }
+        }
         self.trajectory.on_lock_ended("estop", "halted");
         self.clear_observed_epoch(None, None);
         let release_res = self
@@ -423,6 +436,31 @@ impl AndroidClient {
         end_keep_awake: bool,
         owner_process: Option<ProcessIdentity>,
     ) -> CoreResult<ControlLockResponse> {
+        self.control_lock_op_for_serial_with_process(
+            operation,
+            None,
+            session_key,
+            owner,
+            reason,
+            ttl,
+            end_keep_awake,
+            owner_process,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn control_lock_op_for_serial_with_process(
+        &self,
+        operation: &str,
+        serial: Option<&str>,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        end_keep_awake: bool,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
         let op = operation.trim().to_ascii_lowercase();
         let is_mutating = matches!(op.as_str(), "acquire" | "preempt" | "renew")
             || (op == "release" && end_keep_awake);
@@ -430,37 +468,29 @@ impl AndroidClient {
             self.estop.check_fast()?;
             self.enforce_control_enabled_and_not_paused(&format!("control_lock:{op}"))?;
         }
+        let lock = self.control_lock_for_serial(serial);
         let pre_op_snap = if matches!(op.as_str(), "acquire" | "preempt" | "renew" | "release")
             && self.trajectory.is_enabled()
         {
-            self.control_lock.active_lease_snapshot().ok().flatten()
+            lock.active_lease_snapshot().ok().flatten()
         } else {
             None
         };
         let mut resp = match op.as_str() {
-            "renew" => self.control_lock.renew(session_key, ttl)?,
-            "preempt" => self.control_lock.preempt_with_process(
-                session_key,
-                owner,
-                reason,
-                ttl,
-                owner_process,
-            )?,
-            _ => self.control_lock.change_with_process(
-                operation,
-                session_key,
-                owner,
-                reason,
-                ttl,
-                owner_process,
-            )?,
+            "renew" => lock.renew(session_key, ttl)?,
+            "preempt" => {
+                lock.preempt_with_process(session_key, owner, reason, ttl, owner_process)?
+            }
+            _ => {
+                lock.change_with_process(operation, session_key, owner, reason, ttl, owner_process)?
+            }
         };
         if matches!(op.as_str(), "acquire" | "preempt" | "renew") && resp.ok {
             if let Some(ep) = resp.control_epoch {
                 self.record_observed_epoch(session_key, ep);
             }
             if self.trajectory.is_enabled()
-                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+                && let Ok(Some(snap)) = lock.active_lease_snapshot()
             {
                 let ctx = crate::trajectory::current_call_context();
                 let prev_for_renew = if op == "preempt" {
@@ -480,42 +510,51 @@ impl AndroidClient {
                     "completed",
                 );
             } else if self.trajectory.is_enabled() {
-                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                let snap = lock.active_lease_snapshot().ok().flatten();
                 self.trajectory
                     .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
             }
             self.clear_observed_epoch(session_key, resp.control_epoch);
         } else if self.trajectory.is_enabled() {
-            let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let snap = lock.active_lease_snapshot().ok().flatten();
             self.trajectory
                 .check_lease_expiry(snap.as_ref(), self.trajectory_halted_reason());
         }
         if matches!(op.as_str(), "acquire" | "preempt") && resp.ok {
-            if let Ok(serial) = self.backend.resolve_serial(self.serial.as_deref()).await {
+            if let Ok(resolved_serial) = self.backend.resolve_serial(self.eff_serial(serial)).await
+            {
                 if self.trajectory.is_enabled() {
-                    self.trajectory.set_device_id(Some(serial.clone()));
+                    self.trajectory.set_device_id(Some(resolved_serial.clone()));
                 }
                 let orig_stay = self
                     .backend
-                    .get_setting("global", "stay_on_while_plugged_in", Some(&serial))
+                    .get_setting("global", "stay_on_while_plugged_in", Some(&resolved_serial))
                     .await
                     .ok()
                     .flatten();
                 let orig_to = self
                     .backend
-                    .get_setting("system", "screen_off_timeout", Some(&serial))
+                    .get_setting("system", "screen_off_timeout", Some(&resolved_serial))
                     .await
                     .ok()
                     .flatten();
-                self.keep_awake
-                    .record_snapshot(&serial, orig_stay.clone(), orig_to.clone());
-                let _ = self
-                    .settings_journal
-                    .record_keep_awake(&serial, orig_stay, orig_to);
+                self.keep_awake.record_snapshot(
+                    &resolved_serial,
+                    orig_stay.clone(),
+                    orig_to.clone(),
+                );
+                let _ =
+                    self.settings_journal
+                        .record_keep_awake(&resolved_serial, orig_stay, orig_to);
                 // 7 = AC(1) | USB(2) | Wireless(4)
                 let _ = self
                     .backend
-                    .put_setting_verified("global", "stay_on_while_plugged_in", "7", Some(&serial))
+                    .put_setting_verified(
+                        "global",
+                        "stay_on_while_plugged_in",
+                        "7",
+                        Some(&resolved_serial),
+                    )
                     .await;
             }
             resp.keep_awake_active = Some(self.keep_awake.is_active());
@@ -538,24 +577,32 @@ impl AndroidClient {
         opts: &WaitLockOptions,
         owner_process: Option<ProcessIdentity>,
     ) -> CoreResult<ControlLockWaitResponse> {
+        self.wait_control_lock_for_serial_with_process(opts, None, owner_process)
+            .await
+    }
+
+    pub async fn wait_control_lock_for_serial_with_process(
+        &self,
+        opts: &WaitLockOptions,
+        serial: Option<&str>,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockWaitResponse> {
         if opts.auto_acquire {
             self.enforce_control_enabled_and_not_paused("control_lock:wait")?;
         }
+        let lock = self.control_lock_for_serial(serial);
         let pre_wait_snap = if opts.auto_acquire && self.trajectory.is_enabled() {
-            self.control_lock.active_lease_snapshot().ok().flatten()
+            lock.active_lease_snapshot().ok().flatten()
         } else {
             None
         };
-        let resp = self
-            .control_lock
-            .wait_with_process(opts, owner_process)
-            .await?;
+        let resp = lock.wait_with_process(opts, owner_process).await?;
         if resp.acquired
             && let Some(ep) = resp.control_epoch
         {
             self.record_observed_epoch(opts.session_key.as_deref(), ep);
             if self.trajectory.is_enabled()
-                && let Ok(Some(snap)) = self.control_lock.active_lease_snapshot()
+                && let Ok(Some(snap)) = lock.active_lease_snapshot()
             {
                 let ctx = crate::trajectory::current_call_context();
                 self.trajectory.on_lock_acquired_with_prev(
@@ -566,6 +613,41 @@ impl AndroidClient {
             }
         }
         Ok(resp)
+    }
+
+    /// Release any pooled USB AOA HID (OTG keyboard/mouse) sessions for `serial` (or all
+    /// sessions when `serial` is `None`) before handing control to a human operator.
+    pub(super) async fn release_aoa_sessions_for_serial(&self, serial: Option<&str>) -> usize {
+        let removed: Vec<_> = {
+            let mut guard = self.aoa_pool.lock().unwrap();
+            match serial.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(target) => {
+                    let keys: Vec<String> = guard
+                        .keys()
+                        .filter(|k| *k == target || k.starts_with(&format!("{target}:")))
+                        .cloned()
+                        .collect();
+                    keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+                }
+                None => guard.drain().map(|(_, v)| v).collect(),
+            }
+        };
+        let count = removed.len();
+        if count > 0 {
+            if self.is_mock() {
+                for mut pool in removed {
+                    let _ = pool.close();
+                }
+            } else {
+                let _ = tokio::task::spawn_blocking(move || {
+                    for mut pool in removed {
+                        let _ = pool.close();
+                    }
+                })
+                .await;
+            }
+        }
+        count
     }
 
     pub(super) async fn restore_keep_awake(&self) {
@@ -1014,7 +1096,11 @@ impl AndroidClient {
                     .start(self.backend.adb_client(), &target, 5000, out_path)
                     .await?)
             }
-            "read" => Ok(self.logcat.read(filter)?),
+            "read" => {
+                let mut val = self.logcat.read(filter)?;
+                self.scrub_ephemeral_value(&mut val);
+                Ok(val)
+            }
             "stop" => Ok(self.logcat.stop().await),
             "status" | "" => Ok(self.logcat.status()),
             other => Err(CoreError::coded(
