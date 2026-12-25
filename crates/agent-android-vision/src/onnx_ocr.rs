@@ -1148,63 +1148,91 @@ pub fn run_onnx_ocr_with_options(
         let rec = load_session(rec_model)?;
         let rgb = image::load_from_memory(png_bytes)?.to_rgb8();
 
-        let input = preprocess_dbnet_image(&rgb, opts.limit_side_len)?;
-        let (h, w) = (input.height as usize, input.width as usize);
-        let (orig_w, orig_h) = (input.orig_width, input.orig_height);
-        let det = crate::ort_runtime::cached_ort_session_for_hw(
-            det_model,
-            &det_base,
-            input.height,
-            input.width,
-        )?;
-        let (dims, prob) = run_f32(&det, [1, 3, h, w], input.data)?;
-        if dims.len() < 2 {
-            return Err(VisionError::Backend(format!(
-                "unexpected DBNet output rank: {dims:?}"
-            )));
-        }
-        let (map_h, map_w) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-        let boxes = decode_dbnet_prob_map(&prob, map_w, map_h, orig_w, orig_h, &opts.decode)?;
-
-        let mut crops = Vec::with_capacity(boxes.len());
-        let mut crop_boxes = Vec::with_capacity(boxes.len());
-        for tb in &boxes {
-            if let Ok(crop) = crop_rgb(&rgb, tb.bounds) {
-                crops.push(crop);
-                crop_boxes.push(*tb);
-            }
-        }
-        let mut decoded: Vec<Option<CtcDecoded>> = vec![None; crops.len()];
-        for mut batch in preprocess_crnn_batch(&crops, CRNN_BATCH_SIZE) {
-            let batch_data = std::mem::take(&mut batch.data);
-            let (rdims, logits) = run_f32(
-                &rec,
-                [batch.batch, 3, batch.height as usize, batch.width as usize],
-                batch_data,
+        let run_pass = |frame: &RgbImage| -> VisionResult<Vec<UiElement>> {
+            let input = preprocess_dbnet_image(frame, opts.limit_side_len)?;
+            let (h, w) = (input.height as usize, input.width as usize);
+            let (orig_w, orig_h) = (input.orig_width, input.orig_height);
+            let det = crate::ort_runtime::cached_ort_session_for_hw(
+                det_model,
+                &det_base,
+                input.height,
+                input.width,
             )?;
-            if rdims.len() != 3 || rdims[2] == 0 {
+            let (dims, prob) = run_f32(&det, [1, 3, h, w], input.data)?;
+            if dims.len() < 2 {
                 return Err(VisionError::Backend(format!(
-                    "unexpected CRNN output shape: {rdims:?}"
+                    "unexpected DBNet output rank: {dims:?}"
                 )));
             }
-            let results =
-                decode_crnn_batch_logits(&logits, [rdims[0], rdims[1], rdims[2]], &batch, &vocab)?;
-            for (idx, dec) in batch.indices.iter().zip(results) {
-                decoded[*idx] = Some(dec);
+            let (map_h, map_w) = (dims[dims.len() - 2], dims[dims.len() - 1]);
+            let boxes = decode_dbnet_prob_map(&prob, map_w, map_h, orig_w, orig_h, &opts.decode)?;
+
+            let mut crops = Vec::with_capacity(boxes.len());
+            let mut crop_boxes = Vec::with_capacity(boxes.len());
+            for tb in &boxes {
+                if let Ok(crop) = crop_rgb(frame, tb.bounds) {
+                    crops.push(crop);
+                    crop_boxes.push(*tb);
+                }
+            }
+            let mut decoded: Vec<Option<CtcDecoded>> = vec![None; crops.len()];
+            for mut batch in preprocess_crnn_batch(&crops, CRNN_BATCH_SIZE) {
+                let batch_data = std::mem::take(&mut batch.data);
+                let (rdims, logits) = run_f32(
+                    &rec,
+                    [batch.batch, 3, batch.height as usize, batch.width as usize],
+                    batch_data,
+                )?;
+                if rdims.len() != 3 || rdims[2] == 0 {
+                    return Err(VisionError::Backend(format!(
+                        "unexpected CRNN output shape: {rdims:?}"
+                    )));
+                }
+                let results = decode_crnn_batch_logits(
+                    &logits,
+                    [rdims[0], rdims[1], rdims[2]],
+                    &batch,
+                    &vocab,
+                )?;
+                for (idx, dec) in batch.indices.iter().zip(results) {
+                    decoded[*idx] = Some(dec);
+                }
+            }
+            let items: Vec<(TextBox, CtcDecoded)> = crop_boxes
+                .into_iter()
+                .zip(decoded)
+                .filter_map(|(tb, dec)| dec.map(|d| (tb, d)))
+                .filter(|(_, d)| accept_rec_token(&d.text, d.confidence))
+                .collect();
+            let items = if opts.merge_script_fragments {
+                merge_script_boundary_items(items, DEFAULT_SCRIPT_MERGE_MAX_GAP_RATIO)
+            } else {
+                items
+            };
+            Ok(assemble_ocr_elements(&items, opts.min_confidence))
+        };
+
+        let pass1 = run_pass(&rgb)?;
+        let (rw, rh) = rgb.dimensions();
+        if pass1.len() < crate::ocr::MULTISCALE_OCR_MIN_ELEMENTS
+            && rw > 0
+            && rh > 0
+            && rw.max(rh) < crate::ocr::MULTISCALE_OCR_MAX_SIDE
+            && !crate::guards::is_blank_rgb24(rgb.as_raw(), rw, rh)
+        {
+            let rgb_2x = image::imageops::resize(
+                &rgb,
+                rw * 2,
+                rh * 2,
+                image::imageops::FilterType::Triangle,
+            );
+            if let Ok(pass2) = run_pass(&rgb_2x)
+                && !pass2.is_empty()
+            {
+                return Ok(crate::ocr::merge_multiscale_ocr_elements(pass1, pass2));
             }
         }
-        let items: Vec<(TextBox, CtcDecoded)> = crop_boxes
-            .into_iter()
-            .zip(decoded)
-            .filter_map(|(tb, dec)| dec.map(|d| (tb, d)))
-            .filter(|(_, d)| accept_rec_token(&d.text, d.confidence))
-            .collect();
-        let items = if opts.merge_script_fragments {
-            merge_script_boundary_items(items, DEFAULT_SCRIPT_MERGE_MAX_GAP_RATIO)
-        } else {
-            items
-        };
-        Ok(assemble_ocr_elements(&items, opts.min_confidence))
+        Ok(pass1)
     }
 }
 

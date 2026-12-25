@@ -334,6 +334,28 @@ pub fn init_config_at(path: &Path, force: bool) -> CoreResult<(UserConfig, bool)
     Ok((cfg, true))
 }
 
+fn is_private_config_parent(parent: &Path) -> bool {
+    if parent
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "agent-android")
+    {
+        return true;
+    }
+    if let Some(default_parent) = default_config_path().parent() {
+        if parent.starts_with(default_parent) {
+            return true;
+        }
+        if let (Ok(cp), Ok(cdp)) = (
+            std::fs::canonicalize(parent),
+            std::fs::canonicalize(default_parent),
+        ) {
+            return cp.starts_with(&cdp);
+        }
+    }
+    false
+}
+
 pub fn save_config_at(path: &Path, cfg: &UserConfig) -> CoreResult<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -353,7 +375,7 @@ pub fn save_config_at(path: &Path, cfg: &UserConfig) -> CoreResult<()> {
     {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        {
+        if is_private_config_parent(parent) {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
@@ -521,5 +543,32 @@ mod tests {
                 .set("trajectory_dual_capture", "nope".into())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn save_config_at_preserves_external_parent_dir_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext_parent = tmp.path().join("shared_dir");
+        std::fs::create_dir_all(&ext_parent).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ext_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let cfg_path = ext_parent.join("custom-config.toml");
+        save_config_at(&cfg_path, &UserConfig::default()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(&ext_parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                parent_mode, 0o755,
+                "save_config_at must preserve external parent directory permissions"
+            );
+            let file_mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "saved config file must remain 0600");
+        }
     }
 }

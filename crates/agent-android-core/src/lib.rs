@@ -4,11 +4,14 @@
 
 pub mod anti_self_approval;
 pub mod approval;
+pub mod ax_diff;
+pub mod ax_dsl;
 pub mod backend;
 pub mod bench;
 pub mod bench_corpus;
 pub mod canvas;
 pub mod control_lock;
+pub mod doctor;
 pub mod driver;
 pub mod error;
 pub mod estop;
@@ -23,9 +26,11 @@ pub mod policy;
 pub mod privacy;
 pub mod qa_harness;
 pub mod quarantine;
+pub mod ref_stabilizer;
 pub mod runtime_paths;
 pub mod scripting;
 pub mod secrets;
+pub mod security_binding;
 pub mod selector;
 pub mod service;
 pub mod sqlite_reader;
@@ -60,6 +65,11 @@ pub use approval::{
     P256Es256Verifier, PasskeyAssertion, PasskeyChallenge, PasskeyCredential,
     PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
     verify_webauthn_es256_assertion,
+};
+pub use ax_diff::{AxTreeDiff, DiffMode, diff_ax_dsl_snapshots};
+pub use ax_dsl::{
+    AxDslHeader, AxDslLine, AxDslOptions, AxDslSnapshot, ReadTreeOptions, render_ax_dsl,
+    render_ui_elements_dsl, truncate_lines_80_20,
 };
 pub use backend::{
     AdbBackend, AndroidBackend, AxSemanticElement, HelperCircuitBreaker, MOCK_DEVICE_SERIAL,
@@ -100,7 +110,13 @@ pub use control_lock::{
     MAX_WAIT_TIMEOUT, MIN_AUTO_LOCK_TTL, ProcessIdentity, PublicLease, SESSION_ENV,
     WaitLockOptions, current_process_identity, is_process_dead, process_start_ticks,
     resolve_anchor_process_for_pid, resolve_cli_session_identity,
-    resolve_cli_session_identity_with_inputs, resolve_session_key, verify_cli_proc_owner_for_peer,
+    resolve_cli_session_identity_with_inputs, resolve_session_key, sanitize_serial_for_path,
+    verify_cli_proc_owner_for_peer,
+};
+pub use doctor::{
+    AdbPathAudit, OemDiagnostics, OemFamily, OemFinding, OemProbeSnapshot, UsbAccessReport,
+    UsbDeviceAccessEntry, audit_adb_path_collisions, check_usb_access, diagnose_oem_restrictions,
+    enrich_doctor_payload, probe_device_oem_diagnostics,
 };
 pub use driver::{
     ANDROID_DRIVER_ACTIONS, AndroidDriver, DeviceDriver, DevicePlatform, DriverCapabilities,
@@ -166,9 +182,16 @@ pub use privacy::{
 };
 pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
+pub use ref_stabilizer::{
+    RowAnchorRef, SpatialRefStabilizer, StabilizeSummary, compute_ax_sibling_context_hash,
+    compute_ui_sibling_context_hash, resolve_row_anchor, stabilize_element_refs_4pass,
+};
 pub use runtime_paths::{
-    RUNTIME_DIR_ENV, ensure_private_dir, read_private_bytes, resolve_runtime_dir,
-    validate_mcp_output_path, write_private_bytes,
+    DEFAULT_RUNTIME_ARTIFACT_MAX_BYTES, DEFAULT_RUNTIME_ARTIFACT_MAX_FILES, EvictionReport,
+    MANAGED_ARTIFACT_SUBDIRS, RUNTIME_ARTIFACT_MAX_BYTES_ENV, RUNTIME_ARTIFACT_MAX_FILES_ENV,
+    RUNTIME_DIR_ENV, ensure_private_dir, evict_runtime_artifact_dir, read_private_bytes,
+    register_runtime_dir, resolve_runtime_dir, runtime_artifact_limits, validate_mcp_output_path,
+    write_private_bytes, write_private_bytes_with_runtime,
 };
 pub use scripting::{
     DEFAULT_SCRIPT_CPU_SLICE_MS, DEFAULT_SCRIPT_MAX_CPU_MS, DEFAULT_SCRIPT_MAX_HOST_CALLS,
@@ -176,14 +199,19 @@ pub use scripting::{
     ScriptRunResult, ScriptSandboxConfig, builtin_scripts, find_script, list_scripts, run_script,
 };
 pub use secrets::{
-    CliVaultSecretProvider, CompositeSecretProvider, EnvSecretProvider, InMemorySecretProvider,
-    OsKeychainSecretProvider, SecretAccessScope, SecretAuditMetadata, SecretHandle, SecretProvider,
-    ZeroizingSecret, validate_secret_alias,
+    CliVaultSecretProvider, CompositeSecretProvider, EnvSecretProvider, FdSecretProvider,
+    InMemorySecretProvider, OsKeychainSecretProvider, SecretAccessScope, SecretAuditMetadata,
+    SecretBindingRule, SecretBindingsPolicy, SecretHandle, SecretProvider, TargetFieldMetadata,
+    ZeroizingSecret, parse_fd_secret_handle, validate_secret_alias,
+};
+pub use security_binding::{
+    ActionClass, DEFAULT_EPHEMERAL_SCRUB_TTL_SECS, EphemeralSecretScrubber, ScreenApprovalBinding,
+    ScreenContextSnapshot, TargetGeometry, compute_screen_dhash, dhash_hamming_distance,
 };
 pub use selector::{SelectorQuery, fuzzy_text_similarity, normalize_selector_text};
 pub use service::{
     AndroidAction, AndroidClient, FillSecretRequest, FindVisualOptions, ObserveOptions,
-    StrokePoint, StrokeSpec, WaitAuthOptions, WaitOptions, WaitReadyOptions,
+    StrokePoint, StrokeSpec, WaitAuthOptions, WaitAuthVisualOptions, WaitOptions, WaitReadyOptions,
     adaptive_swipe_duration, format_human, pick_unoccluded_tap_point,
 };
 pub use sqlite_reader::{
@@ -197,19 +225,22 @@ pub use state_journal::{
 pub use steering::{SteeringMessage, SteeringQueue, TakeoverObservationGuard};
 pub use trajectory::{
     AgentTranscriptTurn, AttachTranscriptReport, AttachedTranscriptRecord, ClaudeHookPayload,
-    MCP_META_PARAM_KEY, STITCHED_SCHEMA_VERSION, StepRecordInput, StepToken, StitchedTrajectory,
+    DEFAULT_TRAJECTORY_MAX_SESSIONS, DEFAULT_TRAJECTORY_MAX_TOTAL_BYTES, MCP_META_PARAM_KEY,
+    STITCHED_SCHEMA_VERSION, StepRecordInput, StepToken, StitchedTrajectory,
     TRAJECTORY_CALL_CONTEXT, TRAJECTORY_CALL_META, TRAJECTORY_CAPTURE_ENV, TRAJECTORY_DIR_ENV,
-    TRAJECTORY_SCHEMA_VERSION, TRAJECTORY_TRACE_ID_ENV, TrajectoryAnnotationUpdate,
-    TrajectoryAnnotations, TrajectoryArtifactRef, TrajectoryCallContext, TrajectoryCallMeta,
-    TrajectoryCollector, TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment,
+    TRAJECTORY_MAX_SESSIONS_ENV, TRAJECTORY_MAX_TOTAL_BYTES_ENV, TRAJECTORY_SCHEMA_VERSION,
+    TRAJECTORY_TRACE_ID_ENV, TrajectoryAnnotationUpdate, TrajectoryAnnotations,
+    TrajectoryArtifactRef, TrajectoryCallContext, TrajectoryCallMeta, TrajectoryCollector,
+    TrajectoryConfig, TrajectoryEnableSource, TrajectoryEnvironment, TrajectoryGcReport,
     TrajectoryLockInfo, TrajectoryLockSnapshot, TrajectoryManifest, TrajectorySessionSummary,
     TrajectoryStatus, TrajectoryStep, TrajectorySummary, TranscriptToolCall,
     annotate_trajectory_session, attach_agent_transcript, attach_agent_transcript_with_fallbacks,
     current_call_context, current_call_meta, image_dimensions_from_bytes,
     inspect_local_trajectory_status, is_strict_true, list_trajectory_sessions,
-    parse_claude_hook_stdin, redact_trajectory_step, redact_trajectory_text,
-    redact_trajectory_value, resolve_session_dir, resolve_session_dir_for_hook,
-    sanitize_request_for_trajectory, take_mcp_meta,
+    parse_claude_hook_stdin, prune_trajectory_sessions, redact_trajectory_step,
+    redact_trajectory_text, redact_trajectory_value, resolve_session_dir,
+    resolve_session_dir_for_hook, sanitize_request_for_trajectory,
+    sanitize_response_for_trajectory, take_mcp_meta, trajectory_retention_limits,
 };
 pub use vlm::{
     CachedVlmResponse, GroundedAction, GroundedActionKind, GroundingElement, VLM_ALLOW_ENV,

@@ -1,6 +1,8 @@
 //! Mutating touch, text, gesture, and secret-injection actions plus batch execution.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_android_protocol::{
@@ -9,10 +11,78 @@ use agent_android_protocol::{
     SliderConfig, SliderController, SliderGeometry, SliderOutcome, directional_swipe_coords,
     resolve_key_spec, scroll_swipe_coords,
 };
-use agent_android_vision::{CoordinateSpace, visual_top_banner_hint};
+use agent_android_vision::{
+    CoordinateSpace, diff_elements_ignoring_chrome, visual_top_banner_hint,
+};
 use serde_json::{Map, Value, json};
 
+use super::observe::{dsl_cache_key, get_last_ax_dsl_snapshot};
 use super::*;
+use crate::ax_diff::{DiffMode, diff_ax_dsl_snapshots};
+
+static STAGNATION_NOOP_COUNTS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
+
+fn record_stagnation_outcome(key: &str, ui_changed: bool) -> u32 {
+    let mut guard = STAGNATION_NOOP_COUNTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if ui_changed {
+        guard.insert(key.to_string(), 0);
+        0
+    } else {
+        let entry = guard.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+}
+
+fn diagnose_noop_action(
+    act_name: &str,
+    ax_nodes: &[AxNode],
+    target_idx: Option<usize>,
+    resolved_xy: Option<(i32, i32)>,
+    ime_bounds: Option<AxBounds>,
+) -> &'static str {
+    if let Some(idx) = target_idx
+        && let Some(node) = ax_nodes.get(idx)
+    {
+        if !node.enabled {
+            return "target_disabled";
+        }
+        if matches!(act_name, "tap" | "double_tap" | "long_press") && !node.clickable {
+            let has_clickable_ancestor = ax_nodes.iter().enumerate().any(|(i, other)| {
+                i != idx
+                    && other.clickable
+                    && other.bounds.area() > node.bounds.area()
+                    && node.bounds.x >= other.bounds.x
+                    && node.bounds.y >= other.bounds.y
+                    && node.bounds.x + node.bounds.width <= other.bounds.x + other.bounds.width
+                    && node.bounds.y + node.bounds.height <= other.bounds.y + other.bounds.height
+            });
+            if has_clickable_ancestor {
+                return "non_clickable_child_of_clickable_container";
+            }
+            return "target_not_clickable";
+        }
+    }
+    if let (Some((tx, ty)), Some(ime)) = (resolved_xy, ime_bounds) {
+        if tx >= ime.x && tx <= ime.x + ime.width && ty >= ime.y && ty <= ime.y + ime.height {
+            return "target_covered_by_ime";
+        }
+    }
+    if ax_nodes
+        .iter()
+        .any(|n| n.package.contains("permissioncontroller") || n.package.contains("systemui"))
+        && ax_nodes.iter().any(|n| {
+            let l = n.label.to_ascii_lowercase();
+            l.contains("allow") || l.contains("deny")
+        })
+    {
+        return "system_dialog_occluding";
+    }
+    "ui_tree_unchanged"
+}
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::journal::JournalRecordExtras;
 use crate::policy::{
@@ -22,7 +92,11 @@ use crate::policy::{
 };
 use crate::privacy::{RedactionMode, privacy_mode_env_enabled, redact_ax_nodes};
 use crate::runtime_paths::validate_mcp_output_path;
-use crate::secrets::{SecretAccessScope, ZeroizingSecret, validate_secret_alias};
+use crate::secrets::{
+    SecretAccessScope, TargetFieldMetadata, ZeroizingSecret, parse_fd_secret_handle,
+    validate_secret_alias,
+};
+use crate::security_binding::{ActionClass, ScreenContextSnapshot, TargetGeometry};
 use crate::selector::SelectorQuery;
 use crate::state_journal::zen_mode_to_dnd_name;
 use agent_android_protocol::DeviceStatus;
@@ -215,7 +289,7 @@ impl AndroidClient {
         let serial_opt = self.eff_serial(req.serial.as_deref());
 
         // Control lock admission check
-        self.control_lock
+        self.effective_lock_for_preflight(req.serial.as_deref())
             .check_admitted(req.session_key.as_deref())?;
 
         // Stale-screen & takeover-generation guard when caller pins `observation_id`
@@ -407,6 +481,21 @@ impl AndroidClient {
             }
         }
 
+        // Snapshot pre-action state for post-action `ui_changed` + `ax_diff` + stagnation tracking
+        let (pre_act_elements, pre_act_fg, pre_act_height) = {
+            let guard = self.last_obs.lock().unwrap();
+            match guard.as_ref() {
+                Some(o) => (
+                    o.elements.clone(),
+                    o.foreground_package.clone(),
+                    o.height as i32,
+                ),
+                None => (Vec::new(), None, 1920),
+            }
+        };
+        let pre_dsl_key = dsl_cache_key(&self.runtime_dir, serial_opt, req.display_id);
+        let pre_act_dsl = get_last_ax_dsl_snapshot(&pre_dsl_key);
+
         // Read-only target resolution BEFORE policy check so risky-label / overlay / irreversible gates see it!
         let mut resolved_xy: Option<(i32, i32)> = None;
         let mut resolved_label: Option<String> = initial_label;
@@ -447,29 +536,78 @@ impl AndroidClient {
                 }
                 if let (Some(want_gen), Some(cur_gen)) = (pinned_gen, actual_gen) {
                     if want_gen != cur_gen {
+                        let fresh_state = match self
+                            .backend
+                            .dump_ax_tree(
+                                serial_opt,
+                                false,
+                                false,
+                                req.display_id,
+                                Some(Duration::from_secs(4)),
+                            )
+                            .await
+                        {
+                            Ok((fresh_ax, _)) => {
+                                Some(self.build_compact_fresh_state_from_nodes(&fresh_ax))
+                            }
+                            Err(_) => None,
+                        };
+                        let mut det = json!({
+                            "stale_cause": "generation_mismatch",
+                            "expected_generation": want_gen,
+                            "actual_generation": cur_gen,
+                        });
+                        if let Some(fs) = fresh_state {
+                            det["fresh_state"] = fs;
+                        }
                         return Err(CoreError::with_details(
                             "STALE_REF_GENERATION",
                             format!(
                                 "Pinned ref '{raw_ref}' belongs to generation s{want_gen}, but latest observation is s{cur_gen}; re-observe first."
                             ),
                             None,
-                            json!({
-                                "stale_cause": "generation_mismatch",
-                                "expected_generation": want_gen,
-                                "actual_generation": cur_gen,
-                            }),
+                            det,
                         ));
                     }
                 }
-                let el = found.ok_or_else(|| {
-                    let cause = self.ref_stabilizer.lock().unwrap().classify_missing(base_ref);
-                    CoreError::with_details(
-                        "ELEMENT_NOT_FOUND",
-                        format!("Element ref '{raw_ref}' not found in latest observation ({cause}); run `observe` first."),
-                        None,
-                        json!({ "stale_cause": cause, "ref": raw_ref }),
-                    )
-                })?;
+                let el = match found {
+                    Some(el) => el,
+                    None => {
+                        let cause = self
+                            .ref_stabilizer
+                            .lock()
+                            .unwrap()
+                            .classify_missing(base_ref);
+                        let fresh_state = match self
+                            .backend
+                            .dump_ax_tree(
+                                serial_opt,
+                                false,
+                                false,
+                                req.display_id,
+                                Some(Duration::from_secs(4)),
+                            )
+                            .await
+                        {
+                            Ok((fresh_ax, _)) => {
+                                Some(self.build_compact_fresh_state_from_nodes(&fresh_ax))
+                            }
+                            Err(_) => None,
+                        };
+                        let mut det = json!({ "stale_cause": cause, "ref": raw_ref });
+                        if let Some(fs) = fresh_state {
+                            det["fresh_state"] = fs;
+                        }
+                        return Err(CoreError::with_details(
+                            "ELEMENT_NOT_FOUND",
+                            format!(
+                                "Element ref '{raw_ref}' not found in latest observation ({cause}); run `observe` first."
+                            ),
+                            None,
+                            det,
+                        ));
+                    }
+                };
 
                 // Re-verify live AX coordinates on live devices (TOCTOU guard — fail closed if vanished)
                 if !self.is_mock() && req.display_id.is_none() {
@@ -485,8 +623,30 @@ impl AndroidClient {
                         .await
                     {
                         resolved_ime_bounds = live_ax.ime_bounds;
-                        let (live_pt, live_idx) =
-                            resolve_live_ref_match(raw_ref, &el, &live_ax.nodes)?;
+                        let (live_pt, live_idx) = match resolve_live_ref_match(
+                            raw_ref,
+                            &el,
+                            &live_ax.nodes,
+                        ) {
+                            Ok(v) => v,
+                            Err(err) => {
+                                let fs = self.build_compact_fresh_state_from_nodes(&live_ax);
+                                let mut det = err
+                                    .to_json_envelope()
+                                    .get("details")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                if let Some(obj) = det.as_object_mut() {
+                                    obj.insert("fresh_state".into(), fs);
+                                }
+                                return Err(CoreError::with_details(
+                                    err.code(),
+                                    err.to_string(),
+                                    Some("Fresh AX tree attached inline in details.fresh_state; pick an updated ref or selector.".into()),
+                                    det,
+                                ));
+                            }
+                        };
                         resolved_xy = Some(live_pt);
                         resolved_target_idx = Some(live_idx);
                         resolved_ax_nodes = live_ax.nodes;
@@ -524,14 +684,27 @@ impl AndroidClient {
                 resolved_ime_bounds = ax.ime_bounds;
                 let first_idx = {
                     let matches = q.find_matches(&ax.nodes);
-                    let first = matches.first().copied().ok_or_else(|| {
-                        CoreError::with_details(
-                            "ELEMENT_NOT_FOUND",
-                            "No AX element matched selector.",
-                            None,
-                            q.explain(&ax.nodes),
-                        )
-                    })?;
+                    let first = match matches.first().copied() {
+                        Some(m) => m,
+                        None => {
+                            let mut det = q.explain(&ax.nodes);
+                            if let Some(obj) = det.as_object_mut() {
+                                obj.insert(
+                                    "fresh_state".into(),
+                                    self.build_compact_fresh_state_from_nodes(&ax),
+                                );
+                            }
+                            return Err(CoreError::with_details(
+                                "ELEMENT_NOT_FOUND",
+                                "No AX element matched selector.",
+                                Some(
+                                    "Inspect details.fresh_state for live elements and candidates."
+                                        .into(),
+                                ),
+                                det,
+                            ));
+                        }
+                    };
                     ax.nodes.iter().position(|n| std::ptr::eq(n, first))
                 };
                 if let Some(idx) = first_idx {
@@ -991,7 +1164,8 @@ impl AndroidClient {
                 }
             }
         }
-        // Validate single-use human approval token when provided.
+        // Validate single-use human approval token (with live screen-context binding verification
+        // against TOCTOU / tapjacking drift) when provided.
         if policy_res.is_ok() {
             if let Some(token) = req
                 .approval_token
@@ -1006,10 +1180,56 @@ impl AndroidClient {
                 let dev_id = self.effective_quarantine_serial(req.serial.as_deref());
                 let lease_id = req.control_epoch.map(|e| e.to_string()).unwrap_or_default();
                 let sess_id = req.session_key.as_deref().unwrap_or("");
-                if let Err(e) = self
-                    .approval_broker
-                    .consume_token(token, sess_id, &dev_id, &lease_id, &act_name, &args_val)
-                {
+                let (cached_pkg, cached_sha, cached_bbox) = {
+                    let guard = self.last_obs.lock().unwrap();
+                    if let Some(ref obs) = *guard {
+                        let bbox = req
+                            .element_ref
+                            .as_deref()
+                            .map(|r| parse_generation_pinned_ref(r).0)
+                            .and_then(|base_ref| {
+                                obs.elements
+                                    .iter()
+                                    .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                                    .map(|e| [e.bounds.x, e.bounds.y, e.bounds.x2(), e.bounds.y2()])
+                            })
+                            .or_else(|| resolved_xy.map(|(x, y)| [x, y, x + 1, y + 1]));
+                        (
+                            obs.foreground_package.clone(),
+                            Some(obs.sha256.clone()),
+                            bbox,
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                };
+                let live_pkg = effective_fg_pkgs
+                    .first()
+                    .cloned()
+                    .or(cached_pkg)
+                    .or_else(|| req.package.clone())
+                    .unwrap_or_default();
+                let target_geom = TargetGeometry {
+                    target_ref: req.element_ref.clone(),
+                    bbox: cached_bbox,
+                    target_label_hash: None,
+                };
+                let screen_ctx = ScreenContextSnapshot::new(
+                    live_pkg,
+                    cached_sha.unwrap_or_default(),
+                    None,
+                    target_geom,
+                    ActionClass::classify(&act_name, req.label.as_deref(), req.uri.as_deref()),
+                );
+                if let Err(e) = self.approval_broker.consume_token_with_screen_context(
+                    token,
+                    sess_id,
+                    &dev_id,
+                    &lease_id,
+                    &act_name,
+                    &args_val,
+                    &screen_ctx,
+                ) {
                     policy_res = Err(e);
                 }
             }
@@ -2312,6 +2532,70 @@ impl AndroidClient {
                             }
                         }
                     }
+                    if data.get("observation").is_some() {
+                        let (post_elements, post_fg, post_h) = {
+                            let guard = self.last_obs.lock().unwrap();
+                            match guard.as_ref() {
+                                Some(o) => (
+                                    o.elements.clone(),
+                                    o.foreground_package.clone(),
+                                    o.height as i32,
+                                ),
+                                None => (Vec::new(), None, pre_act_height),
+                            }
+                        };
+                        let fg_changed = match (pre_act_fg.as_deref(), post_fg.as_deref()) {
+                            (Some(a), Some(b)) => a != b,
+                            _ => false,
+                        };
+                        let elem_diff = diff_elements_ignoring_chrome(
+                            &pre_act_elements,
+                            &post_elements,
+                            post_h.max(1),
+                        );
+                        let ui_changed = fg_changed
+                            || pre_act_elements.is_empty()
+                            || elem_diff.screen_changed
+                            || elem_diff.additions > 0
+                            || elem_diff.removals > 0;
+                        data["ui_changed"] = Value::Bool(ui_changed);
+                        if let Some(post_dsl) = get_last_ax_dsl_snapshot(&pre_dsl_key) {
+                            let d = diff_ax_dsl_snapshots(
+                                pre_act_dsl.as_ref().map(|p| &p.snap),
+                                &post_dsl.snap,
+                                pre_act_dsl.as_ref().and_then(|p| p.rev.as_deref()),
+                                post_dsl.rev.as_deref(),
+                                fg_changed,
+                                DiffMode::Auto,
+                            );
+                            data["ax_diff"] = json!({
+                                "mode": d.mode,
+                                "rendered_as_diff": d.mode != "full",
+                                "text": d.text,
+                                "additions": d.additions,
+                                "removals": d.removals,
+                                "changes": d.modifications,
+                                "ui_changed": d.screen_changed,
+                            });
+                        }
+                        let stag_count = record_stagnation_outcome(&pre_dsl_key, ui_changed);
+                        if !ui_changed {
+                            let diag = diagnose_noop_action(
+                                &act_name,
+                                &resolved_ax_nodes,
+                                resolved_target_idx,
+                                resolved_xy,
+                                resolved_ime_bounds,
+                            );
+                            data["noop_diagnosis"] = Value::String(diag.to_string());
+                            if stag_count >= 3 {
+                                data["stagnation_count"] = Value::Number(stag_count.into());
+                                data["stagnation_warning"] = Value::String(format!(
+                                    "{stag_count} consecutive actions produced no UI change; inspect ax_diff/fresh_state, scroll, go back, or try a different target."
+                                ));
+                            }
+                        }
+                    }
                     if self.trajectory.is_enabled() {
                         self.trajectory.stage_step_timing(
                             "observe_after",
@@ -2434,8 +2718,14 @@ impl AndroidClient {
                 json!({ "reason": self.policy.pause_reason() }),
             ));
         }
-        self.control_lock.assert_owner(req.session_key.as_deref())?;
-        let alias = validate_secret_alias(&req.alias)?.to_string();
+        let effective_lock = self.effective_lock_for_preflight(req.serial.as_deref());
+        effective_lock.assert_owner(req.session_key.as_deref())?;
+        let is_fd_handle = parse_fd_secret_handle(&req.alias)?.is_some();
+        let alias = if is_fd_handle {
+            req.alias.trim().to_string()
+        } else {
+            validate_secret_alias(&req.alias)?.to_string()
+        };
 
         let has_ref = req
             .target_ref
@@ -2473,10 +2763,13 @@ impl AndroidClient {
             .or_else(|| fg.primary_package.clone())
             .unwrap_or_default();
         *package_out = (!fg_pkg.trim().is_empty()).then(|| fg_pkg.clone());
-        let scope = SecretAccessScope {
+        let caller_scope = SecretAccessScope {
             allowed_packages: req.allowed_packages.clone(),
             allow_any_non_sensitive: req.allow_any_non_sensitive,
         };
+        let (scope, require_secure_field) = self
+            .secret_bindings
+            .resolve_effective_scope(&alias, &caller_scope);
         if let Err(err) = scope.validate_package(&fg_pkg, &self.policy.blocked_prefixes) {
             self.policy.record_policy_refusal();
             return Err(err);
@@ -2516,14 +2809,70 @@ impl AndroidClient {
             ));
         }
 
-        // Fresh observation & takeover generation requirement.
-        let (latest, obs_takeover_gen) = {
+        // Fresh observation & takeover generation requirement (plus optional target-field security
+        // validation when operator-bound secret policy requires a password/OTP input field).
+        let (latest, obs_takeover_gen, target_field_meta) = {
             let guard = self.last_obs.lock().unwrap();
+            let meta = guard.as_ref().and_then(|obs| {
+                let target_pt: Option<(i32, i32)> = if let Some(ref raw_ref) = req.target_ref {
+                    let base_ref = parse_generation_pinned_ref(raw_ref.trim()).0;
+                    obs.elements
+                        .iter()
+                        .find(|e| e.element_ref.eq_ignore_ascii_case(base_ref))
+                        .map(|e| e.bounds.center())
+                } else if let (Some(x), Some(y)) = (req.x, req.y) {
+                    Some((x.round() as i32, y.round() as i32))
+                } else {
+                    None
+                };
+                let is_editable = |n: &agent_android_protocol::AxNode| {
+                    n.password
+                        || n.role.eq_ignore_ascii_case("textfield")
+                        || n.role.eq_ignore_ascii_case("edittext")
+                        || n.class_name.to_ascii_lowercase().contains("edittext")
+                        || (n.focusable && !n.hint.is_empty())
+                };
+                let matched_node = if let Some(ref sel_str) = req.selector {
+                    SelectorQuery::parse_value(&Value::String(sel_str.clone()))
+                        .ok()
+                        .and_then(|q| q.find_matches(&obs.ax_nodes).into_iter().next())
+                } else if let Some((px, py)) = target_pt {
+                    obs.ax_nodes
+                        .iter()
+                        .filter(|n| point_in_ax_bounds(px, py, n.bounds))
+                        .min_by_key(|n| (n.bounds.area(), !is_editable(n)))
+                } else {
+                    None
+                };
+                matched_node.map(|n| TargetFieldMetadata {
+                    password: n.password,
+                    editable: is_editable(n),
+                    class_name: (!n.class_name.is_empty()).then(|| n.class_name.clone()),
+                    resource_id: (!n.resource_id.is_empty()).then(|| n.resource_id.clone()),
+                    hint: (!n.hint.is_empty()).then(|| n.hint.clone()),
+                    content_desc: (!n.content_desc.is_empty()).then(|| n.content_desc.clone()),
+                })
+            });
             (
                 guard.as_ref().map(|o| o.observation_id.clone()),
                 guard.as_ref().map(|o| o.takeover_gen),
+                meta,
             )
         };
+        if require_secure_field {
+            if let Some(ref field_meta) = target_field_meta {
+                if let Err(err) = scope.validate_target_field(field_meta, false) {
+                    self.policy.record_policy_refusal();
+                    return Err(err);
+                }
+            } else if !has_selector && !has_ref {
+                self.policy.record_policy_refusal();
+                return Err(CoreError::policy(
+                    "INSECURE_SECRET_TARGET",
+                    "Cannot verify target field is a secure/password input without a matched accessibility node.",
+                ));
+            }
+        }
         match req.observation_id.as_deref() {
             Some(pinned) if latest.as_deref() != Some(pinned) => {
                 return Err(CoreError::with_details(
@@ -2578,6 +2927,9 @@ impl AndroidClient {
             .filter(|n| !n.is_empty())
             .map_or_else(|| self.secret_provider.name().to_string(), str::to_string);
         let secret_len = secret.expose().chars().count();
+        // Register the resolved value in the volatile RAM-only ephemeral scrubber so subsequent
+        // observations, logcat reads, or error payloads cannot echo the secret back to the LLM.
+        self.ephemeral_scrubber.register(&secret, None);
 
         let mut fill = AndroidAction {
             action: "fill".into(),
@@ -2799,7 +3151,9 @@ impl AndroidClient {
             out["halted_reason"] = Value::String(reason.clone());
             out["error"] = Value::String(reason);
         }
-        if ok && observe_after {
+        // Always run observe_after even on batch failure (fixes `if ok && observe_after` bug B-P0-3),
+        // unless final_outcome is Unknown (where session taint requires explicit re-observe).
+        if observe_after && final_outcome != Outcome::Unknown {
             if let Ok((obs, _)) = self
                 .observe(&ObserveOptions {
                     serial: serial.map(ToString::to_string),
@@ -2810,6 +3164,23 @@ impl AndroidClient {
                 .await
             {
                 out["observation"] = obs;
+            }
+        }
+        // On failed batch without a full observation, still attach compact fresh AX state inline
+        // so the agent can recover in 1 turn instead of wasting an extra round-trip.
+        if !ok && out.get("observation").is_none() && final_outcome != Outcome::Unknown {
+            if let Ok((fresh_ax, _)) = self
+                .backend
+                .dump_ax_tree(
+                    self.eff_serial(serial),
+                    false,
+                    false,
+                    None,
+                    Some(Duration::from_secs(4)),
+                )
+                .await
+            {
+                out["fresh_state"] = self.build_compact_fresh_state_from_nodes(&fresh_ax);
             }
         }
         Ok(out)
@@ -3494,5 +3865,152 @@ mod security_tests {
         let audit = std::fs::read_to_string(tmp.path().join("rt").join("audit.jsonl")).unwrap();
         assert!(!audit.contains("super-secret-typed-value"));
         assert!(audit.contains("\"<REDACTED>\""));
+    }
+
+    #[tokio::test]
+    async fn stale_ref_and_missing_selector_embed_fresh_state_inline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock,
+            None,
+            true,
+            false,
+            false,
+            None,
+            tmp.path().join("rt"),
+        );
+
+        let _ = client.observe(&ObserveOptions::default()).await.unwrap();
+
+        // Missing ref -> ELEMENT_NOT_FOUND includes details.fresh_state
+        let err = client
+            .act(&AndroidAction {
+                action: "tap".into(),
+                element_ref: Some("@e999".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "ELEMENT_NOT_FOUND");
+        let env = err.to_json_envelope();
+        assert!(
+            env["details"]["fresh_state"]["tree"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "expected inline fresh_state.tree on missing ref: {env}"
+        );
+
+        // Generation mismatch -> STALE_REF_GENERATION includes details.fresh_state
+        let err_gen = client
+            .act(&AndroidAction {
+                action: "tap".into(),
+                element_ref: Some("@e1-s99".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_gen.code(), "STALE_REF_GENERATION");
+        assert!(
+            err_gen.to_json_envelope()["details"]["fresh_state"]["candidates"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty())
+        );
+
+        // Missing selector -> ELEMENT_NOT_FOUND includes details.fresh_state
+        let err_sel = client
+            .act(&AndroidAction {
+                action: "tap".into(),
+                selector: Some(json!("NonExistentButtonLabel")),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_sel.code(), "ELEMENT_NOT_FOUND");
+        assert!(
+            err_sel.to_json_envelope()["details"]["fresh_state"]["tree"]
+                .as_str()
+                .is_some_and(|t| t.contains("Wi-Fi"))
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_failure_still_returns_observation_and_fresh_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock,
+            None,
+            true,
+            false,
+            false,
+            None,
+            tmp.path().join("rt"),
+        );
+
+        let steps = vec![json!({
+            "action": "tap",
+            "selector": "DefinitelyDoesNotExist"
+        })];
+        let res_obs = client
+            .batch(&steps, None, true, true, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(res_obs["ok"], false);
+        assert!(
+            res_obs["observation"]["elements"].is_array(),
+            "failed batch with observe_after=true must still attach observation: {res_obs}"
+        );
+
+        let res_no_obs = client
+            .batch(&steps, None, true, false, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(res_no_obs["ok"], false);
+        assert!(
+            res_no_obs["fresh_state"]["tree"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "failed batch without observe_after must attach compact fresh_state: {res_no_obs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn act_observe_after_emits_ui_changed_noop_diagnosis_and_stagnation_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock,
+            None,
+            true,
+            false,
+            false,
+            None,
+            tmp.path().join("rt"),
+        );
+
+        let _ = client.observe(&ObserveOptions::default()).await.unwrap();
+
+        let mut last = Value::Null;
+        for _ in 0..3 {
+            last = client
+                .act(&AndroidAction {
+                    action: "tap".into(),
+                    selector: Some(json!("Bluetooth")),
+                    observe_after: true,
+                    observe_delay: Some(0.0),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(last["ui_changed"], false);
+            assert!(last["noop_diagnosis"].is_string());
+        }
+        assert_eq!(last["stagnation_count"], 3);
+        assert!(
+            last["stagnation_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("3 consecutive"))
+        );
     }
 }

@@ -39,7 +39,7 @@ use crate::video_decode::{
     RawRgbStreamFramer, RgbVideoFrame, VideoDecodeWorker, inspect_annex_b, rgb24_to_png,
 };
 
-pub const SCRCPY_SERVER_VERSION: &str = "5.1";
+pub const SCRCPY_SERVER_VERSION: &str = "5.2";
 pub const SCRCPY_SERVER_ENV: &str = "AGENT_ANDROID_SCRCPY_SERVER";
 pub const SCRCPY_REMOTE_SERVER_JAR: &str = "/data/local/tmp/agent-android-scrcpy-server.jar";
 pub const SCRCPY_MAX_POINTERS: usize = 10;
@@ -678,6 +678,18 @@ pub struct ScrcpyStreamOptions {
     /// PNG encode/decode). PNG is then encoded lazily only for consumers that request it, and the
     /// classic `image2pipe` PNG path remains the automatic fallback. Default `false`.
     pub zero_png: bool,
+    /// Opt-in `scrcpy-server` v5.2+ `vd_desktop_mode=true` (Android 17 virtual display desktop
+    /// mode content-switch). Default `false` so `OWN_CONTENT_ONLY` stays enabled and Xiaomi
+    /// HyperOS / Android 17 `--start-app` never hits `SecurityException`.
+    #[serde(default)]
+    pub vd_desktop_mode: bool,
+    /// Optional `scrcpy-server` v5.2+ `vd_name=<name>` for virtual display naming.
+    #[serde(default)]
+    pub vd_name: Option<String>,
+    /// Optional explicit `vd_system_decorations=<bool>` override (`None` lets `scrcpy-server` v5.2
+    /// use its safe default).
+    #[serde(default)]
+    pub vd_system_decorations: Option<bool>,
 }
 
 impl Default for ScrcpyStreamOptions {
@@ -699,6 +711,9 @@ impl Default for ScrcpyStreamOptions {
             clipboard_autosync: false,
             video_codec_options: Some(SCRCPY_BASELINE_CODEC_OPTIONS.to_string()),
             zero_png: false,
+            vd_desktop_mode: false,
+            vd_name: None,
+            vd_system_decorations: None,
         }
     }
 }
@@ -735,6 +750,21 @@ pub fn sanitize_scrcpy_codec_options(raw: &str) -> Option<String> {
         || !trimmed.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'=' | b',' | b'-')
         })
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Validate `opts.vd_name` for safe inclusion in the remote shell command line
+/// (only `[A-Za-z0-9._-]`, max 64 bytes); returns `None` for empty or unsafe values.
+pub fn sanitize_scrcpy_vd_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return None;
     }
@@ -1006,9 +1036,15 @@ pub fn build_scrcpy_server_shell_cmd(scid: u32, opts: &ScrcpyStreamOptions) -> S
         format!("video_codec={}", opts.effective_codec().as_scrcpy_arg()),
     ];
     if uses_v4_plus {
-        // Avoid scrcpy-server v5.1's Android 17 VirtualDisplay desktop-mode content-switch
-        // regression (reverted to opt-in `vd_desktop_mode` post-v5.1).
-        parts.push("vd_system_decorations=false".to_string());
+        if opts.vd_desktop_mode {
+            parts.push("vd_desktop_mode=true".to_string());
+        }
+        if let Some(vd_name) = opts.vd_name.as_deref().and_then(sanitize_scrcpy_vd_name) {
+            parts.push(format!("vd_name={vd_name}"));
+        }
+        if let Some(decor) = opts.vd_system_decorations {
+            parts.push(format!("vd_system_decorations={decor}"));
+        }
     }
     if let Some(codec_opts) = opts
         .video_codec_options
@@ -3152,7 +3188,7 @@ mod tests {
         };
         let cmd = build_scrcpy_server_shell_cmd(0x0123_4567, &opts);
         assert!(cmd.contains(SCRCPY_REMOTE_SERVER_JAR));
-        assert!(cmd.contains("com.genymobile.scrcpy.Server 5.1"));
+        assert!(cmd.contains("com.genymobile.scrcpy.Server 5.2"));
         assert!(cmd.contains("scid=01234567"));
         assert!(cmd.contains("tunnel_forward=true"));
         assert!(cmd.contains("audio=false"));
@@ -3535,12 +3571,13 @@ mod tests {
 
         let cmd = build_scrcpy_server_shell_cmd(0x42, &defaults);
         assert!(cmd.contains(
-            "app_process / --nice-name=agent-android-scrcpy com.genymobile.scrcpy.Server 5.1"
+            "app_process / --nice-name=agent-android-scrcpy com.genymobile.scrcpy.Server 5.2"
         ));
         assert!(cmd.contains("scid=00000042"));
         assert!(cmd.contains("send_stream_meta=true"));
         assert!(!cmd.contains("send_codec_meta"));
-        assert!(cmd.contains("vd_system_decorations=false"));
+        assert!(!cmd.contains("vd_system_decorations="));
+        assert!(!cmd.contains("vd_desktop_mode="));
         assert!(cmd.contains("power_on=false"));
         assert!(cmd.contains("control=true"));
         assert!(cmd.contains("clipboard_autosync=false"));
@@ -4534,16 +4571,36 @@ mod tests {
     }
 
     #[test]
-    fn scrcpy_v5_1_server_args_camera_control_and_legacy_override() {
+    fn scrcpy_v5_2_server_args_camera_control_vd_options_and_legacy_override() {
         let default_opts = ScrcpyStreamOptions::default();
-        assert_eq!(default_opts.server_version, "5.1");
+        assert_eq!(default_opts.server_version, "5.2");
         assert!(default_opts.effective_control());
         let cmd = build_scrcpy_server_shell_cmd(7, &default_opts);
-        assert!(cmd.contains("5.1 "));
+        assert!(cmd.contains("5.2 "));
         assert!(cmd.contains("send_stream_meta=true"));
         assert!(!cmd.contains("send_codec_meta=true"));
-        assert!(cmd.contains("vd_system_decorations=false"));
+        assert!(!cmd.contains("vd_system_decorations=false"));
+        assert!(!cmd.contains("vd_desktop_mode=true"));
         assert!(cmd.contains("control=true"));
+
+        // Opt-in v5.2 virtual display desktop mode, sanitized vd_name, and explicit decorations.
+        let vd_opts = ScrcpyStreamOptions {
+            vd_desktop_mode: true,
+            vd_name: Some("agent-vd_01".into()),
+            vd_system_decorations: Some(false),
+            ..Default::default()
+        };
+        let vd_cmd = build_scrcpy_server_shell_cmd(10, &vd_opts);
+        assert!(vd_cmd.contains("vd_desktop_mode=true"));
+        assert!(vd_cmd.contains("vd_name=agent-vd_01"));
+        assert!(vd_cmd.contains("vd_system_decorations=false"));
+
+        // Shell metacharacters in vd_name must be rejected cleanly.
+        let bad_vd_opts = ScrcpyStreamOptions {
+            vd_name: Some("bad;rm -rf /".into()),
+            ..Default::default()
+        };
+        assert!(!build_scrcpy_server_shell_cmd(11, &bad_vd_opts).contains("vd_name="));
 
         // Camera capture forces `control=false` even when `options.control == true`.
         let cam_opts = ScrcpyStreamOptions {
@@ -4563,13 +4620,16 @@ mod tests {
         // Explicit v3 override retains legacy `send_codec_meta=true` without v5 flags.
         let v3_opts = ScrcpyStreamOptions {
             server_version: "3.3.4".into(),
+            vd_desktop_mode: true,
+            vd_name: Some("ignored".into()),
             ..Default::default()
         };
         let v3_cmd = build_scrcpy_server_shell_cmd(9, &v3_opts);
         assert!(v3_cmd.contains("3.3.4 "));
         assert!(v3_cmd.contains("send_codec_meta=true"));
         assert!(!v3_cmd.contains("send_stream_meta=true"));
-        assert!(!v3_cmd.contains("vd_system_decorations=false"));
+        assert!(!v3_cmd.contains("vd_desktop_mode="));
+        assert!(!v3_cmd.contains("vd_name="));
     }
 
     #[tokio::test]

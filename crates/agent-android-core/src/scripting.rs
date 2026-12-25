@@ -12,12 +12,18 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::LogcatFilter;
+use crate::ax_dsl::ReadTreeOptions;
 use crate::control_lock::WaitLockOptions;
 use crate::error::{CoreError, CoreResult};
 use crate::eval::TaskEvalSpec;
 use crate::service::{
-    AndroidAction, AndroidClient, FillSecretRequest, ObserveOptions, WaitOptions, WaitReadyOptions,
+    AndroidAction, AndroidClient, FillSecretRequest, ObserveOptions, WaitAuthOptions, WaitOptions,
+    WaitReadyOptions,
 };
+
+/// Maximum saved user script size accepted by [`list_scripts`] (1 MiB).
+pub const MAX_SAVED_SCRIPT_BYTES: u64 = 1024 * 1024;
 
 /// Default QuickJS heap limit (16 MiB).
 pub const DEFAULT_SCRIPT_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
@@ -136,30 +142,189 @@ android.tap({ selector: args.label, observe_after: !!args.observe_after });
 }
 
 /// List built-in and user-saved scripts from `~/.config/agent-android/scripts/*.js`.
+///
+/// Rejects symlinks, non-regular files, and files larger than 1 MiB (`MAX_SAVED_SCRIPT_BYTES`)
+/// to prevent symlink traversal and unbounded memory reads.
 pub fn list_scripts() -> Vec<SavedScript> {
     let mut all = builtin_scripts();
     if let Some(cfg) = dirs::config_dir() {
         let dir = cfg.join("agent-android").join("scripts");
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("js") {
-                    if let (Some(stem), Ok(source)) = (
-                        p.file_stem().and_then(|s| s.to_str()),
-                        std::fs::read_to_string(&p),
-                    ) {
-                        all.push(SavedScript {
-                            name: stem.to_string(),
-                            description: format!("User script ({})", p.display()),
-                            source,
-                            builtin: false,
-                        });
-                    }
-                }
-            }
-        }
+        all.extend(list_scripts_in_dir(&dir));
     }
     all
+}
+
+fn list_scripts_in_dir(dir: &std::path::Path) -> Vec<SavedScript> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("js") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SAVED_SCRIPT_BYTES {
+            continue;
+        }
+        if let (Some(stem), Ok(source)) = (
+            p.file_stem().and_then(|s| s.to_str()),
+            std::fs::read_to_string(&p),
+        ) {
+            if source.len() as u64 > MAX_SAVED_SCRIPT_BYTES {
+                continue;
+            }
+            out.push(SavedScript {
+                name: stem.to_string(),
+                description: format!("User script ({})", p.display()),
+                source,
+                builtin: false,
+            });
+        }
+    }
+    out
+}
+
+/// Progressive SDK discovery for `android.help([topic])`.
+///
+/// With no topic, returns a compact `.d.ts`-style index of all `android.*` methods.
+/// With a topic (e.g. `"tap"`, `"readTree"`, `"vdisplay"`), returns detailed signature and example.
+pub fn script_sdk_help(topic: Option<&str>) -> Value {
+    let t = topic
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let Some(t) = t else {
+        return serde_json::json!({
+            "ok": true,
+            "sync_only": true,
+            "note": "All android.* (alias: phone.*) APIs are synchronous. Do not use async/await or Promises.",
+            "index": [
+                "help(topic?: string): { index | topic, signature, example }",
+                "status(): { serial, model, android_version, api_level, locked, ... }",
+                "observe(opts?): { observation_id, refs_generation, coord_space, elements, ax_tree?, ... }",
+                "read(opts?): { foreground_package, count, elements, toasts }",
+                "readFast(opts?): { unchanged, seq, flag_secure, flag_secure_unknown, elements? }",
+                "readTree(opts?): { format:'tree', tree, diff_mode, total_nodes, shown_nodes, ... }",
+                "screenshotFast(opts?): { mime_type, width, height, elapsed_ms, within_budget, ... }",
+                "icons(opts?): { count, icons }",
+                "apps(opts?): { count, apps }",
+                "find(selector, opts?): { count, matches }",
+                "findVisual(opts): { count, matches }",
+                "tap(target) / doubleTap(target) / longPress(target, hold?)",
+                "fill(target, text, opts?) / type(text, opts?) / fillSecret(opts)",
+                "swipe(dir|opts, opts?) / scroll(dir|opts, opts?) / drag(opts) / pinch(opts)",
+                "stroke(points, opts?) / strokes(strokes, opts?) / svgPath(svg, opts?)",
+                "key(key, count?) / button(btn) / home() / back() / launch(pkg) / terminate(pkg)",
+                "act(req): generic action dispatch with observe_after & ui_changed",
+                "wait(opts) / waitReady(opts) / waitAuth(opts)",
+                "vdisplay(opts) / logcat(opts) / evalTask(spec) / controlLock(opts)",
+                "isValidHandle(h) / isValidRef(r) / sleep(ms) / log(...parts)"
+            ]
+        });
+    };
+    let (canonical, sig, desc, example) = match t.as_str() {
+        "observe" => (
+            "observe",
+            "android.observe({ elements_mode?, som?, app_only?, interactive_only?, include_diff?, wait_stable?, display_id? })",
+            "Capture screenshot + UI elements (stabilized @eN refs). Returns handles usable with tap/fill/act.",
+            "const o = android.observe({ elements_mode: 'auto', interactive_only: true }); android.tap(o.elements[0]);",
+        ),
+        "read" => (
+            "read",
+            "android.read({ app_only?, interactive_only?, display_id? })",
+            "Read raw Accessibility tree nodes and toasts without taking a screenshot.",
+            "const r = android.read({ app_only: true }); r.elements.map(e => e.label);",
+        ),
+        "readfast" | "read_fast" => (
+            "readFast",
+            "android.readFast({ since_seq?, display_id? })",
+            "Event-gated fast AX snapshot (<5ms when unchanged). Tracks per-display sequence and flag_secure_unknown.",
+            "const f1 = android.readFast(); const f2 = android.readFast({ since_seq: f1.seq });",
+        ),
+        "readtree" | "read_tree" => (
+            "readTree",
+            "android.readTree({ query?, scope?, interactive_only?, max_depth?, max_lines?, diff_mode?, app_only?, display_id?, settle_loading? })",
+            "Render compact Aside-style indented AX DSL tree (or structural +/-/~ diff via diff_mode:'auto'|'full'|'diff_only').",
+            "const t = android.readTree({ interactive_only: true, max_lines: 60, diff_mode: 'auto' }); t.tree;",
+        ),
+        "screenshotfast" | "screenshot_fast" => (
+            "screenshotFast",
+            "android.screenshotFast({ max_dim?, budget_ms?, output_path? })",
+            "Low-latency JPEG screenshot scaled to max_dim (refuses FLAG_SECURE windows fail-closed).",
+            "android.screenshotFast({ max_dim: 720, budget_ms: 400 });",
+        ),
+        "icons" => (
+            "icons",
+            "android.icons({ serial? })",
+            "List launcher / app icons from the home screen Accessibility tree.",
+            "android.icons().icons;",
+        ),
+        "apps" => (
+            "apps",
+            "android.apps({ query?, include_system? })",
+            "List installed packages optionally filtered by substring query.",
+            "android.apps({ query: 'settings' });",
+        ),
+        "tap" | "doubletap" | "longpress" => (
+            "tap",
+            "android.tap(selectorOrHandleOrOpts) / doubleTap(target) / longPress(target, holdSec?)",
+            "Tap an observed handle, ref ('@e3'), selector string/object, or { x, y, coord_space?, observe_after? }.",
+            "android.tap({ selector: 'Wi-Fi', observe_after: true });",
+        ),
+        "fill" | "type" | "fillsecret" | "fill_secret" => (
+            "fill",
+            "android.fill(target, text, opts?) / type(text, opts?) / fillSecret({ secret_name, ref|selector, ... })",
+            "Enter text into an input field or inject a vault/env secret without exposing it in JS or logs.",
+            "android.fill('Search settings', 'bluetooth');",
+        ),
+        "wait" | "waitready" | "wait_ready" | "waitauth" | "wait_auth" => (
+            "waitAuth",
+            "android.wait(opts) / waitReady(opts) / waitAuth({ timeout?, interval?, settle?, expect_selector?, expect_package? })",
+            "Preemptible waiters bounded by script timeout_s, E-STOP, pause, and session taint.",
+            "android.waitAuth({ timeout: 30, expect_package: 'com.example.app' });",
+        ),
+        "vdisplay" => (
+            "vdisplay",
+            "android.vdisplay({ action: 'list'|'create'|'destroy', display_id?, width?, height?, dpi? })",
+            "Inspect or manage virtual displays (mutating actions require --allow-control).",
+            "android.vdisplay({ action: 'list' });",
+        ),
+        "logcat" => (
+            "logcat",
+            "android.logcat({ action: 'start'|'read'|'stop'|'clear'|'status', tags?, level?, grep?, limit?, tail?, after?, pid? })",
+            "Stream or read device logcat entries with optional filters.",
+            "android.logcat({ action: 'status' });",
+        ),
+        "act" => (
+            "act",
+            "android.act({ action, ref?, selector?, x?, y?, text?, direction?, observe_after?, ... })",
+            "Execute any low-level AndroidAction; returns ui_changed and noop_diagnosis when observe_after is true.",
+            "android.act({ action: 'tap', selector: 'Bluetooth', observe_after: true });",
+        ),
+        "controllock" | "control_lock" => (
+            "controlLock",
+            "android.controlLock('status' | { operation: 'acquire'|'release'|'wait'|'status', owner?, reason?, ttl? })",
+            "Coordinate exclusive device control locks across agents.",
+            "android.controlLock('status');",
+        ),
+        _ => (
+            "help",
+            "android.help(topic?)",
+            "Unknown topic; call android.help() with no arguments for the full method index.",
+            "android.help(); android.help('readTree');",
+        ),
+    };
+    serde_json::json!({
+        "ok": true,
+        "topic": canonical,
+        "signature": sig,
+        "description": desc,
+        "example": example,
+    })
 }
 
 pub fn find_script(name: &str) -> Option<SavedScript> {
@@ -272,10 +437,14 @@ where
 {
     block_on_scoped(handle, parent_ctx, async move {
         let mut fut = Box::pin(fut);
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            Duration::from_millis(20),
+        );
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                biased;
                 res = &mut fut => return res,
                 _ = interval.tick() => {
                     if taint.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -674,12 +843,63 @@ fn run_script_blocking(
                         )
                     }
                 }
+                "help" => {
+                    let topic = parsed
+                        .as_str()
+                        .or_else(|| parsed.get("topic").and_then(Value::as_str));
+                    Ok(script_sdk_help(topic))
+                }
+                "wait_auth" => {
+                    let mut w: WaitAuthOptions = serde_json::from_value(parsed).unwrap_or_default();
+                    if w.serial.is_none() {
+                        w.serial = serial_cb.clone();
+                    }
+                    let rem_s = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_secs_f64();
+                    if rem_s <= 0.0 {
+                        abort_reason_cb.store(ABORT_TIMEOUT, Ordering::SeqCst);
+                        Err(CoreError::coded(
+                            "SCRIPT_TIMEOUT",
+                            "QuickJS script deadline exceeded before android.waitAuth().",
+                        ))
+                    } else {
+                        w.timeout = Some(w.timeout.map_or(rem_s, |t| t.min(rem_s)));
+                        block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_cb,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_reason_cb,
+                            ABORT_TIMEOUT,
+                            ABORT_TAINT,
+                            ABORT_PAUSE,
+                            ABORT_ESTOP,
+                            client_cb.wait_auth(&w),
+                        )
+                    }
+                }
                 "status" => {
                     let eff_serial = parsed
                         .get("serial")
                         .and_then(Value::as_str)
                         .or(serial_cb.as_deref());
-                    block_on_scoped(&handle_cb, parent_ctx, client_cb.status(eff_serial, sk_cb.as_deref()))
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.status(eff_serial, sk_cb.as_deref()),
+                    )
                 }
                 "observe" => {
                     let mut o: ObserveOptions = serde_json::from_value(parsed).unwrap_or_default();
@@ -690,8 +910,21 @@ fn run_script_blocking(
                     if restrict_out {
                         o.restrict_output_to_runtime = true;
                     }
-                    let r = block_on_scoped(&handle_cb, parent_ctx, client_cb.observe(&o))
-                        .map(|(obs, _)| obs);
+                    let r = block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.observe(&o),
+                    )
+                    .map(|(obs, _)| obs);
                     if let Ok(ref val) = r {
                         let mut guard = refs_cb.lock().unwrap();
                         guard.clear();
@@ -710,9 +943,18 @@ fn run_script_blocking(
                         .get("display_id")
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
-                    let r = block_on_scoped(
+                    let r = block_on_with_script_guards(
                         &handle_cb,
                         parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
                         client_cb.read(
                             eff_serial,
                             app_only,
@@ -729,6 +971,256 @@ fn run_script_blocking(
                     }
                     r
                 }
+                "read_fast" => {
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    let since_seq = parsed.get("since_seq").and_then(Value::as_u64);
+                    let display_id = parsed
+                        .get("display_id")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32);
+                    let r = block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.read_fast(eff_serial, since_seq, display_id),
+                    );
+                    if let Ok(ref val) = r {
+                        let mut guard = refs_cb.lock().unwrap();
+                        collect_observed_refs(val, &mut guard);
+                    }
+                    r
+                }
+                "read_tree" => {
+                    let mut opts: ReadTreeOptions =
+                        serde_json::from_value(parsed).unwrap_or_default();
+                    if opts.serial.is_none() {
+                        opts.serial = serial_cb.clone();
+                    }
+                    let r = block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.read_tree(&opts),
+                    );
+                    if let Ok(ref val) = r {
+                        let mut guard = refs_cb.lock().unwrap();
+                        collect_observed_refs(val, &mut guard);
+                    }
+                    r
+                }
+                "screenshot_fast" => {
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    let max_dim = parsed
+                        .get("max_dim")
+                        .and_then(Value::as_u64)
+                        .map(|n| (n as u32).min(1920))
+                        .unwrap_or(1024);
+                    let budget_ms = parsed
+                        .get("budget_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(500);
+                    let output_path = parsed.get("output_path").and_then(Value::as_str);
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.screenshot_fast_confined(
+                            max_dim,
+                            budget_ms,
+                            output_path,
+                            eff_serial,
+                            restrict_out,
+                        ),
+                    )
+                }
+                "icons" => {
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    let r = block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.icons(eff_serial),
+                    );
+                    if let Ok(ref val) = r {
+                        let mut guard = refs_cb.lock().unwrap();
+                        collect_observed_refs(val, &mut guard);
+                    }
+                    r
+                }
+                "apps" => {
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    let query = parsed.get("query").and_then(Value::as_str);
+                    let include_system = parsed
+                        .get("include_system")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.apps(eff_serial, query, include_system),
+                    )
+                }
+                "vdisplay" => {
+                    let action = parsed
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("list");
+                    let display_id = parsed
+                        .get("display_id")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32);
+                    let width = parsed
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32)
+                        .unwrap_or(1080);
+                    let height = parsed
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32)
+                        .unwrap_or(1920);
+                    let dpi = parsed
+                        .get("dpi")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32)
+                        .unwrap_or(420);
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.vdisplay_with_options(
+                            action,
+                            display_id,
+                            width,
+                            height,
+                            dpi,
+                            eff_serial,
+                            sk_cb.as_deref(),
+                            None,
+                        ),
+                    )
+                }
+                "logcat" => {
+                    let action = parsed
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("read");
+                    let eff_serial = parsed
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .or(serial_cb.as_deref());
+                    let filter = LogcatFilter {
+                        pid: parsed.get("pid").and_then(Value::as_u64).map(|n| n as u32),
+                        tags: parsed
+                            .get("tags")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        level: parsed
+                            .get("level")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        grep: parsed
+                            .get("grep")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        after: parsed.get("after").and_then(Value::as_u64).unwrap_or(0),
+                        limit: parsed
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as usize)
+                            .unwrap_or(100),
+                        tail: parsed
+                            .get("tail")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    };
+                    let output_path = parsed.get("output_path").and_then(Value::as_str);
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.logcat(action, eff_serial, &filter, output_path, restrict_out),
+                    )
+                }
                 "find" => {
                     let eff_serial = parsed
                         .get("serial")
@@ -739,9 +1231,18 @@ fn run_script_blocking(
                         .get("display_id")
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
-                    let r = block_on_scoped(
+                    let r = block_on_with_script_guards(
                         &handle_cb,
                         parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
                         client_cb.find(
                             sel,
                             eff_serial,
@@ -782,9 +1283,18 @@ fn run_script_blocking(
                         .and_then(Value::as_u64)
                         .map(|n| n as u32);
                     let method = parsed.get("method").and_then(Value::as_str);
-                    let r = block_on_scoped(
+                    let r = block_on_with_script_guards(
                         &handle_cb,
                         parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
                         client_cb.find_visual(
                             eff_serial,
                             tmpl,
@@ -816,9 +1326,18 @@ fn run_script_blocking(
                                 .to_string();
                         }
                     };
-                    block_on_scoped(
+                    block_on_with_script_guards(
                         &handle_cb,
                         parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
                         client_cb.eval_task(&spec, eff_serial.as_deref()),
                     )
                 }
@@ -858,7 +1377,20 @@ fn run_script_blocking(
                     if restrict_out || is_push {
                         act.restrict_output_to_runtime = true;
                     }
-                    block_on_scoped(&handle_cb, parent_ctx, client_cb.act(&act))
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.act(&act),
+                    )
                 }
                 "fill_secret" => {
                     let mut req: FillSecretRequest = match serde_json::from_value(parsed) {
@@ -892,7 +1424,20 @@ fn run_script_blocking(
                     if req.session_key.is_none() {
                         req.session_key = sk_cb.clone();
                     }
-                    block_on_scoped(&handle_cb, parent_ctx, client_cb.fill_secret(req))
+                    block_on_with_script_guards(
+                        &handle_cb,
+                        parent_ctx,
+                        deadline,
+                        &taint_cb,
+                        &pause_cb,
+                        &estop_cb,
+                        &abort_reason_cb,
+                        ABORT_TIMEOUT,
+                        ABORT_TAINT,
+                        ABORT_PAUSE,
+                        ABORT_ESTOP,
+                        client_cb.fill_secret(req),
+                    )
                 }
                 "control_lock" => {
                     let op = parsed
@@ -937,9 +1482,18 @@ fn run_script_blocking(
                             .and_then(|r| Ok(serde_json::to_value(r)?))
                         }
                     } else {
-                        block_on_scoped(
+                        block_on_with_script_guards(
                             &handle_cb,
                             parent_ctx,
+                            deadline,
+                            &taint_cb,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_reason_cb,
+                            ABORT_TIMEOUT,
+                            ABORT_TAINT,
+                            ABORT_PAUSE,
+                            ABORT_ESTOP,
                             client_cb.control_lock_op(
                                 op,
                                 eff_sk,
@@ -1094,9 +1648,15 @@ fn run_script_blocking(
             }
 
             const __sdk = {
+                help(topic) { return __unwrap(hostCall("help", JSON.stringify(topic || ""))); },
                 status() { return __unwrap(hostCall("status", "{}")); },
                 observe(opts) { return __registerHandles(__unwrap(hostCall("observe", JSON.stringify(opts || {}))), true); },
                 read(opts) { return __registerHandles(__unwrap(hostCall("read", JSON.stringify(opts || {}))), false); },
+                readFast(opts) { return __registerHandles(__unwrap(hostCall("read_fast", JSON.stringify(opts || {}))), false); },
+                readTree(opts) { return __registerHandles(__unwrap(hostCall("read_tree", JSON.stringify(opts || {}))), false); },
+                screenshotFast(opts) { return __unwrap(hostCall("screenshot_fast", JSON.stringify(opts || {}))); },
+                icons(opts) { return __registerHandles(__unwrap(hostCall("icons", JSON.stringify(opts || {}))), false); },
+                apps(opts) { return __unwrap(hostCall("apps", JSON.stringify(opts || {}))); },
                 find(selector, opts) {
                     let payload;
                     if (selector && typeof selector === "object" && Object.prototype.hasOwnProperty.call(selector, "selector")) {
@@ -1113,6 +1673,19 @@ fn run_script_blocking(
                 evalTask(spec) { return __unwrap(hostCall("eval_task", JSON.stringify(spec || {}))); },
                 wait(opts) { return __unwrap(hostCall("wait", JSON.stringify(opts || {}))); },
                 waitReady(opts) { return __unwrap(hostCall("wait_ready", JSON.stringify(opts || {}))); },
+                waitAuth(opts) { return __unwrap(hostCall("wait_auth", JSON.stringify(opts || {}))); },
+                vdisplay(opts) {
+                    const obj = typeof opts === "string"
+                        ? { action: opts }
+                        : (opts && typeof opts === "object" ? opts : {});
+                    return __unwrap(hostCall("vdisplay", JSON.stringify(obj)));
+                },
+                logcat(opts) {
+                    const obj = typeof opts === "string"
+                        ? { action: opts }
+                        : (opts && typeof opts === "object" ? opts : {});
+                    return __unwrap(hostCall("logcat", JSON.stringify(obj)));
+                },
                 isValidHandle(h) { return Boolean(h && typeof h === "object" && __validHandles.has(h)); },
                 isValidRef(r) {
                     const base = __normalizeRef(r);
@@ -1970,5 +2543,88 @@ mod tests {
                 "missing sync hint for {src:?}"
             );
         }
+    }
+
+    #[test]
+    fn list_scripts_rejects_symlinks_and_oversized_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = tmp.path().join("ok_script.js");
+        std::fs::write(&valid, "android.status();").unwrap();
+
+        let big = tmp.path().join("huge.js");
+        std::fs::write(&big, vec![b'a'; (MAX_SAVED_SCRIPT_BYTES as usize) + 16]).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("target.txt");
+            std::fs::write(&target, "android.status();").unwrap();
+            let link = tmp.path().join("sneaky.js");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+        }
+
+        let listed = list_scripts_in_dir(tmp.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "ok_script");
+    }
+
+    #[tokio::test]
+    async fn quickjs_help_and_parity_sdk_wrappers_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+
+        let res = run_script(
+            client,
+            r#"
+            const idx = android.help();
+            const topic = android.help("readTree");
+            const rf = android.readFast();
+            const rt = android.readTree({ interactive_only: false, diff_mode: "full" });
+            const sf = android.screenshotFast({ max_dim: 640 });
+            const ic = android.icons();
+            const ap = android.apps({ query: "settings" });
+            const vd = android.vdisplay("list");
+            const lc = android.logcat("status");
+            const wa = android.waitAuth({ timeout: 0.6, interval: 0.1, settle: 0.1 });
+            ({
+                sync_only: idx.sync_only,
+                index_len: idx.index.length,
+                topic_name: topic.topic,
+                rf_ok: rf.ok,
+                rt_format: rt.format,
+                rt_has_tree: typeof rt.tree === "string" && rt.tree.length > 0,
+                sf_ok: sf.ok,
+                ic_ok: ic.ok,
+                ap_ok: ap.ok,
+                vd_ok: vd.ok,
+                lc_ok: lc.ok,
+                wa_ok: wa.ok
+            });
+            "#
+            .into(),
+            ScriptRunOptions {
+                timeout_s: Some(15.0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.value["sync_only"], true);
+        assert!(res.value["index_len"].as_u64().unwrap_or(0) >= 15);
+        assert_eq!(res.value["topic_name"], "readTree");
+        assert_eq!(res.value["rf_ok"], true);
+        assert_eq!(res.value["rt_format"], "tree");
+        assert_eq!(res.value["rt_has_tree"], true);
+        assert_eq!(res.value["sf_ok"], true);
+        assert_eq!(res.value["ic_ok"], true);
+        assert_eq!(res.value["ap_ok"], true);
+        assert_eq!(res.value["vd_ok"], true);
+        assert_eq!(res.value["lc_ok"], true);
+        assert_eq!(res.value["wa_ok"], true);
     }
 }

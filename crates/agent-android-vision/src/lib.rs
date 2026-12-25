@@ -51,7 +51,12 @@ pub use feature_match::{
 pub use fusion::{
     enrich_vision_elements_with_ax, fuse_text_and_icons, is_counter_badge, row_anchor_ys,
 };
-pub use guards::{is_blank_rgb24, is_blank_screenshot, visual_top_banner_hint};
+pub use guards::{
+    BANNER_DISMISS_FROM_NORM, BANNER_DISMISS_TO_NORM, BANNER_GUARD_MAX_Y_RATIO,
+    BannerDetectionResult, CallButtonNorm, CallDetectionResult, DEFAULT_BANNER_WAIT_TIMEOUT,
+    detect_incoming_call, detect_top_push_banner, is_blank_rgb24, is_blank_screenshot,
+    visual_top_banner_hint,
+};
 pub use icon_cls::{
     ICON_CLS_EMBED_DIM, ICON_CLS_INPUT_SIZE, ICON_CLS_MAX_ICONS, ICON_CLS_MIN_MARGIN,
     ICON_CLS_MIN_SIM, ICON_CLS_PAD_RATIO, ICON_CLS_PROTOTYPES_FILENAME, ICON_CLS_VISUAL_FILENAME,
@@ -77,10 +82,12 @@ pub use matcher::{
 #[cfg(target_os = "macos")]
 pub use ocr::extract_macos_vision;
 pub use ocr::{
-    BBox, OcrEngine, PlatformOcrEngine, TesseractOcrEngine, UiElement, active_ocr_backend,
+    BBox, MULTISCALE_OCR_IOU_THRESHOLD, MULTISCALE_OCR_MAX_SIDE, MULTISCALE_OCR_MIN_ELEMENTS,
+    OcrEngine, PlatformOcrEngine, TesseractOcrEngine, UiElement, active_ocr_backend,
     default_ocr_engine, extract_tesseract_from_path, find_tesseract_bin, fuse_ax_and_vision,
-    normalized_bbox_to_pixels, parse_tesseract_tsv, run_ocr_cached, run_ocr_cached_with_engine,
-    select_best_vision_candidate, tesseract_lang_to_vision_languages, vision_capabilities,
+    merge_multiscale_ocr_elements, normalized_bbox_to_pixels, parse_tesseract_tsv, run_ocr_cached,
+    run_ocr_cached_with_engine, select_best_vision_candidate, tesseract_lang_to_vision_languages,
+    vision_capabilities,
 };
 pub use onnx_ocr::{
     CRNN_BATCH_SIZE, CRNN_BUCKET_MAX_PAD_PX, CRNN_BUCKET_MAX_RATIO, CRNN_INPUT_HEIGHT,
@@ -115,12 +122,12 @@ pub use onnx_vision::{
     decode_yolo_detections, dedup_ui_boxes_with_roles, detect_aether_ui_raw_only_rgb,
     detect_onnx_icons, detect_onnx_icons_from_rgb_routed,
     detect_onnx_icons_from_rgb_routed_with_raw, detect_onnx_icons_routed,
-    detect_onnx_icons_with_config, detections_to_ui_elements, letterbox_rgb_to_nchw_f32,
-    onnx_compiled, onnx_icon_models_ready, onnx_model_available, onnx_ocr_models_ready,
-    resolve_aether_ui_min_conf, resolve_icon_detector_file, resolve_model_dir,
-    resolve_onnx_input_hw, resolve_onnx_input_hw_for_image, select_aether_detector_slot,
-    semantic_role_for_class, verify_installed_model, verify_model_sha256, vision_model_spec,
-    vision_models_for_tier,
+    detect_onnx_icons_with_config, detections_to_ui_elements, filter_symbol_soup_ocr_elements,
+    is_symbol_soup_ocr_label, letterbox_rgb_to_nchw_f32, onnx_compiled, onnx_icon_models_ready,
+    onnx_model_available, onnx_ocr_models_ready, resolve_aether_ui_min_conf,
+    resolve_icon_detector_file, resolve_model_dir, resolve_onnx_input_hw,
+    resolve_onnx_input_hw_for_image, select_aether_detector_slot, semantic_role_for_class,
+    verify_installed_model, verify_model_sha256, vision_model_spec, vision_models_for_tier,
 };
 pub use ort_runtime::{
     DEFAULT_EP_CASCADE, NER_ONNX_MODEL_FILENAME, NER_TOKENIZER_FILENAME, NER_VOCAB_FILENAME,
@@ -133,12 +140,13 @@ pub use quality::{AxQuality, AxTreeQuality, assess_ax_tree_quality};
 pub use redact::mask_png_regions;
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, RegionCrop, SOM_COBALT, SOM_SWITCH_OFF, SOM_SWITCH_ON, SomOptions,
-    annotate_switch_states, badge_candidates, clamp_label_rect, classify_switch_state_rgb,
-    draw_coordinate_grid, draw_coordinate_grid_on_image, draw_som_markup, draw_som_markup_on_image,
-    draw_som_markup_with_options, encode_dynamic_inline_image, encode_dynamic_inline_image_bytes,
-    encode_inline_image, encode_inline_image_bytes, encode_inline_image_sized,
-    encode_rgb24_inline_image_bytes, is_offscreen, load_som_fonts, scale_bbox, som_paint_order,
+    InlineImageBlock, MAX_INLINE_IMAGE_MAX_DIM, RegionCrop, SOM_COBALT, SOM_SWITCH_OFF,
+    SOM_SWITCH_ON, SomOptions, annotate_switch_states, badge_candidates, clamp_label_rect,
+    classify_switch_state_rgb, draw_coordinate_grid, draw_coordinate_grid_on_image,
+    draw_som_markup, draw_som_markup_on_image, draw_som_markup_with_options,
+    encode_dynamic_inline_image, encode_dynamic_inline_image_bytes, encode_inline_image,
+    encode_inline_image_bytes, encode_inline_image_sized, encode_rgb24_inline_image_bytes,
+    is_offscreen, load_som_fonts, scale_bbox, som_paint_order, strip_switch_state_suffix,
     transform_dynamic_image, transform_png,
 };
 pub use wireframe::{

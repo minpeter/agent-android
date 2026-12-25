@@ -16,7 +16,10 @@ pub fn classify_transport(serial: &str) -> String {
     if trimmed.starts_with("transport_id:") {
         return "transport_id".into();
     }
-    if trimmed.contains("_adb-tls-") || trimmed.contains("._tcp") {
+    if trimmed.contains("_adb-tls-")
+        || trimmed.contains("adb-tls-connect")
+        || trimmed.contains("._tcp")
+    {
         return "mdns_wifi".into();
     }
     if trimmed.contains(':') {
@@ -700,6 +703,157 @@ pub struct KeyStroke {
     pub canonical: String,
 }
 
+/// Battery telemetry parsed from `dumpsys battery`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatteryState {
+    /// State of charge percentage (0..=100, normalized when `scale` != 100).
+    pub level: Option<u32>,
+    pub scale: Option<u32>,
+    /// Battery temperature in degrees Celsius (`dumpsys battery` tenths of °C divided by 10).
+    pub temperature_c: Option<f64>,
+    pub voltage_mv: Option<u32>,
+    pub status: Option<String>,
+    pub health: Option<String>,
+    pub ac_powered: bool,
+    pub usb_powered: bool,
+    pub wireless_powered: bool,
+    pub present: bool,
+}
+
+/// Android `PowerManager.THERMAL_STATUS_*` severity levels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalSeverity {
+    None,
+    Light,
+    Moderate,
+    Severe,
+    Critical,
+    Emergency,
+    Shutdown,
+    #[default]
+    Unknown,
+}
+
+impl ThermalSeverity {
+    /// Map Android `PowerManager.THERMAL_STATUS_*` numeric code (`0..=6`) to [`ThermalSeverity`].
+    pub fn from_status_code(code: i32) -> Self {
+        match code {
+            0 => Self::None,
+            1 => Self::Light,
+            2 => Self::Moderate,
+            3 => Self::Severe,
+            4 => Self::Critical,
+            5 => Self::Emergency,
+            6 => Self::Shutdown,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Numeric severity rank (`0..=6`, `0` for `Unknown`) for taking the worst severity.
+    pub fn severity_rank(self) -> u8 {
+        match self {
+            Self::Unknown | Self::None => 0,
+            Self::Light => 1,
+            Self::Moderate => 2,
+            Self::Severe => 3,
+            Self::Critical => 4,
+            Self::Emergency => 5,
+            Self::Shutdown => 6,
+        }
+    }
+
+    /// Returns `true` when thermal severity is `Severe` or higher (`>= THERMAL_STATUS_SEVERE`).
+    pub fn is_throttling(self) -> bool {
+        self.severity_rank() >= 3
+    }
+}
+
+/// Individual thermal sensor reading parsed from `dumpsys thermalservice`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThermalSensorReading {
+    pub name: String,
+    pub sensor_type: String,
+    pub temperature_c: f64,
+    pub status: ThermalSeverity,
+}
+
+/// Device thermal state parsed from `dumpsys thermalservice`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThermalState {
+    pub severity: ThermalSeverity,
+    pub status_code: Option<i32>,
+    pub max_temperature_c: Option<f64>,
+    pub skin_temperature_c: Option<f64>,
+    pub sensors: Vec<ThermalSensorReading>,
+}
+
+/// Combined battery & thermal snapshot parsed from `dumpsys battery` + `dumpsys thermalservice`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DevicePowerThermalTelemetry {
+    pub battery: BatteryState,
+    pub thermal: ThermalState,
+}
+
+/// Structured Android 11+ `ApplicationExitInfo` record parsed from `dumpsys activity exit-info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppExitInfoEntry {
+    pub timestamp: String,
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+    pub process: String,
+    pub package: String,
+    pub reason: String,
+    pub subreason: String,
+    pub status: Option<i32>,
+    pub importance: String,
+    pub pss_kb: Option<u64>,
+    pub rss_kb: Option<u64>,
+    pub description: String,
+}
+
+/// Structured crash / ANR record parsed from `dumpsys dropbox --print`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DropboxCrashEntry {
+    pub timestamp: String,
+    pub tag: String,
+    pub kind: String,
+    pub process: String,
+    pub package: String,
+    pub pid: Option<u32>,
+    pub subject: String,
+    pub summary_lines: Vec<String>,
+}
+
+/// Rich status-bar notification parsed from `dumpsys notification --noredact` (includes channel,
+/// subText, snoozed flag, uid, importance, and action labels).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuredNotification {
+    pub package: String,
+    pub key: String,
+    pub channel_id: String,
+    pub title: String,
+    pub text: String,
+    pub sub_text: String,
+    pub posted_at_ms: Option<i64>,
+    pub ongoing: bool,
+    pub snoozed: bool,
+    pub category: String,
+    pub importance: Option<i32>,
+    pub uid: Option<u32>,
+    pub actions: Vec<String>,
+}
+
+/// Activity history entry linking an `ActivityRecord` hex id to its hosting process PID.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRecordPid {
+    pub activity: String,
+    pub record_id: String,
+    pub pid: u32,
+    pub process: String,
+    pub user_id: Option<u32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -827,6 +981,14 @@ mod tests {
         assert_eq!(classify_transport("emulator-5554"), "emulator");
         assert_eq!(
             classify_transport("adb-R3CW1234-_adb-tls-connect._tcp"),
+            "mdns_wifi"
+        );
+        assert_eq!(
+            classify_transport("adb-R3CW1234-adb-tls-connect"),
+            "mdns_wifi"
+        );
+        assert_eq!(
+            classify_transport("adb-5555-adb-tls-connect.local"),
             "mdns_wifi"
         );
         assert_eq!(classify_transport("R3CW1234567"), "usb");

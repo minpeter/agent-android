@@ -35,6 +35,66 @@ fn validate_postcondition_selectors(cond: &Postcondition) -> CoreResult<()> {
     }
 }
 
+/// Compute fraction (`0.0..=1.0`) of pixels differing by more than `pixel_delta` in any RGB
+/// channel between two frames, ignoring the top `ignore_top_ratio` rows (status bar clock/battery).
+pub(crate) fn compute_visual_pixel_diff_ratio(
+    baseline: &image::RgbImage,
+    current: &image::RgbImage,
+    ignore_top_ratio: f64,
+    pixel_delta: u8,
+) -> f64 {
+    let bw = baseline.width();
+    let bh = baseline.height();
+    if bw == 0 || bh == 0 {
+        return 0.0;
+    }
+    let resized_storage;
+    let cur = if current.width() == bw && current.height() == bh {
+        current
+    } else {
+        resized_storage =
+            image::imageops::resize(current, bw, bh, image::imageops::FilterType::Triangle);
+        &resized_storage
+    };
+    let start_y = ((bh as f64) * ignore_top_ratio.clamp(0.0, 0.5)).round() as u32;
+    let start_y = start_y.min(bh.saturating_sub(1));
+    let mut changed = 0u64;
+    let mut total = 0u64;
+    for y in start_y..bh {
+        for x in 0..bw {
+            let p1 = baseline.get_pixel(x, y).0;
+            let p2 = cur.get_pixel(x, y).0;
+            if p1[0].abs_diff(p2[0]) > pixel_delta
+                || p1[1].abs_diff(p2[1]) > pixel_delta
+                || p1[2].abs_diff(p2[2]) > pixel_delta
+            {
+                changed += 1;
+            }
+            total += 1;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        changed as f64 / total as f64
+    }
+}
+
+fn decode_downsampled_rgb(bytes: &[u8], max_width: u32) -> Option<image::RgbImage> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgb = if dyn_img.width() > max_width && max_width > 0 {
+        let new_h = ((dyn_img.height() as f64) * (max_width as f64 / dyn_img.width() as f64))
+            .round()
+            .max(1.0) as u32;
+        dyn_img
+            .resize_exact(max_width, new_h, image::imageops::FilterType::Triangle)
+            .to_rgb8()
+    } else {
+        dyn_img.to_rgb8()
+    };
+    Some(rgb)
+}
+
 impl AndroidClient {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn build_eval_snapshot(
@@ -558,8 +618,22 @@ impl AndroidClient {
         }
     }
 
-    /// Hand off Keyguard/BiometricPrompt/`FLAG_SECURE` screen to human owner and wait for completion.
+    /// Hand off Keyguard/BiometricPrompt/`FLAG_SECURE` or in-app auth screen to human owner and
+    /// wait for completion. Releases UHID/OTG keyboards & active inputs before human handoff,
+    /// supports visual pixel-diff + settle fallback, and returns post-auth inline `observation`
+    /// plus a fresh `resume_token`.
     pub async fn wait_auth(&self, opts: &WaitAuthOptions) -> CoreResult<Value> {
+        self.wait_auth_with_visual(opts, &WaitAuthVisualOptions::default())
+            .await
+    }
+
+    /// Extended `wait_auth` with explicit visual pixel-diff + settle and post-auth inline
+    /// observation options (parity with `agent-iphone` `wait_auth`).
+    pub async fn wait_auth_with_visual(
+        &self,
+        opts: &WaitAuthOptions,
+        visual: &WaitAuthVisualOptions,
+    ) -> CoreResult<Value> {
         // Fail fast on invalid `expect_selector` BEFORE entering the polling loop.
         let parsed_expect_selector = match opts.expect_selector.as_ref() {
             Some(sel) => Some(SelectorQuery::parse_value(sel)?),
@@ -568,30 +642,120 @@ impl AndroidClient {
         let timeout = Duration::from_secs_f64(opts.timeout.unwrap_or(120.0).clamp(0.5, 600.0));
         let interval = Duration::from_secs_f64(opts.interval.unwrap_or(0.6).clamp(0.1, 10.0));
         let settle = Duration::from_secs_f64(opts.settle.unwrap_or(1.0).clamp(0.1, 10.0));
+        let threshold = visual.threshold.unwrap_or(0.02).clamp(0.001, 1.0);
+        let settle_threshold = visual.settle_threshold.unwrap_or(0.005).clamp(0.0, 1.0);
+        let ignore_top_ratio = visual.ignore_top_ratio.unwrap_or(0.06).clamp(0.0, 0.5);
+        let pixel_delta = visual.pixel_delta.unwrap_or(18);
+        let serial_arg = self.eff_serial(opts.serial.as_deref());
+
+        // Release active UHID/OTG keyboards & injected touches BEFORE handing off to the human so
+        // Android shows the soft IME and accepts physical input cleanly.
+        let inputs_released = self.backend.release_all_inputs(serial_arg).await.is_ok();
+        let aoa_sessions_released = self.release_aoa_sessions_for_serial(serial_arg).await;
+
         let start = Instant::now();
         let mut clear_since: Option<Instant> = None;
+        let mut saw_blocked = false;
 
-        loop {
-            let st = self
+        let use_visual_fallback = visual.visual_fallback || visual.threshold.is_some();
+        let mut visual_baseline: Option<image::RgbImage> = None;
+        let mut visual_prev: Option<image::RgbImage> = None;
+        let mut saw_visual_change = false;
+        let mut visual_settle_since: Option<Instant> = None;
+
+        if use_visual_fallback
+            && !opts.until_unlocked
+            && opts.expect_text.is_none()
+            && parsed_expect_selector.is_none()
+            && let Ok(st0) = self.backend.get_status(serial_arg).await
+            && !st0.locked
+            && !st0.biometric_prompt
+            && !st0.flag_secure
+            && let Ok(cap) = self
                 .backend
-                .get_status(self.eff_serial(opts.serial.as_deref()))
-                .await?;
+                .capture_screen(serial_arg, false, None, Some(Duration::from_secs(5)))
+                .await
+            && let Some(rgb) = decode_downsampled_rgb(&cap.png_bytes, 360)
+        {
+            visual_prev = Some(rgb.clone());
+            visual_baseline = Some(rgb);
+        }
+
+        let (reason, foreground_package) = loop {
+            let st = self.backend.get_status(serial_arg).await?;
             let mut blocked = if opts.until_unlocked {
                 st.locked || st.biometric_prompt
             } else {
                 st.locked || st.biometric_prompt || st.flag_secure
             };
+            if blocked {
+                saw_blocked = true;
+            }
+
+            // Visual pixel-diff + settle fallback for unlocked, non-FLAG_SECURE in-app auth flows
+            // (e.g. OAuth webview, in-app 2FA/passkey dialog) when no explicit text/selector was given.
+            if !blocked
+                && !saw_blocked
+                && let Some(ref baseline) = visual_baseline
+            {
+                if let Ok(cap) = self
+                    .backend
+                    .capture_screen(serial_arg, false, None, Some(Duration::from_secs(5)))
+                    .await
+                    && let Some(cur) = decode_downsampled_rgb(&cap.png_bytes, 360)
+                {
+                    let diff_from_base = compute_visual_pixel_diff_ratio(
+                        baseline,
+                        &cur,
+                        ignore_top_ratio,
+                        pixel_delta,
+                    );
+                    if diff_from_base >= threshold {
+                        saw_visual_change = true;
+                    }
+                    if saw_visual_change {
+                        let frame_diff = visual_prev
+                            .as_ref()
+                            .map(|prev| {
+                                compute_visual_pixel_diff_ratio(
+                                    prev,
+                                    &cur,
+                                    ignore_top_ratio,
+                                    pixel_delta,
+                                )
+                            })
+                            .unwrap_or(1.0);
+                        visual_prev = Some(cur);
+                        if frame_diff <= settle_threshold {
+                            let ss = visual_settle_since.get_or_insert_with(Instant::now);
+                            if ss.elapsed() >= settle {
+                                break ("visual_change_settled", st.foreground_package);
+                            }
+                        } else {
+                            visual_settle_since = None;
+                        }
+                    } else {
+                        visual_prev = Some(cur);
+                    }
+                }
+                if start.elapsed() >= timeout {
+                    return Err(CoreError::coded(
+                        "WAIT_TIMEOUT",
+                        format!(
+                            "Timed out after {:.1}s waiting for visual authentication completion.",
+                            timeout.as_secs_f64()
+                        ),
+                    ));
+                }
+                tokio::time::sleep(interval).await;
+                continue;
+            }
+
             // P1-CO-15: optional post-unlock `expect_text` / `expect_selector` for in-app 2FA/PIN flows
             if !blocked && (opts.expect_text.is_some() || parsed_expect_selector.is_some()) {
                 if let Ok((ax, _)) = self
                     .backend
-                    .dump_ax_tree(
-                        self.eff_serial(opts.serial.as_deref()),
-                        false,
-                        false,
-                        None,
-                        Some(Duration::from_secs(6)),
-                    )
+                    .dump_ax_tree(serial_arg, false, false, None, Some(Duration::from_secs(6)))
                     .await
                 {
                     if let Some(ref want_text) = opts.expect_text {
@@ -619,13 +783,19 @@ impl AndroidClient {
             if !blocked {
                 let cs = clear_since.get_or_insert_with(Instant::now);
                 if cs.elapsed() >= settle {
-                    return Ok(json!({
-                        "ok": true,
-                        "outcome": Outcome::Done.as_str(),
-                        "authenticated": true,
-                        "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-                        "foreground_package": st.foreground_package,
-                    }));
+                    let done_reason =
+                        if opts.expect_text.is_some() || parsed_expect_selector.is_some() {
+                            "expect_matched"
+                        } else if saw_blocked {
+                            if opts.until_unlocked {
+                                "unlocked"
+                            } else {
+                                "auth_completed"
+                            }
+                        } else {
+                            "already_clear"
+                        };
+                    break (done_reason, st.foreground_package);
                 }
             } else {
                 clear_since = None;
@@ -640,7 +810,40 @@ impl AndroidClient {
                 ));
             }
             tokio::time::sleep(interval).await;
-        }
+        };
+
+        // Best-effort inline post-auth observation so the calling agent can immediately resume
+        // without paying an extra round-trip (while still respecting FLAG_SECURE).
+        let post_obs = self
+            .observe(&ObserveOptions {
+                serial: opts.serial.clone(),
+                elements_mode: Some("auto".into()),
+                include_image: visual.include_image,
+                max_dim: visual.max_dim,
+                output_path: visual.output_path.clone(),
+                restrict_output_to_runtime: visual.restrict_output_to_runtime,
+                ..Default::default()
+            })
+            .await
+            .ok()
+            .map(|(obs, _)| obs);
+
+        let resume_token = format!("res_{}", uuid::Uuid::new_v4().simple());
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "authenticated": true,
+            "completed": true,
+            "reason": reason,
+            "inputs_released": inputs_released,
+            "aoa_sessions_released": aoa_sessions_released,
+            "elapsed_s": (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+            "foreground_package": foreground_package,
+            "resume_token": resume_token,
+            "observation": post_obs,
+        });
+        self.scrub_ephemeral_value(&mut out);
+        Ok(out)
     }
 
     /// Zero-screenshot readiness wait: waits until control_lock is free, device unlocked,
@@ -940,5 +1143,75 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "INVALID_PARAMS");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn wait_auth_releases_inputs_returns_inline_observation_and_supports_visual_diff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+
+        // Standard completion returns inputs_released, resume_token, and inline post-auth observation.
+        let res = client
+            .wait_auth(&WaitAuthOptions {
+                expect_text: Some("Wi-Fi".into()),
+                timeout: Some(2.0),
+                interval: Some(0.05),
+                settle: Some(0.1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["authenticated"], true);
+        assert_eq!(res["completed"], true);
+        assert_eq!(res["inputs_released"], true);
+        assert_eq!(res["reason"], "expect_matched");
+        assert!(
+            res["resume_token"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("res_"))
+        );
+        assert!(res["observation"].is_object());
+        assert!(res["observation"]["observation_id"].is_string());
+
+        // Visual diff ratio helper ignores top status bar band and detects body pixel changes.
+        let mut base = image::RgbImage::from_pixel(40, 100, image::Rgb([10, 10, 10]));
+        let mut status_only = base.clone();
+        for y in 0..5 {
+            for x in 0..40 {
+                status_only.put_pixel(x, y, image::Rgb([240, 240, 240]));
+            }
+        }
+        assert_eq!(
+            compute_visual_pixel_diff_ratio(&base, &status_only, 0.06, 18),
+            0.0,
+            "status bar noise inside top 6% must be ignored"
+        );
+        for y in 30..70 {
+            for x in 10..30 {
+                base.put_pixel(x, y, image::Rgb([220, 40, 40]));
+            }
+        }
+        let ratio = compute_visual_pixel_diff_ratio(&base, &status_only, 0.06, 18);
+        assert!(ratio > 0.15, "expected significant body diff, got {ratio}");
+
+        // Visual fallback mode times out on a static mock screen instead of returning immediately.
+        let err = client
+            .wait_auth_with_visual(
+                &WaitAuthOptions {
+                    timeout: Some(0.5),
+                    interval: Some(0.1),
+                    settle: Some(0.1),
+                    ..Default::default()
+                },
+                &WaitAuthVisualOptions {
+                    threshold: Some(0.02),
+                    visual_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "WAIT_TIMEOUT");
     }
 }

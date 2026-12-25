@@ -108,7 +108,8 @@ impl ApprovalDecisionKind {
     }
 }
 
-/// Cryptographic binding tuple tying an approval card to the exact execution context.
+/// Cryptographic binding tuple tying an approval card to the exact execution context
+/// (and optionally to the live screen snapshot to block TOCTOU / overlay tapjacking).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalBinding {
     pub session_id: String,
@@ -116,6 +117,24 @@ pub struct ApprovalBinding {
     pub lease_id: String,
     pub tool: String,
     pub args_sha256: String,
+    /// Optional foreground app package bound at approval time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    /// Optional screenshot SHA-256 hash bound at approval time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_hash: Option<String>,
+    /// Optional 64-bit perceptual dHash bound at approval time (bounded Hamming distance `<= 6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_dhash: Option<u64>,
+    /// Optional target ref (`@eN`) bound at approval time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    /// Optional target screen bounding box `[left, top, right, bottom]` bound at approval time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_bbox: Option<[i32; 4]>,
+    /// Optional canonical action class (`send`, `pay_transfer`, `delete_destructive`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_class: Option<String>,
 }
 
 impl ApprovalBinding {
@@ -132,7 +151,153 @@ impl ApprovalBinding {
             lease_id: lease_id.into(),
             tool: tool.into(),
             args_sha256: sha256_canonical_args(args),
+            foreground_package: None,
+            screen_hash: None,
+            screen_dhash: None,
+            target_ref: None,
+            target_bbox: None,
+            action_class: None,
         }
+    }
+
+    /// Attach screen-bound anti-TOCTOU context (`package`, `screen_hash`, `screen_dhash`,
+    /// `target_ref`, `target_bbox`, `action_class`) to this binding.
+    pub fn with_screen_context(
+        mut self,
+        ctx: &crate::security_binding::ScreenContextSnapshot,
+    ) -> Self {
+        self.foreground_package =
+            (!ctx.package.trim().is_empty()).then(|| ctx.package.trim().to_string());
+        self.screen_hash =
+            (!ctx.screen_hash.trim().is_empty()).then(|| ctx.screen_hash.trim().to_string());
+        self.screen_dhash = ctx.screen_dhash;
+        self.target_ref = ctx.target.target_ref.clone();
+        self.target_bbox = ctx.target.bbox;
+        self.action_class = Some(ctx.action_class.as_str().to_string());
+        self
+    }
+
+    /// Returns `true` when any screen-bound anti-TOCTOU field is set on this binding.
+    pub fn has_screen_binding(&self) -> bool {
+        self.foreground_package.is_some()
+            || self.screen_hash.is_some()
+            || self.screen_dhash.is_some()
+            || self.target_ref.is_some()
+            || self.target_bbox.is_some()
+            || self.action_class.is_some()
+    }
+
+    /// Verify live screen state against any screen-bound fields recorded on this binding.
+    pub fn verify_screen_context(
+        &self,
+        live: &crate::security_binding::ScreenContextSnapshot,
+    ) -> CoreResult<()> {
+        if !self.has_screen_binding() {
+            return Ok(());
+        }
+        if let Some(ref exp_pkg) = self.foreground_package
+            && !exp_pkg.eq_ignore_ascii_case(live.package.trim())
+        {
+            return Err(CoreError::policy_with_details(
+                "APPROVAL_CONTEXT_DRIFT",
+                format!(
+                    "Approval foreground package drifted from '{exp_pkg}' to '{}'.",
+                    live.package
+                ),
+                serde_json::json!({
+                    "drift_kind": "package",
+                    "expected_package": exp_pkg,
+                    "live_package": live.package,
+                }),
+            ));
+        }
+        if let Some(ref exp_cls) = self.action_class
+            && !exp_cls.eq_ignore_ascii_case(live.action_class.as_str())
+        {
+            return Err(CoreError::policy_with_details(
+                "APPROVAL_CONTEXT_DRIFT",
+                format!(
+                    "Approval action class drifted from '{exp_cls}' to '{}'.",
+                    live.action_class.as_str()
+                ),
+                serde_json::json!({
+                    "drift_kind": "action_class",
+                    "expected_action_class": exp_cls,
+                    "live_action_class": live.action_class.as_str(),
+                }),
+            ));
+        }
+        if self.screen_hash.is_some() || self.screen_dhash.is_some() {
+            let exact_ok = self
+                .screen_hash
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && h.eq_ignore_ascii_case(live.screen_hash.trim()));
+            let dhash_ok = match (self.screen_dhash, live.screen_dhash) {
+                (Some(a), Some(b)) => {
+                    crate::security_binding::dhash_hamming_distance(a, b)
+                        <= crate::security_binding::DEFAULT_MAX_DHASH_DISTANCE
+                }
+                _ => false,
+            };
+            if !exact_ok && !dhash_ok {
+                return Err(CoreError::policy_with_details(
+                    "APPROVAL_CONTEXT_DRIFT",
+                    "Screen visual state drifted between approval and dispatch.",
+                    serde_json::json!({
+                        "drift_kind": "screen_hash",
+                        "expected_screen_hash": self.screen_hash,
+                        "live_screen_hash": live.screen_hash,
+                    }),
+                ));
+            }
+        }
+        if let Some(ref exp_ref) = self.target_ref
+            && live
+                .target
+                .target_ref
+                .as_deref()
+                .is_none_or(|r| !exp_ref.eq_ignore_ascii_case(r.trim()))
+        {
+            return Err(CoreError::policy_with_details(
+                "APPROVAL_CONTEXT_DRIFT",
+                format!(
+                    "Approval target ref drifted from '{exp_ref}' to {:?}.",
+                    live.target.target_ref
+                ),
+                serde_json::json!({
+                    "drift_kind": "target_ref",
+                    "expected_ref": exp_ref,
+                    "live_ref": live.target.target_ref,
+                }),
+            ));
+        }
+        if let Some(exp_box) = self.target_bbox {
+            let Some(live_box) = live.target.bbox else {
+                return Err(CoreError::policy_with_details(
+                    "APPROVAL_CONTEXT_DRIFT",
+                    "Target bounding box missing on live screen.",
+                    serde_json::json!({
+                        "drift_kind": "target_bbox",
+                        "expected_bbox": exp_box,
+                    }),
+                ));
+            };
+            let tol = crate::security_binding::DEFAULT_BBOX_TOLERANCE_PX;
+            if (0..4).any(|i| (exp_box[i] - live_box[i]).abs() > tol) {
+                return Err(CoreError::policy_with_details(
+                    "APPROVAL_CONTEXT_DRIFT",
+                    format!(
+                        "Target bounding box drifted from {exp_box:?} to {live_box:?} beyond {tol}px tolerance."
+                    ),
+                    serde_json::json!({
+                        "drift_kind": "target_bbox",
+                        "expected_bbox": exp_box,
+                        "live_bbox": live_box,
+                    }),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Compute the SHA-256 hex digest over the full binding tuple.
@@ -149,6 +314,29 @@ impl ApprovalBinding {
             let len = (field.len() as u64).to_be_bytes();
             hasher.update(len);
             hasher.update(field.as_bytes());
+        }
+        if self.has_screen_binding() {
+            hasher.update(b"screen.v1\0");
+            let dhash_s = self
+                .screen_dhash
+                .map(|d| format!("{d:016x}"))
+                .unwrap_or_default();
+            let bbox_s = self
+                .target_bbox
+                .map(|b| format!("{},{},{},{}", b[0], b[1], b[2], b[3]))
+                .unwrap_or_default();
+            for field in [
+                self.foreground_package.as_deref().unwrap_or(""),
+                self.screen_hash.as_deref().unwrap_or(""),
+                dhash_s.as_str(),
+                self.target_ref.as_deref().unwrap_or(""),
+                bbox_s.as_str(),
+                self.action_class.as_deref().unwrap_or(""),
+            ] {
+                let len = (field.len() as u64).to_be_bytes();
+                hasher.update(len);
+                hasher.update(field.as_bytes());
+            }
         }
         hex_encode(&hasher.finalize())
     }
@@ -2013,6 +2201,59 @@ impl ApprovalBroker {
         card
     }
 
+    /// Create a screen-bound [`ApprovalCard`] binding `(session_id, device_id, lease_id, tool,
+    /// args_sha256)` AND live `(package, screen_hash, screen_dhash, target_ref, target_bbox,
+    /// action_class)` with TTL enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_screen_bound_approval_at(
+        &self,
+        session_id: impl Into<String>,
+        device_id: impl Into<String>,
+        lease_id: impl Into<String>,
+        tool: impl Into<String>,
+        args: &Value,
+        screen_ctx: &crate::security_binding::ScreenContextSnapshot,
+        summary: impl Into<String>,
+        ttl_secs: Option<u64>,
+        requires_passkey: bool,
+        now_ms: u64,
+    ) -> ApprovalCard {
+        let binding = ApprovalBinding::new(session_id, device_id, lease_id, tool, args)
+            .with_screen_context(screen_ctx);
+        let binding_digest = binding.compute_digest();
+        let card_id = uuid::Uuid::new_v4().to_string();
+        let ttl = ttl_secs.unwrap_or(self.default_ttl_secs).max(1);
+        let passkey_challenge_id = if requires_passkey {
+            Some(
+                self.issue_passkey_challenge_at(Some(card_id.clone()), Some(ttl), now_ms)
+                    .challenge_id,
+            )
+        } else {
+            None
+        };
+        let card = ApprovalCard {
+            card_id: card_id.clone(),
+            binding,
+            binding_digest,
+            summary: summary.into(),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl * 1000),
+            status: ApprovalCardStatus::Pending,
+            decision: None,
+            decided_by: None,
+            decided_at_ms: None,
+            approval_token: None,
+            requires_passkey,
+            passkey_challenge_id,
+        };
+        let _gate = self.acquire_disk_gate().ok();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        st.cards.insert(card_id, card.clone());
+        let _ = self.persist_to_disk_locked(&st);
+        card
+    }
+
     /// Operator-enforced decision entry point that verifies [`crate::anti_self_approval`]
     /// (blocking AI agent / MCP descendants and `active_agent_pids.json` hosts) before deciding.
     pub fn decide_as_operator(
@@ -2370,6 +2611,108 @@ impl ApprovalBroker {
         self.enforce_approval_at(
             &card_id, session_id, device_id, lease_id, tool, args, now_ms,
         )
+    }
+
+    /// Consume a single-use screen-bound `approval_token`, verifying both cryptographic
+    /// execution binding AND live screen context pre-dispatch (anti-TOCTOU/tapjacking).
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_token_with_screen_context(
+        &self,
+        approval_token: &str,
+        session_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        tool: &str,
+        args: &Value,
+        live_screen: &crate::security_binding::ScreenContextSnapshot,
+    ) -> CoreResult<ApprovalOutcome> {
+        self.consume_token_with_screen_context_at(
+            approval_token,
+            session_id,
+            device_id,
+            lease_id,
+            tool,
+            args,
+            live_screen,
+            now_epoch_ms(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_token_with_screen_context_at(
+        &self,
+        approval_token: &str,
+        session_id: &str,
+        device_id: &str,
+        lease_id: &str,
+        tool: &str,
+        args: &Value,
+        live_screen: &crate::security_binding::ScreenContextSnapshot,
+        now_ms: u64,
+    ) -> CoreResult<ApprovalOutcome> {
+        let expected_base = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st);
+        let card = st
+            .cards
+            .values_mut()
+            .find(|c| c.approval_token.as_deref() == Some(approval_token))
+            .ok_or_else(|| {
+                CoreError::policy(
+                    "APPROVAL_TOKEN_UNKNOWN",
+                    "Approval token is unknown or invalid.",
+                )
+            })?;
+
+        // Verify base execution context & digest integrity first.
+        let base_matches = card.binding.session_id == expected_base.session_id
+            && card.binding.device_id == expected_base.device_id
+            && card.binding.lease_id == expected_base.lease_id
+            && card.binding.tool == expected_base.tool
+            && card.binding.args_sha256 == expected_base.args_sha256
+            && card.binding_digest == card.binding.compute_digest();
+        if !base_matches {
+            return Err(CoreError::policy(
+                "APPROVAL_BINDING_MISMATCH",
+                "Approval card cryptographic binding does not match execution context/args.",
+            ));
+        }
+        if card.status == ApprovalCardStatus::Consumed {
+            return Err(CoreError::policy(
+                "APPROVAL_ALREADY_CONSUMED",
+                "Approval card has already been consumed (single-use).",
+            ));
+        }
+        if card.is_expired_at(now_ms) {
+            card.status = ApprovalCardStatus::Expired;
+            card.decision = Some(ApprovalDecisionKind::Deny);
+            self.persist_to_disk_locked(&st)?;
+            return Err(CoreError::policy(
+                "APPROVAL_EXPIRED",
+                "Approval card expired before dispatch.",
+            ));
+        }
+        // Anti-TOCTOU screen verification before consuming the single-use token.
+        card.binding.verify_screen_context(live_screen)?;
+
+        let decision = card.decision.unwrap_or(ApprovalDecisionKind::Deny);
+        if !decision.is_allow() {
+            return Err(CoreError::policy(
+                "APPROVAL_DENIED",
+                "Human operator denied this action.",
+            ));
+        }
+        card.status = ApprovalCardStatus::Consumed;
+        let out = ApprovalOutcome {
+            card_id: card.card_id.clone(),
+            decision,
+            binding_digest: card.binding_digest.clone(),
+            consumed: true,
+            auto_denied_expired: false,
+        };
+        self.persist_to_disk_locked(&st)?;
+        Ok(out)
     }
 
     /// Enforce single-use approval: consumes the card and returns `Err` unless the human
@@ -4158,5 +4501,98 @@ mod tests {
             .unwrap_err();
         assert_eq!(replay_err.code(), "APPROVAL_RECEIPT_REPLAYED");
         assert_eq!(replay_err.exit_code(), EXIT_POLICY);
+    }
+
+    #[test]
+    fn screen_bound_approval_blocks_tapjacking_drift_and_consumes_once() {
+        use crate::security_binding::{ActionClass, ScreenContextSnapshot, TargetGeometry};
+
+        let broker = ApprovalBroker::new("agent-android.local");
+        let t0 = 5_000_000u64;
+        let args = json!({ "ref": "@e4", "action": "tap" });
+        let screen = ScreenContextSnapshot {
+            package: "com.example.chat".into(),
+            screen_hash: "screen_sha_001".into(),
+            screen_dhash: Some(0x1111_2222_3333_4444),
+            target: TargetGeometry {
+                target_ref: Some("@e4".into()),
+                bbox: Some([200, 600, 420, 680]),
+                target_label_hash: None,
+            },
+            action_class: ActionClass::Send,
+            captured_at_ms: t0,
+        };
+
+        let card = broker.request_screen_bound_approval_at(
+            "sess-1",
+            "dev-1",
+            "lease-1",
+            "tap",
+            &args,
+            &screen,
+            "Send message",
+            Some(60),
+            false,
+            t0,
+        );
+        let decided = broker
+            .decide_at(
+                &card.card_id,
+                ApprovalDecisionKind::AllowOnce,
+                "operator",
+                None,
+                t0 + 100,
+            )
+            .unwrap();
+        let tok = decided.approval_token.as_deref().unwrap();
+
+        // Tapjacking / overlay shifted bbox and changed foreground package -> APPROVAL_CONTEXT_DRIFT
+        let mut drifted = screen.clone();
+        drifted.package = "com.example.popup".into();
+        let err = broker
+            .consume_token_with_screen_context_at(
+                tok,
+                "sess-1",
+                "dev-1",
+                "lease-1",
+                "tap",
+                &args,
+                &drifted,
+                t0 + 200,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_CONTEXT_DRIFT");
+        assert_eq!(err.exit_code(), crate::EXIT_POLICY);
+
+        // Matching screen context succeeds and consumes single-use token.
+        let out = broker
+            .consume_token_with_screen_context_at(
+                tok,
+                "sess-1",
+                "dev-1",
+                "lease-1",
+                "tap",
+                &args,
+                &screen,
+                t0 + 250,
+            )
+            .unwrap();
+        assert!(out.consumed);
+        assert_eq!(out.decision, ApprovalDecisionKind::AllowOnce);
+
+        // Replay fails closed.
+        let replay = broker
+            .consume_token_with_screen_context_at(
+                tok,
+                "sess-1",
+                "dev-1",
+                "lease-1",
+                "tap",
+                &args,
+                &screen,
+                t0 + 260,
+            )
+            .unwrap_err();
+        assert_eq!(replay.code(), "APPROVAL_ALREADY_CONSUMED");
     }
 }

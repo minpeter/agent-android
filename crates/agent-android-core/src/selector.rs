@@ -76,24 +76,39 @@ enum TextMatcher {
 impl TextMatcher {
     fn matches(&self, candidate: &str) -> bool {
         let norm_cand = normalize_selector_text(candidate);
+        let stripped_cand = agent_android_vision::strip_switch_state_suffix(&norm_cand);
         match self {
             Self::Exact(s) => {
                 let norm_s = normalize_selector_text(s);
+                let stripped_s = agent_android_vision::strip_switch_state_suffix(&norm_s);
                 norm_cand.eq_ignore_ascii_case(&norm_s)
                     || norm_cand.to_lowercase() == norm_s.to_lowercase()
+                    || stripped_cand.eq_ignore_ascii_case(&norm_s)
+                    || stripped_cand.to_lowercase() == norm_s.to_lowercase()
+                    || (stripped_s != norm_s.as_str()
+                        && (stripped_cand.eq_ignore_ascii_case(stripped_s)
+                            || stripped_cand.to_lowercase() == stripped_s.to_lowercase()))
             }
             Self::Contains(s) => {
                 let norm_s = normalize_selector_text(s);
-                norm_cand.to_lowercase().contains(&norm_s.to_lowercase())
+                let low = norm_s.to_lowercase();
+                norm_cand.to_lowercase().contains(&low)
+                    || stripped_cand.to_lowercase().contains(&low)
             }
             Self::Fuzzy(s, min_sim) => {
                 let norm_s = normalize_selector_text(s);
-                if norm_cand.to_lowercase().contains(&norm_s.to_lowercase()) {
+                let low = norm_s.to_lowercase();
+                if norm_cand.to_lowercase().contains(&low)
+                    || stripped_cand.to_lowercase().contains(&low)
+                {
                     return true;
                 }
                 fuzzy_text_similarity(&norm_cand, &norm_s) >= *min_sim
+                    || fuzzy_text_similarity(stripped_cand, &norm_s) >= *min_sim
             }
-            Self::Regex(re) => re.is_match(candidate) || re.is_match(&norm_cand),
+            Self::Regex(re) => {
+                re.is_match(candidate) || re.is_match(&norm_cand) || re.is_match(stripped_cand)
+            }
         }
     }
 
@@ -991,5 +1006,39 @@ mod tests {
         assert!(failed.iter().any(|s| s.starts_with("enabled(")));
         assert!(failed.iter().any(|s| s.starts_with("focused(")));
         assert!(failed.iter().any(|s| s.starts_with("selected(")));
+    }
+
+    #[test]
+    fn selector_strips_switch_on_off_suffixes_during_matching() {
+        let nodes = vec![
+            AxNode {
+                label: "Wi-Fi [ON]".into(),
+                text: "Wi-Fi [ON]".into(),
+                role: "switch".into(),
+                package: "com.android.settings".into(),
+                bounds: AxBounds::new(0, 100, 900, 80),
+                ..Default::default()
+            },
+            AxNode {
+                label: "Bluetooth (OFF)".into(),
+                text: "Bluetooth (OFF)".into(),
+                role: "switch".into(),
+                package: "com.android.settings".into(),
+                bounds: AxBounds::new(0, 200, 900, 80),
+                ..Default::default()
+            },
+        ];
+
+        let q1 = SelectorQuery::parse_str(r#"label="Wi-Fi""#).unwrap();
+        assert_eq!(q1.find_matches(&nodes).len(), 1);
+        assert_eq!(q1.find_matches(&nodes)[0].label, "Wi-Fi [ON]");
+
+        let q2 = SelectorQuery::parse_str(r#"label="Bluetooth""#).unwrap();
+        assert_eq!(q2.find_matches(&nodes).len(), 1);
+        assert_eq!(q2.find_matches(&nodes)[0].label, "Bluetooth (OFF)");
+
+        // Explicit suffix selector also continues to match
+        let q3 = SelectorQuery::parse_str(r#"label="Wi-Fi [ON]""#).unwrap();
+        assert_eq!(q3.find_matches(&nodes).len(), 1);
     }
 }

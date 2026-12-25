@@ -39,7 +39,7 @@ use crate::approval::{APPROVALS_FILENAME, ApprovalBroker};
 use crate::backend::{AdbBackend, AndroidBackend, MockAndroidBackend};
 use crate::control_lock::{
     AdmitOutcome, AutoAdmitRequest, ControlLock, KeepAwakeManager, LockOpClass, LockPolicy,
-    ProcessIdentity, process_start_ticks,
+    ProcessIdentity, process_start_ticks, sanitize_serial_for_path,
 };
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::estop::EstopController;
@@ -48,8 +48,9 @@ use crate::journal::{ExecutionJournal, TaintTracker};
 use crate::policy::ControlPolicy;
 use crate::privacy::PseudonymStore;
 use crate::quarantine::HIDInputQuarantine;
-use crate::runtime_paths::resolve_runtime_dir;
-use crate::secrets::{CompositeSecretProvider, SecretProvider};
+use crate::runtime_paths::{register_runtime_dir, resolve_runtime_dir};
+use crate::secrets::{CompositeSecretProvider, SecretBindingsPolicy, SecretProvider};
+use crate::security_binding::EphemeralSecretScrubber;
 use crate::state_journal::SettingsJournal;
 use crate::steering::SteeringQueue;
 use crate::steering::TakeoverObservationGuard;
@@ -423,6 +424,41 @@ pub struct WaitAuthOptions {
     pub settle: Option<f64>,
 }
 
+/// Optional visual pixel-diff & inline post-auth observation parameters for `wait_auth`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WaitAuthVisualOptions {
+    /// Visual pixel-diff fraction (`0.0..=1.0`, default `0.02`) required to detect an auth screen
+    /// transition when the screen is not flagged locked/biometric/`FLAG_SECURE`.
+    #[serde(default)]
+    pub threshold: Option<f64>,
+    /// Consecutive-frame pixel-diff fraction (`0.0..=1.0`, default `0.005`) below which the screen
+    /// is treated as visually settled.
+    #[serde(default)]
+    pub settle_threshold: Option<f64>,
+    /// Top status-bar height ratio ignored during pixel diffing (default `0.06`).
+    #[serde(default)]
+    pub ignore_top_ratio: Option<f64>,
+    /// Per-channel RGB delta threshold for counting a pixel as changed (default `18`).
+    #[serde(default)]
+    pub pixel_delta: Option<u8>,
+    /// Enable visual pixel-diff + settle fallback when the screen starts unlocked/non-`FLAG_SECURE`
+    /// and no `expect_text`/`expect_selector` is set.
+    #[serde(default)]
+    pub visual_fallback: bool,
+    /// Include an inline image on the post-auth `observation`.
+    #[serde(default)]
+    pub include_image: bool,
+    /// Maximum dimension forwarded to the post-auth `observation`.
+    #[serde(default)]
+    pub max_dim: Option<u32>,
+    /// Optional output path forwarded to the post-auth `observation`.
+    #[serde(default)]
+    pub output_path: Option<String>,
+    /// Restrict `output_path` to runtime dir when called over MCP.
+    #[serde(default)]
+    pub restrict_output_to_runtime: bool,
+}
+
 /// Zero-screenshot readiness wait options (`android_wait_ready` / `wait-ready`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitReadyOptions {
@@ -587,6 +623,74 @@ impl AoaControlTransport for AnyAoaTransport {
     }
 }
 
+type DeviceMetaCache = Arc<Mutex<Option<(Option<String>, Option<String>)>>>;
+
+/// Shared per-serial device state partitioned by sanitized Android serial so concurrent
+/// multi-device sessions, canvas tiles, and daemon-hosted QuickJS scripts never collide on
+/// `last_obs`, `obs_seq`, `ref_stabilizer`, `control_lock`, `ocr_cache`, `logcat`, or `recorder`.
+struct PerSerialDeviceState {
+    control_lock: ControlLock,
+    logcat: Arc<LogcatCapture>,
+    recorder: Arc<ScreenRecorder>,
+    obs_seq: Arc<AtomicU64>,
+    last_obs: Arc<Mutex<Option<CachedObservation>>>,
+    last_device_meta: DeviceMetaCache,
+    ref_stabilizer: Arc<Mutex<RefStabilizer>>,
+    prior_zen: Arc<Mutex<HashMap<String, String>>>,
+    tree_busy_until: Arc<Mutex<Option<Instant>>>,
+    pseudonyms: Arc<Mutex<PseudonymStore>>,
+    ocr_cache: Arc<Mutex<FrameOcrCache>>,
+    taint: Arc<TaintTracker>,
+    last_seen_epoch: Arc<AtomicU64>,
+    last_seen_session_epochs: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl PerSerialDeviceState {
+    fn new(runtime_dir: &Path, is_mock: bool, serial: Option<&str>) -> Self {
+        let taint_path = match serial.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => runtime_dir
+                .join("devices")
+                .join(sanitize_serial_for_path(s))
+                .join("taint.json"),
+            None => runtime_dir.join("taint.json"),
+        };
+        Self {
+            control_lock: ControlLock::for_serial(runtime_dir, is_mock, serial),
+            logcat: Arc::new(LogcatCapture::new(is_mock)),
+            recorder: Arc::new(ScreenRecorder::new(runtime_dir.to_path_buf(), is_mock)),
+            obs_seq: Arc::new(AtomicU64::new(0)),
+            last_obs: Arc::new(Mutex::new(None)),
+            last_device_meta: Arc::new(Mutex::new(None)),
+            ref_stabilizer: Arc::new(Mutex::new(RefStabilizer::default())),
+            prior_zen: Arc::new(Mutex::new(HashMap::new())),
+            tree_busy_until: Arc::new(Mutex::new(None)),
+            pseudonyms: Arc::new(Mutex::new(PseudonymStore::default())),
+            ocr_cache: Arc::new(Mutex::new(FrameOcrCache::default())),
+            taint: Arc::new(TaintTracker::with_path(taint_path)),
+            last_seen_epoch: Arc::new(AtomicU64::new(0)),
+            last_seen_session_epochs: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn load_default_secret_bindings(runtime_dir: &Path) -> SecretBindingsPolicy {
+    if let Ok(raw_path) = std::env::var("AGENT_ANDROID_SECRET_BINDINGS") {
+        let trimmed = raw_path.trim();
+        if !trimmed.is_empty()
+            && let Ok(policy) = SecretBindingsPolicy::load_from_toml(Path::new(trimmed))
+        {
+            return policy;
+        }
+    }
+    let runtime_candidate = runtime_dir.join("secret_bindings.toml");
+    if let Ok(policy) = SecretBindingsPolicy::load_from_toml(&runtime_candidate)
+        && policy != SecretBindingsPolicy::default()
+    {
+        return policy;
+    }
+    SecretBindingsPolicy::default()
+}
+
 /// Embeddable async Source-of-Truth client for physical Android devices and `--mock`.
 pub struct AndroidClient {
     backend: Arc<dyn AndroidBackend>,
@@ -597,22 +701,25 @@ pub struct AndroidClient {
     control_lock: ControlLock,
     keep_awake: KeepAwakeManager,
     settings_journal: SettingsJournal,
-    logcat: LogcatCapture,
-    recorder: ScreenRecorder,
-    obs_seq: AtomicU64,
-    last_obs: Mutex<Option<CachedObservation>>,
-    last_device_meta: Mutex<Option<(Option<String>, Option<String>)>>,
-    ref_stabilizer: Mutex<RefStabilizer>,
-    prior_zen: Mutex<HashMap<String, String>>,
-    tree_busy_until: Mutex<Option<Instant>>,
-    pseudonyms: Mutex<PseudonymStore>,
+    logcat: Arc<LogcatCapture>,
+    recorder: Arc<ScreenRecorder>,
+    obs_seq: Arc<AtomicU64>,
+    last_obs: Arc<Mutex<Option<CachedObservation>>>,
+    last_device_meta: DeviceMetaCache,
+    ref_stabilizer: Arc<Mutex<RefStabilizer>>,
+    prior_zen: Arc<Mutex<HashMap<String, String>>>,
+    tree_busy_until: Arc<Mutex<Option<Instant>>>,
+    pseudonyms: Arc<Mutex<PseudonymStore>>,
     ocr_cache: Arc<Mutex<FrameOcrCache>>,
     journal: Arc<ExecutionJournal>,
     taint: Arc<TaintTracker>,
     secret_provider: Arc<dyn SecretProvider>,
+    secret_bindings: Arc<SecretBindingsPolicy>,
+    ephemeral_scrubber: Arc<EphemeralSecretScrubber>,
     require_control_epoch: bool,
-    last_seen_epoch: AtomicU64,
-    last_seen_session_epochs: Mutex<HashMap<String, u64>>,
+    last_seen_epoch: Arc<AtomicU64>,
+    last_seen_session_epochs: Arc<Mutex<HashMap<String, u64>>>,
+    serial_states: Arc<Mutex<HashMap<String, Arc<PerSerialDeviceState>>>>,
     quarantine: Arc<HIDInputQuarantine>,
     estop: Arc<EstopController>,
     steering: Arc<SteeringQueue>,
@@ -707,6 +814,7 @@ impl AndroidClient {
         lock_package: Option<String>,
         runtime_dir: PathBuf,
     ) -> Self {
+        register_runtime_dir(&runtime_dir);
         let is_mock = backend.is_mock();
         let policy = ControlPolicy::from_flags(
             allow_control,
@@ -715,10 +823,21 @@ impl AndroidClient {
             lock_package,
             Some(&runtime_dir),
         );
-        let control_lock = ControlLock::new(&runtime_dir, is_mock);
+        let initial_state = Arc::new(PerSerialDeviceState::new(
+            &runtime_dir,
+            is_mock,
+            serial.as_deref(),
+        ));
+        let mut states_map = HashMap::new();
+        let initial_key = serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_serial_for_path)
+            .unwrap_or_else(|| "default".to_string());
+        states_map.insert(initial_key, Arc::clone(&initial_state));
+
         let settings_journal = SettingsJournal::new(&runtime_dir);
-        let logcat = LogcatCapture::new(is_mock);
-        let recorder = ScreenRecorder::new(runtime_dir.clone(), is_mock);
         let quarantine = Arc::new(HIDInputQuarantine::new(runtime_dir.clone()));
         let estop = Arc::new(EstopController::new(runtime_dir.clone()));
         let steering = Arc::new(SteeringQueue::new(runtime_dir.clone()));
@@ -727,34 +846,38 @@ impl AndroidClient {
             ApprovalBroker::new("agent-android.local")
                 .with_disk_path(runtime_dir.join(APPROVALS_FILENAME)),
         );
-        let taint = Arc::new(TaintTracker::with_path(runtime_dir.join("taint.json")));
+        let secret_bindings = Arc::new(load_default_secret_bindings(&runtime_dir));
+        let ephemeral_scrubber = Arc::new(EphemeralSecretScrubber::new());
         Self {
             backend,
             policy,
             lock_policy: LockPolicy::from_env_or(LockPolicy::Advisory),
             runtime_dir,
             serial,
-            control_lock,
+            control_lock: initial_state.control_lock.clone(),
             keep_awake: KeepAwakeManager::default(),
             settings_journal,
-            logcat,
-            recorder,
-            obs_seq: AtomicU64::new(0),
-            last_obs: Mutex::new(None),
-            last_device_meta: Mutex::new(None),
-            ref_stabilizer: Mutex::new(RefStabilizer::default()),
-            prior_zen: Mutex::new(HashMap::new()),
-            tree_busy_until: Mutex::new(None),
-            pseudonyms: Mutex::new(PseudonymStore::default()),
-            ocr_cache: Arc::new(Mutex::new(FrameOcrCache::default())),
+            logcat: Arc::clone(&initial_state.logcat),
+            recorder: Arc::clone(&initial_state.recorder),
+            obs_seq: Arc::clone(&initial_state.obs_seq),
+            last_obs: Arc::clone(&initial_state.last_obs),
+            last_device_meta: Arc::clone(&initial_state.last_device_meta),
+            ref_stabilizer: Arc::clone(&initial_state.ref_stabilizer),
+            prior_zen: Arc::clone(&initial_state.prior_zen),
+            tree_busy_until: Arc::clone(&initial_state.tree_busy_until),
+            pseudonyms: Arc::clone(&initial_state.pseudonyms),
+            ocr_cache: Arc::clone(&initial_state.ocr_cache),
             journal: Arc::new(ExecutionJournal::new()),
-            taint,
+            taint: Arc::clone(&initial_state.taint),
             secret_provider: Arc::new(CompositeSecretProvider::standard()),
+            secret_bindings,
+            ephemeral_scrubber,
             require_control_epoch: std::env::var("AGENT_ANDROID_REQUIRE_CONTROL_EPOCH")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                 .unwrap_or(false),
-            last_seen_epoch: AtomicU64::new(0),
-            last_seen_session_epochs: Mutex::new(HashMap::new()),
+            last_seen_epoch: Arc::clone(&initial_state.last_seen_epoch),
+            last_seen_session_epochs: Arc::clone(&initial_state.last_seen_session_epochs),
+            serial_states: Arc::new(Mutex::new(states_map)),
             quarantine,
             estop,
             steering,
@@ -767,56 +890,82 @@ impl AndroidClient {
         }
     }
 
-    /// Create a per-device client handle for multi-device `--canvas` execution.
-    ///
-    /// Shares the underlying backend and global safety primitives (`estop`,
-    /// `quarantine`, `approval_broker`, `control_lock`, `pause.json`) while
-    /// isolating per-device `serial`, `last_obs`, `ref_stabilizer`, `ocr_cache`,
-    /// `taint`, and the `ControlPolicy` action rate-limiter so concurrent
-    /// actions across distinct devices never collide on `RATE_LIMITED` or
-    /// overwrite each other's cached element refs.
-    #[must_use]
-    pub fn for_canvas_device(&self, serial: &str) -> Self {
-        let is_mock = self.backend.is_mock();
-        let safe_serial: String = serial
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let device_taint = Arc::new(TaintTracker::with_path(
-            self.runtime_dir
-                .join(format!("canvas-taint-{safe_serial}.json")),
+    fn device_state_for_serial(&self, serial: Option<&str>) -> Arc<PerSerialDeviceState> {
+        let eff = self
+            .eff_serial(serial)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let key = eff
+            .map(sanitize_serial_for_path)
+            .unwrap_or_else(|| "default".to_string());
+        let mut map = self.serial_states.lock().unwrap();
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(PerSerialDeviceState::new(
+            &self.runtime_dir,
+            self.backend.is_mock(),
+            eff,
         ));
+        map.insert(key, Arc::clone(&created));
+        created
+    }
+
+    /// Return the per-serial [`ControlLock`] for `serial` (falling back to the default single-device
+    /// lock when `serial` is `None`/empty and `self.serial` is `None`).
+    pub fn control_lock_for_serial(&self, serial: Option<&str>) -> ControlLock {
+        let eff = self
+            .eff_serial(serial)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if eff
+            == self
+                .serial
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return self.control_lock.clone();
+        }
+        self.device_state_for_serial(eff).control_lock.clone()
+    }
+
+    /// Create a per-serial client view backed by shared `Arc` state for `serial` inside this
+    /// client's registry, isolating `serial`, `control_lock`, `last_obs`, `obs_seq`,
+    /// `ref_stabilizer`, `ocr_cache`, `logcat`, `recorder`, and `taint` from other serials while
+    /// preserving shared state across repeated handles for the same serial.
+    #[must_use]
+    pub fn for_serial(&self, serial: &str) -> Self {
+        let trimmed = serial.trim();
+        let state = self.device_state_for_serial(Some(trimmed));
         Self {
             backend: Arc::clone(&self.backend),
             policy: self.policy.fork_for_device(),
             lock_policy: self.lock_policy,
             runtime_dir: self.runtime_dir.clone(),
-            serial: Some(serial.to_string()),
-            control_lock: ControlLock::new(&self.runtime_dir, is_mock),
+            serial: Some(trimmed.to_string()),
+            control_lock: state.control_lock.clone(),
             keep_awake: KeepAwakeManager::default(),
             settings_journal: SettingsJournal::new(&self.runtime_dir),
-            logcat: LogcatCapture::new(is_mock),
-            recorder: ScreenRecorder::new(self.runtime_dir.clone(), is_mock),
-            obs_seq: AtomicU64::new(0),
-            last_obs: Mutex::new(None),
-            last_device_meta: Mutex::new(None),
-            ref_stabilizer: Mutex::new(RefStabilizer::default()),
-            prior_zen: Mutex::new(HashMap::new()),
-            tree_busy_until: Mutex::new(None),
-            pseudonyms: Mutex::new(PseudonymStore::default()),
-            ocr_cache: Arc::new(Mutex::new(FrameOcrCache::default())),
-            journal: Arc::new(ExecutionJournal::new()),
-            taint: device_taint,
+            logcat: Arc::clone(&state.logcat),
+            recorder: Arc::clone(&state.recorder),
+            obs_seq: Arc::clone(&state.obs_seq),
+            last_obs: Arc::clone(&state.last_obs),
+            last_device_meta: Arc::clone(&state.last_device_meta),
+            ref_stabilizer: Arc::clone(&state.ref_stabilizer),
+            prior_zen: Arc::clone(&state.prior_zen),
+            tree_busy_until: Arc::clone(&state.tree_busy_until),
+            pseudonyms: Arc::clone(&state.pseudonyms),
+            ocr_cache: Arc::clone(&state.ocr_cache),
+            journal: Arc::clone(&self.journal),
+            taint: Arc::clone(&state.taint),
             secret_provider: Arc::clone(&self.secret_provider),
+            secret_bindings: Arc::clone(&self.secret_bindings),
+            ephemeral_scrubber: Arc::clone(&self.ephemeral_scrubber),
             require_control_epoch: self.require_control_epoch,
-            last_seen_epoch: AtomicU64::new(0),
-            last_seen_session_epochs: Mutex::new(HashMap::new()),
+            last_seen_epoch: Arc::clone(&state.last_seen_epoch),
+            last_seen_session_epochs: Arc::clone(&state.last_seen_session_epochs),
+            serial_states: Arc::clone(&self.serial_states),
             quarantine: Arc::clone(&self.quarantine),
             estop: Arc::clone(&self.estop),
             steering: Arc::clone(&self.steering),
@@ -829,47 +978,54 @@ impl AndroidClient {
         }
     }
 
+    /// Create a per-device client handle for multi-device `--canvas` execution.
+    ///
+    /// Shares the underlying backend, per-serial `Arc`-backed observation/ref/lock state, and
+    /// global safety primitives (`estop`, `quarantine`, `approval_broker`, `pause.json`) while
+    /// isolating distinct serials on independent per-serial `ControlLock`, `last_obs`, `obs_seq`,
+    /// `ref_stabilizer`, `ocr_cache`, `taint`, and rate-limit buckets.
+    #[must_use]
+    pub fn for_canvas_device(&self, serial: &str) -> Self {
+        self.for_serial(serial)
+    }
+
     /// Create a shared client view for daemon-hosted QuickJS `script` execution.
     ///
-    /// Shares the live backend (keeping a single Helper DEX v8 `UiAutomation` connection and
-    /// `ax_seq` cache with zero `UIAUTOMATION_CONFLICT`), safety controllers, and caches, while
-    /// monotonically clamping `policy.allow_control` so a read-only CLI caller can never
-    /// escalate privileges through a control-enabled daemon.
+    /// Shares the live backend AND `Arc`-backed per-serial observation, `obs_seq`,
+    /// `ref_stabilizer`, `tree_busy_until`, `last_device_meta`, `logcat`, `recorder`, safety
+    /// controllers, and caches, while monotonically clamping `policy.allow_control` so a read-only
+    /// CLI caller can never escalate privileges through a control-enabled daemon.
     pub(crate) fn shared_for_script(&self, allow_control_override: Option<bool>) -> Arc<Self> {
-        let is_mock = self.backend.is_mock();
         let mut policy = self.policy.fork_for_device();
         policy.allow_control = self.policy.allow_control && allow_control_override.unwrap_or(true);
-        let last_obs = self.last_obs.lock().unwrap().clone();
         Arc::new(Self {
             backend: Arc::clone(&self.backend),
             policy,
             lock_policy: self.lock_policy,
             runtime_dir: self.runtime_dir.clone(),
             serial: self.serial.clone(),
-            control_lock: ControlLock::new(&self.runtime_dir, is_mock),
+            control_lock: self.control_lock.clone(),
             keep_awake: KeepAwakeManager::default(),
             settings_journal: SettingsJournal::new(&self.runtime_dir),
-            logcat: LogcatCapture::new(is_mock),
-            recorder: ScreenRecorder::new(self.runtime_dir.clone(), is_mock),
-            obs_seq: AtomicU64::new(self.obs_seq.load(std::sync::atomic::Ordering::Relaxed)),
-            last_obs: Mutex::new(last_obs),
-            last_device_meta: Mutex::new(self.last_device_meta.lock().unwrap().clone()),
-            ref_stabilizer: Mutex::new(RefStabilizer::default()),
-            prior_zen: Mutex::new(HashMap::new()),
-            tree_busy_until: Mutex::new(None),
-            pseudonyms: Mutex::new(PseudonymStore::default()),
+            logcat: Arc::clone(&self.logcat),
+            recorder: Arc::clone(&self.recorder),
+            obs_seq: Arc::clone(&self.obs_seq),
+            last_obs: Arc::clone(&self.last_obs),
+            last_device_meta: Arc::clone(&self.last_device_meta),
+            ref_stabilizer: Arc::clone(&self.ref_stabilizer),
+            prior_zen: Arc::clone(&self.prior_zen),
+            tree_busy_until: Arc::clone(&self.tree_busy_until),
+            pseudonyms: Arc::clone(&self.pseudonyms),
             ocr_cache: Arc::clone(&self.ocr_cache),
             journal: Arc::clone(&self.journal),
             taint: Arc::clone(&self.taint),
             secret_provider: Arc::clone(&self.secret_provider),
+            secret_bindings: Arc::clone(&self.secret_bindings),
+            ephemeral_scrubber: Arc::clone(&self.ephemeral_scrubber),
             require_control_epoch: self.require_control_epoch,
-            last_seen_epoch: AtomicU64::new(
-                self.last_seen_epoch
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            ),
-            last_seen_session_epochs: Mutex::new(
-                self.last_seen_session_epochs.lock().unwrap().clone(),
-            ),
+            last_seen_epoch: Arc::clone(&self.last_seen_epoch),
+            last_seen_session_epochs: Arc::clone(&self.last_seen_session_epochs),
+            serial_states: Arc::clone(&self.serial_states),
             quarantine: Arc::clone(&self.quarantine),
             estop: Arc::clone(&self.estop),
             steering: Arc::clone(&self.steering),
@@ -880,6 +1036,32 @@ impl AndroidClient {
             #[cfg(test)]
             skip_lineage_check_for_test: self.skip_lineage_check_for_test,
         })
+    }
+
+    /// Run `doctor` and enrich the payload with host USB access checks (`check_usb_access`),
+    /// `PATH` `adb` collision diagnostics, and (when `include_device` is true) OEM restriction
+    /// probes (Xiaomi HyperOS, OPPO/OnePlus/Realme ColorOS, Samsung Knox, Vivo, Huawei/Honor).
+    pub async fn doctor_with_diagnostics(
+        &self,
+        include_device: bool,
+        serial: Option<&str>,
+    ) -> CoreResult<Value> {
+        let mut payload = self.doctor(include_device, serial).await?;
+        let eff_serial = self.eff_serial(serial);
+        let backend_opt = if self.is_mock() {
+            None
+        } else {
+            Some(self.backend.as_ref())
+        };
+        crate::doctor::enrich_doctor_payload(
+            &mut payload,
+            include_device,
+            backend_opt,
+            eff_serial,
+            self.is_mock(),
+        )
+        .await;
+        Ok(payload)
     }
 
     /// Explicitly configure opt-in trajectory & diagnostic collection ("ultimate mode").
@@ -1108,10 +1290,12 @@ impl AndroidClient {
         }
         // Reconcile on-disk active trajectory session against external E-STOP/pause/expiry
         // BEFORE early-returning on admission errors so halted sessions always finalize cleanly.
+        let call_serial = params.get("serial").and_then(Value::as_str);
+        let lock = self.control_lock_for_serial(call_serial);
         if self.trajectory.is_enabled() {
             let halted = self.trajectory_halted_reason();
             if halted.is_some() {
-                let snap = self.control_lock.active_lease_snapshot().ok().flatten();
+                let snap = lock.active_lease_snapshot().ok().flatten();
                 self.trajectory.check_lease_expiry(snap.as_ref(), halted);
             }
         }
@@ -1119,7 +1303,7 @@ impl AndroidClient {
         let effective_policy = self.effective_lock_policy(policy_override);
         let allow_auto_acquire =
             self.policy.allow_control && client_allow_auto_acquire && !self.policy.is_paused();
-        let outcome = self.control_lock.admit_or_auto_acquire(&AutoAdmitRequest {
+        let outcome = lock.admit_or_auto_acquire(&AutoAdmitRequest {
             policy: effective_policy,
             op_class,
             allow_auto_acquire,
@@ -1353,6 +1537,25 @@ impl AndroidClient {
         self
     }
 
+    /// Override operator-owned secret handle-to-app bindings (`secret_bindings.toml`).
+    #[must_use]
+    pub fn with_secret_bindings(mut self, bindings: SecretBindingsPolicy) -> Self {
+        self.secret_bindings = Arc::new(bindings);
+        self
+    }
+
+    /// Ephemeral post-`fill_secret` value scrubber (volatile RAM only, TTL-bounded).
+    pub fn ephemeral_scrubber(&self) -> &Arc<EphemeralSecretScrubber> {
+        &self.ephemeral_scrubber
+    }
+
+    /// Scrub any recently injected ephemeral secret values from an outbound JSON response.
+    pub fn scrub_ephemeral_value(&self, value: &mut Value) {
+        if self.ephemeral_scrubber.active_count() > 0 {
+            self.ephemeral_scrubber.scrub_value(value);
+        }
+    }
+
     /// Redacted 256-entry execution ring buffer (never stores typed text or secrets).
     pub fn journal(&self) -> &Arc<ExecutionJournal> {
         &self.journal
@@ -1474,24 +1677,41 @@ impl AndroidClient {
         self.preflight_mutation_for_serial(None, control_epoch, session_key)
     }
 
+    pub(super) fn effective_lock_for_preflight(&self, serial: Option<&str>) -> ControlLock {
+        let eff = self
+            .eff_serial(serial)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let serial_lock = self.control_lock_for_serial(eff);
+        if eff.is_some()
+            && self.serial.is_none()
+            && !serial_lock.has_active_lease().unwrap_or(false)
+            && self.control_lock.has_active_lease().unwrap_or(false)
+        {
+            return self.control_lock.clone();
+        }
+        serial_lock
+    }
+
     pub(super) fn preflight_mutation_for_serial(
         &self,
-        _serial: Option<&str>,
+        serial: Option<&str>,
         control_epoch: Option<u64>,
         session_key: Option<&str>,
     ) -> CoreResult<()> {
         self.estop.check_fast()?;
         self.taint.assert_clean()?;
         if self.policy.allow_control {
+            let lock = self.effective_lock_for_preflight(serial);
             if let Some(epoch) = control_epoch {
                 // Read-only sessions are refused with `CONTROL_DISABLED` by the policy gate instead.
-                let lease = self.control_lock.validate_epoch(epoch, session_key)?;
+                let lease = lock.validate_epoch(epoch, session_key)?;
                 self.record_observed_epoch(session_key, lease.epoch);
             } else {
-                if self.control_lock.has_active_lease().unwrap_or(false) {
-                    self.control_lock.check_admitted(session_key)?;
+                if lock.has_active_lease().unwrap_or(false) {
+                    lock.check_admitted(session_key)?;
                 }
-                let cur_epoch = self.control_lock.current_epoch().unwrap_or(0);
+                let cur_epoch = lock.current_epoch().unwrap_or(0);
                 if self.require_control_epoch {
                     return Err(CoreError::epoch_mismatch(
                         0,
@@ -1499,13 +1719,11 @@ impl AndroidClient {
                         "Strict control_epoch fencing requires an explicit control_epoch.",
                     ));
                 }
-                let expected = self.expected_seen_epoch(session_key).max(
-                    self.control_lock
-                        .persisted_session_epoch(session_key)
-                        .unwrap_or(0),
-                );
+                let expected = self
+                    .expected_seen_epoch(session_key)
+                    .max(lock.persisted_session_epoch(session_key).unwrap_or(0));
                 if expected > 0 {
-                    let lease = self.control_lock.validate_epoch(expected, session_key)?;
+                    let lease = lock.validate_epoch(expected, session_key)?;
                     self.record_observed_epoch(session_key, lease.epoch);
                 }
             }

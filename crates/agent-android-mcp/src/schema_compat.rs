@@ -2610,7 +2610,7 @@ pub fn validate_catalog(
 mod tests {
     use super::*;
     use crate::schemas::{
-        ToolProfile, build_tool_definitions_for_profile, filter_tools_for_profile,
+        build_compact_tool_definitions_for_profile, build_tool_definitions_for_profile,
     };
 
     #[test]
@@ -2626,7 +2626,7 @@ mod tests {
                 violations.is_empty(),
                 "profile {profile:?} reported schema violations: {violations:?}",
             );
-            let compact = filter_tools_for_profile(catalog, "android_", ToolProfile::Compact);
+            let compact = build_compact_tool_definitions_for_profile("android_", true, profile);
             assert_eq!(compact.len(), 5);
             let compact_violations = validate_catalog(&compact, profile);
             assert!(

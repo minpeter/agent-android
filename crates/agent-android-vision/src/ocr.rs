@@ -255,6 +255,44 @@ pub fn extract_tesseract_from_path(
     }
 }
 
+/// Pass-1 element count below which an adaptive 2x multi-scale OCR pass runs.
+pub const MULTISCALE_OCR_MIN_ELEMENTS: usize = 12;
+/// Maximum source image side (in px) eligible for the adaptive 2x upscale OCR pass.
+pub const MULTISCALE_OCR_MAX_SIDE: u32 = 1800;
+/// IoU threshold above which a 2x-pass element is considered already covered by pass 1.
+pub const MULTISCALE_OCR_IOU_THRESHOLD: f64 = 0.50;
+
+/// Merge pass-1 OCR elements with elements extracted from a 2x-upscaled frame, rescaling pass-2
+/// bounds back by `/2` and appending only non-overlapping discoveries (`IoU < 0.50`).
+pub fn merge_multiscale_ocr_elements(
+    mut base: Vec<UiElement>,
+    upscaled_2x: Vec<UiElement>,
+) -> Vec<UiElement> {
+    for mut el in upscaled_2x {
+        if el.label.trim().is_empty() {
+            continue;
+        }
+        let b = BBox::new(
+            el.bounds.x / 2,
+            el.bounds.y / 2,
+            (el.bounds.width / 2).max(1),
+            (el.bounds.height / 2).max(1),
+        );
+        el.bounds = b;
+        el.center = b.center();
+        let dup = base
+            .iter()
+            .any(|existing| existing.bounds.iou(&b) >= MULTISCALE_OCR_IOU_THRESHOLD);
+        if !dup {
+            base.push(el);
+        }
+    }
+    for (i, el) in base.iter_mut().enumerate() {
+        el.element_ref = format!("@e{}", i + 1);
+    }
+    base
+}
+
 /// Tesseract-backed OCR engine writing to a private temp file and cleaning up automatically.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TesseractOcrEngine {
@@ -275,7 +313,47 @@ impl OcrEngine for TesseractOcrEngine {
         } else {
             self.min_confidence
         };
-        Ok(extract_tesseract_from_path(&path, lang, min_c))
+        let pass1 = extract_tesseract_from_path(&path, lang, min_c);
+        if pass1.len() < MULTISCALE_OCR_MIN_ELEMENTS
+            && find_tesseract_bin().is_some()
+            && let Ok(img) = image::load_from_memory(png_bytes)
+        {
+            let (w, h) = img.dimensions();
+            if w > 0 && h > 0 && w.max(h) < MULTISCALE_OCR_MAX_SIDE {
+                let gray = img.to_luma8();
+                // Skip costly 2x upscale on flat/blank screenshots with zero visual contrast.
+                let step_x = (w / 32).max(1);
+                let step_y = (h / 32).max(1);
+                let mut min_v = 255u8;
+                let mut max_v = 0u8;
+                for y in (0..h).step_by(step_y as usize) {
+                    for x in (0..w).step_by(step_x as usize) {
+                        let v = gray.get_pixel(x, y)[0];
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                }
+                if max_v.saturating_sub(min_v) >= 8 {
+                    let upscaled = image::imageops::resize(
+                        &gray,
+                        w * 2,
+                        h * 2,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    let path_2x = dir.path().join("frame_2x.png");
+                    if image::DynamicImage::ImageLuma8(upscaled)
+                        .save_with_format(&path_2x, ImageFormat::Png)
+                        .is_ok()
+                    {
+                        let pass2 = extract_tesseract_from_path(&path_2x, lang, min_c);
+                        if !pass2.is_empty() {
+                            return Ok(merge_multiscale_ocr_elements(pass1, pass2));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(pass1)
     }
 }
 
@@ -907,5 +985,47 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             let c = el.confidence.unwrap();
             assert!((0.0..=1.0).contains(&c), "out-of-range confidence {c}");
         }
+    }
+
+    #[test]
+    fn merge_multiscale_ocr_elements_rescales_and_deduplicates_by_iou() {
+        let base = vec![UiElement {
+            element_ref: "@e1".into(),
+            label: "Settings".into(),
+            role: "text".into(),
+            source: "tesseract".into(),
+            bounds: BBox::new(100, 100, 120, 30),
+            center: (160, 115),
+            ..Default::default()
+        }];
+        let pass2 = vec![
+            // Duplicate of Settings at 2x scale -> should be dropped (IoU ~ 1.0)
+            UiElement {
+                element_ref: "@e1".into(),
+                label: "Settings".into(),
+                role: "text".into(),
+                source: "tesseract".into(),
+                bounds: BBox::new(200, 200, 240, 60),
+                center: (320, 230),
+                ..Default::default()
+            },
+            // Small label missed in pass 1 at 2x scale -> should be rescaled to /2 and kept
+            UiElement {
+                element_ref: "@e2".into(),
+                label: "TinyBadge".into(),
+                role: "text".into(),
+                source: "tesseract".into(),
+                bounds: BBox::new(400, 600, 80, 24),
+                center: (440, 612),
+                ..Default::default()
+            },
+        ];
+        let merged = merge_multiscale_ocr_elements(base, pass2);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].element_ref, "@e1");
+        assert_eq!(merged[1].element_ref, "@e2");
+        assert_eq!(merged[1].label, "TinyBadge");
+        assert_eq!(merged[1].bounds, BBox::new(200, 300, 40, 12));
+        assert_eq!(merged[1].center, (220, 306));
     }
 }

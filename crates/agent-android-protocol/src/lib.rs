@@ -26,6 +26,7 @@ pub mod svg_path;
 pub mod types;
 pub mod uhid;
 pub mod video_decode;
+pub mod webview_cdp;
 
 pub use adb::{
     ADB_MAX_FRAME_LEN, ADB_PATH_ENV, ADB_SERVER_HOST_ENV, ADB_SERVER_PORT_ENV, AdbClient,
@@ -86,10 +87,13 @@ pub use direct_adb::{
     open_usb_adb_transport, pair_direct, pair_direct_host_port, payload_checksum,
 };
 pub use dumpsys::{
-    parse_active_uiautomation, parse_auth_state, parse_banner_state, parse_call_state,
-    parse_credential_type, parse_display_state, parse_display_state_for, parse_flag_secure,
-    parse_foreground_state, parse_ime_shown, parse_notifications, parse_surfaceflinger_display_ids,
-    parse_wakefulness_awake, resolve_sf_display_id,
+    parse_active_uiautomation, parse_activity_record_pids, parse_app_exit_info, parse_auth_state,
+    parse_banner_state, parse_battery_state, parse_call_state, parse_credential_type,
+    parse_display_state, parse_display_state_for, parse_dropbox_crashes, parse_flag_secure,
+    parse_foreground_state, parse_foreground_state_for_display, parse_ime_shown,
+    parse_notifications, parse_power_thermal_telemetry, parse_structured_notifications,
+    parse_surfaceflinger_display_ids, parse_thermal_state, parse_wakefulness_awake,
+    resolve_resumed_activity_pid, resolve_sf_display_id,
 };
 pub use error::{ProtocolError, ProtocolResult};
 pub use gestures::{
@@ -161,8 +165,9 @@ pub use scrcpy::{
     encode_set_display_power, ffmpeg_low_delay_decode_args, find_ffmpeg_bin,
     find_scrcpy_server_jar, parse_device_message, parse_scrcpy_frame_header,
     parse_scrcpy_handshake_body, parse_scrcpy_handshake_stream, parse_scrcpy_video_handshake,
-    read_scrcpy_handshake, sanitize_scrcpy_codec_options, scrcpy_scroll_to_i16,
-    scrcpy_socket_service, truncate_utf8_to_boundary, validate_scrcpy_codec_id,
+    read_scrcpy_handshake, sanitize_scrcpy_codec_options, sanitize_scrcpy_vd_name,
+    scrcpy_scroll_to_i16, scrcpy_socket_service, truncate_utf8_to_boundary,
+    validate_scrcpy_codec_id,
 };
 pub use scrcpy_cache::{
     SCRCPY_SERVER_SHA256, SCRCPY_SERVER_URL, SCRCPY_SERVER_VERSION as SCRCPY_CACHE_SERVER_VERSION,
@@ -179,11 +184,13 @@ pub use svg_path::{
     flatten_svg_path, resample_stroke_path_with_corners,
 };
 pub use types::{
-    AdbDevice, AppInfo, AuthState, AxBounds, AxDumpResult, AxNode, BannerState, CallState,
-    DeviceStatus, DisplayState, FlagSecureState, ForegroundState, HelperAxDump, KeyStroke,
+    ActivityRecordPid, AdbDevice, AppExitInfoEntry, AppInfo, AuthState, AxBounds, AxDumpResult,
+    AxNode, BannerState, BatteryState, CallState, DevicePowerThermalTelemetry, DeviceStatus,
+    DisplayState, DropboxCrashEntry, FlagSecureState, ForegroundState, HelperAxDump, KeyStroke,
     MdnsService, NotificationEntry, Orientation, PullResult, ScreenCapture, ScreenGeometry,
-    SurfaceFlingerDisplay, UiAutomationOwner, classify_transport, normalize_role,
-    normalize_role_with_hints, role_from_hint,
+    StructuredNotification, SurfaceFlingerDisplay, ThermalSensorReading, ThermalSeverity,
+    ThermalState, UiAutomationOwner, classify_transport, normalize_role, normalize_role_with_hints,
+    role_from_hint,
 };
 pub use uhid::{
     HID_MOD_LEFT_ALT, HID_MOD_LEFT_CTRL, HID_MOD_LEFT_GUI, HID_MOD_LEFT_SHIFT, HID_MOD_RIGHT_ALT,
@@ -199,4 +206,13 @@ pub use video_decode::{
     VIDEO_DECODE_QUEUE_DEPTH, VideoDecodeStats, VideoDecodeWorker, Y4mHeader, Y4mWriter,
     i420_frame_len, inspect_annex_b, parse_y4m_header, rgb24_to_i420, rgb24_to_png,
     split_annex_b_nals, yuv420p_to_png, yuv420p_to_rgb24,
+};
+pub use webview_cdp::{
+    ANDROID_PER_USER_RANGE, CdpSocketProbeResult, DEFAULT_CDP_SOCKET_PROBE_TIMEOUT,
+    DevToolsSocketKind, DevToolsUnixSocket, MAX_CDP_HTTP_RESPONSE_BYTES, ProcessIdentity,
+    app_id_from_uid, build_proc_identity_probe_script, discover_foreground_webview_sockets,
+    filter_devtools_sockets_for_package, lookup_package_app_id, parse_devtools_unix_sockets,
+    parse_pm_list_packages_uid, parse_proc_cmdline, parse_proc_pid_identities,
+    parse_proc_status_uid, probe_devtools_socket_json, probe_devtools_sockets_with_deadline,
+    read_cdp_http_response_with_deadline,
 };

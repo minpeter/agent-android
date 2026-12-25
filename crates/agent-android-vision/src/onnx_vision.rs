@@ -1356,6 +1356,109 @@ pub fn decode_dfine_outputs_with_roles_xy(
     dedup_ui_boxes_with_roles(out, DEFAULT_AETHER_DEDUP_IOU, DEFAULT_AETHER_DEDUP_NESTED)
 }
 
+/// Returns `true` for Hangul syllables/jamo characters.
+fn is_hangul_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'
+    )
+}
+
+/// Returns `true` when an OCR string looks like icon-row symbol soup (e.g. `"o Q 0 → A i :"`,
+/// `"0□→A"`, `"$..."` hallucinated across a toolbar of pure icons) rather than real text.
+///
+/// Conservative by design: protects all Hangul/CJK text, any 3+ letter word, any 3+ digit
+/// number, pure numeric keypads (`"1 2 3"`), `"#000000"`, `"100%"`, `"OK"`, `"X:"`, and `"2 >"`.
+pub fn is_symbol_soup_ocr_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut cur_alpha = 0usize;
+    let mut max_alpha = 0usize;
+    let mut cur_digit = 0usize;
+    let mut max_digit = 0usize;
+    for ch in trimmed.chars() {
+        if is_hangul_char(ch)
+            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
+            || ('\u{3040}'..='\u{30FF}').contains(&ch)
+        {
+            return false;
+        }
+        if ch.is_alphabetic() {
+            cur_alpha += 1;
+            max_alpha = max_alpha.max(cur_alpha);
+            cur_digit = 0;
+        } else if ch.is_ascii_digit() {
+            cur_digit += 1;
+            max_digit = max_digit.max(cur_digit);
+            cur_alpha = 0;
+        } else {
+            cur_alpha = 0;
+            cur_digit = 0;
+        }
+    }
+    if max_alpha >= 3 || max_digit >= 3 {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 3 {
+        let non_ascii_symbols = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace())
+            .count();
+        let punct_count = trimmed.chars().filter(|c| c.is_ascii_punctuation()).count();
+        let alnum_chars = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+        if non_ascii_symbols >= 2 && alnum_chars <= 3 {
+            return true;
+        }
+        if tokens.len() == 1 && punct_count >= 3 && alnum_chars <= 1 {
+            return true;
+        }
+        return false;
+    }
+    // Preserve numeric keypads / sequences like "1 2 3" or "4 5 6".
+    if tokens.iter().all(|t| t.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    let short_alnum_tokens = tokens
+        .iter()
+        .filter(|t| t.chars().filter(|c| c.is_alphanumeric()).count() <= 1)
+        .count();
+    short_alnum_tokens * 10 >= tokens.len() * 7
+}
+
+/// Filter wide symbol-soup OCR hallucinations that span across `>= 2` smaller UI icon
+/// detections (or isolated low-confidence symbol soup), keeping real text, numbers, and CJK intact.
+pub fn filter_symbol_soup_ocr_elements(
+    texts: Vec<UiElement>,
+    icons: &[UiElement],
+) -> Vec<UiElement> {
+    texts
+        .into_iter()
+        .filter(|t| {
+            if !is_symbol_soup_ocr_label(&t.label) {
+                return true;
+            }
+            if t.confidence.is_some_and(|c| c < 0.75) {
+                return false;
+            }
+            let covered_icons = icons
+                .iter()
+                .filter(|ic| {
+                    ic.bounds.area() > 0
+                        && ic.bounds.area() < t.bounds.area()
+                        && ic.center.0 >= t.bounds.x
+                        && ic.center.0 <= t.bounds.x2()
+                        && ic.center.1 >= t.bounds.y
+                        && ic.center.1 <= t.bounds.y2()
+                })
+                .count();
+            covered_icons < 2
+        })
+        .collect()
+}
+
 /// Square-input convenience wrapper over [`decode_dfine_outputs_with_roles_xy`].
 #[allow(clippy::too_many_arguments)]
 pub fn decode_dfine_outputs_with_roles(
@@ -3049,5 +3152,62 @@ mod tests {
         assert!((dst[8 + 1] - 128.0 / 255.0).abs() < 1e-6);
         assert!((dst[16 + 1] - 1.0).abs() < 1e-6);
         assert!((dst[2] - 64.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn symbol_soup_ocr_filter_catches_icon_hallucinations_and_preserves_real_text() {
+        assert!(is_symbol_soup_ocr_label("o Q 0 → A i :"));
+        assert!(is_symbol_soup_ocr_label("0□→A"));
+        assert!(is_symbol_soup_ocr_label("$..."));
+
+        // Protected real labels
+        assert!(!is_symbol_soup_ocr_label("Settings"));
+        assert!(!is_symbol_soup_ocr_label("Wi-Fi"));
+        assert!(!is_symbol_soup_ocr_label("설정"));
+        assert!(!is_symbol_soup_ocr_label("1 2 3"));
+        assert!(!is_symbol_soup_ocr_label("100%"));
+        assert!(!is_symbol_soup_ocr_label("OK"));
+        assert!(!is_symbol_soup_ocr_label("#000000"));
+        assert!(!is_symbol_soup_ocr_label("2 >"));
+
+        let soup = UiElement {
+            element_ref: "@e1".into(),
+            label: "o Q 0 → A i :".into(),
+            role: "text".into(),
+            source: "ocr".into(),
+            bounds: BBox::new(20, 100, 400, 40),
+            center: (220, 120),
+            confidence: Some(0.92),
+            ..Default::default()
+        };
+        let keep = UiElement {
+            element_ref: "@e2".into(),
+            label: "Search".into(),
+            role: "text".into(),
+            source: "ocr".into(),
+            bounds: BBox::new(20, 200, 200, 40),
+            center: (120, 220),
+            confidence: Some(0.95),
+            ..Default::default()
+        };
+        let icons = vec![
+            UiElement {
+                element_ref: "@i1".into(),
+                role: "icon".into(),
+                bounds: BBox::new(40, 105, 32, 32),
+                center: (56, 121),
+                ..Default::default()
+            },
+            UiElement {
+                element_ref: "@i2".into(),
+                role: "icon".into(),
+                bounds: BBox::new(140, 105, 32, 32),
+                center: (156, 121),
+                ..Default::default()
+            },
+        ];
+        let filtered = filter_symbol_soup_ocr_elements(vec![soup, keep], &icons);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].label, "Search");
     }
 }

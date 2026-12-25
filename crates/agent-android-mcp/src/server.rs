@@ -47,17 +47,17 @@ use crate::schema_compat::{
 };
 use crate::schemas::{
     ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams, CanvasParams,
-    ClientElicitationCaps, ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams,
-    DndParams, DoctorParams, ElicitationError, ElicitationOutcome, ElicitationSchema,
-    EmptySessionParams, EstopParams, EvalParams, FillSecretParams, FindParams, FlowParams,
-    LogcatParams, ManageWorkflowsParams, McpToolDefinition, ObserveParams, OtgParams, PauseParams,
-    PullParams, PushParams, QaParams, RELATED_TASK_META_KEY, ReadParams, RecordParams,
-    ScriptParams, SteeringParams, TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry,
-    TaskSnapshot, ToolProfile, VdisplayParams, VisionDagParams, VisualAssertParams,
-    VisualQueryParams, WaitAuthParams, WaitParams, WaitReadyParams, build_compiled_tool_catalog,
+    ClientElicitationCaps, CompactControlParams, CompactDescribeParams, ConnectParams,
+    ControlLockParams, DevicesParams, DiagnoseParams, DndParams, DoctorParams, ElicitationError,
+    ElicitationOutcome, ElicitationSchema, EmptySessionParams, EstopParams, EvalParams,
+    FillSecretParams, FindParams, FlowParams, LogcatParams, ManageWorkflowsParams,
+    McpToolDefinition, ObserveParams, OtgParams, PauseParams, PullParams, PushParams, QaParams,
+    RELATED_TASK_META_KEY, ReadParams, RecordParams, ScriptParams, SteeringParams,
+    TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry, TaskSnapshot, ToolProfile,
+    VdisplayParams, VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams,
+    WaitParams, WaitReadyParams, build_compiled_compact_tool_catalog, build_compiled_tool_catalog,
     build_elicitation_complete_notification, build_form_elicitation_request,
-    build_url_elicitation_request, filter_tools, filter_tools_for_profile,
-    parse_elicitation_result, tool_supports_task,
+    build_url_elicitation_request, filter_tools, parse_elicitation_result, tool_supports_task,
 };
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
@@ -535,12 +535,26 @@ impl McpServer {
         self
     }
 
-    /// Select the tool profile: `Full` (all 41 tools, default) or `Compact` (5 high-leverage tools).
+    /// Select the tool profile: `Full` (all 41 tools, default) or `Compact` (5 multiplexed tools:
+    /// `describe`, `observe`, `act`, `eval`, `control`).
     /// `tools/list` and `tools/call` only expose tools in the active profile.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
-        let tools = std::mem::take(&mut self.tools);
-        self.tools = filter_tools_for_profile(tools, &self.prefix, profile);
+        let allow_control = self.client.policy().allow_control;
+        let catalog = match profile {
+            ToolProfile::Full => {
+                build_compiled_tool_catalog(&self.prefix, allow_control, self.schema_profile)
+            }
+            ToolProfile::Compact => build_compiled_compact_tool_catalog(
+                &self.prefix,
+                allow_control,
+                self.schema_profile,
+            ),
+        };
+        self.tools = catalog.tools;
+        self.source_schemas = catalog.source_schemas;
+        self.decoders = catalog.decoders;
+        self.blocked_tools = catalog.blocked_tools;
         self
     }
 
@@ -1497,13 +1511,17 @@ impl McpServer {
         }
 
         // Local client-side safety guards (defense-in-depth, enforced BEFORE schema validation
-        // so OPERATOR_ONLY and CONTROL_DISABLED always fail closed with their policy codes).
-        let suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
-        if let Err(err) = check_operator_only_action(suffix, &args) {
-            return tool_error_result(&err);
-        }
-        if let Err(err) = self.enforce_local_control_policy(suffix, &args) {
-            return tool_error_result(&err);
+        // in full profile so OPERATOR_ONLY and CONTROL_DISABLED always fail closed with their
+        // policy codes). In compact profile we decode the multiplexed envelope first so the
+        // resolved inner tool/op receives the exact same OPERATOR_ONLY / CONTROL_DISABLED gates.
+        let raw_suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
+        if self.tool_profile == ToolProfile::Full {
+            if let Err(err) = check_operator_only_action(raw_suffix, &args) {
+                return tool_error_result(&err);
+            }
+            if let Err(err) = self.enforce_local_control_policy(raw_suffix, &args) {
+                return tool_error_result(&err);
+            }
         }
 
         // Layer-4 runtime transport decode + semantic source schema validation before execution.
@@ -1521,6 +1539,24 @@ impl McpServer {
             }
             args = normalize_integer_floats(src_schema, &decoded);
         }
+
+        let (suffix, mut args): (&str, Value) = if self.tool_profile == ToolProfile::Compact {
+            match resolve_compact_multiplex(raw_suffix, args) {
+                Ok((target_suffix, target_args)) => {
+                    if let Err(err) = check_operator_only_action(target_suffix, &target_args) {
+                        return tool_error_result(&err);
+                    }
+                    if let Err(err) = self.enforce_local_control_policy(target_suffix, &target_args)
+                    {
+                        return tool_error_result(&err);
+                    }
+                    (target_suffix, target_args)
+                }
+                Err(err) => return tool_error_result(&err),
+            }
+        } else {
+            (raw_suffix, args)
+        };
 
         if suffix == "pause" {
             self.frame_lease.revoke_all();
@@ -1540,12 +1576,15 @@ impl McpServer {
             && !args
                 .get("include_empty")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
-        let compact_observe_requested = suffix == "observe"
-            && args
-                .get("compact")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+            && args.get("format").and_then(Value::as_str) != Some("tree")
+            && args.get("query").is_none()
+            && args.get("scope").is_none()
+            && args.get("max_depth").is_none()
+            && args.get("max_lines").is_none()
+            && args.get("diff_mode").is_none();
+        let compact_observe_requested =
+            suffix == "observe" && args.get("compact").and_then(Value::as_bool).unwrap_or(true);
 
         match Box::pin(self.dispatch_tool(suffix, args)).await {
             Ok((mut payload, inline_img)) => {
@@ -2622,6 +2661,31 @@ impl McpServer {
             }
             "read" => {
                 let p: ReadParams = serde_json::from_value(args)?;
+                let want_tree = p
+                    .format
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case("tree"))
+                    || p.query.is_some()
+                    || p.scope.is_some()
+                    || p.max_depth.is_some()
+                    || p.max_lines.is_some()
+                    || p.diff_mode.is_some();
+                if want_tree {
+                    let opts = agent_android_core::ReadTreeOptions {
+                        serial: p.serial,
+                        display_id: p.display_id,
+                        app_only: p.app_only.unwrap_or(false),
+                        interactive_only: p.interactive_only.unwrap_or(false),
+                        query: p.query,
+                        scope: p.scope,
+                        max_depth: p.max_depth,
+                        max_lines: p.max_lines,
+                        diff_mode: p.diff_mode,
+                        include_bounds: false,
+                        settle_loading: true,
+                    };
+                    return Ok((self.client.read_tree(&opts).await?, None));
+                }
                 Ok((
                     self.client
                         .read(
@@ -2633,6 +2697,23 @@ impl McpServer {
                             p.max_elements,
                             p.display_id,
                         )
+                        .await?,
+                    None,
+                ))
+            }
+            "read_fast" => {
+                let serial = args
+                    .get("serial")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let since_seq = args.get("since_seq").and_then(Value::as_u64);
+                let display_id = args
+                    .get("display_id")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as u32);
+                Ok((
+                    self.client
+                        .read_fast(serial.as_deref(), since_seq, display_id)
                         .await?,
                     None,
                 ))
@@ -2695,7 +2776,9 @@ impl McpServer {
                     output_path: p.output_path,
                     elements_mode: p.elements_mode,
                     ocr_lang: p.ocr_lang,
-                    max_dim: p.max_dim,
+                    max_dim: p
+                        .max_dim
+                        .map(|d| d.min(agent_android_vision::MAX_INLINE_IMAGE_MAX_DIM)),
                     region: p.region.map(|r| RegionCrop {
                         x: r.x,
                         y: r.y,
@@ -4357,6 +4440,204 @@ async fn write_json_line<W: AsyncWrite + Unpin>(
 /// Enforce `OPERATOR_ONLY` action-level blocks before schema validation so agents attempting
 /// restricted sub-actions (e.g. `estop(clear|trigger)`, `steering(push)`) always receive
 /// `OPERATOR_ONLY` rather than a generic parameter error.
+/// Resolve compact 5-tool multiplexed calls (`describe`, `observe`, `act`, `eval`, `control`)
+/// into the underlying canonical tool suffix and argument object so both local and daemon
+/// dispatch share identical policy, safety, and execution paths.
+fn resolve_compact_multiplex(suffix: &str, args: Value) -> CoreResult<(&'static str, Value)> {
+    match suffix {
+        "observe" => Ok(("observe", args)),
+        "eval" => {
+            if args.get("assertions").is_some()
+                && args.get("code").is_none()
+                && args.get("name").is_none()
+                && args.get("list_only").is_none()
+                && args.get("show").is_none()
+            {
+                Ok(("eval", args))
+            } else {
+                Ok(("script", args))
+            }
+        }
+        "describe" => {
+            let p: CompactDescribeParams = serde_json::from_value(args)?;
+            let mut inner = p.params.unwrap_or_default();
+            if let Some(serial) = p.serial {
+                inner.entry("serial").or_insert(Value::String(serial));
+            }
+            if let Some(sk) = p.session_key {
+                inner.entry("session_key").or_insert(Value::String(sk));
+            }
+            let op = p.op.trim().to_ascii_lowercase();
+            let target: &'static str = match op.as_str() {
+                "status" => "status",
+                "devices" => "devices",
+                "capabilities" => "capabilities",
+                "apps" => "apps",
+                "icons" => "icons",
+                "read" => "read",
+                "read_tree" => {
+                    inner.insert("format".into(), Value::String("tree".into()));
+                    "read"
+                }
+                "read_fast" => "read_fast",
+                "ax" => "ax",
+                "find" => "find",
+                "logcat" => {
+                    let act = inner
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("read")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(act.as_str(), "start" | "stop" | "clear") {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "describe(op=\"logcat\") is read-only (status/read only).",
+                        ));
+                    }
+                    inner
+                        .entry("action")
+                        .or_insert(Value::String("read".into()));
+                    "logcat"
+                }
+                "doctor" => "doctor",
+                "diagnose" => "diagnose",
+                "qa" => "qa",
+                "eval_task" | "eval" => "eval",
+                "audio_listen" | "audio" => "audio_listen",
+                "visual_assert" => "visual_assert",
+                "cameras" => "cameras",
+                "bench" => "bench",
+                "steering" => "steering",
+                "canvas" => {
+                    let canvas_op = inner
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("status")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if canvas_op == "act" {
+                        return Err(CoreError::coded(
+                            "INVALID_PARAMS",
+                            "describe(op=\"canvas\") is read-only; use act(action=\"canvas\") for mutations.",
+                        ));
+                    }
+                    "canvas"
+                }
+                other => {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Unsupported describe op '{other}'."),
+                    ));
+                }
+            };
+            Ok((target, Value::Object(inner)))
+        }
+        "act" => {
+            let mut obj = args.as_object().cloned().unwrap_or_default();
+            if let Some(Value::Object(extra)) = obj.remove("params") {
+                for (k, v) in extra {
+                    obj.entry(k).or_insert(v);
+                }
+            }
+            let act_name = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let target: &'static str = match act_name.as_str() {
+                "batch" => {
+                    obj.remove("action");
+                    "batch"
+                }
+                "fill_secret" => {
+                    obj.remove("action");
+                    "fill_secret"
+                }
+                "push" => {
+                    obj.remove("action");
+                    "push"
+                }
+                "pull" => {
+                    obj.remove("action");
+                    "pull"
+                }
+                "dnd" => {
+                    if let Some(d) = obj.remove("direction") {
+                        obj.insert("action".into(), d);
+                    }
+                    "dnd"
+                }
+                "otg" => {
+                    if let Some(sub) = obj.remove("op") {
+                        obj.insert("action".into(), sub);
+                    }
+                    "otg"
+                }
+                "vdisplay" => {
+                    if let Some(sub) = obj.remove("op") {
+                        obj.insert("action".into(), sub);
+                    }
+                    "vdisplay"
+                }
+                "visual_query" => {
+                    obj.remove("action");
+                    "visual_query"
+                }
+                "vision_dag" => {
+                    obj.remove("action");
+                    "vision_dag"
+                }
+                "canvas" => {
+                    obj.remove("action");
+                    obj.entry("op").or_insert(Value::String("act".into()));
+                    "canvas"
+                }
+                _ => "act",
+            };
+            Ok((target, Value::Object(obj)))
+        }
+        "control" => {
+            let p: CompactControlParams = serde_json::from_value(args)?;
+            let mut inner = p.params.unwrap_or_default();
+            if let Some(serial) = p.serial {
+                inner.entry("serial").or_insert(Value::String(serial));
+            }
+            if let Some(sk) = p.session_key {
+                inner.entry("session_key").or_insert(Value::String(sk));
+            }
+            let op = p.op.trim().to_ascii_lowercase();
+            let target: &'static str = match op.as_str() {
+                "lock" | "control_lock" => "control_lock",
+                "pause" => "pause",
+                "wait" => "wait",
+                "wait_auth" => "wait_auth",
+                "wait_ready" => "wait_ready",
+                "connect" => "connect",
+                "record" => "record",
+                "estop" => "estop",
+                "flow" => "flow",
+                "vdisplay" => "vdisplay",
+                "dnd" => "dnd",
+                "otg" => "otg",
+                "manage_workflows" => "manage_workflows",
+                other => {
+                    return Err(CoreError::coded(
+                        "INVALID_PARAMS",
+                        format!("Unsupported control op '{other}'."),
+                    ));
+                }
+            };
+            Ok((target, Value::Object(inner)))
+        }
+        other => Err(CoreError::coded(
+            "UNKNOWN_TOOL",
+            format!("Unsupported compact tool '{other}'."),
+        )),
+    }
+}
+
 fn check_operator_only_action(suffix: &str, args: &Value) -> CoreResult<()> {
     let Some(obj) = args.as_object() else {
         return Ok(());
@@ -6950,10 +7231,10 @@ mod tests {
                         sorted,
                         [
                             "android_act",
+                            "android_control",
+                            "android_describe",
+                            "android_eval",
                             "android_observe",
-                            "android_script",
-                            "android_status",
-                            "android_wait"
                         ]
                     );
                 } else {
@@ -6969,7 +7250,9 @@ mod tests {
             assert!(!defs.iter().any(|t| t.name.ends_with("estop_clear")));
             assert!(!defs.iter().any(|t| t.name.ends_with("quarantine_clear")));
             assert!(validate_catalog(&defs, schema).is_empty(), "{schema:?}");
-            let compact = filter_tools_for_profile(defs, "android_", ToolProfile::Compact);
+            let compact = crate::schemas::build_compact_tool_definitions_for_profile(
+                "android_", true, schema,
+            );
             assert_eq!(compact.len(), 5);
             assert!(validate_catalog(&compact, schema).is_empty(), "{schema:?}");
         }
@@ -6995,8 +7278,87 @@ mod tests {
                 .unwrap()
                 .contains("UNKNOWN_TOOL")
         );
-        let ok = srv.call_tool("android_status", json!({})).await;
-        assert_eq!(ok["isError"], false);
+
+        // All 5 compact tools dispatch cleanly and return compact single-line JSON:
+        let st = srv
+            .call_tool("android_describe", json!({ "op": "status" }))
+            .await;
+        assert_eq!(st["isError"], false, "describe(status) failed: {st}");
+        let tree = srv
+            .call_tool(
+                "android_describe",
+                json!({ "op": "read_tree", "params": { "diff_mode": "full" } }),
+            )
+            .await;
+        assert_eq!(tree["isError"], false, "describe(read_tree) failed: {tree}");
+        assert!(
+            tree["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"format\":\"tree\"")
+        );
+
+        let obs = srv
+            .call_tool("android_observe", json!({ "include_image": false }))
+            .await;
+        assert_eq!(obs["isError"], false, "compact observe failed: {obs}");
+
+        let act = srv
+            .call_tool("android_act", json!({ "action": "home" }))
+            .await;
+        assert_eq!(act["isError"], false, "compact act failed: {act}");
+
+        let ev = srv
+            .call_tool("android_eval", json!({ "code": "android.status().ok" }))
+            .await;
+        assert_eq!(ev["isError"], false, "compact eval failed: {ev}");
+
+        let ctrl = srv
+            .call_tool(
+                "android_control",
+                json!({ "op": "estop", "params": { "action": "status" } }),
+            )
+            .await;
+        assert_eq!(
+            ctrl["isError"], false,
+            "compact control(estop) failed: {ctrl}"
+        );
+
+        // OPERATOR_ONLY fails closed through compact control wrapper too!
+        let bad_estop = srv
+            .call_tool(
+                "android_control",
+                json!({ "op": "estop", "params": { "action": "clear" } }),
+            )
+            .await;
+        assert_eq!(bad_estop["isError"], true);
+        assert!(
+            bad_estop["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("OPERATOR_ONLY")
+        );
+
+        // Read-only server fails closed with CONTROL_DISABLED through compact act/eval/control
+        let ro_client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let ro_srv = McpServer::new(ro_client, "android_", None, SchemaProfile::Gemini)
+            .with_tool_profile(ToolProfile::Compact);
+        let ro_act = ro_srv
+            .call_tool("android_act", json!({ "action": "home" }))
+            .await;
+        assert_eq!(ro_act["isError"], true);
+        assert!(
+            ro_act["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("CONTROL_DISABLED")
+        );
     }
 
     #[tokio::test]
@@ -10334,26 +10696,28 @@ mod tests {
         ));
         let srv = McpServer::new(client, "android_", None, SchemaProfile::default());
 
-        // Default (compact omitted): non-breaking full element schema
-        let full_res = srv
+        // Default (compact omitted): compact=true by default to save 30-50% tokens
+        let compact_res = srv
             .call_tool("android_observe", json!({ "include_image": false }))
+            .await;
+        assert_eq!(compact_res["isError"], false);
+        let compact_text = compact_res["content"][0]["text"].as_str().unwrap();
+        let compact_body: Value = serde_json::from_str(compact_text).unwrap();
+        assert_eq!(compact_body["compact"], true);
+        assert_eq!(compact_body["coord_space"], "pixel");
+
+        // Opt-out compact: false returns full raw element metadata
+        let full_res = srv
+            .call_tool(
+                "android_observe",
+                json!({ "include_image": false, "compact": false }),
+            )
             .await;
         assert_eq!(full_res["isError"], false);
         let full_text = full_res["content"][0]["text"].as_str().unwrap();
         let full_body: Value = serde_json::from_str(full_text).unwrap();
         assert!(full_body.get("compact").is_none());
 
-        // Opt-in compact: true strips default booleans & repeated package/source while preserving refs/bounds/active flags
-        let compact_res = srv
-            .call_tool(
-                "android_observe",
-                json!({ "include_image": false, "compact": true }),
-            )
-            .await;
-        assert_eq!(compact_res["isError"], false);
-        let compact_text = compact_res["content"][0]["text"].as_str().unwrap();
-        let compact_body: Value = serde_json::from_str(compact_text).unwrap();
-        assert_eq!(compact_body["compact"], true);
         assert!(
             compact_text.len() < full_text.len(),
             "compact observe payload ({}) should be smaller than full ({})",
