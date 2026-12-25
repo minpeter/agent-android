@@ -26,6 +26,8 @@ pub const SOM_WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
 pub const DEFAULT_INLINE_IMAGE_FORMAT: &str = "jpeg";
 pub const DEFAULT_INLINE_IMAGE_MAX_DIM: u32 = 1024;
+/// Hard ceiling for MCP inline images (`<= 1920px` long edge, preventing bloated token payloads).
+pub const MAX_INLINE_IMAGE_MAX_DIM: u32 = 1920;
 pub const DEFAULT_INLINE_IMAGE_QUALITY: u8 = 82;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,12 +402,73 @@ fn is_switch_role(role: &str) -> bool {
     role.eq_ignore_ascii_case("switch") || role.eq_ignore_ascii_case("toggle")
 }
 
+/// Strip a trailing visual switch-state suffix (`[ON]`, `[OFF]`, `(ON)`, `(OFF)`) from a label
+/// so selectors like `label="Wi-Fi"` match `"Wi-Fi [ON]"` or `"Wi-Fi (OFF)"`.
+pub fn strip_switch_state_suffix(label: &str) -> &str {
+    let trimmed = label.trim();
+    for suffix in [
+        "[ON]", "[OFF]", "(ON)", "(OFF)", "[on]", "[off]", "(on)", "(off)",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(suffix) {
+            return prefix.trim_end();
+        }
+    }
+    // Case-insensitive fallback for mixed casing like `[On]` / `(Off)` (UTF-8 safe: compare ASCII bytes first)
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 4 {
+        let tail4 = &bytes[bytes.len() - 4..];
+        if tail4.eq_ignore_ascii_case(b"[on]") || tail4.eq_ignore_ascii_case(b"(on)") {
+            return trimmed[..trimmed.len() - 4].trim_end();
+        }
+    }
+    if bytes.len() >= 5 {
+        let tail5 = &bytes[bytes.len() - 5..];
+        if tail5.eq_ignore_ascii_case(b"[off]") || tail5.eq_ignore_ascii_case(b"(off)") {
+            return trimmed[..trimmed.len() - 5].trim_end();
+        }
+    }
+    trimmed
+}
+
+fn is_generic_switch_placeholder(label: &str) -> bool {
+    let s = strip_switch_state_suffix(label).trim().to_ascii_lowercase();
+    s.is_empty()
+        || s == "switch"
+        || s == "toggle"
+        || s == "icon"
+        || s.starts_with("switch_")
+        || s.starts_with("icon_")
+        || s.starts_with("toggle_")
+}
+
 /// Inspect vision-detected switch candidates in `elements` against `rgb` pixels, updating
-/// `checked` (and role/label suffix `[ON]`/`[OFF]`) so both JSON observations and SoM badges
+/// `checked`, pairing unlabeled/generic switch pills with their same-row left text label
+/// (producing `"<label> [ON]"` / `"<label> [OFF]"` while keeping the switch pill's exact tap
+/// bounds & center), and appending `[ON]`/`[OFF]` so both JSON observations and SoM badges
 /// expose switch state even when the Android Accessibility tree is absent.
 pub fn annotate_switch_states(rgb: &RgbImage, elements: &mut [UiElement]) {
     let img_w = rgb.width() as i32;
-    for el in elements.iter_mut() {
+
+    // Collect candidate same-row text labels before mutating elements.
+    let text_candidates: Vec<(usize, BBox, String)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, el)| {
+            !is_switch_role(&el.role)
+                && !is_generic_switch_placeholder(&el.label)
+                && el.bounds.width > 0
+                && el.bounds.height > 0
+        })
+        .map(|(i, el)| {
+            (
+                i,
+                el.bounds,
+                strip_switch_state_suffix(&el.label).to_string(),
+            )
+        })
+        .collect();
+
+    for (idx, el) in elements.iter_mut().enumerate() {
         let explicit = is_switch_role(&el.role);
         let is_vision = matches!(el.source.as_str(), "onnx" | "vision" | "heuristic");
         if !is_vision && !explicit {
@@ -431,6 +494,32 @@ pub fn annotate_switch_states(rgb: &RgbImage, elements: &mut [UiElement]) {
             el.checked = is_on;
             el.role = "switch".into();
             let suffix = if is_on { "[ON]" } else { "[OFF]" };
+
+            // Pair generic/unlabeled switch pills with the closest same-row text label on the left,
+            // preserving the switch pill's own exact `bounds` and `center` for tapping.
+            if is_generic_switch_placeholder(&el.label) {
+                let sw_cy = b.center().1;
+                let max_dy = b.height.max(40);
+                let paired = text_candidates
+                    .iter()
+                    .filter(|(ti, tb, _)| {
+                        *ti != idx
+                            && tb.x < b.x
+                            && tb.x2() <= b.x + 24
+                            && (tb.center().1 - sw_cy).abs() <= max_dy.max(tb.height)
+                    })
+                    .min_by_key(|(_, tb, _)| {
+                        let dy = (tb.center().1 - sw_cy).abs();
+                        let dx = (b.x - tb.x2()).max(0);
+                        (dy, dx)
+                    })
+                    .map(|(_, _, lbl)| lbl.clone());
+                if let Some(row_label) = paired {
+                    el.label = format!("{row_label} {suffix}");
+                    continue;
+                }
+            }
+
             if !el.label.contains("[ON]") && !el.label.contains("[OFF]") {
                 if el.label.trim().is_empty() {
                     el.label = format!("switch {suffix}");
@@ -836,7 +925,9 @@ pub fn encode_dynamic_inline_image_bytes(
         .unwrap_or(DEFAULT_INLINE_IMAGE_FORMAT)
         .trim()
         .to_ascii_lowercase();
-    let limit = max_dim.unwrap_or(DEFAULT_INLINE_IMAGE_MAX_DIM);
+    let limit = max_dim
+        .unwrap_or(DEFAULT_INLINE_IMAGE_MAX_DIM)
+        .min(MAX_INLINE_IMAGE_MAX_DIM);
     let q = quality
         .unwrap_or(DEFAULT_INLINE_IMAGE_QUALITY)
         .clamp(10, 100);
@@ -1313,5 +1404,59 @@ mod tests {
             transform_dynamic_image(DynamicImage::ImageRgba8(img), None, Some(150)).unwrap();
         assert_eq!(dyn_img.dimensions(), (bw, bh));
         assert_eq!(dyn_img.to_rgba8(), decode(&via_bytes_t));
+    }
+
+    #[test]
+    fn annotate_switch_states_pairs_same_row_left_label_and_strips_suffixes() {
+        assert_eq!(strip_switch_state_suffix("Wi-Fi [ON]"), "Wi-Fi");
+        assert_eq!(strip_switch_state_suffix("Bluetooth (OFF)"), "Bluetooth");
+        assert_eq!(
+            strip_switch_state_suffix("Airplane mode [off]"),
+            "Airplane mode"
+        );
+        assert_eq!(strip_switch_state_suffix("Plain Label"), "Plain Label");
+        assert_eq!(strip_switch_state_suffix("와이파이"), "와이파이");
+        assert_eq!(strip_switch_state_suffix("와이파이 [On]"), "와이파이");
+        assert_eq!(strip_switch_state_suffix("알림 (Off)"), "알림");
+
+        let mut rgb = RgbImage::from_pixel(320, 120, image::Rgb([245, 245, 245]));
+        for y in 40..72u32 {
+            for x in 220..280u32 {
+                let col = if x >= 254 {
+                    image::Rgb([252, 252, 252])
+                } else {
+                    image::Rgb([30, 175, 95])
+                };
+                rgb.put_pixel(x, y, col);
+            }
+        }
+        let sw_bounds = BBox::new(220, 40, 60, 32);
+        let mut elems = vec![
+            UiElement {
+                element_ref: "@e1".into(),
+                label: "Wi-Fi".into(),
+                role: "text".into(),
+                source: "ocr".into(),
+                bounds: BBox::new(20, 42, 90, 28),
+                center: (65, 56),
+                ..Default::default()
+            },
+            UiElement {
+                element_ref: "@e2".into(),
+                label: "switch_1".into(),
+                role: "switch".into(),
+                source: "onnx".into(),
+                bounds: sw_bounds,
+                center: sw_bounds.center(),
+                clickable: true,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        annotate_switch_states(&rgb, &mut elems);
+        assert!(elems[1].checked);
+        assert_eq!(elems[1].label, "Wi-Fi [ON]");
+        assert_eq!(elems[1].bounds, sw_bounds);
+        assert_eq!(elems[1].center, sw_bounds.center());
     }
 }

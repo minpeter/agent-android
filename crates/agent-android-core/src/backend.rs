@@ -865,6 +865,7 @@ pub trait AndroidBackend: Send + Sync {
             seq: 0,
             dump: Some(dump),
             toasts,
+            flag_secure_unknown: false,
         })
     }
     async fn pull_file(
@@ -1184,6 +1185,65 @@ pub struct FastAxResult {
     pub seq: u64,
     pub dump: Option<AxDumpResult>,
     pub toasts: Vec<String>,
+    /// `true` when `window_state` could not be verified fresh so `flag_secure` failed closed.
+    pub flag_secure_unknown: bool,
+}
+
+static FAST_AX_DISPLAY_SEQ: OnceLock<Mutex<HashMap<(String, u32), u64>>> = OnceLock::new();
+
+fn fast_ax_display_seq_get(serial: &str, display_id: u32) -> Option<u64> {
+    FAST_AX_DISPLAY_SEQ
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&(serial.to_string(), display_id)).copied())
+}
+
+fn fast_ax_display_seq_set(serial: &str, display_id: u32, seq: u64) {
+    if let Ok(mut g) = FAST_AX_DISPLAY_SEQ
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        g.insert((serial.to_string(), display_id), seq);
+    }
+}
+
+/// Only allow `read_fast` to return `unchanged: true` when the caller's `since_seq` matches
+/// the helper's clean `cur_seq` AND this exact `(serial, display_id)` was last dumped at `cur_seq`.
+pub(crate) fn fast_ax_can_short_circuit(
+    last_display_seq: Option<u64>,
+    since_seq: Option<u64>,
+    cur_seq: u64,
+    dirty: bool,
+) -> bool {
+    matches!(since_seq, Some(prev) if prev > 0 && prev == cur_seq && !dirty)
+        && last_display_seq == Some(cur_seq)
+}
+
+/// Extract embedded `"ax_seq"` (or `"seq"`) directly from Helper DEX `dump` JSON without
+/// issuing a second `ax_seq` socket round-trip.
+pub(crate) fn parse_embedded_ax_seq(resp: &Value) -> Option<u64> {
+    resp.get("ax_seq")
+        .or_else(|| resp.get("seq"))
+        .and_then(Value::as_u64)
+}
+
+fn parse_fast_ax_toasts(resp: &Value) -> Vec<String> {
+    let Some(items) = resp.get("toasts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let text = match item {
+            Value::String(s) => s.trim(),
+            Value::Object(map) => map.get("text").and_then(Value::as_str).unwrap_or("").trim(),
+            _ => "",
+        };
+        if !text.is_empty() {
+            out.push(text.to_string());
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -4249,32 +4309,43 @@ impl AndroidBackend for AdbBackend {
         timeout: Option<Duration>,
     ) -> CoreResult<FastAxResult> {
         let target = self.resolve_serial(serial).await?;
+        let eff_display = display_id.unwrap_or(0);
         let dur = timeout.unwrap_or(Duration::from_secs(4));
 
         if let Some(helper) = self.helper_for(&target).await {
             let mut seq = 0u64;
-            if let Ok((cur_seq, dirty)) = helper.ax_seq(Duration::from_secs(2)).await {
-                seq = cur_seq;
-                if let Some(prev) = since_seq {
-                    if prev > 0 && prev == cur_seq && !dirty {
+            if let Some(prev) = since_seq.filter(|&p| p > 0) {
+                if let Ok((cur_seq, dirty)) = helper.ax_seq(Duration::from_secs(2)).await {
+                    seq = cur_seq;
+                    let last_display_seq = fast_ax_display_seq_get(&target, eff_display);
+                    if fast_ax_can_short_circuit(last_display_seq, Some(prev), cur_seq, dirty) {
                         return Ok(FastAxResult {
                             unchanged: true,
                             seq: cur_seq,
                             dump: None,
                             toasts: Vec::new(),
+                            flag_secure_unknown: false,
                         });
                     }
                 }
             }
 
-            if let Ok((dump, toasts)) = helper
-                .dump_ax_full(false, display_id, false, false, dur)
-                .await
+            let payload = match display_id {
+                Some(d) => format!("{d} 0"),
+                None => "-1 0".to_string(),
+            };
+            if let Ok(resp) = helper.request("dump", &payload, dur).await
+                && let Ok(dump) = agent_android_protocol::parse_helper_ax_dump(&resp, false, false)
             {
                 self.record_helper_success(&target, &helper);
-                if let Ok((after_seq, _)) = helper.ax_seq(Duration::from_secs(1)).await {
-                    seq = after_seq;
+                let toasts = parse_fast_ax_toasts(&resp);
+                if let Some(embedded_seq) = parse_embedded_ax_seq(&resp) {
+                    seq = embedded_seq;
                 }
+                if seq > 0 {
+                    fast_ax_display_seq_set(&target, eff_display, seq);
+                }
+
                 // Derive foreground package directly from active AX root nodes (zero dumpsys!)
                 let fg_pkg = dump
                     .nodes
@@ -4284,16 +4355,33 @@ impl AndroidBackend for AdbBackend {
                     .map(|n| n.package.clone())
                     .filter(|p| !p.is_empty());
 
-                // Check cached flag_secure if fresh (avoid blocking dumpsys on live 60fps overlay)
-                let flag_secure = self
+                // Never silently default `flag_secure` to `false` when `window_state_cache` is
+                // absent or >= 2s stale: probe Helper DEX `window_state` fresh and fail closed
+                // (`flag_secure = true`, `flag_secure_unknown = true`) if security state cannot
+                // be verified.
+                let cached_secure = self
                     .window_state_cache
                     .lock()
                     .ok()
                     .and_then(|g| g.get(&target).cloned())
-                    .is_some_and(|(ts, w, _)| {
-                        ts.elapsed() < Duration::from_secs(2)
-                            && parse_flag_secure(&w, "").flag_secure
+                    .and_then(|(ts, w, _)| {
+                        (ts.elapsed() < Duration::from_secs(2))
+                            .then(|| parse_flag_secure(&w, "").flag_secure)
                     });
+                let (flag_secure, flag_secure_unknown) = if let Some(sec) = cached_secure {
+                    (sec, false)
+                } else {
+                    match helper.window_state(false, Duration::from_millis(800)).await {
+                        Ok((w, a)) => {
+                            let sec = parse_flag_secure(&w, "").flag_secure;
+                            if let Ok(mut guard) = self.window_state_cache.lock() {
+                                guard.insert(target.clone(), (Instant::now(), w, a));
+                            }
+                            (sec, false)
+                        }
+                        Err(_) => (true, true),
+                    }
+                };
 
                 return Ok(FastAxResult {
                     unchanged: false,
@@ -4308,6 +4396,7 @@ impl AndroidBackend for AdbBackend {
                         truncated: dump.truncated,
                     }),
                     toasts,
+                    flag_secure_unknown,
                 });
             }
         }
@@ -4321,6 +4410,7 @@ impl AndroidBackend for AdbBackend {
             seq: 0,
             dump: Some(dump),
             toasts,
+            flag_secure_unknown: false,
         })
     }
 
@@ -8532,5 +8622,38 @@ mod tests {
         assert!(!readback_matches_masked_password(
             "Mismatch", "abcd1239", None
         ));
+    }
+
+    #[test]
+    fn fast_ax_short_circuit_requires_matching_display_seq_and_clean_state() {
+        // First call on display 2 after display 0 had seq=5 must NOT short-circuit.
+        assert!(!fast_ax_can_short_circuit(None, Some(5), 5, false));
+        // Same display previously dumped at seq=5, clean -> short-circuit.
+        assert!(fast_ax_can_short_circuit(Some(5), Some(5), 5, false));
+        // Dirty flag or changed seq -> must dump fresh.
+        assert!(!fast_ax_can_short_circuit(Some(5), Some(5), 5, true));
+        assert!(!fast_ax_can_short_circuit(Some(4), Some(5), 5, false));
+        assert!(!fast_ax_can_short_circuit(Some(5), None, 5, false));
+        assert!(!fast_ax_can_short_circuit(Some(0), Some(0), 0, false));
+    }
+
+    #[test]
+    fn fast_ax_parses_embedded_ax_seq_and_per_display_tracking() {
+        assert_eq!(
+            parse_embedded_ax_seq(&json!({ "ok": true, "ax_seq": 42 })),
+            Some(42)
+        );
+        assert_eq!(
+            parse_embedded_ax_seq(&json!({ "ok": true, "seq": 17 })),
+            Some(17)
+        );
+        assert_eq!(parse_embedded_ax_seq(&json!({ "ok": true })), None);
+
+        fast_ax_display_seq_set("test-serial-multi", 0, 11);
+        assert_eq!(fast_ax_display_seq_get("test-serial-multi", 0), Some(11));
+        assert_eq!(fast_ax_display_seq_get("test-serial-multi", 2), None);
+        fast_ax_display_seq_set("test-serial-multi", 2, 12);
+        assert_eq!(fast_ax_display_seq_get("test-serial-multi", 0), Some(11));
+        assert_eq!(fast_ax_display_seq_get("test-serial-multi", 2), Some(12));
     }
 }

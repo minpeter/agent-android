@@ -1,9 +1,115 @@
 //! Read-only perception: `observe`, `read`, `find`, `status`, diagnostics, setup and QA.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::ax_diff::{DiffMode, diff_ax_dsl_snapshots};
+use crate::ax_dsl::{
+    AxDslHeader, AxDslOptions, AxDslSnapshot, ReadTreeOptions, render_ax_dsl,
+    render_ui_elements_dsl,
+};
+use crate::ref_stabilizer::stabilize_element_refs_4pass;
+
+/// Maximum wait budget for automatic AX loading-indicator settling (4 seconds).
+pub(super) const MAX_AX_LOADING_SETTLE_WAIT: Duration = Duration::from_secs(4);
+/// Maximum inline image long-edge dimension enforced by `observe` (`B-P0-4`).
+pub(super) const MAX_OBSERVE_INLINE_DIM: u32 = 1920;
+
+#[derive(Clone)]
+pub(super) struct CachedAxDsl {
+    pub snap: AxDslSnapshot,
+    pub app: Option<String>,
+    pub rev: Option<String>,
+}
+
+static LAST_AX_DSL_SNAPSHOT: OnceLock<Mutex<HashMap<String, CachedAxDsl>>> = OnceLock::new();
+
+pub(super) fn dsl_cache_key(
+    runtime_dir: &Path,
+    serial: Option<&str>,
+    display_id: Option<u32>,
+) -> String {
+    format!(
+        "{}|{}|{}",
+        runtime_dir.display(),
+        serial.unwrap_or("default"),
+        display_id.unwrap_or(0)
+    )
+}
+
+pub(super) fn get_last_ax_dsl_snapshot(key: &str) -> Option<CachedAxDsl> {
+    LAST_AX_DSL_SNAPSHOT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .get(key)
+        .cloned()
+}
+
+pub(super) fn set_last_ax_dsl_snapshot(
+    key: String,
+    snap: AxDslSnapshot,
+    app: Option<String>,
+    rev: Option<String>,
+) {
+    LAST_AX_DSL_SNAPSHOT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(key, CachedAxDsl { snap, app, rev });
+}
+
+fn is_editable_ax_node(n: &AxNode) -> bool {
+    n.role.eq_ignore_ascii_case("textfield")
+        || n.class_name.to_ascii_lowercase().contains("edittext")
+}
+
+/// Detect transient indeterminate loading indicators or empty WebView shells in an AX tree.
+/// Returns `None` immediately when no loading signal is present (zero settle latency).
+pub(super) fn detect_ax_loading_indicator(nodes: &[AxNode]) -> Option<&'static str> {
+    for n in nodes {
+        if n.bounds.width <= 0 || n.bounds.height <= 0 {
+            continue;
+        }
+        let cls = n.class_name.as_str();
+        let cls_low = cls.to_ascii_lowercase();
+        let rid_low = n.resource_id.to_ascii_lowercase();
+        // Never confuse interactive SeekBar / RatingBar / determinate percent indicators with spinners
+        if cls_low.contains("seekbar") || cls_low.contains("ratingbar") {
+            continue;
+        }
+        if cls_low.contains("progressbar")
+            || cls_low.contains("circularprogressindicator")
+            || cls_low.contains("linearprogressindicator")
+            || cls_low.contains("contentloadingprogressbar")
+        {
+            let lbl = n.label.trim();
+            if !lbl.ends_with('%') {
+                return Some("progress_bar");
+            }
+        }
+        if cls_low.contains("shimmerframelayout")
+            || rid_low.contains("shimmer")
+            || rid_low.contains("loading_spinner")
+            || rid_low.contains("progress_spinner")
+        {
+            return Some("loading_shimmer");
+        }
+        if cls_low.contains("swiperefreshlayout")
+            && (n.label.to_ascii_lowercase().contains("refresh")
+                || n.content_desc.to_ascii_lowercase().contains("refresh"))
+        {
+            return Some("swipe_refresh");
+        }
+    }
+    if has_empty_webview_shell(nodes) {
+        return Some("empty_webview_shell");
+    }
+    None
+}
 
 use agent_android_protocol::{
     AdbClient, AxBounds, AxNode, CameraFacing, CameraStreamOptions, DEFAULT_SILENCE_GATE_DB,
@@ -24,14 +130,14 @@ use agent_android_vision::{
     diff_elements_ignoring_chrome, draw_coordinate_grid_on_image, draw_som_markup_on_image,
     embed_prototype_crops, encode_dynamic_inline_image, encode_inline_image_bytes,
     encode_inline_image_sized, encode_rgb24_inline_image_bytes, enforce_image_budget,
-    enrich_vision_elements_with_ax, execute_vision_dag, find_tesseract_bin, frame_diff_ratio,
-    fuse_text_and_icons, is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions,
-    match_color_regions_png, match_feature_png, match_features_multi_png,
-    match_template_png_with_options, match_templates_batch_png, onnx_compiled,
-    onnx_model_available, ort_runtime_available, parse_rgb_spec, render_ax_wireframe_png,
-    resolve_model_dir, run_ocr_cached, structural_skeleton_equal_ignoring_chrome,
-    transform_dynamic_image, verify_installed_model, vision_capabilities, vision_models_for_tier,
-    write_prototypes_json_with_encoder,
+    enrich_vision_elements_with_ax, execute_vision_dag, filter_symbol_soup_ocr_elements,
+    find_tesseract_bin, frame_diff_ratio, fuse_text_and_icons, is_blank_screenshot,
+    label_unlabeled_ax_icons, mask_png_regions, match_color_regions_png, match_feature_png,
+    match_features_multi_png, match_template_png_with_options, match_templates_batch_png,
+    onnx_compiled, onnx_model_available, ort_runtime_available, parse_rgb_spec,
+    render_ax_wireframe_png, resolve_model_dir, run_ocr_cached,
+    structural_skeleton_equal_ignoring_chrome, transform_dynamic_image, verify_installed_model,
+    vision_capabilities, vision_models_for_tier, write_prototypes_json_with_encoder,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -516,6 +622,25 @@ impl AndroidClient {
             .await
     }
 
+    /// Public variant of [`Self::screenshot_fast`] supporting runtime-dir confinement (for scripts/MCP).
+    pub async fn screenshot_fast_confined(
+        &self,
+        max_dim: u32,
+        budget_ms: u64,
+        output_path: Option<&str>,
+        serial: Option<&str>,
+        restrict_output_to_runtime: bool,
+    ) -> CoreResult<Value> {
+        self.screenshot_fast_with_options(
+            max_dim,
+            budget_ms,
+            output_path,
+            serial,
+            restrict_output_to_runtime,
+        )
+        .await
+    }
+
     pub(super) async fn screenshot_fast_with_options(
         &self,
         max_dim: u32,
@@ -824,19 +949,24 @@ impl AndroidClient {
             )
             .await?;
         if fast.unchanged {
-            return Ok(json!({
+            let mut out = json!({
                 "ok": true,
                 "outcome": Outcome::Done.as_str(),
                 "unchanged": true,
                 "seq": fast.seq,
-            }));
+                "flag_secure_unknown": fast.flag_secure_unknown,
+            });
+            if let Some(did) = display_id {
+                out["display_id"] = Value::Number(did.into());
+            }
+            return Ok(out);
         }
         let ax = fast.dump.unwrap_or(agent_android_protocol::AxDumpResult {
             nodes: Vec::new(),
             source: "helper_dex_fast".into(),
             raw_xml: None,
             foreground_package: None,
-            flag_secure: false,
+            flag_secure: fast.flag_secure_unknown,
             ime_bounds: None,
             truncated: false,
         });
@@ -848,7 +978,7 @@ impl AndroidClient {
             let _ = redact_ax_nodes(&mut nodes, RedactionMode::Irreversible, Some(&mut *store));
             let _ = redact_toasts(&mut toasts, RedactionMode::Irreversible, Some(&mut *store));
         }
-        Ok(json!({
+        let mut out = json!({
             "ok": true,
             "outcome": Outcome::Done.as_str(),
             "unchanged": false,
@@ -856,13 +986,297 @@ impl AndroidClient {
             "source": ax.source,
             "foreground_package": ax.foreground_package,
             "flag_secure": ax.flag_secure,
+            "flag_secure_unknown": fast.flag_secure_unknown,
             "truncated": ax.truncated,
             "ime_bounds": ax.ime_bounds,
             "count": nodes.len(),
             "elements": nodes,
             "toasts": toasts,
             "privacy_redacted": privacy_active,
-        }))
+        });
+        if let Some(did) = display_id {
+            out["display_id"] = Value::Number(did.into());
+        }
+        Ok(out)
+    }
+
+    /// Poll AX up to `max_wait` (capped at 4s) when a transient loading spinner or empty WebView
+    /// shell is detected. Incurs zero extra latency when no loading indicator is present.
+    pub(super) async fn settle_ax_loading_if_needed(
+        &self,
+        serial: Option<&str>,
+        app_only: bool,
+        display_id: Option<u32>,
+        mut ax: agent_android_protocol::AxDumpResult,
+        mut toasts: Vec<String>,
+        max_wait: Duration,
+    ) -> (agent_android_protocol::AxDumpResult, Vec<String>, bool, u64) {
+        if detect_ax_loading_indicator(&ax.nodes).is_none() {
+            return (ax, toasts, false, 0);
+        }
+        let budget = max_wait.min(MAX_AX_LOADING_SETTLE_WAIT);
+        let started = Instant::now();
+        let mut settled = false;
+        while started.elapsed() < budget {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok((next_ax, next_toasts)) = self
+                .backend
+                .dump_ax_tree(
+                    serial,
+                    app_only,
+                    false,
+                    display_id,
+                    Some(Duration::from_secs(4)),
+                )
+                .await
+            {
+                ax = next_ax;
+                toasts = next_toasts;
+                if detect_ax_loading_indicator(&ax.nodes).is_none() {
+                    settled = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        (ax, toasts, settled, waited_ms)
+    }
+
+    /// Map AX nodes to active `@eN` refs from `last_obs` where available so `read_tree` and
+    /// inline `fresh_state` payloads preserve clickable refs.
+    pub(super) fn map_ax_nodes_to_cached_refs(&self, nodes: &[AxNode]) -> HashMap<usize, String> {
+        let mut out = HashMap::new();
+        let cached = self.last_obs.lock().unwrap().clone();
+        let Some(obs) = cached else {
+            return out;
+        };
+        for (idx, n) in nodes.iter().enumerate() {
+            if let Some(el) = obs.elements.iter().find(|e| {
+                !e.element_ref.is_empty()
+                    && ((e.bounds.x - n.bounds.x).abs() <= 16
+                        && (e.bounds.y - n.bounds.y).abs() <= 16
+                        && (e.bounds.width - n.bounds.width).abs() <= 24
+                        && (e.bounds.height - n.bounds.height).abs() <= 24)
+                    && (e.resource_id.as_deref().unwrap_or("") == n.resource_id.as_str()
+                        || (!e.label.trim().is_empty()
+                            && e.label.trim().eq_ignore_ascii_case(n.label.trim())))
+            }) {
+                out.insert(idx, el.element_ref.clone());
+            }
+        }
+        out
+    }
+
+    /// Build a compact inline `fresh_state` payload (DSL tree + candidate refs) for atomic
+    /// error recovery on stale refs, missing selectors, or failed batches.
+    pub(super) fn build_compact_fresh_state_from_nodes(
+        &self,
+        ax: &agent_android_protocol::AxDumpResult,
+    ) -> Value {
+        let mut nodes = ax.nodes.clone();
+        if privacy_mode_env_enabled() {
+            let mut store = self.pseudonyms.lock().unwrap();
+            let _ = redact_ax_nodes(&mut nodes, RedactionMode::Irreversible, Some(&mut *store));
+        }
+        let ref_map = self.map_ax_nodes_to_cached_refs(&nodes);
+        for (idx, r) in &ref_map {
+            if let Some(node) = nodes.get_mut(*idx)
+                && node.element_ref.is_none()
+            {
+                node.element_ref = Some(r.clone());
+            }
+        }
+        let header = AxDslHeader {
+            app: ax.foreground_package.clone(),
+            keyboard_visible: ax.ime_bounds.is_some(),
+            snapshot_rev: None,
+            viewport: None,
+        };
+        let dsl = render_ax_dsl(
+            &nodes,
+            &header,
+            &AxDslOptions {
+                interactive_only: true,
+                max_lines: Some(40),
+                include_bounds: true,
+                hoist_wrappers: true,
+                group_rows: true,
+                ..Default::default()
+            },
+        );
+        let candidates: Vec<Value> = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                (n.clickable || is_editable_ax_node(n) || n.checkable || n.scrollable)
+                    && n.bounds.area() > 0
+                    && (!n.label.trim().is_empty()
+                        || !n.text.trim().is_empty()
+                        || !n.content_desc.trim().is_empty()
+                        || !n.resource_id.trim().is_empty())
+            })
+            .take(12)
+            .map(|(idx, n)| {
+                let lbl = if !n.label.trim().is_empty() {
+                    n.label.trim()
+                } else if !n.text.trim().is_empty() {
+                    n.text.trim()
+                } else {
+                    n.content_desc.trim()
+                };
+                let cx = n.bounds.x + n.bounds.width / 2;
+                let cy = n.bounds.y + n.bounds.height / 2;
+                let mut item = json!({
+                    "role": n.role,
+                    "label": lbl,
+                    "center": [cx, cy],
+                });
+                if let Some(r) = ref_map.get(&idx) {
+                    item["ref"] = Value::String(r.clone());
+                }
+                if !n.resource_id.trim().is_empty() {
+                    item["resource_id"] = Value::String(n.resource_id.clone());
+                }
+                item
+            })
+            .collect();
+        json!({
+            "foreground_package": ax.foreground_package,
+            "keyboard_visible": ax.ime_bounds.is_some(),
+            "tree": dsl.tree,
+            "total_nodes": dsl.total_nodes,
+            "shown_nodes": dsl.shown_nodes,
+            "candidates": candidates,
+        })
+    }
+
+    /// Render the live Accessibility tree as compact Aside-style indented DSL with optional
+    /// `query`, `scope`, `interactive_only`, `max_depth`, `max_lines` (80/20 truncation),
+    /// 4s loading auto-settle, and structural `+/-/~` auto-diffing.
+    pub async fn read_tree(&self, opts: &ReadTreeOptions) -> CoreResult<Value> {
+        let eff_serial = self.eff_serial(opts.serial.as_deref());
+        let (ax0, toasts0) = self
+            .backend
+            .dump_ax_tree(
+                eff_serial,
+                opts.app_only,
+                false,
+                opts.display_id,
+                Some(Duration::from_secs(12)),
+            )
+            .await?;
+        let (ax, mut toasts, loading_settled, loading_wait_ms) = if opts.settle_loading {
+            self.settle_ax_loading_if_needed(
+                eff_serial,
+                opts.app_only,
+                opts.display_id,
+                ax0,
+                toasts0,
+                MAX_AX_LOADING_SETTLE_WAIT,
+            )
+            .await
+        } else {
+            (ax0, toasts0, false, 0)
+        };
+        let mut nodes = ax.nodes;
+        let privacy_active = privacy_mode_env_enabled();
+        if privacy_active {
+            let mut store = self.pseudonyms.lock().unwrap();
+            let _ = redact_ax_nodes(&mut nodes, RedactionMode::Irreversible, Some(&mut *store));
+            let _ = redact_toasts(&mut toasts, RedactionMode::Irreversible, Some(&mut *store));
+        }
+
+        let ref_map = self.map_ax_nodes_to_cached_refs(&nodes);
+        for (idx, r) in &ref_map {
+            if let Some(node) = nodes.get_mut(*idx)
+                && node.element_ref.is_none()
+            {
+                node.element_ref = Some(r.clone());
+            }
+        }
+        let rev = {
+            let guard = self.last_obs.lock().unwrap();
+            guard.as_ref().map(|o| format!("s{}", o.refs_generation))
+        };
+        let header = AxDslHeader {
+            app: ax.foreground_package.clone(),
+            keyboard_visible: ax.ime_bounds.is_some(),
+            snapshot_rev: rev.clone(),
+            viewport: None,
+        };
+        let dsl_opts = AxDslOptions {
+            query: opts.query.clone(),
+            scope: opts.scope.clone(),
+            interactive_only: opts.interactive_only,
+            max_depth: opts.max_depth,
+            max_lines: opts.max_lines,
+            include_bounds: opts.include_bounds,
+            hoist_wrappers: true,
+            group_rows: true,
+        };
+        let snap = render_ax_dsl(&nodes, &header, &dsl_opts);
+        let mode = opts
+            .diff_mode
+            .as_deref()
+            .and_then(DiffMode::parse)
+            .unwrap_or(DiffMode::Auto);
+        let cache_key = dsl_cache_key(&self.runtime_dir, eff_serial, opts.display_id);
+        let prev = get_last_ax_dsl_snapshot(&cache_key);
+        let fg_changed = prev
+            .as_ref()
+            .and_then(|p| p.app.as_deref())
+            .zip(ax.foreground_package.as_deref())
+            .is_some_and(|(a, b)| a != b);
+        let diff = diff_ax_dsl_snapshots(
+            prev.as_ref().map(|p| &p.snap),
+            &snap,
+            prev.as_ref().and_then(|p| p.rev.as_deref()),
+            rev.as_deref(),
+            fg_changed,
+            mode,
+        );
+        // Only overwrite the baseline snapshot when not filtered by query/scope so follow-up
+        // full/auto diffs compare full screen trees cleanly.
+        if opts.query.is_none() && opts.scope.is_none() {
+            set_last_ax_dsl_snapshot(
+                cache_key,
+                snap.clone(),
+                ax.foreground_package.clone(),
+                rev.clone(),
+            );
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "format": "tree",
+            "source": ax.source,
+            "foreground_package": ax.foreground_package,
+            "flag_secure": ax.flag_secure,
+            "keyboard_visible": ax.ime_bounds.is_some(),
+            "diff_mode": opts.diff_mode.as_deref().unwrap_or("auto"),
+            "rendered_mode": diff.mode,
+            "rendered_as_diff": diff.mode != "full",
+            "tree": diff.text,
+            "additions": diff.additions,
+            "removals": diff.removals,
+            "changes": diff.modifications,
+            "ui_changed": diff.screen_changed,
+            "total_nodes": snap.total_nodes,
+            "shown_nodes": snap.shown_nodes,
+            "truncated_lines": snap.truncated_lines,
+            "focused_ref": snap.focused_ref,
+            "loading_settled": loading_settled,
+            "loading_wait_ms": loading_wait_ms,
+            "toasts": toasts,
+            "privacy_redacted": privacy_active,
+        });
+        if let Some(did) = opts.display_id {
+            out["display_id"] = Value::Number(did.into());
+        }
+        Ok(out)
     }
 
     pub async fn find(
@@ -2524,7 +2938,23 @@ impl AndroidClient {
                     }
                 };
                 match ax_res {
-                    Ok((ax, ax_toasts)) => {
+                    Ok((ax_raw, ax_toasts_raw)) => {
+                        let (ax, ax_toasts, _settled, _waited) = if opts.wait_stable
+                            || (!self.is_mock()
+                                && detect_ax_loading_indicator(&ax_raw.nodes).is_some())
+                        {
+                            self.settle_ax_loading_if_needed(
+                                target_serial,
+                                false,
+                                opts.display_id,
+                                ax_raw,
+                                ax_toasts_raw,
+                                MAX_AX_LOADING_SETTLE_WAIT,
+                            )
+                            .await
+                        } else {
+                            (ax_raw, ax_toasts_raw, false, 0)
+                        };
                         *self.tree_busy_until.lock().unwrap() = None;
                         perm_dialog = detect_permission_dialog(&ax.nodes);
                         toasts = ax_toasts;
@@ -2856,8 +3286,10 @@ impl AndroidClient {
                                 vision_parts.push("onnx".to_string());
                             }
                             let vision_fused = if !ocr.is_empty() || has_onnx {
+                                let cleaned_ocr =
+                                    filter_symbol_soup_ocr_elements(ocr, &onnx_elems);
                                 let mut fused =
-                                    fuse_text_and_icons(ocr, onnx_elems, cap_w, cap_h);
+                                    fuse_text_and_icons(cleaned_ocr, onnx_elems, cap_w, cap_h);
                                 if let Some(ref rgb_img) = rgb_opt {
                                     annotate_switch_states(rgb_img, &mut fused);
                                     classify_remaining_icons(rgb_img, &mut fused, None);
@@ -3038,9 +3470,57 @@ impl AndroidClient {
         // badges never pile up on invisible wrapper views or status bar icons.
         prune_observe_noise_elements(&mut elements, capture.foreground_package.as_deref(), disp_h);
 
-        // Monotonic cross-snapshot ref stabilizer (`@eN` preserved for unchanged elements)
+        // Monotonic 4-pass spatial + RowAnchorRef cross-snapshot ref stabilizer
+        // (`@eN` survives vertical scroll & dynamic list updates while retiring vanished refs).
         if !elements.is_empty() {
-            self.ref_stabilizer.lock().unwrap().stabilize(&mut elements);
+            let (prev_elements, prev_fg) = {
+                let guard = self.last_obs.lock().unwrap();
+                match guard.as_ref() {
+                    Some(prev) => (prev.elements.clone(), prev.foreground_package.clone()),
+                    None => (Vec::new(), None),
+                }
+            };
+            let fg_changed = match (prev_fg.as_deref(), capture.foreground_package.as_deref()) {
+                (Some(a), Some(b)) => a != b,
+                _ => false,
+            };
+            let mut stab_guard = self.ref_stabilizer.lock().unwrap();
+            let stab = &mut *stab_guard;
+            if prev_elements.is_empty() && stab.next_id == 0 {
+                stab.stabilize(&mut elements);
+            } else {
+                let _summary = stabilize_element_refs_4pass(
+                    if prev_elements.is_empty() {
+                        None
+                    } else {
+                        Some(prev_elements.as_slice())
+                    },
+                    &mut elements,
+                    fg_changed,
+                    &mut stab.next_id,
+                    &mut stab.retired,
+                    &mut stab.issued,
+                );
+                // Keep legacy `stab.active` map in sync for any diagnostics inspecting it.
+                stab.active.clear();
+                let mut occ_counts: HashMap<String, usize> = HashMap::new();
+                for el in &elements {
+                    let base = format!(
+                        "{}|{}|{}|{}",
+                        el.package.as_deref().unwrap_or(""),
+                        el.resource_id.as_deref().unwrap_or(""),
+                        el.role,
+                        el.label.trim()
+                    );
+                    let occ = {
+                        let c = occ_counts.entry(base.clone()).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    stab.active
+                        .insert(format!("{base}|{occ}"), el.element_ref.clone());
+                }
+            }
         }
 
         // Coordinated Privacy Mode: redact PII in elements, raw AX nodes, AND toasts, and mask
@@ -3288,17 +3768,22 @@ impl AndroidClient {
                 let sha256 = sha256_digest_hex(h.finalize().as_slice());
 
                 let (inline_block, inline_image_size) = if include_image {
+                    let inline_max_dim = Some(
+                        max_dim
+                            .unwrap_or(agent_android_vision::DEFAULT_INLINE_IMAGE_MAX_DIM)
+                            .min(MAX_OBSERVE_INLINE_DIM),
+                    );
                     let (block, iw, ih) = match dyn_for_inline {
                         Some(dyn_img) => encode_dynamic_inline_image(
                             dyn_img,
                             image_format.as_deref(),
-                            max_dim,
+                            inline_max_dim,
                             image_quality,
                         )?,
                         None => encode_inline_image_sized(
                             &png_out,
                             image_format.as_deref(),
-                            max_dim,
+                            inline_max_dim,
                             image_quality,
                         )?,
                     };
@@ -3699,17 +4184,60 @@ impl AndroidClient {
         };
         let ax_diff_summary = diff_val.as_ref().map(|d| {
             let added = d
-                .get("added")
-                .and_then(Value::as_array)
-                .map(Vec::len)
+                .get("additions")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    d.get("added")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
                 .unwrap_or(0);
             let removed = d
-                .get("removed")
-                .and_then(Value::as_array)
-                .map(Vec::len)
+                .get("removals")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    d.get("removed")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as u64)
+                })
                 .unwrap_or(0);
             format!("+{added}/-{removed}")
         });
+
+        let curr_rev = format!("s{seq}");
+        let obs_dsl_header = AxDslHeader {
+            app: capture.foreground_package.clone(),
+            keyboard_visible: ime_bounds.is_some(),
+            snapshot_rev: Some(curr_rev.clone()),
+            viewport: Some((disp_w, disp_h)),
+        };
+        let obs_dsl =
+            render_ui_elements_dsl(&elements, &obs_dsl_header, &AxDslOptions::compact_default());
+        let obs_dsl_key = dsl_cache_key(&self.runtime_dir, target_serial, opts.display_id);
+        let prev_obs_dsl = get_last_ax_dsl_snapshot(&obs_dsl_key);
+        let obs_fg_changed = prev_obs_dsl
+            .as_ref()
+            .and_then(|p| p.app.as_deref())
+            .zip(capture.foreground_package.as_deref())
+            .is_some_and(|(a, b)| a != b);
+        let obs_ax_diff = if opts.include_diff {
+            Some(diff_ax_dsl_snapshots(
+                prev_obs_dsl.as_ref().map(|p| &p.snap),
+                &obs_dsl,
+                prev_obs_dsl.as_ref().and_then(|p| p.rev.as_deref()),
+                Some(curr_rev.as_str()),
+                obs_fg_changed,
+                DiffMode::Auto,
+            ))
+        } else {
+            None
+        };
+        set_last_ax_dsl_snapshot(
+            obs_dsl_key,
+            obs_dsl.clone(),
+            capture.foreground_package.clone(),
+            Some(curr_rev),
+        );
 
         *self.last_obs.lock().unwrap() = Some(CachedObservation {
             observation_id: obs_id.clone(),
@@ -3794,9 +4322,22 @@ impl AndroidClient {
             "ime_bounds": ime_bounds,
             "image_path": saved_path.as_ref().map(|p| p.display().to_string()),
             "point_coords": opts.point_coords,
+            "coord_space": if opts.point_coords { "point" } else { "pixel" },
+            "ax_tree": obs_dsl.tree,
             "privacy_redacted": privacy_active,
             "privacy_masked_regions": privacy_masked_regions,
         });
+        if let Some(ref d) = obs_ax_diff {
+            payload["ax_diff"] = json!({
+                "mode": d.mode,
+                "rendered_as_diff": d.mode != "full",
+                "text": d.text,
+                "additions": d.additions,
+                "removals": d.removals,
+                "changes": d.modifications,
+                "ui_changed": d.screen_changed,
+            });
+        }
         if let Some(ref thumb) = thumbnail_b64 {
             payload["thumbnail_b64"] = Value::String(thumb.clone());
             payload["thumbnail_mime"] = Value::String("image/jpeg".to_string());
@@ -6237,5 +6778,126 @@ mod thumbnail_tests {
         let msg = err.to_string();
         assert!(msg.contains("hybrid"));
         assert!(msg.contains("vision+ocr"));
+    }
+
+    #[test]
+    fn detect_ax_loading_indicator_handles_spinners_seekbars_and_empty_webview() {
+        let spinner = AxNode {
+            class_name: "android.widget.ProgressBar".into(),
+            bounds: AxBounds::new(400, 800, 120, 120),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_ax_loading_indicator(&[spinner]),
+            Some("progress_bar")
+        );
+
+        let seekbar = AxNode {
+            class_name: "android.widget.SeekBar".into(),
+            bounds: AxBounds::new(40, 800, 900, 80),
+            ..Default::default()
+        };
+        assert_eq!(detect_ax_loading_indicator(&[seekbar]), None);
+
+        let empty_webview = AxNode {
+            class_name: "android.webkit.WebView".into(),
+            bounds: AxBounds::new(0, 200, 1080, 1600),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_ax_loading_indicator(std::slice::from_ref(&empty_webview)),
+            Some("empty_webview_shell")
+        );
+
+        let loaded_child = AxNode {
+            class_name: "android.widget.TextView".into(),
+            label: "Welcome".into(),
+            bounds: AxBounds::new(100, 400, 300, 80),
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_ax_loading_indicator(&[empty_webview, loaded_child]),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn read_tree_and_observe_emit_dsl_diff_and_coord_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock.clone(),
+            None,
+            false,
+            false,
+            false,
+            None,
+            tmp.path().join("rt"),
+        );
+
+        let (obs1, _) = client
+            .observe(&ObserveOptions {
+                include_diff: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs1["coord_space"], "pixel");
+        assert!(obs1["ax_tree"].as_str().is_some_and(|t| !t.is_empty()));
+
+        let (obs_pt, _) = client
+            .observe(&ObserveOptions {
+                point_coords: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(obs_pt["coord_space"], "point");
+
+        let t1 = client
+            .read_tree(&ReadTreeOptions {
+                diff_mode: Some("full".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(t1["format"], "tree");
+        assert_eq!(t1["rendered_as_diff"], false);
+        assert!(t1["tree"].as_str().is_some_and(|s| s.contains("Wi-Fi")));
+
+        // Second call with auto diff against identical tree yields compact diff with ui_changed=false
+        let t2 = client
+            .read_tree(&ReadTreeOptions {
+                diff_mode: Some("auto".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(t2["rendered_as_diff"], true);
+        assert_eq!(t2["ui_changed"], false);
+
+        // Mutate AX XML and confirm ax_diff_summary & diff accurately count additions/removals
+        mock.state.lock().unwrap().custom_ax_xml = Some(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node index="0" text="Wi-Fi" resource-id="com.android.settings:id/wifi" class="android.widget.TextView" package="com.android.settings" clickable="true" enabled="true" bounds="[40,200][500,280]" />
+  <node index="1" text="Airplane mode" resource-id="com.android.settings:id/airplane" class="android.widget.Switch" package="com.android.settings" clickable="true" checkable="true" enabled="true" bounds="[40,320][500,400]" />
+</hierarchy>"#
+                .into(),
+        );
+        let (obs2, _) = client
+            .observe(&ObserveOptions {
+                include_diff: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let additions = obs2["diff"]["additions"].as_u64().unwrap_or(0);
+        let removals = obs2["diff"]["removals"].as_u64().unwrap_or(0);
+        assert!(
+            additions > 0 || removals > 0,
+            "expected non-zero diff additions/removals: {:?}",
+            obs2["diff"]
+        );
     }
 }
