@@ -96,6 +96,8 @@ priv fn map_ffi_crypto_err(e: aa_ffi.FfiError) -> ProtocolError {
         .TlsFailed { code } => ProtocolError.Crypto { msg: "OpenSSL TLS error (code ${code})" },
         .UsbFailed { code } => ProtocolError.Io { msg: "libusb error (code ${code})" },
         .VideoFailed { code } => ProtocolError.Io { msg: "video FFI error (code ${code})" },
+        .ScriptFailed { code } => ProtocolError.Unsupported { msg: "script FFI error (code ${code})" },
+        .OnnxFailed { code } => ProtocolError.Unsupported { msg: "onnx FFI error (code ${code})" },
         .InvalidInput => ProtocolError.Crypto { msg: "Invalid crypto input" },
     }
 }

@@ -1,0 +1,155 @@
+/// Clean-room `scrcpy-server` v5.1 stream metadata parser, launch command builder, and
+/// lazy-`dlopen` FFmpeg `libavcodec` H.264 Annex-B -> RGB24 frame decoder pump.
+namespace aa_protocol;
+
+pub const SCRCPY_SERVER_VERSION: str = "5.1"
+pub const SCRCPY_REMOTE_SERVER_JAR: str = "/data/local/tmp/agent-android-scrcpy-server.jar"
+pub const SCRCPY_NICE_NAME: str = "agent-android-scrcpy"
+pub const SCRCPY_BASELINE_CODEC_OPTIONS: str = "profile:int=1,level:int=2048"
+pub const SCRCPY_LOW_LATENCY_CODEC_OPTIONS: str =
+    "profile:int=1,level:int=2048,i-frame-interval=0,repeat-previous-frame-after=0,max-bframes=0"
+
+@derive(Eq, Show)
+pub struct ScrcpyStreamConfig {
+    pub scid: str = "12345678"
+    pub max_size: u32 = 1080u32
+    pub max_fps: u32 = 30u32
+    pub video_bit_rate: u32 = 4000000u32
+    pub video_codec: str = "h264"
+    pub control: bool = true
+    pub audio: bool = false
+    pub tunnel_forward: bool = true
+    pub low_latency: bool = false
+}
+
+/// Build the `app_process` command to launch `com.genymobile.scrcpy.Server` with `--nice-name`.
+pub fn build_scrcpy_server_cmd(remote_jar: str, cfg: ScrcpyStreamConfig) -> str {
+    let codec_opts = if cfg.low_latency { SCRCPY_LOW_LATENCY_CODEC_OPTIONS } else { SCRCPY_BASELINE_CODEC_OPTIONS }
+    "CLASSPATH=${remote_jar} app_process / --nice-name=${SCRCPY_NICE_NAME} com.genymobile.scrcpy.Server ${SCRCPY_SERVER_VERSION} scid=${cfg.scid} log_level=warn video=true audio=${cfg.audio} control=${cfg.control} video_codec=${cfg.video_codec} max_size=${cfg.max_size} max_fps=${cfg.max_fps} video_bit_rate=${cfg.video_bit_rate} video_codec_options=${codec_opts} tunnel_forward=${cfg.tunnel_forward} send_device_meta=true send_frame_meta=true send_dummy_byte=true send_codec_meta=true cleanup=true"
+}
+
+/// Decoded scrcpy v4/v5 stream handshake metadata: 1 dummy byte + 64B device name + 12B codec/w/h.
+@derive(Eq, Show)
+pub struct ScrcpyDeviceMeta {
+    pub device_name: str
+    pub codec_id: u32
+    pub codec_name: str
+    pub width: u32
+    pub height: u32
+}
+
+/// Parse the 77-byte scrcpy stream header (`[1 dummy][64 NUL-padded name][4 codec_id][4 w][4 h]`).
+pub fn parse_scrcpy_device_meta(raw: [u8]) -> ScrcpyDeviceMeta fails { ProtocolError } {
+    if raw.len < 77 {
+        fail ProtocolError.InvalidFrame
+    }
+    // Skip raw[0] dummy byte; name occupies raw[1..65]
+    let name_end: u64 = 1
+    while name_end < 65 && raw[name_end] != 0u8 {
+        name_end += 1
+    }
+    let device_name = slice_str(raw, 1, name_end)
+    let codec_id = std.bytes.load_u32_be(raw, 65)
+    let codec_name = validate_scrcpy_codec_id(codec_id)?
+    let width = std.bytes.load_u32_be(raw, 69)
+    let height = std.bytes.load_u32_be(raw, 73)
+    ScrcpyDeviceMeta {
+        device_name,
+        codec_id,
+        codec_name,
+        width,
+        height,
+    }
+}
+
+/// Decoded RGB24 video frame produced by `ScrcpyH264Pump`.
+@derive(Show)
+pub struct DecodedRgbFrame {
+    pub width: u32
+    pub height: u32
+    pub rgb24: Vec<u8>
+}
+
+/// Stateful H.264 Annex-B decoder pump backed by lazy-`dlopen` FFmpeg `libavcodec` (`aa_ffi.Native`).
+@derive(Show)
+pub struct ScrcpyH264Pump {
+    pub handle: u64
+    pub config_prefix: Vec<u8> = []
+    pub frames_decoded: u64 = 0
+}
+
+/// Allocate a new H.264 Annex-B decoder via lazy-`dlopen` `libavcodec`.
+pub fn ScrcpyH264Pump.new() -> ScrcpyH264Pump needs { aa_ffi.Native } fails { ProtocolError } {
+    let h = aa_ffi.Native.video_h264_decoder_new()
+    if h == 0u64 {
+        fail ProtocolError.Unsupported { msg: "libavcodec H.264 decoder unavailable via dlopen" }
+    }
+    ScrcpyH264Pump { handle: h, config_prefix: [], frames_decoded: 0 }
+}
+
+/// Feed one scrcpy media packet (config or frame) into the H.264 decoder.
+/// Caches SPS/PPS config packets and prepends them to subsequent keyframes.
+/// Returns `Some(DecodedRgbFrame)` when a full RGB24 frame is decoded, or `None` if buffering.
+pub fn ScrcpyH264Pump.feed_packet(
+    mut pump: ScrcpyH264Pump,
+    is_config: bool,
+    is_keyframe: bool,
+    payload: [u8],
+    max_rgb_bytes: u64,
+) -> Option<DecodedRgbFrame> needs { aa_ffi.Native } fails { ProtocolError } {
+    if pump.handle == 0u64 {
+        fail ProtocolError.Unsupported { msg: "ScrcpyH264Pump already closed" }
+    }
+    if is_config {
+        let cfg = std.bytes.Bytes.with_capacity(payload.len)
+        cfg.push_bytes(payload)
+        pump.config_prefix = cfg.into_vec()
+    }
+    let nal_buf = std.bytes.Bytes.with_capacity(payload.len + pump.config_prefix.len())
+    if is_keyframe && !is_config && !pump.config_prefix.is_empty() {
+        nal_buf.push_bytes(pump.config_prefix)
+    }
+    nal_buf.push_bytes(payload)
+
+    let cap = if max_rgb_bytes == 0 { 16777216u64 } else { max_rgb_bytes }
+    let dims = std.Vec.with_capacity<u8>(8)
+    for _ in 0..8 { dims.push(0u8) }
+    let rgb = std.Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { rgb.push(0u8) }
+
+    let rc = aa_ffi.Native.video_h264_decode_rgb24(pump.handle, nal_buf.view_of(), mut dims, mut rgb)
+    if rc == 0 {
+        return .None
+    }
+    if rc < 0 {
+        fail ProtocolError.InvalidFrame
+    }
+    let w = std.bytes.load_u32_le(dims, 0)
+    let h = std.bytes.load_u32_le(dims, 4)
+    rgb.truncate(rc.to_u64())
+    pump.frames_decoded += 1
+    .Some(DecodedRgbFrame { width: w, height: h, rgb24: move rgb })
+}
+
+/// Release the underlying `libavcodec` decoder handle.
+pub fn ScrcpyH264Pump.close(mut pump: ScrcpyH264Pump) needs { aa_ffi.Native } {
+    if pump.handle != 0u64 {
+        aa_ffi.Native.video_h264_decoder_free(pump.handle)
+        pump.handle = 0u64
+    }
+}
+
+/// Convert packed RGB24 bytes (`3 * w * h`) into RGBA32 bytes (`4 * w * h`, opaque alpha 255).
+pub fn rgb24_to_rgba32(rgb24: [u8]) -> Vec<u8> {
+    let npix = rgb24.len / 3
+    let out = std.bytes.Bytes.with_capacity(npix * 4)
+    let i: u64 = 0
+    while i + 2 < rgb24.len {
+        out.push_byte(rgb24[i])
+        out.push_byte(rgb24[i + 1])
+        out.push_byte(rgb24[i + 2])
+        out.push_byte(255u8)
+        i += 3
+    }
+    out.into_vec()
+}

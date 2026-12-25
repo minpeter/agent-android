@@ -2,7 +2,7 @@
 namespace aa_mcp_bin;
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { aa_ffi.Native } {
+    provide { aa_ffi.Native, std.tasks.PoolTasks } {
         let args = aa_cli.collect_env_args()
         aa_cli.run_mcp_binary(args.view_of())
     }

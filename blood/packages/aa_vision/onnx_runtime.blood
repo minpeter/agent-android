@@ -1,0 +1,464 @@
+/// Lazy-`dlopen` ONNX Runtime (`libonnxruntime.so`) vision adapter, model manifest / SHA-256
+/// verifier, RGBA->NCHW FP32 letterboxing preprocessor, and YOLOv8/v9/AetherUI tensor decoder + NMS.
+namespace aa_vision;
+
+pub const AETHER_UI_DETECT_FILENAME: str = "aether_ui_detect.onnx"
+pub const AETHER_UI_OMEGA_FILENAME: str = "aether_ui_omega_detect.onnx"
+pub const DEFAULT_ONNX_MODEL_FILENAME: str = "icon_detect_v3.onnx"
+pub const PPOCR_DET_FILENAME: str = "ppocr_det.onnx"
+pub const PPOCR_REC_FILENAME: str = "ppocr_rec.onnx"
+pub const NER_ONNX_MODEL_FILENAME: str = "ner_pii.onnx"
+
+pub const PINNED_AETHER_FAST_SHA256: str =
+    "9e97006d19d5ca2a931c754ba24adda4b148e546c83dfff556fabbeed23479fb"
+pub const PINNED_AETHER_OMEGA_S_SHA256: str =
+    "3e8f4c053cbd2120400ebf6464afe25fb92ba1a5bae743791ff0fd41eac39295"
+
+/// Canonical execution provider name normalization (`cuda`, `directml`, `coreml`, `webgpu`, `dnnl`, `cpu`).
+pub fn normalize_ep_name(name: str) -> Option<str> {
+    let low = ascii_lower_vis(name.trim())
+    if low == "cuda" || low == "cudaexecutionprovider" { return .Some("cuda") }
+    if low == "directml" || low == "dml" || low == "dmlexecutionprovider" { return .Some("directml") }
+    if low == "coreml" || low == "coremlexecutionprovider" { return .Some("coreml") }
+    if low == "webgpu" || low == "webgpuexecutionprovider" { return .Some("webgpu") }
+    if low == "dnnl" || low == "onednn" || low == "dnnlexecutionprovider" { return .Some("dnnl") }
+    if low == "cpu" || low == "cpuexecutionprovider" { return .Some("cpu") }
+    .None
+}
+
+/// Build the deduplicated EP fallback cascade, always terminating in `"cpu"`.
+pub fn execution_provider_cascade(override_csv: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if override_csv is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            for part in trimmed.split(",") {
+                if normalize_ep_name(part) is .Some(ep) {
+                    push_unique_ep(mut out, ep)
+                }
+            }
+            if !out.is_empty() {
+                push_unique_ep(mut out, "cpu")
+                return out
+            }
+        }
+    }
+    out.push("cuda")
+    out.push("directml")
+    out.push("coreml")
+    out.push("webgpu")
+    out.push("cpu")
+    out
+}
+
+/// Resolve ONNX Runtime intra-op thread count clamped to `1..=16` (default `4`).
+pub fn resolve_ort_intra_threads(override_val: Option<str>) -> u32 {
+    if override_val is .Some(raw) {
+        let parsed = try {
+            std.num.parse_u64(raw.trim())?
+        } catch {
+            _ => 0u64,
+        }
+        if parsed >= 1 {
+            return std.num.clamp<u64>(parsed, 1, 16).to_u32()
+        }
+    }
+    4u32
+}
+
+priv fn ascii_lower_vis(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_unique_ep(mut xs: Vec<str>, ep: str) {
+    for x in xs {
+        if x == ep { return }
+    }
+    xs.push(ep.clone())
+}
+
+/// Return the dynamically loaded ONNX Runtime version (`""` if `libonnxruntime.so` is unavailable).
+pub fn onnx_runtime_version() -> str needs { aa_ffi.Native } {
+    aa_ffi.ort_version()
+}
+
+/// Safe RAII-style wrapper around a dynamically loaded ONNX Runtime session handle.
+@derive(Show)
+pub struct OnnxSession {
+    pub handle: u64
+    pub model_path: str
+    pub intra_threads: u32
+}
+
+/// Open an ONNX model session via lazy `dlopen` (`libonnxruntime.so`).
+pub fn OnnxSession.open(model_path: str, intra_threads: u32) -> OnnxSession needs { aa_ffi.Native } fails { VisionError } {
+    let threads = std.num.clamp<u32>(intra_threads, 1u32, 16u32)
+    let h = try {
+        aa_ffi.ort_session_new(model_path, threads)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX session load failed for ${model_path} (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Invalid ONNX model path: ${model_path}" },
+    }
+    OnnxSession { handle: h, model_path: model_path.clone(), intra_threads: threads }
+}
+
+/// Return input/output tensor metadata JSON for this open ONNX session.
+pub fn OnnxSession.info_json(s: OnnxSession) -> str needs { aa_ffi.Native } fails { VisionError } {
+    try {
+        aa_ffi.ort_session_info_json(s.handle)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX session info failed (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Closed ONNX session" },
+    }
+}
+
+/// Run a single-input single-output FP32 inference pass.
+pub fn OnnxSession.run_f32(
+    s: OnnxSession,
+    in_name: str,
+    in_shape: [i64],
+    in_data_bytes: [u8],
+    out_name: str,
+    max_out_bytes: u64,
+) -> aa_ffi.OrtRunOutput needs { aa_ffi.Native } fails { VisionError } {
+    try {
+        aa_ffi.ort_run_f32(s.handle, in_name, in_shape, in_data_bytes, out_name, max_out_bytes)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX inference failed (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Invalid ONNX run inputs" },
+    }
+}
+
+/// Release the native ONNX Runtime session handle.
+pub fn OnnxSession.close(mut s: OnnxSession) needs { aa_ffi.Native } {
+    if s.handle != 0u64 {
+        aa_ffi.ort_session_free(s.handle)
+        s.handle = 0u64
+    }
+}
+
+/// Verify an on-disk ONNX model file against an expected lowercase SHA-256 hex digest.
+pub fn verify_model_file_sha256(path: str, expected_sha256: str) -> bool needs { std.sys.Fs, aa_ffi.Native } fails { VisionError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail VisionError.ImageFailed { msg: "Failed to read model file: ${path}" },
+    }
+    let got = frame_sha256_hex(data)?
+    ascii_lower_vis(got) == ascii_lower_vis(expected_sha256.trim())
+}
+
+/// Metadata for an installed or missing ONNX model file inside a model directory.
+@derive(Show)
+pub struct ModelSlotStatus {
+    pub slot: str
+    pub filename: str
+    pub path: str
+    pub present: bool
+    pub size_bytes: u64 = 0
+}
+
+/// Inspect standard `agent-android` ONNX model slots in `model_dir` and return compact JSON.
+pub fn scan_model_dir_json(model_dir: str) -> str needs { std.sys.Fs, aa_ffi.Native } {
+    let ort_ver = onnx_runtime_version()
+    let slots: Vec<(str, str)> = [
+        ("aether_ui_detect", AETHER_UI_DETECT_FILENAME),
+        ("aether_ui_omega", AETHER_UI_OMEGA_FILENAME),
+        ("icon_detect", DEFAULT_ONNX_MODEL_FILENAME),
+        ("ppocr_det", PPOCR_DET_FILENAME),
+        ("ppocr_rec", PPOCR_REC_FILENAME),
+        ("ner_pii", NER_ONNX_MODEL_FILENAME),
+    ]
+    let out = "{\"onnx_runtime_available\":${!ort_ver.is_empty()},\"onnx_runtime_version\":\"${json_esc_vis(ort_ver)}\",\"model_dir\":\"${json_esc_vis(model_dir)}\",\"models\":["
+    let idx: u64 = 0
+    for pair in slots {
+        let (slot_name, fname) = pair
+        let full = if model_dir.ends_with("/") { "${model_dir}${fname}" } else { "${model_dir}/${fname}" }
+        let present = try {
+            std.sys.Fs.exists(full)?
+        } catch {
+            _ => false,
+        }
+        let sz: u64 = if present {
+            try {
+                let st = std.sys.Fs.stat(full)?
+                st.len
+            } catch {
+                _ => 0u64,
+            }
+        } else {
+            0u64
+        }
+        if idx > 0 { out.push(",") }
+        out.push("{\"slot\":\"${slot_name}\",\"filename\":\"${fname}\",\"path\":\"${json_esc_vis(full)}\",\"present\":${present},\"size_bytes\":${sz}}")
+        idx += 1
+    }
+    out.push("]}")
+    out
+}
+
+priv fn json_esc_vis(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Letterbox RGBA -> NCHW FP32 preprocessing & YOLO / AetherUI decoding + NMS
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct LetterboxSpec {
+    pub src_w: u32
+    pub src_h: u32
+    pub dst_w: u32
+    pub dst_h: u32
+    pub scale: f64
+    pub pad_x: u32
+    pub pad_y: u32
+}
+
+/// Compute aspect-ratio preserving letterbox parameters from `(src_w, src_h)` into `(dst_w, dst_h)`.
+pub fn compute_letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> LetterboxSpec {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return LetterboxSpec { src_w, src_h, dst_w, dst_h, scale: 1.0, pad_x: 0, pad_y: 0 }
+    }
+    let sx = dst_w.to_f64() / src_w.to_f64()
+    let sy = dst_h.to_f64() / src_h.to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    let scaled_w = (src_w.to_f64() * scale).round().to_u32()
+    let scaled_h = (src_h.to_f64() * scale).round().to_u32()
+    let pad_x = if dst_w > scaled_w { (dst_w - scaled_w) / 2u32 } else { 0u32 }
+    let pad_y = if dst_h > scaled_h { (dst_h - scaled_h) / 2u32 } else { 0u32 }
+    LetterboxSpec { src_w, src_h, dst_w, dst_h, scale, pad_x, pad_y }
+}
+
+/// Preprocess an RGBA `image.Image` into a letterboxed `[1, 3, dst_h, dst_w]` NCHW FP32 LE byte buffer
+/// normalized to `[0.0, 1.0]` with `114/255` YOLO letterbox padding.
+pub fn preprocess_rgba_letterbox_nchw(
+    img: image.Image,
+    dst_w: u32,
+    dst_h: u32,
+) -> (LetterboxSpec, Vec<u8>) fails { VisionError } {
+    if img.w == 0 || img.h == 0 || dst_w == 0 || dst_h == 0 {
+        fail VisionError.InvalidInput { msg: "Zero image or target dimension for letterbox" }
+    }
+    let spec = compute_letterbox(img.w, img.h, dst_w, dst_h)
+    let plane = dst_w.to_u64() * dst_h.to_u64()
+    let pad_f: f64 = 114.0 / 255.0
+    let pad_val = pad_f.to_f32().to_bits()
+    let r_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let g_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let b_plane = std.bytes.Bytes.with_capacity(plane * 4)
+
+    let scaled_w = (img.w.to_f64() * spec.scale).round().to_u32()
+    let scaled_h = (img.h.to_f64() * spec.scale).round().to_u32()
+    let inv_scale = if spec.scale > 0.0 { 1.0 / spec.scale } else { 1.0 }
+
+    for dy in 0u32..dst_h {
+        let in_y = dy >= spec.pad_y && dy < (spec.pad_y + scaled_h)
+        let sy_u64 = if in_y {
+            let raw_sy = ((dy - spec.pad_y).to_f64() * inv_scale).to_u64()
+            if raw_sy >= img.h.to_u64() { img.h.to_u64() - 1 } else { raw_sy }
+        } else {
+            0u64
+        }
+        let row_base = sy_u64 * img.w.to_u64() * 4
+
+        for dx in 0u32..dst_w {
+            if in_y && dx >= spec.pad_x && dx < (spec.pad_x + scaled_w) {
+                let raw_sx = ((dx - spec.pad_x).to_f64() * inv_scale).to_u64()
+                let sx_u64 = if raw_sx >= img.w.to_u64() { img.w.to_u64() - 1 } else { raw_sx }
+                let off = row_base + sx_u64 * 4
+                let rf = (img.pixels[off].to_f64() / 255.0).to_f32()
+                let gf = (img.pixels[off + 1].to_f64() / 255.0).to_f32()
+                let bf = (img.pixels[off + 2].to_f64() / 255.0).to_f32()
+                r_plane.push_u32_le(rf.to_bits())
+                g_plane.push_u32_le(gf.to_bits())
+                b_plane.push_u32_le(bf.to_bits())
+            } else {
+                r_plane.push_u32_le(pad_val)
+                g_plane.push_u32_le(pad_val)
+                b_plane.push_u32_le(pad_val)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(plane * 12)
+    out.push_bytes(r_plane.view_of())
+    out.push_bytes(g_plane.view_of())
+    out.push_bytes(b_plane.view_of())
+    (spec, out.into_vec())
+}
+
+@derive(Copy, Show)
+pub struct RawYoloDet {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub conf: f64
+    pub class_id: u32
+}
+
+priv fn read_f32_le_as_f64(buf: [u8], elem_idx: u64) -> f64 {
+    let bits = std.bytes.load_u32_le(buf, elem_idx * 4)
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn semantic_role_for_class(num_classes: u64, class_id: u32) -> str {
+    if num_classes == 10 {
+        if class_id == 0u32 { return "button" }
+        if class_id == 1u32 { return "icon_button" }
+        if class_id == 2u32 { return "nav_back_close" }
+        if class_id == 3u32 { return "search_field" }
+        if class_id == 4u32 { return "switch" }
+        if class_id == 5u32 { return "tab" }
+        if class_id == 6u32 { return "list_row" }
+        if class_id == 7u32 { return "keyboard_key" }
+        if class_id == 8u32 { return "media_map_control" }
+        if class_id == 9u32 { return "chip_or_link" }
+    }
+    "ui_element"
+}
+
+/// Decode a YOLOv8/v9/AetherUI FP32 output tensor with shape `[1, 4+C, N]` (channel-first)
+/// OR `[1, N, 4+C]` (anchor-first) into unletterboxed, NMS-filtered `UiElement`s.
+pub fn decode_yolo_detections(
+    shape: [i64],
+    data_bytes: [u8],
+    spec: LetterboxSpec,
+    conf_thresh: f64,
+    iou_thresh: f64,
+    max_dets: u64,
+) -> Vec<UiElement> fails { VisionError } {
+    if shape.len != 3 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 {
+        fail VisionError.InvalidInput { msg: "Expected 3D YOLO output tensor [1, D1, D2]" }
+    }
+    let d1 = shape[1].to_u64()
+    let d2 = shape[2].to_u64()
+    let total_elems = d1 * d2
+    if data_bytes.len < total_elems * 4 {
+        fail VisionError.InvalidInput { msg: "Truncated YOLO FP32 output buffer" }
+    }
+
+    // Channel-first [1, 4+C, N] when (d1 <= d2 && d1 >= 5) or (d2 < 5 && d1 >= 5)
+    let channel_first = if d2 < 5 && d1 >= 5 { true } else if d1 < 5 && d2 >= 5 { false } else { d1 <= d2 }
+    let channels = if channel_first { d1 } else { d2 }
+    let num_anchors = if channel_first { d2 } else { d1 }
+    if channels < 5 {
+        fail VisionError.InvalidInput { msg: "YOLO tensor must have >= 5 channels (cx,cy,w,h,cls...)" }
+    }
+    let num_classes = channels - 4
+    let inv_scale = if spec.scale > 0.0 { 1.0 / spec.scale } else { 1.0 }
+
+    let cands: Vec<RawYoloDet> = []
+    for a in 0u64..num_anchors {
+        let best_conf = 0.0
+        let best_cls: u32 = 0u32
+        for c in 0u64..num_classes {
+            let idx = if channel_first { (4 + c) * num_anchors + a } else { a * channels + (4 + c) }
+            let sc = read_f32_le_as_f64(data_bytes, idx)
+            if sc > best_conf {
+                best_conf = sc
+                best_cls = c.to_u32()
+            }
+        }
+        if best_conf < conf_thresh { continue }
+
+        let cx_idx = if channel_first { a } else { a * channels }
+        let cy_idx = if channel_first { num_anchors + a } else { a * channels + 1 }
+        let bw_idx = if channel_first { 2 * num_anchors + a } else { a * channels + 2 }
+        let bh_idx = if channel_first { 3 * num_anchors + a } else { a * channels + 3 }
+
+        let cx = read_f32_le_as_f64(data_bytes, cx_idx)
+        let cy = read_f32_le_as_f64(data_bytes, cy_idx)
+        let bw = read_f32_le_as_f64(data_bytes, bw_idx)
+        let bh = read_f32_le_as_f64(data_bytes, bh_idx)
+        if bw <= 1.0 || bh <= 1.0 { continue }
+
+        let x1 = std.f64.clamp((cx - bw * 0.5 - spec.pad_x.to_f64()) * inv_scale, 0.0, spec.src_w.to_f64())
+        let y1 = std.f64.clamp((cy - bh * 0.5 - spec.pad_y.to_f64()) * inv_scale, 0.0, spec.src_h.to_f64())
+        let x2 = std.f64.clamp((cx + bw * 0.5 - spec.pad_x.to_f64()) * inv_scale, 0.0, spec.src_w.to_f64())
+        let y2 = std.f64.clamp((cy + bh * 0.5 - spec.pad_y.to_f64()) * inv_scale, 0.0, spec.src_h.to_f64())
+        if x2 <= x1 + 1.0 || y2 <= y1 + 1.0 { continue }
+
+        cands.push(RawYoloDet { x1, y1, x2, y2, conf: best_conf, class_id: best_cls })
+    }
+
+    // Sort candidates descending by confidence (simple insertion sort — N after thresholding is small)
+    for i in 1u64..cands.len() {
+        let key = cands[i]
+        let j = i
+        while j > 0 && cands[j - 1].conf < key.conf {
+            cands[j] = cands[j - 1]
+            j -= 1
+        }
+        cands[j] = key
+    }
+
+    // Class-agnostic greedy IoU NMS
+    let kept: Vec<UiElement> = []
+    let cap = if max_dets == 0 { 100u64 } else { max_dets }
+    for cand in cands {
+        if kept.len() >= cap { break }
+        let bx = cand.x1.round().to_i64()
+        let by = cand.y1.round().to_i64()
+        let bw = (cand.x2 - cand.x1).round().to_i64()
+        let bh = (cand.y2 - cand.y1).round().to_i64()
+        let bbox = BBox.new(bx, by, bw, bh)
+
+        let suppressed = false
+        for prev in kept {
+            if BBox.iou(bbox, prev.bounds) >= iou_thresh {
+                suppressed = true
+                break
+            }
+        }
+        if suppressed { continue }
+
+        let idx_num = kept.len() + 1
+        let role = semantic_role_for_class(num_classes, cand.class_id)
+        kept.push(UiElement {
+            ref_id: "@v${idx_num}",
+            label: role.clone(),
+            role,
+            bounds: bbox,
+            source: "onnx",
+            confidence: cand.conf,
+            clickable: true,
+            enabled: true,
+        })
+    }
+    kept
+}
+
+/// End-to-end ONNX UI detection: letterbox RGBA image -> run ONNX session -> YOLO decode + NMS.
+pub fn detect_ui_elements_onnx(
+    sess: OnnxSession,
+    img: image.Image,
+    in_name: str,
+    out_name: str,
+    target_w: u32,
+    target_h: u32,
+    conf_thresh: f64,
+    iou_thresh: f64,
+) -> Vec<UiElement> needs { aa_ffi.Native } fails { VisionError } {
+    let (spec, tensor_bytes) = preprocess_rgba_letterbox_nchw(img, target_w, target_h)?
+    let in_shape: Vec<i64> = [1i64, 3i64, target_h.to_i64(), target_w.to_i64()]
+    // Up to 8 MiB output buffer (enough for [1, 14, 12096] FP32)
+    let out = sess.run_f32(in_name, in_shape, tensor_bytes, out_name, 8388608u64)?
+    decode_yolo_detections(out.shape, out.data_bytes, spec, conf_thresh, iou_thresh, 100u64)?
+}

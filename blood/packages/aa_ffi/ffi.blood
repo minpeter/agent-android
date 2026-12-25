@@ -1,5 +1,6 @@
-/// Audited C-FFI service bindings for OpenSSL (`libcrypto`/`libssl`), `libusb-1.0`,
-/// and FFmpeg `libavcodec`. Zero `std.Unsafe` in Blood code; zero unaudited Blood crypto/TLS.
+/// Audited C-FFI service bindings for OpenSSL (`libcrypto`/`libssl`), `libusb-1.0` (`dlopen`),
+/// FFmpeg `libavcodec` (`dlopen`), ONNX Runtime (`dlopen`), and vendored QuickJS-NG.
+/// Zero `std.Unsafe` in Blood code; zero unaudited Blood crypto/TLS.
 namespace aa_ffi;
 
 @derive(Copy, Eq, Show)
@@ -8,10 +9,12 @@ pub enum FfiError {
     TlsFailed { code: i32 }
     UsbFailed { code: i32 }
     VideoFailed { code: i32 }
+    ScriptFailed { code: i32 }
+    OnnxFailed { code: i32 }
     InvalidInput
 }
 
-pub extern service Native {
+pub shareable extern service Native {
     fn crypto_sha256(data: [u8], mut out: [u8]) -> i32 = "aa_crypto_sha256";
     fn crypto_sha1(data: [u8], mut out: [u8]) -> i32 = "aa_crypto_sha1";
     fn crypto_rand_bytes(mut out: [u8]) -> i32 = "aa_crypto_rand_bytes";
@@ -82,6 +85,33 @@ pub extern service Native {
         mut out_dims: [u8],
         mut rgb_out: [u8],
     ) -> i32 = "aa_video_h264_decode_rgb24";
+
+    fn qjs_version(mut out: [u8]) -> i32 = "aa_qjs_version";
+    fn qjs_eval(
+        code: [u8],
+        args_json: [u8],
+        ipc_sock: [u8],
+        allow_control: u32,
+        max_mem_bytes: u64,
+        max_stack_bytes: u64,
+        max_cpu_ms: u64,
+        max_host_calls: u32,
+        mut out: [u8],
+    ) -> i32 = "aa_qjs_eval";
+
+    fn ort_version(mut out: [u8]) -> i32 = "aa_ort_version";
+    fn ort_session_new(model_path: [u8], intra_threads: u32) -> u64 = "aa_ort_session_new";
+    fn ort_session_free(handle: u64) -> () = "aa_ort_session_free";
+    fn ort_session_info_json(handle: u64, mut out: [u8]) -> i32 = "aa_ort_session_info_json";
+    fn ort_run_f32(
+        handle: u64,
+        in_name: [u8],
+        in_shape_le: [u8],
+        in_data_bytes: [u8],
+        out_name: [u8],
+        mut out_shape_le: [u8],
+        mut out_data_bytes: [u8],
+    ) -> i32 = "aa_ort_run_f32";
 }
 
 /// Safe hex encoder (lowercase) for digests and keys.
@@ -220,4 +250,152 @@ pub fn usb_discover_aoa_json() -> str needs { Native } fails { FfiError } {
     out.truncate(rc.to_u64())
     let b = std.bytes.Bytes.from_vec(move out)
     try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+/// Return embedded QuickJS-NG engine version string.
+pub fn qjs_version() -> str needs { Native } fails { FfiError } {
+    let out = std.Vec.with_capacity<u8>(64)
+    for _ in 0..64 { out.push(0u8) }
+    let rc = Native.qjs_version(mut out)
+    if rc <= 0 { fail FfiError.ScriptFailed { code: rc } }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Evaluate a synchronous JS script inside the sandboxed QuickJS-NG runtime.
+/// Returns compact single-line JSON (`{"ok":true,"value":...,"logs":[...],"host_calls":N,"elapsed_ms":M}`
+/// or `{"ok":false,"code":"...","message":"...","logs":[...],"host_calls":N,"elapsed_ms":M}`).
+pub fn qjs_eval(
+    code: str,
+    args_json: str,
+    ipc_sock: str,
+    allow_control: bool,
+    max_mem_bytes: u64,
+    max_stack_bytes: u64,
+    max_cpu_ms: u64,
+    max_host_calls: u32,
+) -> str needs { Native } fails { FfiError } {
+    let cap: u64 = 1048576
+    let out = std.Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { out.push(0u8) }
+    let ctrl: u32 = if allow_control { 1u32 } else { 0u32 }
+    let rc = Native.qjs_eval(
+        code,
+        args_json,
+        ipc_sock,
+        ctrl,
+        max_mem_bytes,
+        max_stack_bytes,
+        max_cpu_ms,
+        max_host_calls,
+        mut out,
+    )
+    if rc < 0 { fail FfiError.ScriptFailed { code: rc } }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"code\":\"SCRIPT_UTF8\",\"message\":\"non-utf8 output\"}" }
+}
+
+/// Return dynamically loaded ONNX Runtime version string, or empty string if unavailable.
+pub fn ort_version() -> str needs { Native } {
+    let out = std.Vec.with_capacity<u8>(64)
+    for _ in 0..64 { out.push(0u8) }
+    let rc = Native.ort_version(mut out)
+    if rc <= 0 { return "" }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Open an ONNX Runtime session from a model file path via lazy `dlopen`.
+pub fn ort_session_new(model_path: str, intra_threads: u32) -> u64 needs { Native } fails { FfiError } {
+    if model_path.len() == 0 { fail FfiError.InvalidInput }
+    let h = Native.ort_session_new(model_path, intra_threads)
+    if h == 0u64 { fail FfiError.OnnxFailed { code: -1 } }
+    h
+}
+
+/// Release an ONNX Runtime session handle.
+pub fn ort_session_free(handle: u64) needs { Native } {
+    if handle != 0u64 {
+        Native.ort_session_free(handle)
+    }
+}
+
+/// Inspect input/output tensor metadata of an open ONNX session as JSON.
+pub fn ort_session_info_json(handle: u64) -> str needs { Native } fails { FfiError } {
+    if handle == 0u64 { fail FfiError.InvalidInput }
+    let out = std.Vec.with_capacity<u8>(8192)
+    for _ in 0..8192 { out.push(0u8) }
+    let rc = Native.ort_session_info_json(handle, mut out)
+    if rc < 0 { fail FfiError.OnnxFailed { code: rc } }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Output of a single FP32 ONNX Runtime inference pass.
+pub struct OrtRunOutput {
+    pub shape: Vec<i64>,
+    pub data_bytes: Vec<u8>,
+}
+
+fn push_i64_le(mut buf: Vec<u8>, v: i64) {
+    let u = v.to_u64()
+    for _ in 0..8 {
+        buf.push((u & 0xFFu64).to_u8())
+        u = u >> 8
+    }
+}
+
+fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    let u = 0u64
+    for i in 0..8 {
+        u = u | (buf[off + i].to_u64() << (i * 8))
+    }
+    u.to_i64()
+}
+
+/// Run a single-input single-output FP32 inference pass on an open ONNX session.
+pub fn ort_run_f32(
+    handle: u64,
+    in_name: str,
+    in_shape: [i64],
+    in_data_bytes: [u8],
+    out_name: str,
+    max_out_bytes: u64,
+) -> OrtRunOutput needs { Native } fails { FfiError } {
+    if handle == 0u64 || in_shape.len() == 0 || max_out_bytes == 0 {
+        fail FfiError.InvalidInput
+    }
+    let shape_buf = std.Vec.with_capacity<u8>(in_shape.len() * 8)
+    for d in in_shape {
+        push_i64_le(mut shape_buf, d)
+    }
+    let out_shape_buf = std.Vec.with_capacity<u8>(72)
+    for _ in 0..72 { out_shape_buf.push(0u8) }
+    let out_data = std.Vec.with_capacity<u8>(max_out_bytes)
+    for _ in 0..max_out_bytes { out_data.push(0u8) }
+
+    let rc = Native.ort_run_f32(
+        handle,
+        in_name,
+        shape_buf,
+        in_data_bytes,
+        out_name,
+        mut out_shape_buf,
+        mut out_data,
+    )
+    if rc < 0 { fail FfiError.OnnxFailed { code: rc } }
+    out_data.truncate(rc.to_u64())
+
+    let out_rank = read_i64_le(out_shape_buf, 0)
+    let dims = std.Vec.new<i64>()
+    if out_rank > 0 && out_rank <= 8 {
+        for i in 0..out_rank.to_u64() {
+            dims.push(read_i64_le(out_shape_buf, (i + 1) * 8))
+        }
+    }
+    OrtRunOutput { shape: move dims, data_bytes: move out_data }
 }

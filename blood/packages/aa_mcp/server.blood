@@ -324,7 +324,7 @@ priv fn McpServer.dispatch_tool_call(
     mut s: McpServer,
     raw_name: str,
     args_json: str,
-) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
     let suffix = mcp_ascii_lower(strip_tool_prefix(raw_name, s.prefix))
 
     // 1. Strict OPERATOR_ONLY rejection before any dispatch or daemon proxy
@@ -415,33 +415,40 @@ priv fn McpServer.dispatch_tool_call(
         return out.into_str_lossy()
     }
 
-    // 4. QuickJS synchronous script validation & monotonic read-only clamping
+    // 4. Embedded QuickJS-NG synchronous script execution & monotonic read-only clamping
     if suffix == "script" {
         if doc_bool(root, "list_only", false) {
-            return "{\"ok\":true,\"scripts\":[]}"
+            return aa_core.list_builtin_scripts_json()
         }
         if doc_opt_str(root, "show") is .Some(name) {
-            fail aa_core.CoreError.coded("SCRIPT_NOT_FOUND", "No saved script named '${name}'.")
+            return aa_core.show_builtin_script_json(name)?
         }
         let code = doc_str(root, "code", doc_str(root, "script", ""))
         if code.trim().is_empty() {
-            fail aa_core.CoreError.coded("INVALID_PARAMS", "script requires non-empty 'code' (or 'list_only': true).")
+            if doc_opt_str(root, "name") is .Some(bname) {
+                let .Some(sc) = aa_core.find_builtin_script(bname) else {
+                    fail aa_core.CoreError.coded("SCRIPT_NOT_FOUND", "No saved script named '${bname}'.")
+                }
+                code = sc.source
+            }
         }
-        aa_core.validate_script_source(code)?
-        if !s.client.policy.allow_control && script_contains_mutating_call(code) {
-            fail aa_core.CoreError.policy_with_hint(
-                "CONTROL_DISABLED",
-                "Script attempts mutating device calls in a read-only session (allow_control=false).",
-                "Re-run with --allow-control or use read-only android.* APIs.",
-            )
+        if code.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "script requires non-empty 'code' (or 'name' / 'list_only': true).")
         }
-        let out = std.bytes.Bytes.with_capacity(192)
-        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"sync_validated\":true,\"allow_control\":")
-        out.push_str(if s.client.policy.allow_control { "true" } else { "false" })
-        out.push_str(",\"code_bytes\":")
-        out.push_u64(code.len())
-        out.push_byte('}')
-        return out.into_str_lossy()
+        let script_args_json = if root.get("args") is .Some(an) {
+            if an.is_null() { "{}" } else { an.encode() }
+        } else {
+            "{}"
+        }
+        let max_cpu_ms = doc_opt_u64(root, "timeout_ms") ?? (doc_opt_u64(root, "max_cpu_ms") ?? 15000u64)
+        let max_host_calls = doc_opt_u64(root, "max_host_calls") ?? 128u64
+        return s.client.run_script_json(
+            code,
+            script_args_json,
+            max_cpu_ms,
+            max_host_calls.to_u32(),
+            s.daemon_endpoint.clone(),
+        )?
     }
 
     // 5. Push / Pull with path traversal & confinement enforcement
@@ -889,7 +896,7 @@ priv fn McpServer.dispatch_tool_call(
 pub fn McpServer.handle_json_line(
     mut s: McpServer,
     line: str,
-) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
     let trimmed = line.trim()
     if trimmed.is_empty() {
         return .None
@@ -1190,7 +1197,7 @@ priv fn write_stdio_line(resp: str, mut out_buf: std.bytes.Bytes) needs { std.sy
 /// using reusable `std.bytes.Bytes` buffers until EOF.
 pub fn McpServer.run_stdio(
     mut s: McpServer,
-) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
     let pending = std.bytes.Bytes.with_capacity(4096)
     let chunk = std.bytes.Bytes.with_capacity(4096)
     let out_buf = std.bytes.Bytes.with_capacity(4096)
@@ -1412,7 +1419,7 @@ pub fn McpServer.serve_http_loopback(
     port: u16,
     bearer_token: str,
     max_requests: u64,
-) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
     let addr = resolve_loopback_socket_addr(host, port)?
     if bearer_token.trim().is_empty() {
         fail aa_core.CoreError.policy("INVALID_PARAMS", "bearer_token must not be empty for HTTP MCP transport.")

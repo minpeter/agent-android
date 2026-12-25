@@ -138,7 +138,7 @@ test "06 protocol version negotiation echoes supported versions and defaults to 
 }
 
 test "07 initialize notifications/initialized ping and tools/list compact single-line" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-init-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(false, tmp.path(), .None)
@@ -178,7 +178,7 @@ test "07 initialize notifications/initialized ping and tools/list compact single
 }
 
 test "08 resources/list and resources/read return live-mirror MCP app" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-res-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(false, tmp.path(), .None)
@@ -208,7 +208,7 @@ test "08 resources/list and resources/read return live-mirror MCP app" {
 }
 
 test "09 invalid json and unknown method return JSON-RPC errors" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-err-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(false, tmp.path(), .None)
@@ -230,7 +230,7 @@ test "09 invalid json and unknown method return JSON-RPC errors" {
 // ---------------------------------------------------------------------------
 
 test "10 tools/call android_status and android_observe succeed read-only" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-obs-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(false, tmp.path(), .None)
@@ -253,7 +253,7 @@ test "10 tools/call android_status and android_observe succeed read-only" {
 }
 
 test "11 tools/call android_act refused when read-only and allowed when control enabled" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-act-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
 
@@ -277,7 +277,7 @@ test "11 tools/call android_act refused when read-only and allowed when control 
 }
 
 test "12 tools/call android_script rejects async function and Promise with SCRIPT_ASYNC_UNSUPPORTED" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-scr-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(true, tmp.path(), .None)
@@ -301,12 +301,13 @@ test "12 tools/call android_script rejects async function and Promise with SCRIP
         }
         assert_single_line_json(r3)
         assert r3.contains("\"isError\":false")
-        assert r3.contains("sync_validated")
+        assert r3.contains("host_calls")
+        assert r3.contains("mock")
     }
 }
 
 test "13 tools/call android_script clamps mutating script in read-only session" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-scr-ro-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let ro = make_test_server(false, tmp.path(), .None)
@@ -321,7 +322,7 @@ test "13 tools/call android_script clamps mutating script in read-only session" 
 }
 
 test "14 tools/call rejects resume estop_clear and quarantine_clear with OPERATOR_ONLY" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-op-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(true, tmp.path(), .None)
@@ -351,7 +352,7 @@ test "14 tools/call rejects resume estop_clear and quarantine_clear with OPERATO
 }
 
 test "15 tools/call android_push rejects path traversal and unsafe remote roots" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-push-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(true, tmp.path(), .None)
@@ -379,7 +380,7 @@ test "15 tools/call android_push rejects path traversal and unsafe remote roots"
 }
 
 test "16 tools/call fill_secret requires held control lock and never cold-auto-acquires" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-sec-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(true, tmp.path(), .None)
@@ -409,7 +410,7 @@ test "16 tools/call fill_secret requires held control lock and never cold-auto-a
 }
 
 test "17 tools/call eval batch dnd flow visual_assert manage_workflows" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-mcp-misc-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let srv = make_test_server(true, tmp.path(), .None)
@@ -518,7 +519,7 @@ test "20 loopback redirect URI validation accepts loopback HTTP and rejects remo
 // ---------------------------------------------------------------------------
 
 test "21 run_stdio processes multiple lines and exits cleanly on EOF" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {
             let tmp = std.test.TempDir.with_prefix("aa-mcp-stdio-")?
             defer { std.test.TempDir.close_quiet(move tmp) }

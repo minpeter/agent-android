@@ -785,16 +785,33 @@ pub fn AndroidClient.act_json(
     out.into_str_lossy()
 }
 
-/// Run host & optional device diagnostics (including audited OpenSSL self-check via `aa_ffi.sha256_hex`).
+/// Run host & optional device diagnostics (OpenSSL, QuickJS-NG, ONNX Runtime, Helper DEX, ADB).
 pub fn AndroidClient.doctor_json(
     c: AndroidClient,
     device_checks: bool,
-) -> str needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
     let crypto_ok = try {
         let h = aa_ffi.sha256_hex("ok")?
         h == "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df"
     } catch {
         _ => false,
+    }
+    let qjs_ver = try {
+        aa_ffi.qjs_version()?
+    } catch {
+        _ => "",
+    }
+    let ort_ver = aa_vision.onnx_runtime_version()
+    let helper_present = false
+    let helper_sha_ok = false
+    if aa_protocol.resolve_helper_dex_path() is .Some(dex_p) {
+        helper_present = true
+        helper_sha_ok = try {
+            let (ok, _, _) = aa_protocol.verify_helper_dex_file(dex_p)?
+            ok
+        } catch {
+            _ => false,
+        }
     }
     let adb_ok = if !device_checks {
         true
@@ -808,15 +825,250 @@ pub fn AndroidClient.doctor_json(
             _ => false,
         }
     }
-    let out = std.bytes.Bytes.with_capacity(256)
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('{')
     json_push_kv_bool(mut out, false, "ok", crypto_ok && adb_ok)
     json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
     json_push_kv_bool(mut out, true, "openssl_ffi_ok", crypto_ok)
+    json_push_kv_str(mut out, true, "quickjs_version", qjs_ver)
+    json_push_kv_bool(mut out, true, "onnx_runtime_available", !ort_ver.is_empty())
+    json_push_kv_str(mut out, true, "onnx_runtime_version", ort_ver)
+    json_push_kv_bool(mut out, true, "helper_dex_present", helper_present)
+    json_push_kv_bool(mut out, true, "helper_dex_sha256_ok", helper_sha_ok)
     json_push_kv_bool(mut out, true, "device_checks", device_checks)
     json_push_kv_bool(mut out, true, "adb_reachable", adb_ok)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// Resolve the ONNX models directory (`override` -> `AGENT_ANDROID_MODEL_DIR` -> `$HOME/.cache/agent-android/models`)
+/// and return compact JSON describing installed ONNX models + ONNX Runtime availability.
+pub fn models_status_json(model_dir_override: Option<str>) -> str needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    let dir = match model_dir_override {
+        .Some(d) if !d.trim().is_empty() => d.trim(),
+        _ => {
+            if std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") is .Some(ed) {
+                if !ed.trim().is_empty() { ed.trim() } else { default_models_dir() }
+            } else {
+                default_models_dir()
+            }
+        }
+    }
+    aa_vision.scan_model_dir_json(dir)
+}
+
+priv fn default_models_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "${home}/.cache/agent-android/models"
+}
+
+// ---------------------------------------------------------------------------
+// Embedded QuickJS-NG Synchronous Script Runtime & Built-in Scripts
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct BuiltinScript {
+    pub name: str
+    pub description: str
+    pub source: str
+}
+
+/// Built-in synchronous QuickJS scripts matching Rust `agent-android`.
+pub fn builtin_scripts() -> Vec<BuiltinScript> {
+    [
+        BuiltinScript {
+            name: "device-info",
+            description: "Read the connected Android device version, mode, and status summary.",
+            source: "const st = android.status(); ({ mode: st.mode, serial: st.serial, model: st.model, android_version: st.android_version, api_level: st.api_level });",
+        },
+        BuiltinScript {
+            name: "screen-summary",
+            description: "Read the foreground Accessibility tree and return top labels.",
+            source: "const r = android.read({}); const labels = (r.elements || []).filter(e => e.label).slice(0, (args && args.limit) || 20).map(e => ({ ref: e.ref, role: e.role, label: e.label })); ({ count: r.count, labels });",
+        },
+        BuiltinScript {
+            name: "tap-label",
+            description: "Find and tap an element matching args.label.",
+            source: "if (!args || !args.label) { throw new Error('args.label is required'); } android.tap(args.label);",
+        },
+    ]
+}
+
+/// Look up a built-in script by name.
+pub fn find_builtin_script(name: str) -> Option<BuiltinScript> {
+    let target = name.trim()
+    for sc in builtin_scripts() {
+        if sc.name == target {
+            return .Some(BuiltinScript {
+                name: sc.name.clone(),
+                description: sc.description.clone(),
+                source: sc.source.clone(),
+            })
+        }
+    }
+    .None
+}
+
+/// Return compact JSON listing built-in QuickJS scripts.
+pub fn list_builtin_scripts_json() -> str {
+    let all = builtin_scripts()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"scripts\":[")
+    for i in 0u64..all.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "name", all[i].name)
+        json_push_kv_str(mut out, true, "description", all[i].description)
+        json_push_kv_bool(mut out, true, "builtin", true)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Return compact JSON showing a single built-in QuickJS script including source.
+pub fn show_builtin_script_json(name: str) -> str fails { CoreError } {
+    let .Some(sc) = find_builtin_script(name) else {
+        fail CoreError.coded("SCRIPT_NOT_FOUND", "No saved script named '${name}'.")
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + sc.source.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "name", sc.name)
+    json_push_kv_str(mut out, true, "description", sc.description)
+    json_push_kv_str(mut out, true, "source", sc.source)
+    json_push_kv_bool(mut out, true, "builtin", true)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Execute a synchronous QuickJS-NG script with `android.*` / `phone.*` bound to either the
+/// live daemon UDS socket or an ephemeral in-process `0600` UDS bridge serving this `AndroidClient`.
+/// Enforces monotonic read-only `allow_control` clamping, memory/stack/CPU/host-call budgets,
+/// and synchronous-only execution (`SCRIPT_ASYNC_UNSUPPORTED`).
+pub fn AndroidClient.run_script_json(
+    mut c: AndroidClient,
+    code: str,
+    args_json: str,
+    max_cpu_ms: u64,
+    max_host_calls: u32,
+    daemon_ep: Option<str>,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { CoreError } {
+    validate_script_source(code)?
+    let eff_args = if args_json.trim().is_empty() { "{}" } else { args_json.trim() }
+    let eff_cpu = if max_cpu_ms == 0u64 { 15000u64 } else { std.num.clamp<u64>(max_cpu_ms, 50u64, 120000u64) }
+    let eff_calls = if max_host_calls == 0u32 { 128u32 } else { std.num.clamp<u32>(max_host_calls, 1u32, 1024u32) }
+    let allow_ctrl = c.policy.allow_control
+
+    let use_live_daemon: Option<str> = match daemon_ep {
+        .Some(ep) => if !ep.is_empty() && daemon_is_alive(ep) { .Some(ep.clone()) } else { .None },
+        .None => .None,
+    }
+
+    let raw_out = if use_live_daemon is .Some(live_ep) {
+        try {
+            aa_ffi.qjs_eval(
+                code,
+                eff_args,
+                live_ep,
+                allow_ctrl,
+                16777216u64,
+                262144u64,
+                eff_cpu,
+                eff_calls,
+            )?
+        } catch {
+            aa_ffi.FfiError.ScriptFailed { code: rc } => fail CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error (code ${rc})"),
+            _ => fail CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error"),
+        }
+    } else {
+        // Ephemeral 0600 UDS server on outer thread + QuickJS runner in structured scope
+        let rand_hex = try {
+            let rb = aa_ffi.rand_bytes(6u64)?
+            aa_ffi.hex_lower(rb)
+        } catch {
+            _ => "000000000001",
+        }
+        let eph_sock = "/tmp/aa-qjs-${rand_hex}.sock"
+        let eph_sock_cli = eph_sock.clone()
+        let code_cli = code.clone()
+        let args_cli = eff_args.clone()
+
+        let eval_res: Result<str, CoreError> = Result.Err<str, CoreError>(
+            CoreError.coded("SCRIPT_TASK_FAILED", "QuickJS runner did not complete."),
+        )
+        scope {
+            let runner = fork {
+                let ready = false
+                for _ in 0u64..600u64 {
+                    if daemon_is_alive(eph_sock_cli) {
+                        ready = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+                }
+                if !ready {
+                    Result.Err<str, CoreError>(CoreError.coded("SCRIPT_IPC_ERROR", "Ephemeral script IPC socket did not become ready."))
+                } else {
+                    let qres = try {
+                        Result.Ok<str, CoreError>(aa_ffi.qjs_eval(
+                            code_cli,
+                            args_cli,
+                            eph_sock_cli,
+                            allow_ctrl,
+                            16777216u64,
+                            262144u64,
+                            eff_cpu,
+                            eff_calls,
+                        )?)
+                    } catch {
+                        aa_ffi.FfiError.ScriptFailed { code: rc } => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error (code ${rc})")),
+                        _ => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error")),
+                    }
+                    let _ = try {
+                        let _ = call_ipc(eph_sock_cli, "daemon_stop", "{}")?
+                    } catch {
+                        _ => {}
+                    }
+                    qres
+                }
+            }
+            let _ = try {
+                let _ = serve_ipc_once_or_loop(eph_sock, mut c, 0u64)?
+            } catch {
+                _ => {}
+            }
+            let joined = try {
+                runner.join()?
+            } catch {
+                _ => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_TASK_FAILED", "QuickJS runner task failed.")),
+            }
+            eval_res = move joined
+        }
+        match eval_res {
+            .Ok(s) => s,
+            .Err(ce) => fail ce,
+        }
+    }
+
+    // Parse compact single-line result; convert ok:false into typed CoreError for exit-code parity
+    let parsed = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(raw_out)?)
+    } catch {
+        bad => Result.Err<std.json.Doc, std.json.Bad>(move bad),
+    }
+    if parsed is .Ok(doc) {
+        let root = doc.root()
+        if !param_bool(root, "ok", true) {
+            let err_code = param_str(root, "code", "SCRIPT_ERROR")
+            let err_msg = param_str(root, "message", "Script execution failed.")
+            if is_policy_error_code(err_code) {
+                fail CoreError.policy(err_code, err_msg)
+            }
+            fail CoreError.coded(err_code, err_msg)
+        }
+    }
+    raw_out
 }
 
 /// Run a non-mutating read-only QA smoke check (`observe` + `status` + `doctor`).
@@ -965,6 +1217,11 @@ pub fn AndroidClient.dispatch_rpc(
         let code = param_str(root, "code", "")
         validate_script_source(code)?
         return "{\"ok\":true,\"sync_safe\":true}"
+    }
+    if m == "models_status" {
+        let mdir = param_str(root, "model_dir", "")
+        let opt_dir: Option<str> = if mdir.is_empty() { .None } else { .Some(mdir) }
+        return models_status_json(opt_dir)
     }
     if m == "control_lock" || m == "android_control_lock" {
         let sub = ascii_lower(param_str(root, "action", "status"))

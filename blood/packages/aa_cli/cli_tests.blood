@@ -1,7 +1,7 @@
 namespace aa_cli;
 
 test "cli version and help return exit 0" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {
             let code_v = run_cli(["--version"])
             assert code_v == 0u8
@@ -20,7 +20,7 @@ test "cli version and help return exit 0" {
 }
 
 test "cli mock status observe and read-only act policy exit 3" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-cli-ro-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let dir = tmp.path()
@@ -48,7 +48,7 @@ test "cli mock status observe and read-only act policy exit 3" {
 }
 
 test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {
             let c1 = run_mcp_binary(["--print-tools", "--profile", "full"])
             assert c1 == 0u8
@@ -72,7 +72,7 @@ test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
 }
 
 test "cli stop and operator resume latch flow" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-cli-halt-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let dir = tmp.path()
@@ -94,12 +94,50 @@ test "cli stop and operator resume latch flow" {
 }
 
 test "cli script rejects async source with SCRIPT_ASYNC_UNSUPPORTED" {
-    provide { std.sys.Host, aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {
             let c = run_cli(["script", "--code", "async function f() {}"])
             assert c == 1u8
             let err = std.sys.Stdio.Capture.stderr_text()?
             assert err.contains("SCRIPT_ASYNC_UNSUPPORTED")
+        }
+    }
+}
+
+test "cli live quickjs script execution, builtin list/run, and models status" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-w2-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--list"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"device-info\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--run", "device-info"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"ok\":true")
+            assert o2.contains("\"mode\":\"mock\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--code", "android.tap(10, 20)"])
+            assert c3 == 3u8
+            let e3 = std.sys.Stdio.Capture.stderr_text()?
+            assert e3.contains("CONTROL_DISABLED")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c4 = run_cli(["models", "status"])
+            assert c4 == 0u8
+            let o4 = std.sys.Stdio.Capture.stdout_text()?
+            assert o4.contains("\"onnx_runtime_available\":")
+            assert o4.contains("\"models\":[")
         }
     }
 }

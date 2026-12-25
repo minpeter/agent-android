@@ -1,0 +1,170 @@
+/// Embedded clean-room `agent-android-helper.dex` verifier, `sync:` deployer, and `app_process`
+/// `--once` / forwarded-socket client (zero APK installation, SHA-256 pinned to rev 8).
+namespace aa_protocol;
+
+pub const HELPER_DEX_REV: u32 = 8u32
+pub const HELPER_V7_MIN_REV: u32 = 7u32
+pub const EMBEDDED_HELPER_DEX_SHA256: str =
+    "11461d2b8f2e3f6aaad46f922a9ae1127350a5aa9a1cb3da632cc410badd37db"
+pub const HELPER_REMOTE_DEX: str = "/data/local/tmp/agent-android-helper.dex"
+pub const HELPER_DEX_ENV: str = "AGENT_ANDROID_HELPER_DEX"
+
+/// Standard base64 encoder for passing UTF-8 JSON payloads to `AgentHelper --once`.
+pub fn base64_encode_std(data: [u8]) -> str {
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0 = data[i].to_u64()
+        let b1 = if i + 1 < n { data[i + 1].to_u64() } else { 0u64 }
+        let b2 = if i + 2 < n { data[i + 2].to_u64() } else { 0u64 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(alpha[(triple >> 18) & 0x3Fu64])
+        out.push_byte(alpha[(triple >> 12) & 0x3Fu64])
+        if i + 1 < n {
+            out.push_byte(alpha[(triple >> 6) & 0x3Fu64])
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2 < n {
+            out.push_byte(alpha[triple & 0x3Fu64])
+        } else {
+            out.push_byte('=')
+        }
+        i += 3
+    }
+    out.into_str_lossy()
+}
+
+/// Build the `app_process` `--once` invocation command with `--nice-name=agent-android-helper`.
+pub fn build_helper_once_shell_cmd(remote_dex: str, cmd: str, payload: str) -> str {
+    if payload.is_empty() {
+        "CLASSPATH=${remote_dex} app_process / --nice-name=${HELPER_NICE_NAME} ${HELPER_MAIN_CLASS} --once ${cmd}"
+    } else {
+        let b64 = base64_encode_std(payload)
+        "CLASSPATH=${remote_dex} app_process / --nice-name=${HELPER_NICE_NAME} ${HELPER_MAIN_CLASS} --once ${cmd} ${b64}"
+    }
+}
+
+/// Extract the last JSON object line `{...}` printed by `AgentHelper`.
+pub fn extract_helper_json_line(raw: str) -> str fails { ProtocolError } {
+    let lines = raw.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") {
+            return trimmed
+        }
+    }
+    fail ProtocolError.Parse { msg: "No JSON object line found in helper output" }
+}
+
+/// Verify a local `agent-android-helper.dex` file's SHA-256 against `EMBEDDED_HELPER_DEX_SHA256`
+/// using audited OpenSSL C-FFI (`aa_ffi.sha256_hex`).
+pub fn verify_helper_dex_file(local_path: str) -> (bool, str, u64) needs { std.sys.Fs, aa_ffi.Native } fails { ProtocolError } {
+    let bytes = try {
+        std.sys.Fs.read(local_path)?
+    } catch {
+        _ => fail ProtocolError.Io { msg: "Unable to read helper DEX at ${local_path}" },
+    }
+    let sz = bytes.len()
+    let digest = try {
+        aa_ffi.sha256_hex(bytes)?
+    } catch {
+        _ => fail ProtocolError.Crypto { msg: "OpenSSL sha256 failed for helper DEX" },
+    }
+    (digest == EMBEDDED_HELPER_DEX_SHA256, digest, sz)
+}
+
+/// Locate the clean-room `agent-android-helper.dex` on disk (env override or workspace asset path).
+pub fn resolve_helper_dex_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(HELPER_DEX_ENV) is .Some(env_p) {
+        let trimmed = env_p.trim()
+        if !trimmed.is_empty() && file_exists_proto(trimmed) {
+            return .Some(trimmed)
+        }
+    }
+    let candidates: Vec<str> = [
+        "crates/agent-android-protocol/assets/agent-android-helper.dex",
+        "../crates/agent-android-protocol/assets/agent-android-helper.dex",
+        "/home/minpeter/.t3/worktrees/agent-android/feat-blood-port-agent-a-91f324dfd3f9a612/crates/agent-android-protocol/assets/agent-android-helper.dex",
+    ]
+    for p in candidates {
+        if file_exists_proto(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn file_exists_proto(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+/// Clean-room `AgentHelper` controller backed by `AdbClient` (`sync:` push + `app_process`).
+@derive(Eq, Show)
+pub struct HelperDexClient {
+    pub adb: AdbClient
+    pub remote_dex: str = "/data/local/tmp/agent-android-helper.dex"
+}
+
+pub fn HelperDexClient.new(adb: AdbClient) -> HelperDexClient {
+    HelperDexClient {
+        adb: adb.clone(),
+        remote_dex: HELPER_REMOTE_DEX,
+    }
+}
+
+/// Ensure `/data/local/tmp/agent-android-helper.dex` matches `local_dex_path` (size check via
+/// `sync_stat`, then `sync_send` push if missing or mismatched).
+pub fn HelperDexClient.ensure_pushed(
+    h: HelperDexClient,
+    local_dex_path: str,
+) -> bool needs { std.sys.Net, std.sys.Fs, aa_ffi.Native } fails { ProtocolError } {
+    let bytes = try {
+        std.sys.Fs.read(local_dex_path)?
+    } catch {
+        _ => fail ProtocolError.Io { msg: "Cannot read helper DEX: ${local_dex_path}" },
+    }
+    let digest = try {
+        aa_ffi.sha256_hex(bytes)?
+    } catch {
+        _ => fail ProtocolError.Crypto { msg: "OpenSSL sha256 failed for helper DEX" },
+    }
+    if digest != EMBEDDED_HELPER_DEX_SHA256 {
+        fail ProtocolError.Crypto { msg: "Helper DEX SHA-256 mismatch: got ${digest}" }
+    }
+    let st = h.adb.sync_stat(h.remote_dex)?
+    if st.exists() && st.is_file() && st.size.to_u64() == bytes.len() {
+        return false
+    }
+    h.adb.sync_send(h.remote_dex, 0o644u32, bytes, 0u32)?
+    true
+}
+
+/// Execute a single `AgentHelper --once <cmd> [payload]` call and extract its JSON response line.
+pub fn HelperDexClient.run_once_json(
+    h: HelperDexClient,
+    cmd: str,
+    payload: str,
+) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let sh = build_helper_once_shell_cmd(h.remote_dex, cmd, payload)
+    let raw = h.adb.shell(sh)?
+    extract_helper_json_line(raw)?
+}
+
+/// Run a non-destructive read-only `ping` against the on-device Helper DEX (if already present).
+pub fn HelperDexClient.ping_once_json(h: HelperDexClient) -> str needs { std.sys.Net } fails { ProtocolError } {
+    h.run_once_json("ping", "")?
+}
+
+/// Run a read-only `dump_ax` against the on-device Helper DEX (returns raw JSON string).
+pub fn HelperDexClient.dump_ax_once_json(h: HelperDexClient) -> str needs { std.sys.Net } fails { ProtocolError } {
+    h.run_once_json("dump_ax", "")?
+}

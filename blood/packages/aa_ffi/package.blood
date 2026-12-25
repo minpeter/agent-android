@@ -1,11 +1,13 @@
 /// `aa_ffi`: Audited C-FFI boundary for `agent-android` in Blood.
 ///
-/// Links ONLY battle-tested native C libraries via narrow C11 shims (`aa_ffi_shim.c`):
+/// Links ONLY battle-tested native C libraries via narrow C11 shims:
 /// - OpenSSL (`libcrypto`, `libssl`): SHA-256, SHA-1, CSPRNG, RSA-2048 ADB keygen/sign/pubkey,
 ///   AES-256-GCM, HKDF-SHA256, ECDSA P-256 (ES256) verify, and TLS 1.3 client connections.
 ///   Zero unaudited Blood `std.crypto` / `pkg/tls` is ever used.
-/// - `libusb-1.0`: USB ADB (0xFF/0x42/0x01) and AOA OTG discovery, control & bulk transfers.
-/// - `libavcodec` (FFmpeg): H.264 Annex-B decoding to YUV420p / RGB24 frames.
+/// - `libusb-1.0` (`dlopen` lazy): USB ADB (0xFF/0x42/0x01) and AOA OTG discovery, control & bulk.
+/// - `libavcodec` (`dlopen` lazy): H.264 Annex-B decoding to YUV420p / RGB24 frames.
+/// - `libonnxruntime` (`dlopen` lazy): ONNX Runtime C API v17+ FP32 vision model inference.
+/// - QuickJS-NG (vendored MIT C11 core): Synchronous sandboxed `android.*`/`phone.*` scripting.
 Package {
     name: "aa_ffi"
     src: "."
@@ -38,20 +40,36 @@ Package {
             "aa_video_h264_decoder_new",
             "aa_video_h264_decoder_free",
             "aa_video_h264_decode_rgb24",
+            "aa_qjs_version",
+            "aa_qjs_eval",
+            "aa_ort_version",
+            "aa_ort_session_new",
+            "aa_ort_session_free",
+            "aa_ort_session_info_json",
+            "aa_ort_run_f32",
         ]
         linux: Link {
-            c_sources: ["aa_ffi_shim.c"]
+            c_sources: [
+                "aa_ffi_shim.c",
+                "aa_ffi_qjs.c",
+                "aa_ffi_ort.c",
+                "quickjs/quickjs.c",
+                "quickjs/dtoa.c",
+                "quickjs/libregexp.c",
+                "quickjs/libunicode.c",
+            ]
             c_flags: [
                 "-std=c11",
                 "-O2",
-                "-Wall",
-                "-Wextra",
+                "-D_GNU_SOURCE",
                 "-Wno-unused-parameter",
                 "-Wno-deprecated-declarations",
+                "-Wno-sign-compare",
+                "-Wno-implicit-fallthrough",
                 "-I/usr/include/libusb-1.0",
                 "-I/usr/include/x86_64-linux-gnu",
             ]
-            libs: ["ssl", "crypto", "dl"]
+            libs: ["ssl", "crypto", "dl", "m"]
         }
     }
 }

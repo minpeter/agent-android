@@ -588,3 +588,104 @@ test "execute vision dag multi step branching and max steps guard" {
     assert !cyc_res.succeeded
     assert cyc_res.steps == 3
 }
+
+test "onnx ep cascade, letterbox preprocessing, yolo decoder and nms" {
+    assert normalize_ep_name("CUDAExecutionProvider") == .Some("cuda")
+    assert normalize_ep_name("dml") == .Some("directml")
+    assert normalize_ep_name("bogus").is_none()
+
+    let ep_default = execution_provider_cascade(.None)
+    assert ep_default.len() == 5
+    assert ep_default[0] == "cuda"
+    assert ep_default[4] == "cpu"
+
+    let ep_custom = execution_provider_cascade(.Some("dnnl, invalid, cuda"))
+    assert ep_custom.len() == 3
+    assert ep_custom[0] == "dnnl"
+    assert ep_custom[1] == "cuda"
+    assert ep_custom[2] == "cpu"
+
+    assert resolve_ort_intra_threads(.None) == 4u32
+    assert resolve_ort_intra_threads(.Some("99")) == 16u32
+    assert resolve_ort_intra_threads(.Some("2")) == 2u32
+
+    // Letterbox 1080x2400 -> 640x640
+    let lb = compute_letterbox(1080u32, 2400u32, 640u32, 640u32)
+    assert lb.pad_y == 0u32
+    assert lb.pad_x > 150u32
+
+    let small_px: Vec<u8> = Vec.with_capacity(4 * 4 * 4)
+    for _ in 0..16 {
+        small_px.push(255u8)
+        small_px.push(128u8)
+        small_px.push(0u8)
+        small_px.push(255u8)
+    }
+    let small_img = image.Image { w: 4u32, h: 4u32, pixels: move small_px }
+    let (sp, nchw) = preprocess_rgba_letterbox_nchw(small_img, 8u32, 8u32)?
+    assert sp.scale == 2.0
+    assert nchw.len() == 3 * 8 * 8 * 4
+
+    // Synthetic channel-first YOLO tensor [1, 5, 3] with 2 overlapping boxes + 1 distinct box
+    let buf = std.bytes.Bytes.with_capacity(5 * 3 * 4)
+    let vals: Vec<f32> = [
+        // cx: anchor0=320, anchor1=322 (overlaps anchor0), anchor2=100
+        320.0f32, 322.0f32, 100.0f32,
+        // cy:
+        320.0f32, 322.0f32, 100.0f32,
+        // w:
+        100.0f32, 100.0f32, 60.0f32,
+        // h:
+        80.0f32, 80.0f32, 40.0f32,
+        // conf:
+        0.92f32, 0.70f32, 0.85f32,
+    ]
+    for v in vals { buf.push_u32_le(v.to_bits()) }
+    let id_spec = LetterboxSpec { src_w: 640u32, src_h: 640u32, dst_w: 640u32, dst_h: 640u32, scale: 1.0, pad_x: 0u32, pad_y: 0u32 }
+    let shape: Vec<i64> = [1i64, 5i64, 3i64]
+    let dets = decode_yolo_detections(shape, buf.view_of(), id_spec, 0.45, 0.50, 50u64)?
+    assert dets.len() == 2
+    assert dets[0].ref_id == "@v1"
+    assert dets[0].confidence > 0.90
+    assert dets[1].ref_id == "@v2"
+    assert dets[1].bounds.x == 70
+}
+
+test "onnx runtime lazy dlopen scan and real aether_ui_detect inference" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let model_dir = "/home/minpeter/.cache/agent-android/models"
+        let scan = scan_model_dir_json(model_dir)
+        assert scan.contains("\"models\":[")
+        let ver = onnx_runtime_version()
+        if !ver.is_empty() {
+            let model_path = "${model_dir}/${AETHER_UI_DETECT_FILENAME}"
+            let exists = try {
+                std.sys.Fs.exists(model_path)?
+            } catch {
+                _ => false,
+            }
+            if exists {
+                let sess = OnnxSession.open(model_path, 2u32)?
+                let info = sess.info_json()?
+                assert info.contains("\"inputs\":[")
+                assert info.contains("\"outputs\":[")
+                // Run real forward pass on a small synthetic 640x640 image
+                let px: Vec<u8> = Vec.with_capacity(64 * 64 * 4)
+                for _ in 0u64..4096u64 {
+                    px.push(240u8); px.push(240u8); px.push(245u8); px.push(255u8)
+                }
+                let img = image.Image { w: 64u32, h: 64u32, pixels: move px }
+                let (spec, nchw) = preprocess_rgba_letterbox_nchw(img, 640u32, 640u32)?
+                let in_shape: Vec<i64> = [1i64, 3i64, 640i64, 640i64]
+                // aether_ui_detect standard YOLO input/output names: "images" -> "output0"
+                if info.contains("\"images\"") && info.contains("\"output0\"") {
+                    let out = sess.run_f32("images", in_shape, nchw, "output0", 8388608u64)?
+                    assert out.shape.len() == 3
+                    assert out.data_bytes.len() > 0
+                    let _ = decode_yolo_detections(out.shape, out.data_bytes, spec, 0.45, 0.50, 50u64)?
+                }
+                sess.close()
+            }
+        }
+    }
+}

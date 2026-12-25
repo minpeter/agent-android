@@ -1065,3 +1065,52 @@ test "28 live unix domain socket ipc roundtrip" {
         }
     }
 }
+
+test "29 quickjs live script ipc execution, read-only clamp, control mutation and models status" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-qjs-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        // Read-only mock client running live QuickJS script over ephemeral UDS IPC
+        let c_ro = AndroidClient.mock(false, false, false, .None, rt.clone())
+        let res = c_ro.run_script_json(
+            "const st = android.status(); const found = android.find('Wi-Fi'); console.log('mode=' + st.mode); ({ mode: st.mode, count: found.count, extra: args.k })",
+            "{\"k\":99}",
+            5000u64,
+            32u32,
+            .None,
+        )?
+        assert res.contains("\"ok\":true")
+        assert res.contains("\"mode\":\"mock\"")
+        assert res.contains("\"extra\":99")
+        assert res.contains("\"mode=mock\"")
+        assert res.contains("\"host_calls\":2")
+
+        // Mutating call in read-only session must fail closed with CONTROL_DISABLED (EXIT_POLICY)
+        let ro_blocked = try {
+            let _ = c_ro.run_script_json("android.tap(100, 200)", "{}", 5000u64, 16u32, .None)?
+            false
+        } catch {
+            ce => ce.code == "CONTROL_DISABLED" && ce.exit_code() == EXIT_POLICY,
+        }
+        assert ro_blocked
+
+        // With allow_control=true, observe -> tap('@e4') mutates mock state live within one script
+        let c_rw = AndroidClient.mock(true, false, false, .None, rt.clone())
+        let tap_res = c_rw.run_script_json("android.observe(); android.tap('@e4')", "{}", 5000u64, 16u32, .None)?
+        assert tap_res.contains("\"ok\":true")
+        assert tap_res.contains("\"outcome\":\"done\"")
+        assert tap_res.contains("\"screen\":\"wifi\"")
+
+        // Builtin scripts & models_status_json & doctor_json
+        assert list_builtin_scripts_json().contains("\"device-info\"")
+        let show = show_builtin_script_json("device-info")?
+        assert show.contains("android.status()")
+        let doc = c_ro.doctor_json(false)?
+        assert doc.contains("\"quickjs_version\":")
+        assert doc.contains("\"onnx_runtime_available\":")
+        let ms = models_status_json(.None)
+        assert ms.contains("\"models\":[")
+    }
+}

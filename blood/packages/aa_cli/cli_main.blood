@@ -354,7 +354,7 @@ pub fn parse_mcp_opts(args: [str]) -> McpOpts needs { std.sys.Env } fails { aa_c
     opts
 }
 
-pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
     if opts.global.show_version {
         write_stdout_line("agent-android-mcp ${VERSION} (blood)")
         return 0u8
@@ -456,7 +456,7 @@ pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix
 }
 
 /// Entrypoint for dedicated `agent-android-mcp` binary.
-pub fn run_mcp_binary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+pub fn run_mcp_binary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
     let parsed = try {
         Result.Ok<McpOpts, aa_core.CoreError>(parse_mcp_opts(args)?)
     } catch {
@@ -490,7 +490,7 @@ priv fn dispatch_or_ipc(
     client.dispatch_rpc(method, params_json)?
 }
 
-priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
     let g = default_global_opts()
     let rest: Vec<str> = []
 
@@ -766,20 +766,88 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return "{\"ok\":true,\"app_id\":\"${json_escape_str(app_id_s)}\",\"steps\":${spec.commands.len()}}"
     }
 
-    // Script validation
+    // ONNX vision model status & runtime inspection
+    if subcmd == "models" {
+        let action = if rest.is_empty() { "status" } else { rest[0].clone() }
+        if action == "status" {
+            let model_dir: Option<str> = .None
+            let j: u64 = 1u64
+            while j < rest.len() {
+                if rest[j] == "--model-dir" && j + 1u64 < rest.len() {
+                    model_dir = .Some(rest[j + 1u64].clone())
+                    j = j + 2u64
+                } else {
+                    j = j + 1u64
+                }
+            }
+            return aa_core.models_status_json(model_dir)
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown models action '${action}' (expected status)")
+    }
+
+    // Embedded QuickJS-NG synchronous script execution (`--code`, `--file`, `--args`, `--list`, `--show`, `--run`)
     if subcmd == "script" {
         let code = ""
+        let args_json = "{}"
+        let list_only = false
+        let show_name: Option<str> = .None
+        let run_name: Option<str> = .None
+        let max_cpu_ms: u64 = 15000u64
+        let max_host_calls: u32 = 128u32
         let j: u64 = 0u64
         while j < rest.len() {
-            if rest[j] == "--code" && j + 1u64 < rest.len() {
-                code = rest[j + 1u64].clone()
+            let r = rest[j].clone()
+            if r == "--list" {
+                list_only = true; j = j + 1u64
+            } else if r == "--show" && j + 1u64 < rest.len() {
+                show_name = .Some(rest[j + 1u64].clone()); j = j + 2u64
+            } else if r == "--run" && j + 1u64 < rest.len() {
+                run_name = .Some(rest[j + 1u64].clone()); j = j + 2u64
+            } else if r == "--code" && j + 1u64 < rest.len() {
+                code = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--file" && j + 1u64 < rest.len() {
+                let fp = rest[j + 1u64].clone()
+                code = try {
+                    std.sys.Fs.read_text(fp)?
+                } catch {
+                    _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read script file '${fp}'"),
+                }
+                j = j + 2u64
+            } else if r == "--args" && j + 1u64 < rest.len() {
+                args_json = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--max-cpu-ms" && j + 1u64 < rest.len() {
+                max_cpu_ms = try { std.num.parse_u64(rest[j + 1u64])? } catch { _ => 15000u64 }
+                j = j + 2u64
+            } else if r == "--max-host-calls" && j + 1u64 < rest.len() {
+                let v = try { std.num.parse_u64(rest[j + 1u64])? } catch { _ => 128u64 }
+                max_host_calls = v.to_u32()
                 j = j + 2u64
             } else {
                 j = j + 1u64
             }
         }
-        aa_core.validate_script_source(code)?
-        return "{\"ok\":true,\"validated\":true,\"allow_control\":${if g.allow_control { "true" } else { "false" }}}"
+        if list_only {
+            return aa_core.list_builtin_scripts_json()
+        }
+        if show_name is .Some(sn) {
+            return aa_core.show_builtin_script_json(sn)?
+        }
+        if run_name is .Some(rn) {
+            let .Some(sc) = aa_core.find_builtin_script(rn) else {
+                fail aa_core.CoreError.coded("SCRIPT_NOT_FOUND", "No saved script named '${rn}'.")
+            }
+            code = sc.source
+        }
+        if code.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: script --code <js> [--args <json>] | --file <path> | --list | --show <name> | --run <name>")
+        }
+        let client = make_client(g.clone())?
+        let daemon_ep: Option<str> = if g.no_daemon {
+            .None
+        } else {
+            .Some(aa_core.default_ipc_endpoint(g.runtime_dir))
+        }
+        return client.run_script_json(code, args_json, max_cpu_ms, max_host_calls, daemon_ep)?
     }
 
     // Core client/daemon RPC subcommands
@@ -881,7 +949,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
 }
 
 /// Entrypoint for `agent-android` CLI logic (callable from tests or `main`).
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
     let res = try {
         Result.Ok<str, aa_core.CoreError>(run_cli_inner(args)?)
     } catch {
@@ -902,7 +970,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.N
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { aa_ffi.Native } {
+    provide { aa_ffi.Native, std.tasks.PoolTasks } {
         let args = collect_env_args()
         run_cli(args.view_of())
     }

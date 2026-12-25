@@ -75,3 +75,104 @@ test "libusb and libavcodec native version and h264 lifecycle" {
         Native.video_h264_decoder_free(dec)
     }
 }
+
+test "quickjs-ng sandbox eval, args, logs, async block, budget and read-only clamp" {
+    provide { aa_ffi.Native } {
+        let ver = qjs_version()?
+        assert ver.len() > 0
+
+        let ok = qjs_eval(
+            "console.log('hi', args.n); ({ sum: args.n + 21, hasPhone: typeof phone.status === 'function' })",
+            "{\"n\":21}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert ok.contains("\"ok\":true")
+        assert ok.contains("\"sum\":42")
+        assert ok.contains("\"hasPhone\":true")
+        assert ok.contains("\"hi 21\"")
+
+        // Reject Promise / async scripts synchronously
+        let async_res = qjs_eval(
+            "Promise.resolve(123)",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert async_res.contains("\"ok\":false")
+        assert async_res.contains("SCRIPT_ASYNC_UNSUPPORTED")
+
+        // Wall-clock interrupt budget enforcement
+        let timeout_res = qjs_eval(
+            "while (true) {}",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            80,
+            16,
+        )?
+        assert timeout_res.contains("\"ok\":false")
+        assert timeout_res.contains("SCRIPT_BUDGET_EXCEEDED")
+
+        // Monotonic read-only clamping blocks mutating SDK methods before IPC
+        let ro_res = qjs_eval(
+            "android.tap(100, 200)",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert ro_res.contains("\"ok\":false")
+        assert ro_res.contains("CONTROL_DISABLED")
+
+        // Operator-only methods are always blocked even when allow_control == true
+        let op_res = qjs_eval(
+            "__aa_rpc('resume', {})",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert op_res.contains("\"ok\":false")
+        assert op_res.contains("OPERATOR_ONLY")
+    }
+}
+
+test "onnx runtime lazy dlopen version and real model smoke" {
+    provide { aa_ffi.Native } {
+        let ver = ort_version()
+        // If libonnxruntime is present on host, verify version string & real model session load
+        if ver.len() > 0 {
+            assert ver.contains(".")
+            let model_path = "/home/minpeter/.cache/agent-android/models/aether_ui_detect.onnx"
+            let sess_opt = try {
+                Option.Some<u64>(ort_session_new(model_path, 2u32)?)
+            } catch {
+                _ => Option.None<u64>,
+            }
+            if sess_opt is .Some(sess) {
+                assert sess != 0u64
+                let info = ort_session_info_json(sess)?
+                assert info.contains("\"inputs\"")
+                assert info.contains("\"outputs\"")
+                ort_session_free(sess)
+            }
+        }
+    }
+}
