@@ -12,6 +12,7 @@ Package {
     name: "aa_ffi"
     src: "."
     caps: []
+    test_caps: [.Env]
     ffi: Ffi {
         symbols: [
             "aa_crypto_sha256",

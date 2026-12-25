@@ -653,7 +653,8 @@ test "onnx ep cascade, letterbox preprocessing, yolo decoder and nms" {
 
 test "onnx runtime lazy dlopen scan and real aether_ui_detect inference" {
     provide { std.sys.Host, aa_ffi.Native } {
-        let model_dir = "/home/minpeter/.cache/agent-android/models"
+        let home = std.sys.Env.var("HOME") ?? ""
+        let model_dir = std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") ?? "${home}/.cache/agent-android/models"
         let scan = scan_model_dir_json(model_dir)
         assert scan.contains("\"models\":[")
         let ver = onnx_runtime_version()
@@ -764,7 +765,8 @@ test "ppocr dbnet preprocess, 8cc valley split, crnn batching, ctc decode and sc
 
 test "ppocr real cached onnx det+rec forward pass and dictionary load" {
     provide { std.sys.Host, aa_ffi.Native } {
-        let model_dir = "/home/minpeter/.cache/agent-android/models"
+        let home = std.sys.Env.var("HOME") ?? ""
+        let model_dir = std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") ?? "${home}/.cache/agent-android/models"
         let det_p = "${model_dir}/${PPOCR_DET_FILENAME}"
         let rec_p = "${model_dir}/${PPOCR_REC_FILENAME}"
         let dict_p = "${model_dir}/${PPOCR_DICT_FILENAME}"

@@ -89,7 +89,7 @@ pub fn resolve_helper_dex_path() -> Option<str> needs { std.sys.Env, std.sys.Fs 
     let candidates: Vec<str> = [
         "crates/agent-android-protocol/assets/agent-android-helper.dex",
         "../crates/agent-android-protocol/assets/agent-android-helper.dex",
-        "/home/minpeter/.t3/worktrees/agent-android/feat-blood-port-agent-a-91f324dfd3f9a612/crates/agent-android-protocol/assets/agent-android-helper.dex",
+        "../../crates/agent-android-protocol/assets/agent-android-helper.dex",
     ]
     for p in candidates {
         if file_exists_proto(p) {

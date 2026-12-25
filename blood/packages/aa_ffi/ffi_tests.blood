@@ -155,12 +155,14 @@ test "quickjs-ng sandbox eval, args, logs, async block, budget and read-only cla
 }
 
 test "onnx runtime lazy dlopen version and real model smoke" {
-    provide { aa_ffi.Native } {
+    provide { std.sys.Host, aa_ffi.Native } {
         let ver = ort_version()
         // If libonnxruntime is present on host, verify version string & real model session load
         if ver.len() > 0 {
             assert ver.contains(".")
-            let model_path = "/home/minpeter/.cache/agent-android/models/aether_ui_detect.onnx"
+            let home = std.sys.Env.var("HOME") ?? ""
+            let model_dir = std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") ?? "${home}/.cache/agent-android/models"
+            let model_path = "${model_dir}/aether_ui_detect.onnx"
             let sess_opt = try {
                 Option.Some<u64>(ort_session_new(model_path, 2u32)?)
             } catch {
