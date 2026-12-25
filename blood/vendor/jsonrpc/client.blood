@@ -1,0 +1,901 @@
+/// Transport-independent, sans-I/O JSON-RPC 2.0 client and batch builder.
+///
+/// Tracks pending in-flight requests across integer, string, and null IDs, correlates single
+/// and out-of-order batch responses, enforces bounded pending/batch/payload limits, and provides
+/// both zero-allocation buffer-reusing hot paths and ergonomic owned helpers.
+namespace jsonrpc
+
+/// Configuration for `Client`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Client.Config {
+    pub limits: Options = Options.default(),
+    pub max_pending: u64 = DEFAULT_MAX_PENDING,
+    pub initial_id: i64 = 1i64,
+}
+
+/// Returns the default `Client.Config`.
+pub fn Client.Config.default() -> Client.Config {
+    Client.Config {}
+}
+
+/// Transport-independent sans-I/O JSON-RPC 2.0 client state machine.
+pub struct Client {
+    priv config: Client.Config,
+    priv next_id: i64,
+    /// Inline single-slot cache for the common 1-in-flight integer request path (avoids hash-map
+    /// probes on sequential RPC calls while preserving full duplicate-ID tracking across spills).
+    priv has_fast_int: bool,
+    priv fast_int_id: i64,
+    priv pending_int: Map<i64, u8>,
+    priv pending_str: Map<str, u8>,
+    priv pending_null: bool,
+    priv pending_total: u64,
+    priv response_scratch: Vec<ResponseSpan>,
+}
+
+/// Creates a `Client` with default configuration (sequential IDs starting at `1`, `4096` max pending).
+pub fn Client.new() -> Client {
+    Client.with_config(Client.Config.default())
+}
+
+/// Creates a `Client` with explicit `config`.
+pub fn Client.with_config(config: Client.Config) -> Client {
+    Client {
+        config,
+        next_id: config.initial_id,
+        has_fast_int: false,
+        fast_int_id: 0i64,
+        pending_int: Map.new<i64, u8>(),
+        pending_str: Map.new<str, u8>(),
+        pending_null: false,
+        pending_total: 0u64,
+        response_scratch: [],
+    }
+}
+
+/// Number of currently pending (unanswered) requests tracked by `c`.
+@inline
+pub fn Client.pending_count(c: Client) -> u64 {
+    c.pending_total
+}
+
+/// Reports whether `id` is currently tracked as pending in `c`.
+pub fn Client.is_pending(c: Client, id: Id) -> bool {
+    match id {
+        Id.Int { value } => (c.has_fast_int && c.fast_int_id == value) || c.pending_int.contains(value),
+        Id.Str { value } => c.pending_str.contains_str(value),
+        Id.Null => c.pending_null,
+    }
+}
+
+/// Cancels and forgets a pending request `id`, returning `true` if it was pending.
+pub fn Client.cancel(mut c: Client, id: Id) -> bool {
+    let removed: bool = match id {
+        Id.Int { value } => {
+            if c.has_fast_int && c.fast_int_id == value {
+                c.has_fast_int = false
+                true
+            } else {
+                c.pending_int.remove(value) is .Some(_)
+            }
+        },
+        Id.Str { value } => c.pending_str.remove(value) is .Some(_),
+        Id.Null => {
+            let had: bool = c.pending_null
+            c.pending_null = false
+            had
+        },
+    }
+    if removed && c.pending_total > 0u64 {
+        c.pending_total -= 1u64
+    }
+    removed
+}
+
+/// Drops all pending request tracking state.
+pub fn Client.clear_pending(mut c: Client) {
+    c.has_fast_int = false
+    c.pending_int.clear()
+    c.pending_str.clear()
+    c.pending_null = false
+    c.pending_total = 0u64
+}
+
+@inline
+priv fn next_id_after(id: i64) -> i64 {
+    if id == std.i64.MAX { 1i64 } else { id + 1i64 }
+}
+
+@inline
+priv fn Client.is_int_pending(c: Client, id: i64) -> bool {
+    (c.has_fast_int && c.fast_int_id == id) || c.pending_int.contains(id)
+}
+
+/// Scans forward from `start` (wrapping `std.i64.MAX` -> `1`) to return the first integer
+/// request ID not currently tracked in `fast_int_id` or `pending_int`. Bounded by the number
+/// of pending integer IDs plus one; callers must check `pending_total < max_pending` first.
+@cold
+priv fn Client.find_free_id(c: Client, start: i64) -> i64 fails { Error } {
+    let id: i64 = start
+    let max_probes: u64 = c.pending_int.len() + (if c.has_fast_int { 1u64 } else { 0u64 })
+    for _ in 0u64..=max_probes {
+        if !c.is_int_pending(id) {
+            return id
+        }
+        id = next_id_after(id)
+    }
+    fail Error { kind: .DuplicateId, code: 0i32, message: "generated request id already pending", data: .None, at: 0u64 }
+}
+
+@inline
+priv fn Client.reserve_id(mut c: Client) -> i64 fails { Error } {
+    if c.pending_total >= c.config.max_pending {
+        fail Error { kind: .PendingLimitExceeded, code: 0i32, message: "pending request limit exceeded", data: .None, at: 0u64 }
+    }
+    let id: i64 = c.next_id
+    if !c.has_fast_int && c.pending_int.is_empty() {
+        c.next_id = next_id_after(id)
+        c.has_fast_int = true
+        c.fast_int_id = id
+        c.pending_total += 1u64
+        return id
+    }
+    if c.is_int_pending(id) {
+        id = c.find_free_id(next_id_after(id))?
+    }
+    c.next_id = next_id_after(id)
+    if !c.has_fast_int {
+        c.has_fast_int = true
+        c.fast_int_id = id
+    } else {
+        c.pending_int.insert(id, 1u8)
+    }
+    c.pending_total += 1u64
+    id
+}
+
+priv fn Client.track_id(mut c: Client, id: Id) fails { Error } {
+    if c.pending_total >= c.config.max_pending {
+        fail Error { kind: .PendingLimitExceeded, code: 0i32, message: "pending request limit exceeded", data: .None, at: 0u64 }
+    }
+    match id {
+        Id.Int { value } => {
+            if c.is_int_pending(value) {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
+            }
+            if !c.has_fast_int {
+                c.has_fast_int = true
+                c.fast_int_id = value
+            } else {
+                c.pending_int.insert(value, 1u8)
+            }
+        },
+        Id.Str { value } => {
+            if c.pending_str.contains_str(value) {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
+            }
+            c.pending_str.insert(value.clone(), 1u8)
+        },
+        Id.Null => {
+            if c.pending_null {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "null request id already pending", data: .None, at: 0u64 }
+            }
+            c.pending_null = true
+        },
+    }
+    c.pending_total += 1u64
+}
+
+/// Read-only preflight for [[Client.reserve_id]]: returns the next free auto-generated integer
+/// ID (skipping pending integer IDs and wrapping `std.i64.MAX` -> `1`) or fails with
+/// `PendingLimitExceeded` without advancing `next_id` or registering the ID.
+@inline
+priv fn Client.peek_reserve_id(c: Client) -> Id fails { Error } {
+    if c.pending_total >= c.config.max_pending {
+        fail Error { kind: .PendingLimitExceeded, code: 0i32, message: "pending request limit exceeded", data: .None, at: 0u64 }
+    }
+    let id: i64 = c.next_id
+    if c.is_int_pending(id) {
+        id = c.find_free_id(next_id_after(id))?
+    }
+    Id.Int { value: id }
+}
+
+/// Read-only preflight for [[Client.track_id]]: fails with the same pending-limit or duplicate-ID
+/// error without registering `id`.
+priv fn Client.peek_track_id(c: Client, id: Id) fails { Error } {
+    if c.pending_total >= c.config.max_pending {
+        fail Error { kind: .PendingLimitExceeded, code: 0i32, message: "pending request limit exceeded", data: .None, at: 0u64 }
+    }
+    match id {
+        Id.Int { value } => {
+            if c.is_int_pending(value) {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
+            }
+        },
+        Id.Str { value } => {
+            if c.pending_str.contains_str(value) {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "request id already pending", data: .None, at: 0u64 }
+            }
+        },
+        Id.Null => {
+            if c.pending_null {
+                fail Error { kind: .DuplicateId, code: 0i32, message: "null request id already pending", data: .None, at: 0u64 }
+            }
+        },
+    }
+}
+
+@inline
+priv fn Client.claim_id_view(mut c: Client, id: IdView) -> bool fails { Error } {
+    match id {
+        IdView.Int { value } => {
+            if c.has_fast_int && c.fast_int_id == value {
+                c.has_fast_int = false
+                if c.pending_total > 0u64 { c.pending_total -= 1u64 }
+                return true
+            }
+            if !c.pending_int.is_empty() && c.pending_int.remove(value) is .Some(_) {
+                if c.pending_total > 0u64 { c.pending_total -= 1u64 }
+                true
+            } else {
+                false
+            }
+        },
+        IdView.Null => {
+            if c.pending_null {
+                c.pending_null = false
+                if c.pending_total > 0u64 { c.pending_total -= 1u64 }
+                true
+            } else {
+                false
+            }
+        },
+        IdView.RawStr { raw } => {
+            if c.pending_str.is_empty() || (!has_backslash(raw) && !c.pending_str.contains_bytes(raw)) {
+                return false
+            }
+            let owned: Id = id.to_id()?
+            match owned {
+                Id.Str { value } => {
+                    if c.pending_str.remove(value) is .Some(_) {
+                        if c.pending_total > 0u64 { c.pending_total -= 1u64 }
+                        true
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+        },
+    }
+}
+
+/// Encodes a typed request with a fresh auto-generated integer `Id` into `out` and tracks it as pending.
+pub fn Client.call_into<P: std.Json>(
+    mut c: Client,
+    method: str,
+    params: P,
+    mut out: std.bytes.Bytes,
+) -> Id fails { Error } {
+    let raw_id: i64 = c.reserve_id()?
+    let id: Id = Id.Int { value: raw_id }
+    try {
+        encode_request_typed_into<P>(id, method, params, mut out)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            let _ = c.cancel(Id.Int { value: raw_id })
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    id
+}
+
+/// Encodes a parameterless request with a fresh auto-generated integer `Id` into `out`.
+pub fn Client.call_no_params_into(
+    mut c: Client,
+    method: str,
+    mut out: std.bytes.Bytes,
+) -> Id fails { Error } {
+    let raw_id: i64 = c.reserve_id()?
+    let id: Id = Id.Int { value: raw_id }
+    encode_request_no_params_into(id, method, mut out)
+    id
+}
+
+/// Encodes a request with optional raw JSON `params_json` and a fresh auto-generated `Id` into `out`.
+pub fn Client.call_raw_into(
+    mut c: Client,
+    method: str,
+    params_json: Option<str>,
+    mut out: std.bytes.Bytes,
+) -> Id fails { Error } {
+    let raw_id: i64 = c.reserve_id()?
+    let id: Id = Id.Int { value: raw_id }
+    try {
+        encode_request_raw_into(id, method, params_json, mut out)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            let _ = c.cancel(Id.Int { value: raw_id })
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    id
+}
+
+/// Encodes a typed request with a caller-supplied `id` (integer, string, or null) into `out`.
+pub fn Client.call_with_id_into<P: std.Json>(
+    mut c: Client,
+    id: Id,
+    method: str,
+    params: P,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    c.track_id(id)?
+    try {
+        encode_request_typed_into<P>(id, method, params, mut out)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            let _ = c.cancel(id)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+}
+
+/// Encodes a parameterless request with a caller-supplied `id` into `out`.
+pub fn Client.call_with_id_no_params_into(
+    mut c: Client,
+    id: Id,
+    method: str,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    c.track_id(id)?
+    encode_request_no_params_into(id, method, mut out)
+}
+
+/// Encodes a typed request with a fresh `Id`, returning `(id, json_string)`.
+pub fn Client.call<P: std.Json>(mut c: Client, method: str, params: P) -> (Id, str) fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let id: Id = c.call_into<P>(method, params, mut out)?
+    (id, bytes_into_valid_str(move out))
+}
+
+/// Encodes a parameterless request with a fresh `Id`, returning `(id, json_string)`.
+pub fn Client.call_no_params(mut c: Client, method: str) -> (Id, str) fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let id: Id = c.call_no_params_into(method, mut out)?
+    (id, bytes_into_valid_str(move out))
+}
+
+/// Encodes a typed notification into `out` (does not consume an ID or pending slot).
+pub fn Client.notify_into<P: std.Json>(
+    _c: Client,
+    method: str,
+    params: P,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    encode_notification_typed_into<P>(method, params, mut out)?
+}
+
+/// Encodes a parameterless notification into `out`.
+@inline
+pub fn Client.notify_no_params_into(_c: Client, method: str, mut out: std.bytes.Bytes) {
+    encode_notification_no_params_into(method, mut out)
+}
+
+/// Encodes a typed notification as a JSON string.
+pub fn Client.notify<P: std.Json>(c: Client, method: str, params: P) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    c.notify_into<P>(method, params, mut out)?
+    bytes_into_valid_str(move out)
+}
+
+/// Encodes a parameterless notification as a JSON string.
+pub fn Client.notify_no_params(c: Client, method: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    c.notify_no_params_into(method, mut out)
+    bytes_into_valid_str(move out)
+}
+
+/// Zero-allocation fast path for receiving a single response for `expected_id` and decoding `R`
+/// directly from the wire buffer.
+pub fn Client.receive_one_typed<R: std.Json>(
+    mut c: Client,
+    payload: [u8],
+    expected_id: Id,
+) -> R fails { Error } {
+    let rv: ResponseView = parse_response_view_with(payload, c.config.limits)?
+    if !rv.id.eq_id(expected_id) {
+        if rv.is_error && rv.id.is_null() {
+            let err: RpcError = rv.to_rpc_error()?
+            fail Error.from_rpc_error(move err)
+        }
+        fail Error { kind: .UnknownId, code: 0i32, message: "response id does not match expected request", data: .None, at: 0u64 }
+    }
+    let matched: bool = c.claim_id_view(rv.id)?
+    if !matched {
+        fail Error { kind: .UnknownId, code: 0i32, message: "response id is not pending", data: .None, at: 0u64 }
+    }
+    rv.decode_result<R>()?
+}
+
+/// Compares two borrowed `IdView` values for semantic JSON-RPC 2.0 equality (handling JSON string
+/// escapes such as `"a\u0062"` == `"ab"` without allocating for plain strings).
+@cold
+priv fn id_views_eq(a: IdView, b: IdView) -> bool {
+    match a {
+        IdView.Int { value: va } => match b {
+            IdView.Int { value: vb } => va == vb,
+            _ => false,
+        },
+        IdView.Null => b is IdView.Null,
+        IdView.RawStr { raw: ra } => match b {
+            IdView.RawStr { raw: rb } => {
+                if !has_backslash(ra) && !has_backslash(rb) {
+                    return ra.eq(rb)
+                }
+                try {
+                    let sa: str = std.json.key_str(ra)?
+                    std.json.key_eq(rb, sa)
+                } catch {
+                    std.json.Bad { .. } => false,
+                }
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Restores one previously claimed response ID back into `c`'s pending tracking state.
+@cold
+priv fn Client.restore_claimed_id(mut c: Client, id: IdView) {
+    match id {
+        IdView.Int { value } => {
+            if !c.has_fast_int {
+                c.has_fast_int = true
+                c.fast_int_id = value
+            } else {
+                c.pending_int.insert(value, 1u8)
+            }
+            c.pending_total += 1u64
+        },
+        IdView.Null => {
+            if !c.pending_null {
+                c.pending_null = true
+                c.pending_total += 1u64
+            }
+        },
+        IdView.RawStr { .. } => {
+            let owned_opt: Option<Id> = try { .Some(id.to_id()?) } catch { Error { .. } => .None }
+            match owned_opt {
+                .Some(Id.Str { value }) => {
+                    c.pending_str.insert(value, 1u8)
+                    c.pending_total += 1u64
+                },
+                _ => (),
+            }
+        },
+    }
+}
+
+/// Cold rollback when batch item `fail_idx` failed correlation: restores every item in `0..fail_idx`
+/// that was optimistically claimed and returns `DuplicateId` if `fail_idx` duplicates an earlier
+/// item in the same batch, else `UnknownId`.
+@cold
+priv fn Client.rollback_batch_claim(
+    mut c: Client,
+    payload: [u8],
+    fail_idx: u64,
+    claimed_mask: u64,
+    claimed_extra: Vec<bool>,
+) -> Error {
+    let bad_rv: ResponseView = response_span_to_view(payload, c.response_scratch[fail_idx])
+    let is_dup: bool = false
+    for j in 0u64..fail_idx {
+        let was_claimed: bool = if j < 64u64 {
+            ((claimed_mask >> j) & 1u64) != 0u64
+        } else {
+            claimed_extra[j - 64u64]
+        }
+        let prev_rv: ResponseView = response_span_to_view(payload, c.response_scratch[j])
+        if was_claimed {
+            c.restore_claimed_id(prev_rv.id)
+        }
+        if !is_dup && was_claimed && id_views_eq(prev_rv.id, bad_rv.id) {
+            is_dup = true
+        }
+    }
+    if is_dup {
+        Error { kind: .DuplicateId, code: 0i32, message: "duplicate response id in batch", data: .None, at: 0u64 }
+    } else {
+        Error { kind: .UnknownId, code: 0i32, message: "unexpected or duplicate response id", data: .None, at: 0u64 }
+    }
+}
+
+/// Parses, atomically validates, and claims pending IDs for a single or batched response payload.
+///
+/// Uses optimistic single-pass claiming on the happy path (zero extra hash lookups or O(n^2) loops)
+/// with `@cold` rollback on unknown or duplicate response IDs so `c` is never partially mutated.
+/// Returns `.Some(span)` for a single response object (zero `response_scratch` allocation), or
+/// `.None` when claimed spans sit in `c.response_scratch`.
+priv fn Client.receive_prepare(mut c: Client, payload: [u8]) -> Option<ResponseSpan> fails { Error } {
+    if payload.len() > effective_max_payload(c.config.limits) {
+        fail fail_to_error(ParseFail { kind: .PayloadTooLarge, at: 0u64 })
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(payload, .Reject)
+    let top_kind: std.json.Kind = try {
+        pull_peek(p)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    if top_kind is .Object {
+        let sp: ResponseSpan = try {
+            parse_response_object_span_eof(mut p)?
+        } catch {
+            ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+        }
+        let rv: ResponseView = response_span_to_view(payload, sp)
+        let matched: bool = c.claim_id_view(rv.id)?
+        if !matched && !(rv.is_error && rv.id.is_null()) {
+            fail Error { kind: .UnknownId, code: 0i32, message: "unexpected or duplicate response id", data: .None, at: 0u64 }
+        }
+        return .Some(sp)
+    }
+    let _ = try { parse_response_spans_into(payload, c.config.limits, mut c.response_scratch)? } catch { ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }) }
+    let n: u64 = c.response_scratch.len()
+    let claimed_mask: u64 = 0u64
+    let claimed_extra: Vec<bool> = []
+    if n > 64u64 {
+        claimed_extra = Vec.with_capacity<bool>(n - 64u64)
+    }
+    let saw_err_null: bool = false
+    for i in 0u64..n {
+        let rv: ResponseView = response_span_to_view(payload, c.response_scratch[i])
+        if rv.is_error && rv.id.is_null() {
+            saw_err_null = true
+            if i >= 64u64 {
+                claimed_extra.push(false)
+            }
+        } else {
+            let matched: bool = try {
+                c.claim_id_view(rv.id)?
+            } catch {
+                Error { kind, code, message, data, at } => {
+                    let _ = c.rollback_batch_claim(payload, i, claimed_mask, claimed_extra)
+                    fail Error { kind, code, message, data, at }
+                },
+            }
+            if !matched {
+                fail c.rollback_batch_claim(payload, i, claimed_mask, claimed_extra)
+            }
+            if i < 64u64 {
+                if matched { claimed_mask = claimed_mask | (1u64 << i) }
+            } else {
+                claimed_extra.push(matched)
+            }
+        }
+    }
+    if saw_err_null && c.pending_null {
+        let _ = c.claim_id_view(IdView.Null)?
+    }
+    .None
+}
+
+/// Receives a single or batched response payload, correlating every response against pending IDs
+/// and delivering each borrowed `ResponseView` to `on_response` with zero per-response allocations.
+///
+/// Batch correlation is atomic: if any response in a batch carries an unknown ID (`UnknownId`) or
+/// duplicates another ID in the same batch (`DuplicateId`), this call fails before mutating any
+/// pending state or invoking `on_response`. Server-level error responses carrying `id: null` are
+/// delivered even when `Id.Null` is not pending (including multiple per batch per Section 6).
+@inline
+pub fn Client.receive_with(
+    mut c: Client,
+    payload: [u8],
+    on_response: |ResponseView| -> () fails E,
+) fails { Error, E } {
+    let single: Option<ResponseSpan> = c.receive_prepare(payload)?
+    let count: u64 = match single {
+        .Some(_) => 1u64,
+        .None => c.response_scratch.len(),
+    }
+    for i in 0u64..count {
+        let sp: ResponseSpan = match single {
+            .Some(s) => s,
+            .None => c.response_scratch[i],
+        }
+        on_response(response_span_to_view(payload, sp))?
+    }
+}
+
+/// Receives a single or batched response payload, correlating every response against pending IDs
+/// and returning owned `Response` values in wire order.
+///
+/// Batch correlation is atomic: unknown or duplicate IDs fail before mutating `c`'s pending state.
+pub fn Client.receive(mut c: Client, payload: [u8]) -> Vec<Response> fails { Error } {
+    let single: Option<ResponseSpan> = c.receive_prepare(payload)?
+    match single {
+        .Some(sp) => [response_span_to_view(payload, sp).to_response()?],
+        .None => {
+            let n: u64 = c.response_scratch.len()
+            let out: Vec<Response> = Vec.with_capacity<Response>(n)
+            for i in 0u64..n {
+                out.push(response_span_to_view(payload, c.response_scratch[i]).to_response()?)
+            }
+            out
+        },
+    }
+}
+
+/// Transport-independent synchronous RPC exchange reusing caller-owned `req_buf` and `resp_buf`.
+///
+/// Encodes `(method, params)` into `req_buf`, invokes `exchange(req_bytes, mut resp_buf)`, and
+/// decodes the matched typed response `R` directly from `resp_buf`. Cancels the pending request ID
+/// on any transport, protocol, or remote error so synchronous exchanges never leak pending slots.
+@inline
+pub fn Client.request_into<P: std.Json, R: std.Json>(
+    mut c: Client,
+    method: str,
+    params: P,
+    mut req_buf: std.bytes.Bytes,
+    mut resp_buf: std.bytes.Bytes,
+    exchange: |[u8], mut std.bytes.Bytes| -> () fails E,
+) -> R fails { Error, E } {
+    req_buf.clear()
+    resp_buf.clear()
+    let id: Id = c.call_into<P>(method, params, mut req_buf)?
+    let completed: bool = false
+    defer {
+        if !completed {
+            let _ = c.cancel(id)
+        }
+    }
+    exchange(req_buf.view_of(), mut resp_buf)?
+    let res: R = c.receive_one_typed<R>(resp_buf.view_of(), id)?
+    completed = true
+    res
+}
+
+/// Transport-independent synchronous RPC exchange over any transport closure returning response bytes.
+@inline
+pub fn Client.request<P: std.Json, R: std.Json>(
+    mut c: Client,
+    method: str,
+    params: P,
+    exchange: |[u8]| -> std.bytes.Bytes fails E,
+) -> R fails { Error, E } {
+    let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let id: Id = c.call_into<P>(method, params, mut req_buf)?
+    let completed: bool = false
+    defer {
+        if !completed {
+            let _ = c.cancel(id)
+        }
+    }
+    let resp_buf: std.bytes.Bytes = exchange(req_buf.view_of())?
+    let res: R = c.receive_one_typed<R>(resp_buf.view_of(), id)?
+    completed = true
+    res
+}
+
+/// Incremental builder for encoding a JSON-RPC 2.0 batch array of requests and notifications.
+pub struct BatchBuilder {
+    priv buf: std.bytes.Bytes,
+    priv count: u64,
+    priv max_batch_len: u64,
+    priv max_payload_bytes: u64,
+}
+
+/// Starts a new `BatchBuilder` honoring `c`'s configured `max_batch_len` and `max_payload_bytes`.
+pub fn Client.begin_batch(c: Client) -> BatchBuilder {
+    Client.begin_batch_with_capacity(c, 256u64)
+}
+
+/// Starts a new `BatchBuilder` with an initial byte capacity `cap`.
+pub fn Client.begin_batch_with_capacity(c: Client, cap: u64) -> BatchBuilder {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    Client.begin_batch_into(c, move buf)
+}
+
+/// Starts a `BatchBuilder` reusing a caller-owned `buf` (clears `buf` without releasing its
+/// capacity), enabling zero-allocation batch encoding across repeated calls.
+pub fn Client.begin_batch_into(c: Client, move buf: std.bytes.Bytes) -> BatchBuilder {
+    buf.clear()
+    buf.push_byte('[')
+    BatchBuilder {
+        buf,
+        count: 0u64,
+        max_batch_len: c.config.limits.max_batch_len,
+        max_payload_bytes: effective_max_payload(c.config.limits),
+    }
+}
+
+/// Number of items (requests + notifications) currently queued in `b`.
+@inline
+pub fn BatchBuilder.len(b: BatchBuilder) -> u64 {
+    b.count
+}
+
+/// Reports whether `b` has no items yet.
+@inline
+pub fn BatchBuilder.is_empty(b: BatchBuilder) -> bool {
+    b.count == 0u64
+}
+
+/// Returns the maximum bytes one item (including its leading `,` separator when `count > 0`)
+/// may add while leaving one byte for the batch's closing `]`.
+priv fn BatchBuilder.item_budget(b: BatchBuilder) -> u64 fails { Error } {
+    if b.count >= b.max_batch_len {
+        fail Error { kind: .BatchTooLarge, code: ERR_INVALID_REQUEST, message: "batch exceeds maximum length", data: .None, at: 0u64 }
+    }
+    if std.u64.saturating_add(b.buf.len(), 1u64) > b.max_payload_bytes {
+        fail payload_limit_error()
+    }
+    b.max_payload_bytes - b.buf.len() - 1u64
+}
+
+/// Truncates `b.buf` to `mark` on a rejected append and releases any allocation grown past the
+/// configured cap, preserving earlier batch items and the caller's previous capacity while
+/// keeping room for the closing `]`.
+@cold
+priv fn BatchBuilder.rollback_payload(mut b: BatchBuilder, mark: u64, prev_cap: u64) {
+    b.buf.truncate(mark)
+    if b.buf.cap() > prev_cap && b.buf.cap() > b.max_payload_bytes {
+        let keep_cap: u64 = std.num.max<u64>(
+            prev_cap,
+            if mark < b.max_payload_bytes { mark + 1u64 } else { mark },
+        )
+        let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(keep_cap)
+        fresh.push_bytes(b.buf.view_of()[0u64..mark])
+        b.buf = fresh
+    }
+}
+
+/// Appends a typed request with a fresh auto-generated `Id` to the batch and tracks it in `c`.
+pub fn BatchBuilder.call<P: std.Json>(
+    mut b: BatchBuilder,
+    mut c: Client,
+    method: str,
+    params: P,
+) -> Id fails { Error } {
+    let prev_cap: u64 = b.buf.cap()
+    let mark: u64 = b.buf.len()
+    let max_added: u64 = b.item_budget()?
+    let sep: bool = b.count > 0u64
+    let id: Id = c.peek_reserve_id()?
+    try {
+        encode_request_typed_capped_into<P>(id, method, params, sep, max_added, mut b.buf)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    let raw_id: i64 = try {
+        c.reserve_id()?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    b.count += 1u64
+    Id.Int { value: raw_id }
+}
+
+/// Appends a parameterless request with a fresh auto-generated `Id` to the batch.
+pub fn BatchBuilder.call_no_params(
+    mut b: BatchBuilder,
+    mut c: Client,
+    method: str,
+) -> Id fails { Error } {
+    let prev_cap: u64 = b.buf.cap()
+    let mark: u64 = b.buf.len()
+    let max_added: u64 = b.item_budget()?
+    let sep: bool = b.count > 0u64
+    let id: Id = c.peek_reserve_id()?
+    try {
+        encode_request_no_params_capped_into(id, method, sep, max_added, mut b.buf)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    let raw_id: i64 = try {
+        c.reserve_id()?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    b.count += 1u64
+    Id.Int { value: raw_id }
+}
+
+/// Appends a typed request with an explicit caller-supplied `id` to the batch.
+pub fn BatchBuilder.call_with_id<P: std.Json>(
+    mut b: BatchBuilder,
+    mut c: Client,
+    id: Id,
+    method: str,
+    params: P,
+) fails { Error } {
+    let prev_cap: u64 = b.buf.cap()
+    let mark: u64 = b.buf.len()
+    let max_added: u64 = b.item_budget()?
+    let sep: bool = b.count > 0u64
+    c.peek_track_id(id)?
+    try {
+        encode_request_typed_capped_into<P>(id, method, params, sep, max_added, mut b.buf)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    try {
+        c.track_id(id)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    b.count += 1u64
+}
+
+/// Appends a typed notification to the batch.
+pub fn BatchBuilder.notify<P: std.Json>(
+    mut b: BatchBuilder,
+    method: str,
+    params: P,
+) fails { Error } {
+    let prev_cap: u64 = b.buf.cap()
+    let mark: u64 = b.buf.len()
+    let max_added: u64 = b.item_budget()?
+    let sep: bool = b.count > 0u64
+    try {
+        encode_notification_typed_capped_into<P>(method, params, sep, max_added, mut b.buf)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    b.count += 1u64
+}
+
+/// Appends a parameterless notification to the batch.
+pub fn BatchBuilder.notify_no_params(mut b: BatchBuilder, method: str) fails { Error } {
+    let prev_cap: u64 = b.buf.cap()
+    let mark: u64 = b.buf.len()
+    let max_added: u64 = b.item_budget()?
+    let sep: bool = b.count > 0u64
+    try {
+        encode_notification_no_params_capped_into(method, sep, max_added, mut b.buf)?
+    } catch {
+        Error { kind, code, message, data, at } => {
+            b.rollback_payload(mark, prev_cap)
+            fail Error { kind, code, message, data, at }
+        },
+    }
+    b.count += 1u64
+}
+
+/// Finishes the batch and returns its UTF-8 JSON bytes (fails `ErrorKind.BatchEmpty` if empty).
+pub fn BatchBuilder.finish_bytes(move b: BatchBuilder) -> std.bytes.Bytes fails { Error } {
+    let BatchBuilder { buf, count, .. } = move b
+    if count == 0u64 {
+        fail Error { kind: .BatchEmpty, code: ERR_INVALID_REQUEST, message: "cannot finish empty JSON-RPC batch", data: .None, at: 0u64 }
+    }
+    buf.push_byte(']')
+    buf
+}
+
+/// Finishes the batch and returns its UTF-8 JSON string (fails `ErrorKind.BatchEmpty` if empty).
+pub fn BatchBuilder.finish(move b: BatchBuilder) -> str fails { Error } {
+    let bytes: std.bytes.Bytes = b.finish_bytes()?
+    bytes_into_valid_str(move bytes)
+}

@@ -1,0 +1,440 @@
+/// A strict TOML 1.1.0 / 1.0.0 reader. One pass over the text, a flat arena for document tables and arrays
+/// of tables (so a header can reopen a table without a mutable reference), and a value tree for
+/// everything that is sealed where it appears. Every rejection is a `Error` with a span.
+namespace toml;
+
+/// Maximum container depth below the document root and segments per key.
+priv const MAX_DEPTH: u64 = 64u64;
+
+priv const SMALL_TABLE_LIMIT: u64 = 32u64;
+priv const DEC_MAX_DIV10: u64 = 1844674407370955161u64;
+
+@derive(Copy)
+priv enum Mode { Parse, Check, Tagged }
+
+/// Whether `assignment` may invoke fast LF scanners or must stay inside exact oracles.
+@derive(Copy)
+priv enum ValueScan { Fast, Exact }
+
+/// Whether the scanner reads LF-normalized text or raw source bytes (preserving CRLF spans).
+@derive(Copy)
+enum EolMode { Lf, Raw }
+
+@derive(Copy)
+priv struct Parser {
+    at: u64 = 0,
+    mode: Mode = .Parse,
+    spec: Spec = .V1_1,
+    eol: EolMode = .Lf,
+}
+
+@cold
+priv fn err_at(sb: [u8], at: u64, msg: str) -> Error {
+    let pos: u64 = if at > sb.len { sb.len } else { at };
+    let line: u64 = 1u64;
+    let start: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < pos {
+        let nl: u64 = std.bytes.find_byte(sb, i, pos, 10u8);
+        if nl >= pos { break }
+        line = line + 1u64;
+        start = nl + 1u64;
+        i = start;
+    }
+    // Count Unicode scalar values, not UTF-8 code units. The offset stays byte-based.
+    let col: u64 = 1
+    for j in start..pos {
+        if (sb[j] & 0xc0) != 0x80 { col += 1 }
+    }
+    Error { line, col, offset: pos, msg: msg.clone() }
+}
+
+/// Maps an offset in CRLF-normalized text back to the byte offset in `orig`.
+@cold @overflow(wrap)
+priv fn raw_offset(orig: [u8], norm_pos: u64) -> u64 {
+    let ob: [u8] = orig;
+    let raw: u64 = 0u64;
+    let norm: u64 = 0u64;
+    while raw < ob.len && norm < norm_pos {
+        if ob[raw] == 13u8 && raw + 1u64 < ob.len && ob[raw + 1u64] == 10u8 {
+            raw = raw + 1u64;
+        }
+        raw = raw + 1u64;
+        norm = norm + 1u64;
+    }
+    raw
+}
+
+/// `s` with every CRLF turned into LF. Lone CR stays and is refused as a control character,
+/// so a document cannot smuggle one into whitespace, a comment, or a string.
+@cold @overflow(wrap)
+priv fn normalize(s: [u8]) -> std.bytes.Bytes {
+    let n: u64 = s.len;
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n);
+    let seg: u64 = 0u64;
+    let i: u64 = 0u64;
+    while i < n {
+        let hit: u64 = std.bytes.find_byte(s, i, n, 13u8);
+        if hit >= n { break }
+        if hit + 1u64 < n && s[hit + 1u64] == '\n' {
+            if hit > seg { out.push_bytes(s[seg..hit]) }
+            seg = hit + 1u64;
+            i = hit + 2u64;
+        } else {
+            i = hit + 1u64;
+        }
+    }
+    if seg < n { out.push_bytes(s[seg..n]) }
+    out
+}
+
+/// Single-pass branchless SIMD scan: bit 0 = any byte `>= 0x80`, bit 1 = any `\r`.
+@overflow(wrap)
+fn scan_ascii_and_cr(s: [u8]) -> u8 {
+    let n: u64 = s.len
+    let at: u64 = 0u64
+    let vcr: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+    let acc_hi: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let acc_cr: simd<bool, 32> = acc_hi == vcr
+    if n >= 128u64 {
+        let lim128: u64 = n - 128u64
+        while at <= lim128 {
+            let x0: simd<u8, 32> = std.simd.u8x32.load(s, at)
+            let x1: simd<u8, 32> = std.simd.u8x32.load(s, at + 32u64)
+            let x2: simd<u8, 32> = std.simd.u8x32.load(s, at + 64u64)
+            let x3: simd<u8, 32> = std.simd.u8x32.load(s, at + 96u64)
+            acc_hi = acc_hi | ((x0 | x1) | (x2 | x3))
+            acc_cr = acc_cr | ((x0 == vcr) | (x1 == vcr)) | ((x2 == vcr) | (x3 == vcr))
+            at += 128u64
+        }
+    }
+    while n - at >= 32u64 {
+        let x: simd<u8, 32> = std.simd.u8x32.load(s, at)
+        acc_hi = acc_hi | x
+        acc_cr = acc_cr | (x == vcr)
+        at += 32u64
+    }
+    let flags: u8 = 0u8
+    if (acc_hi >= std.simd.u8x32.splat(128u8)).bitmask() != 0u32 { flags = flags | 1u8 }
+    if acc_cr.bitmask() != 0u32 { flags = flags | 2u8 }
+    let tail_or: u8 = 0u8
+    while at < n {
+        let b: u8 = s[at]
+        tail_or = tail_or | b
+        if b == '\r' { flags = flags | 2u8 }
+        at += 1u64
+    }
+    if tail_or >= 128u8 { flags = flags | 1u8 }
+    flags
+}
+
+@inline @overflow(wrap)
+priv fn is_digit(b: u8) -> bool { (b - 48u8) <= 9u8 }
+
+priv const BARE_KEY: [u8; 256] = [
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,
+    1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,0,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,
+    0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+]
+
+@inline
+priv fn is_bare(b: u8) -> bool { BARE_KEY[b.to_u64()] != 0u8 }
+
+/// First offset `>= from` that is not a TOML bare-key byte (`A-Z`, `a-z`, `0-9`, `-`, `_`).
+@inline(always) @overflow(wrap)
+fn scan_bare_end(s: [u8], from: u64) -> u64 {
+    let n: u64 = s.len
+    if from >= n { return n }
+    let at: u64 = from
+    if n >= 16u64 {
+        let lim: u64 = n - 16u64
+        let v32: simd<u8, 16> = std.simd.u8x16.splat(32u8)
+        let va: simd<u8, 16> = std.simd.u8x16.splat(97u8)
+        let v25: simd<u8, 16> = std.simd.u8x16.splat(25u8)
+        let v0: simd<u8, 16> = std.simd.u8x16.splat(48u8)
+        let v9: simd<u8, 16> = std.simd.u8x16.splat(9u8)
+        let vdash: simd<u8, 16> = std.simd.u8x16.splat(45u8)
+        let vunder: simd<u8, 16> = std.simd.u8x16.splat(95u8)
+        while at <= lim {
+            let v: simd<u8, 16> = std.simd.u8x16.load(s, at)
+            let ok: simd<bool, 16> = (std.simd.u8x16.wrapping_sub(v | v32, va) <= v25)
+                | (std.simd.u8x16.wrapping_sub(v, v0) <= v9)
+                | (v == vdash) | (v == vunder)
+            let bad: u32 = (!ok).bitmask()
+            if bad != 0u32 { return at + bad.trailing_zeros().to_u64() }
+            at += 16u64
+        }
+    }
+    while at < n && is_bare(s[at]) { at += 1u64 }
+    at
+}
+
+/// Advances `at` past optional TOML `ws` (`' '` or `'\t'`), `'='`, and trailing `ws`.
+/// Returns `true` when `'='` was consumed; otherwise leaves `at` at the first non-`ws` byte
+/// (or `s.len()`).
+@inline(always) @overflow(wrap)
+priv fn scan_assign_ws(mut at: u64, s: [u8]) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = at
+    if i + 2u64 < n && s[i] == ' ' && s[i + 1u64] == '=' && s[i + 2u64] == ' ' {
+        i += 3u64
+        if i < n && (s[i] == ' ' || s[i] == '\t') { skip_ws_lf(mut i, s) }
+        at = i
+        return true
+    }
+    skip_ws_lf(mut i, s)
+    if i >= n || s[i] != '=' {
+        at = i
+        return false
+    }
+    i += 1u64
+    skip_ws_lf(mut i, s)
+    at = i
+    true
+}
+
+/// Bitmask where each byte is `a`, `b`, an ASCII control byte (`< 0x20`), or DEL (`0x7F`).
+/// Valid UTF-8 bytes (`>= 0x80`) stream past. Uses direct unsigned comparisons instead of the
+/// generic out-of-line nibble-LUT scanner in `std.bytes` (avoids 2x `vpshufb`, call frame, and
+/// runtime mode switch on every string and key).
+@inline(always)
+priv fn stop_mask32(sb: [u8], at: u64, a: u8, b: u8) -> u32 {
+    let v: simd<u8, 32> = std.simd.u8x32.load(sb, at)
+    ((v < 32u8) | (v == 127u8) | (v == a) | (v == b)).bitmask()
+}
+
+/// Stride-64 continuation and tail for `scan_stop` when a run exceeds 32 bytes or nears EOF.
+@overflow(wrap)
+priv fn scan_stop_tail(sb: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n: u64 = sb.len
+    let at: u64 = from
+    if n >= 64u64 {
+        let lim64: u64 = n - 64u64
+        while at <= lim64 {
+            let v0: simd<u8, 32> = std.simd.u8x32.load(sb, at)
+            let v1: simd<u8, 32> = std.simd.u8x32.load(sb, at + 32u64)
+            let h0: simd<bool, 32> = (v0 < 32u8) | (v0 == 127u8) | (v0 == a) | (v0 == b)
+            let h1: simd<bool, 32> = (v1 < 32u8) | (v1 == 127u8) | (v1 == a) | (v1 == b)
+            if (h0 | h1).bitmask() != 0u32 {
+                let m0: u32 = h0.bitmask()
+                if m0 != 0u32 { return at + m0.trailing_zeros().to_u64() }
+                return at + 32u64 + h1.bitmask().trailing_zeros().to_u64()
+            }
+            at += 64u64
+        }
+    }
+    if n >= 16u64 {
+        let lim16: u64 = n - 16u64
+        while at <= lim16 {
+            let v: simd<u8, 16> = std.simd.u8x16.load(sb, at)
+            let hit: u32 = ((v < 32u8) | (v == 127u8) | (v == a) | (v == b)).bitmask()
+            if hit != 0u32 { return at + hit.trailing_zeros().to_u64() }
+            at += 16u64
+        }
+        if at < n {
+            let v: simd<u8, 16> = std.simd.u8x16.load(sb, lim16)
+            let hit: u32 = (((v < 32u8) | (v == 127u8) | (v == a) | (v == b)).bitmask()) & (0xffff_ffffu32 << (at - lim16).to_u32())
+            if hit != 0u32 { return lim16 + hit.trailing_zeros().to_u64() }
+        }
+        return n
+    }
+    while at < n {
+        let c: u8 = sb[at]
+        if c < 32u8 || c == 127u8 || c == a || c == b { return at }
+        at += 1u64
+    }
+    n
+}
+
+/// First byte of `sb[from..]` that is `a`, `b`, `< 0x20`, or DEL (`0x7F`), or `sb.len`.
+/// Probes the first 32 bytes inline so typical keys and strings return with zero call overhead.
+@inline(always) @overflow(wrap)
+priv fn scan_stop(sb: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n: u64 = sb.len
+    if from >= n { return n }
+    if n - from >= 32u64 {
+        let hit0: u32 = stop_mask32(sb, from, a, b)
+        if hit0 != 0u32 { return from + hit0.trailing_zeros().to_u64() }
+        return scan_stop_tail(sb, from + 32u64, a, b)
+    }
+    scan_stop_tail(sb, from, a, b)
+}
+
+/// First byte in `sb[from..]` that is a control byte or DEL, for comments.
+@inline(always)
+priv fn scan_ctrl_stop(sb: [u8], from: u64) -> u64 {
+    scan_stop(sb, from, 0u8, 0u8)
+}
+
+priv fn strip_underscores(sb: [u8], start: u64, end: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start);
+    for i in start..end {
+        let b: u8 = sb[i];
+        if b != '_' { out.push_byte(b) }
+    }
+    out
+}
+
+@inline
+priv fn parser_bad(p: Parser, sb: [u8], msg: str) -> Error { err_at(sb, p.at, msg) }
+
+@inline @overflow(wrap)
+priv fn parser_skip_ws(mut p: Parser, sb: [u8]) {
+    let n: u64 = sb.len;
+    let i: u64 = p.at;
+    while i < n {
+        let b: u8 = sb[i];
+        if b != ' ' && b != '\t' { break }
+        i = i + 1u64;
+    }
+    p.at = i;
+}
+
+@inline
+fn parser_at_eol(p: Parser, s: [u8]) -> bool {
+    p.at < s.len() && (s[p.at] == '\n' || (p.eol is .Raw && s[p.at] == '\r' && p.at + 1 < s.len() && s[p.at + 1] == '\n'))
+}
+
+@inline(always)
+fn parser_eat_nl(mut p: Parser, s: [u8]) -> bool {
+    if p.at < s.len() {
+        if s[p.at] == '\n' {
+            p.at += 1
+            return true
+        }
+        if p.eol is .Raw && s[p.at] == '\r' && p.at + 1 < s.len() && s[p.at + 1] == '\n' {
+            p.at += 2
+            return true
+        }
+    }
+    false
+}
+
+@inline @overflow(wrap)
+priv fn parser_skip_comment(mut p: Parser, s: [u8]) -> Span fails { Error } {
+    let start: u64 = p.at
+    let n: u64 = s.len()
+    let i: u64 = start + 1
+    while i < n {
+        i = scan_ctrl_stop(s, i)
+        if i >= n { break }
+        let b: u8 = s[i]
+        if b == '\n' || (p.eol is .Raw && b == '\r' && i + 1 < n && s[i + 1] == '\n') { break }
+        if b == '\t' {
+            i += 1
+            continue
+        }
+        p.at = i
+        fail parser_bad(p, s, "control character in a comment")
+    }
+    p.at = i
+    Span { start, end: i }
+}
+
+/// The end of a statement: optional whitespace and comment, then a newline or end of document.
+@inline @overflow(wrap)
+priv fn parser_line_end(mut p: Parser, s: [u8]) fails { Error } {
+    parser_skip_ws(mut p, s)
+    if p.at < s.len() && s[p.at] == '#' { let _ = parser_skip_comment(mut p, s)? }
+    if p.at >= s.len() { return }
+    if !parser_eat_nl(mut p, s) { fail parser_bad(p, s, "expected a newline after the statement") }
+}
+
+@inline
+fn is_composite_val(v: Value) -> bool {
+    match v {
+        .Array { .. } | .Table { .. } => true,
+        _ => false,
+    }
+}
+
+/// Caller must guarantee `at < s.len && s[at] == '"'`.
+@inline(always) @overflow(wrap)
+priv fn scan_plain_str_at(s: [u8], at: u64) -> u64 {
+    let n: u64 = s.len
+    let body: u64 = at + 1u64
+    let end: u64 = scan_stop(s, body, '"', '\\')
+    if end >= n || s[end] != '"' { return 0u64 }
+    if end == body && end + 1u64 < n && s[end + 1u64] == '"' { return 0u64 }
+    end + 1u64
+}
+
+/// Caller must guarantee `at < s.len && s[at] == '\''`.
+/// Returns `end + 1` for a plain single-line literal string with no control chars or `'''`, else `0`.
+@inline(always) @overflow(wrap)
+fn scan_plain_lit_at(s: [u8], at: u64) -> u64 {
+    let n: u64 = s.len
+    let body: u64 = at + 1u64
+    let end: u64 = scan_stop(s, body, '\'', '\'')
+    if end >= n || s[end] != '\'' { return 0u64 }
+    if end == body && end + 1u64 < n && s[end + 1u64] == '\'' { return 0u64 }
+    end + 1u64
+}
+
+@inline(always) @overflow(wrap)
+fn scan_plain_str(s: [u8], at: u64) -> u64 {
+    if at >= s.len || s[at] != '"' { return 0u64 }
+    scan_plain_str_at(s, at)
+}
+
+/// Scan a single key segment into a compact `KeyRef` (LF-normalized input).
+@inline @overflow(wrap)
+priv fn scan_key_ref(mut at: u64, s: [u8], spec: Spec, mut decoded: Vec<str>, mut free_decoded: Vec<u64>) -> KeyRef fails { Error } {
+    let n: u64 = s.len
+    let start: u64 = at
+    if start >= n { fail err_at(s, start, "expected a key") }
+    let c: u8 = s[start]
+    if is_bare(c) {
+        let end: u64 = scan_bare_end(s, start)
+        at = end
+        return KeyRef { from: start, to: end | KEY_JSON_SAFE }
+    }
+    if c == '"' {
+        let end: u64 = scan_stop(s, start + 1u64, '"', '\\')
+        if end < n && s[end] == '"' {
+            at = end + 1u64
+            return KeyRef { from: start + 1u64, to: end | KEY_JSON_SAFE }
+        }
+        let qp = Parser { at: start, mode: .Parse, spec, eol: .Lf }
+        let lex: Lexeme = parser_string(mut qp, s, false, .Parse)?
+        at = qp.at
+        return match move lex {
+            .Source { from, to } => KeyRef { from, to },
+            .Decoded(text) => KeyRef { from: decoded_push(mut decoded, mut free_decoded, move text), to: KEY_DECODED },
+        }
+    }
+    if c == '\'' {
+        let end: u64 = scan_stop(s, start + 1u64, '\'', '\'')
+        if end < n && s[end] == '\'' {
+            at = end + 1u64
+            return KeyRef { from: start + 1u64, to: end }
+        }
+        let qp = Parser { at: start, mode: .Parse, spec, eol: .Lf }
+        let lex: Lexeme = parser_string(mut qp, s, false, .Parse)?
+        at = qp.at
+        return match move lex {
+            .Source { from, to } => KeyRef { from, to },
+            .Decoded(text) => KeyRef { from: decoded_push(mut decoded, mut free_decoded, move text), to: KEY_DECODED },
+        }
+    }
+    fail err_at(s, start, "invalid character at the start of a key")
+}
+
+const AMODE_SKIP: u8 = 0u8
+const AMODE_JSON_NODE: u8 = 1u8
+const AMODE_JSON_STREAM: u8 = 2u8
+const AMODE_SEEK_LEAF: u8 = 3u8
+const AMODE_KEEP: u8 = 4u8

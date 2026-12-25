@@ -1,0 +1,163 @@
+/// Core types, bounding-box geometry, and OpenSSL-backed frame hashing for `aa_vision`.
+namespace aa_vision;
+
+@derive(Eq, Show)
+pub enum VisionError {
+    ImageFailed { msg: str }
+    InvalidInput { msg: str }
+    BudgetExceeded { msg: str }
+    Crypto { msg: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BBox {
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+}
+
+pub fn BBox.new(x: i64, y: i64, width: i64, height: i64) -> BBox {
+    BBox {
+        x,
+        y,
+        width: if width < 0 { 0i64 } else { width },
+        height: if height < 0 { 0i64 } else { height },
+    }
+}
+
+pub fn BBox.x2(b: BBox) -> i64 {
+    let w = if b.width < 0 { 0i64 } else { b.width }
+    b.x + w
+}
+
+pub fn BBox.y2(b: BBox) -> i64 {
+    let h = if b.height < 0 { 0i64 } else { b.height }
+    b.y + h
+}
+
+pub fn BBox.area(b: BBox) -> i64 {
+    if b.width <= 0 || b.height <= 0 {
+        return 0i64
+    }
+    b.width * b.height
+}
+
+pub fn BBox.center_x(b: BBox) -> i64 {
+    let w = if b.width < 0 { 0i64 } else { b.width }
+    b.x + w / 2
+}
+
+pub fn BBox.center_y(b: BBox) -> i64 {
+    let h = if b.height < 0 { 0i64 } else { b.height }
+    b.y + h / 2
+}
+
+pub fn BBox.contains(b: BBox, px: i64, py: i64) -> bool {
+    if b.width <= 0 || b.height <= 0 {
+        return false
+    }
+    px >= b.x && px < b.x + b.width && py >= b.y && py < b.y + b.height
+}
+
+pub fn BBox.intersects(a: BBox, b: BBox) -> bool {
+    if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
+        return false
+    }
+    let ix1 = std.num.max<i64>(a.x, b.x)
+    let iy1 = std.num.max<i64>(a.y, b.y)
+    let ix2 = std.num.min<i64>(a.x + a.width, b.x + b.width)
+    let iy2 = std.num.min<i64>(a.y + a.height, b.y + b.height)
+    ix2 > ix1 && iy2 > iy1
+}
+
+pub fn BBox.iou(a: BBox, b: BBox) -> f64 {
+    if a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0 {
+        return 0.0
+    }
+    let ix1 = std.num.max<i64>(a.x, b.x)
+    let iy1 = std.num.max<i64>(a.y, b.y)
+    let ix2 = std.num.min<i64>(a.x + a.width, b.x + b.width)
+    let iy2 = std.num.min<i64>(a.y + a.height, b.y + b.height)
+    if ix2 <= ix1 || iy2 <= iy1 {
+        return 0.0
+    }
+    let inter = (ix2 - ix1) * (iy2 - iy1)
+    let union_area = a.area() + b.area() - inter
+    if union_area <= 0 {
+        0.0
+    } else {
+        inter.to_f64() / union_area.to_f64()
+    }
+}
+
+pub fn iou(a: BBox, b: BBox) -> f64 {
+    BBox.iou(a, b)
+}
+
+pub fn intersects(a: BBox, b: BBox) -> bool {
+    BBox.intersects(a, b)
+}
+
+@derive(Show)
+pub struct UiElement {
+    ref_id: str = "",
+    label: str = "",
+    role: str = "",
+    bounds: BBox = BBox { x: 0, y: 0, width: 0, height: 0 },
+    source: str = "ax",
+    confidence: f64 = 1.0,
+    clickable: bool = false,
+    enabled: bool = true,
+    focused: bool = false,
+    checked: bool = false,
+    password: bool = false,
+    package_name: str = "",
+    resource_id: str = "",
+    text: str = "",
+    content_desc: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoordinateSpace {
+    Logical
+    Physical
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenDimensions {
+    logical_w: u32,
+    logical_h: u32,
+    physical_w: u32,
+    physical_h: u32,
+    rotation: u32,
+}
+
+/// Effective display label for an element: falls back from `label` to `text` to `content_desc`.
+pub fn effective_label(el: UiElement) -> str {
+    let l = el.label.trim()
+    if !l.is_empty() { return l }
+    let t = el.text.trim()
+    if !t.is_empty() { return t }
+    el.content_desc.trim()
+}
+
+/// Convert `image.Error` into `VisionError.ImageFailed`.
+pub fn map_image_error(err: image.Error, ctx: str) -> VisionError {
+    let detail = match err {
+        .Malformed => "malformed image data",
+        .Unsupported => "unsupported image format or dimensions",
+        .PixelLimit { w, h } => "image dimensions ${w}x${h} exceed pixel limit",
+    }
+    VisionError.ImageFailed { msg: "${ctx}: ${detail}" }
+}
+
+/// Compute SHA-256 hex digest of a frame buffer via audited OpenSSL C-FFI (`aa_ffi.sha256_hex`).
+pub fn frame_sha256_hex(data: [u8]) -> str needs { aa_ffi.Native } fails { VisionError } {
+    try {
+        aa_ffi.sha256_hex(data)?
+    } catch {
+        aa_ffi.FfiError.CryptoFailed { code } => fail VisionError.Crypto { msg: "OpenSSL sha256 failed (code ${code})" },
+        _ => fail VisionError.Crypto { msg: "OpenSSL sha256 failed" },
+    }
+}

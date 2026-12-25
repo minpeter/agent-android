@@ -1,0 +1,795 @@
+/// Comment-preserving canonical TOML 1.0 / 1.1 formatter.
+/// Guarantees semantic invariance (`parse(fmt(x)) == parse(x)`), first-pass idempotence
+/// (`fmt(fmt(x)) == fmt(x)`), and 100% comment preservation across every syntactic position.
+namespace toml;
+
+/// Maximum spaces per indentation level accepted by `format_with` and `format_bytes_with`.
+priv const MAX_INDENT: u64 = 64u64
+priv const MAX_INDENT_COLS: u64 = (MAX_DEPTH + 1u64) * MAX_INDENT
+
+/// Formatting options for `format_with` and `format_bytes_with` (`indent` must be `<= 64`).
+@derive(Copy, Eq)
+pub struct FmtOptions {
+    pub indent: u64 = 2u64,
+    pub sort_keys: bool = false,
+    pub spec: Spec = .V1_1,
+}
+
+@inline(always)
+priv fn indent_cols(depth: u64, step: u64) -> u64 {
+    let clamped: u64 = if step > MAX_INDENT { MAX_INDENT } else { step }
+    let prod: u64 = std.u64.saturating_mul(depth, clamped)
+    if prod > MAX_INDENT_COLS { MAX_INDENT_COLS } else { prod }
+}
+
+@inline
+priv fn write_indent(mut out: std.bytes.Bytes, count: u64) {
+    if count > 0u64 { out.resize(out.len() + count, ' ') }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sp_push_bytes(mut w: std.bytes.SpareWriter, src: [u8]) -> bool {
+    if w.remaining() < src.len { return false }
+    w.push_bytes(src)
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn sp_push_byte(mut w: std.bytes.SpareWriter, b: u8) -> bool {
+    if w.remaining() < 1u64 { return false }
+    w.push(b)
+    true
+}
+
+@inline @overflow(wrap)
+priv fn sp_write_indent(mut w: std.bytes.SpareWriter, count: u64) -> bool {
+    if count == 0u64 { return true }
+    if w.remaining() < count { return false }
+    w.fill(' ', count)
+    true
+}
+
+@inline @overflow(wrap)
+priv fn sp_write_comment_trimmed(mut w: std.bytes.SpareWriter, s: [u8], sp: Span) -> bool {
+    let end: u64 = sp.end
+    while end > sp.start && (s[end - 1u64] == ' ' || s[end - 1u64] == '\t') { end -= 1u64 }
+    sp_push_bytes(mut w, s[sp.start..end])
+}
+
+priv fn write_comment_trimmed(mut out: std.bytes.Bytes, s: [u8], sp: Span) {
+    let end: u64 = sp.end
+    while end > sp.start && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1 }
+    out.push_bytes(s[sp.start..end])
+}
+
+/// Emit a scalar span verbatim, normalizing any CRLF inside multiline strings to LF.
+priv fn write_scalar_lf(mut out: std.bytes.Bytes, s: [u8], sp: Span) {
+    let first_cr: u64 = std.bytes.find_byte(s, sp.start, sp.end, '\r')
+    if first_cr >= sp.end {
+        out.push_bytes(s[sp.start..sp.end])
+        return
+    }
+    let seg: u64 = sp.start
+    let i: u64 = first_cr
+    while i < sp.end {
+        if s[i] == '\r' && i + 1 < sp.end && s[i + 1] == '\n' {
+            if i > seg { out.push_bytes(s[seg..i]) }
+            seg = i + 1
+            i += 2
+        } else {
+            let next_cr: u64 = std.bytes.find_byte(s, i + 1, sp.end, '\r')
+            i = next_cr
+        }
+    }
+    if seg < sp.end { out.push_bytes(s[seg..sp.end]) }
+}
+
+priv fn write_cst_keys(mut out: std.bytes.Bytes, s: [u8], keys: [KeySegment]) {
+    for i in 0..keys.len {
+        if i > 0 { out.push_byte('.') }
+        let sp: Span = keys[i].span
+        out.push_bytes(s[sp.start..sp.end])
+    }
+}
+
+priv fn trivia_has_comment(trivia: [ArrayTrivia]) -> bool {
+    for t in trivia {
+        if t is .Comment { .. } { return true }
+    }
+    false
+}
+
+@inline
+priv fn span_has_newline(s: [u8], sp: Span) -> bool {
+    std.bytes.find_byte(s, sp.start, sp.end, '\n') < sp.end
+}
+
+priv fn value_has_newline(s: [u8], val: CstValue) -> bool {
+    match val {
+        .Scalar(sp) => span_has_newline(s, sp),
+        .Array(arr) => array_should_multiline(s, arr),
+        .InlineTable(tbl) => inline_table_has_newline(s, tbl),
+    }
+}
+
+priv fn array_should_multiline(s: [u8], arr: CstArray) -> bool {
+    if arr.items.len() == 0 {
+        return trivia_has_comment(arr.trailing.view_of())
+    }
+    if arr.multiline { return true }
+    // Validated TOML cannot put a comment or multiline child inside a span with no '\n'.
+    // Keep the recursive walk when '\n' is present so empty `[\n]` / `{\n}` still stay inline.
+    if !span_has_newline(s, arr.span) { return false }
+    if trivia_has_comment(arr.trailing.view_of()) { return true }
+    for item in arr.items {
+        if trivia_has_comment(item.leading.view_of())
+            || item.same_line_pre_comma is .Some(_)
+            || trivia_has_comment(item.pre_comma_trivia.view_of())
+            || item.inline_comment is .Some(_)
+            || value_has_newline(s, item.value)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inline_table_should_multiline(tbl: CstInlineTable) -> bool {
+    if tbl.entries.len() == 0 {
+        return trivia_has_comment(tbl.trailing.view_of())
+    }
+    tbl.multiline
+}
+
+priv fn inline_table_has_newline(s: [u8], tbl: CstInlineTable) -> bool {
+    if inline_table_should_multiline(tbl) { return true }
+    if tbl.entries.len() == 0 || !span_has_newline(s, tbl.span) { return false }
+    for entry in tbl.entries {
+        if value_has_newline(s, entry.value) { return true }
+    }
+    false
+}
+
+/// Emit trivia inside a multiline array or inline table, collapsing consecutive blanks and
+/// suppressing leading blanks (when `!allow_leading_blank`) or trailing blanks (when `strip_trailing`).
+priv fn emit_container_trivia(
+    mut out: std.bytes.Bytes,
+    s: [u8],
+    trivia: [ArrayTrivia],
+    indent_cols: u64,
+    allow_leading_blank: bool,
+    strip_trailing_blank: bool,
+) -> bool {
+    let end: u64 = trivia.len
+    if strip_trailing_blank {
+        while end > 0 && trivia[end - 1] is .Blank { end -= 1 }
+    }
+    let start: u64 = 0u64
+    if !allow_leading_blank {
+        while start < end && trivia[start] is .Blank { start += 1 }
+    }
+    let prev_blank: bool = false
+    let emitted: bool = false
+    for i in start..end {
+        match trivia[i] {
+            .Blank => {
+                if !prev_blank {
+                    out.push_byte('\n')
+                    prev_blank = true
+                    emitted = true
+                }
+            },
+            .Comment(sp) => {
+                write_indent(mut out, indent_cols)
+                write_comment_trimmed(mut out, s, sp)
+                out.push_byte('\n')
+                prev_blank = false
+                emitted = true
+            },
+        }
+    }
+    emitted
+}
+
+priv fn cmp_key_segs(a: [KeySegment], b: [KeySegment]) -> std.Ordering {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..min_len {
+        let ord: std.Ordering = std.text.cmp(a[i].name, b[i].name)
+        if !(ord is .Equal) { return ord }
+    }
+    if a.len < b.len { .Less }
+    else if a.len > b.len { .Greater }
+    else { .Equal }
+}
+
+priv fn cmp_addr(a: [AddrPart], b: [AddrPart]) -> std.Ordering {
+    let min_len: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..min_len {
+        let kord: std.Ordering = std.text.cmp(a[i].key, b[i].key)
+        if !(kord is .Equal) { return kord }
+        let ai: u64 = a[i].aot_index ?? 0u64
+        let bi: u64 = b[i].aot_index ?? 0u64
+        if ai < bi { return .Less }
+        if ai > bi { return .Greater }
+    }
+    if a.len < b.len { .Less }
+    else if a.len > b.len { .Greater }
+    else { .Equal }
+}
+
+priv fn fmt_post_comments_multiline(
+    mut out: std.bytes.Bytes,
+    s: [u8],
+    same_line_pre: Option<Span>,
+    pre_trivia: [ArrayTrivia],
+    inline_comment: Option<Span>,
+    indent_cols: u64,
+) {
+    // Prefer same-line inline comment after `,`; if there was also a same-line comment before `,`,
+    // keep the first inline after `,` and put any second one on its own line below.
+    let first_inline: Option<Span> = match same_line_pre {
+        .Some(sp) => .Some(sp),
+        .None => inline_comment,
+    }
+    let extra_inline: Option<Span> = match same_line_pre {
+        .Some(_) => inline_comment,
+        .None => .None,
+    }
+    if first_inline is .Some(sp) {
+        out.push_byte(' ')
+        write_comment_trimmed(mut out, s, sp)
+    }
+    out.push_byte('\n')
+    let _ = emit_container_trivia(mut out, s, pre_trivia, indent_cols, false, true)
+    if extra_inline is .Some(sp) {
+        write_indent(mut out, indent_cols)
+        write_comment_trimmed(mut out, s, sp)
+        out.push_byte('\n')
+    }
+}
+
+priv fn fmt_array(mut out: std.bytes.Bytes, s: [u8], arr: CstArray, depth: u64, opts: FmtOptions, has_cr: bool) {
+    if !array_should_multiline(s, arr) {
+        out.push_byte('[')
+        for i in 0..arr.items.len() {
+            if i > 0 { out.push_str(", ") }
+            fmt_value(mut out, s, arr.items[i].value, depth, opts, has_cr)
+        }
+        out.push_byte(']')
+        return
+    }
+    let child_indent: u64 = indent_cols(std.u64.saturating_add(depth, 1u64), opts.indent)
+    let close_indent: u64 = indent_cols(depth, opts.indent)
+    out.push_str("[\n")
+    let had_content: bool = false
+    for i in 0..arr.items.len() {
+        let _ = emit_container_trivia(mut out, s, arr.items[i].leading.view_of(), child_indent, had_content, false)
+        write_indent(mut out, child_indent)
+        fmt_value(mut out, s, arr.items[i].value, depth + 1, opts, has_cr)
+        out.push_byte(',')
+        fmt_post_comments_multiline(
+            mut out, s,
+            arr.items[i].same_line_pre_comma,
+            arr.items[i].pre_comma_trivia.view_of(),
+            arr.items[i].inline_comment,
+            child_indent,
+        )
+        had_content = true
+    }
+    let _ = emit_container_trivia(mut out, s, arr.trailing.view_of(), child_indent, had_content, true)
+    write_indent(mut out, close_indent)
+    out.push_byte(']')
+}
+
+priv fn sorted_inline_indices(entries: [CstInlineEntry]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(entries.len)
+    for i in 0..entries.len { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+        cmp_key_segs(entries[a].keys.view_of(), entries[b].keys.view_of())
+    })
+    order
+}
+
+priv fn fmt_inline_table(mut out: std.bytes.Bytes, s: [u8], tbl: CstInlineTable, depth: u64, opts: FmtOptions, has_cr: bool) {
+    let n: u64 = tbl.entries.len()
+    let order: Vec<u64> = if opts.sort_keys && n > 1 {
+        sorted_inline_indices(tbl.entries.view_of())
+    } else {
+        []
+    }
+    if !inline_table_should_multiline(tbl) {
+        if n == 0 {
+            out.push_str("{}")
+            return
+        }
+        out.push_str("{ ")
+        for pos in 0..n {
+            if pos > 0 { out.push_str(", ") }
+            let idx: u64 = if order.len() > 0 { order[pos] } else { pos }
+            write_cst_keys(mut out, s, tbl.entries[idx].keys.view_of())
+            out.push_str(" = ")
+            fmt_value(mut out, s, tbl.entries[idx].value, depth, opts, has_cr)
+        }
+        out.push_str(" }")
+        return
+    }
+    let child_indent: u64 = indent_cols(std.u64.saturating_add(depth, 1u64), opts.indent)
+    let close_indent: u64 = indent_cols(depth, opts.indent)
+    out.push_str("{\n")
+    let had_content: bool = false
+    for pos in 0..n {
+        let idx: u64 = if order.len() > 0 { order[pos] } else { pos }
+        let _ = emit_container_trivia(
+            mut out, s, tbl.entries[idx].leading.view_of(), child_indent,
+            had_content && !opts.sort_keys, false,
+        )
+        write_indent(mut out, child_indent)
+        write_cst_keys(mut out, s, tbl.entries[idx].keys.view_of())
+        out.push_str(" = ")
+        fmt_value(mut out, s, tbl.entries[idx].value, depth + 1, opts, has_cr)
+        out.push_byte(',')
+        fmt_post_comments_multiline(
+            mut out, s,
+            tbl.entries[idx].same_line_pre_comma,
+            tbl.entries[idx].pre_comma_trivia.view_of(),
+            tbl.entries[idx].inline_comment,
+            child_indent,
+        )
+        had_content = true
+    }
+    let _ = emit_container_trivia(mut out, s, tbl.trailing.view_of(), child_indent, had_content, true)
+    write_indent(mut out, close_indent)
+    out.push_byte('}')
+}
+
+priv fn fmt_value(mut out: std.bytes.Bytes, s: [u8], val: CstValue, depth: u64, opts: FmtOptions, has_cr: bool) {
+    match val {
+        .Scalar(sp) => if has_cr { write_scalar_lf(mut out, s, sp) } else { out.push_bytes(s[sp.start..sp.end]) },
+        .Array(arr) => fmt_array(mut out, s, arr, depth, opts, has_cr),
+        .InlineTable(tbl) => fmt_inline_table(mut out, s, tbl, depth, opts, has_cr),
+    }
+}
+
+priv fn fmt_entry(mut out: std.bytes.Bytes, s: [u8], entry: CstEntry, opts: FmtOptions, has_cr: bool) {
+    write_cst_keys(mut out, s, entry.keys.view_of())
+    out.push_str(" = ")
+    fmt_value(mut out, s, entry.value, 0u64, opts, has_cr)
+    if entry.inline_comment is .Some(sp) {
+        out.push_byte(' ')
+        write_comment_trimmed(mut out, s, sp)
+    }
+    out.push_byte('\n')
+}
+
+priv fn section_has_content(sec: CstSection) -> bool {
+    if !(sec.kind is .Root) { return true }
+    for item in sec.items {
+        if !(item is .Blank { .. }) { return true }
+    }
+    false
+}
+
+/// One sortable entry group: an item index of an `Item.Entry` plus any contiguous comments
+/// immediately preceding it.
+priv struct EntryGroup {
+    priv comments: Vec<Span>,
+    priv item_idx: u64,
+}
+
+priv fn fmt_section_items_unsorted(mut out: std.bytes.Bytes, s: [u8], items: [Item], opts: FmtOptions, has_cr: bool) {
+    let start: u64 = 0u64
+    let end: u64 = items.len
+    while start < end && items[start] is .Blank { .. } { start += 1 }
+    while end > start && items[end - 1] is .Blank { .. } { end -= 1 }
+    let prev_blank: bool = false
+    for i in start..end {
+        match items[i] {
+            .Blank { .. } => {
+                if !prev_blank {
+                    out.push_byte('\n')
+                    prev_blank = true
+                }
+            },
+            .Comment { text_span, .. } => {
+                write_comment_trimmed(mut out, s, text_span)
+                out.push_byte('\n')
+                prev_blank = false
+            },
+            .Entry(entry) => {
+                fmt_entry(mut out, s, entry, opts, has_cr)
+                prev_blank = false
+            },
+        }
+    }
+}
+
+priv fn fmt_section_items_sorted(mut out: std.bytes.Bytes, s: [u8], items: [Item], opts: FmtOptions, has_cr: bool) {
+    // Every blank-separated comment paragraph before the first entry stays at the top, in order.
+    let head_paragraphs: Vec<Vec<Span>> = []
+    let tail_comments: Vec<Span> = []
+    let groups: Vec<EntryGroup> = []
+    let pending: Vec<Span> = []
+    let saw_entry: bool = false
+    for i in 0..items.len {
+        match items[i] {
+            .Comment { text_span, .. } => pending.push(text_span),
+            .Blank { .. } => {
+                if pending.len() > 0 {
+                    if !saw_entry {
+                        let para: Vec<Span> = move pending
+                        pending = []
+                        head_paragraphs.push(move para)
+                    } else {
+                        for sp in pending { tail_comments.push(sp) }
+                        pending.clear()
+                    }
+                }
+            },
+            .Entry { .. } => {
+                let c: Vec<Span> = move pending
+                pending = []
+                groups.push(EntryGroup { comments: move c, item_idx: i })
+                saw_entry = true
+            },
+        }
+    }
+    for sp in pending { tail_comments.push(sp) }
+
+    groups.sort_by({ (a: EntryGroup, b: EntryGroup) -> std.Ordering =>
+        let .Entry(ea) = items[a.item_idx] else { return .Equal }
+        let .Entry(eb) = items[b.item_idx] else { return .Equal }
+        cmp_key_segs(ea.keys.view_of(), eb.keys.view_of())
+    })
+
+    let emitted_any: bool = false
+    for para in head_paragraphs {
+        if emitted_any { out.push_byte('\n') }
+        for sp in para {
+            write_comment_trimmed(mut out, s, sp)
+            out.push_byte('\n')
+        }
+        emitted_any = true
+    }
+    if groups.len() > 0 {
+        if emitted_any { out.push_byte('\n') }
+        for g in groups {
+            for sp in g.comments {
+                write_comment_trimmed(mut out, s, sp)
+                out.push_byte('\n')
+            }
+            if items[g.item_idx] is .Entry(entry) {
+                fmt_entry(mut out, s, entry, opts, has_cr)
+            }
+        }
+        emitted_any = true
+    }
+    if tail_comments.len() > 0 {
+        if emitted_any { out.push_byte('\n') }
+        for sp in tail_comments {
+            write_comment_trimmed(mut out, s, sp)
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn fmt_section(mut out: std.bytes.Bytes, s: [u8], sec: CstSection, opts: FmtOptions, has_cr: bool) {
+    for lc in sec.leading_comments {
+        write_comment_trimmed(mut out, s, lc.text_span)
+        out.push_byte('\n')
+    }
+    match sec.kind {
+        .Root => (),
+        .Table => {
+            out.push_byte('[')
+            write_cst_keys(mut out, s, sec.header_keys.view_of())
+            out.push_byte(']')
+            if sec.header_inline_comment is .Some(sp) {
+                out.push_byte(' ')
+                write_comment_trimmed(mut out, s, sp)
+            }
+            out.push_byte('\n')
+        },
+        .ArrayTable => {
+            out.push_str("[[")
+            write_cst_keys(mut out, s, sec.header_keys.view_of())
+            out.push_str("]]")
+            if sec.header_inline_comment is .Some(sp) {
+                out.push_byte(' ')
+                write_comment_trimmed(mut out, s, sp)
+            }
+            out.push_byte('\n')
+        },
+    }
+    if opts.sort_keys {
+        fmt_section_items_sorted(mut out, s, sec.items.view_of(), opts, has_cr)
+    } else {
+        fmt_section_items_unsorted(mut out, s, sec.items.view_of(), opts, has_cr)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_simple_scalar(s: [u8], vi: u64) -> u64 {
+    let vc: u8 = s[vi]
+    if vc == '"' { scan_plain_str_at(s, vi) }
+    else if vc == '\'' { scan_plain_lit_at(s, vi) }
+    else { cst_scan_unquoted_scalar(s, vi) }
+}
+
+/// Scans any already-validated quoted string starting at `at` (`"` or `'`), returning end.
+@inline(always) @overflow(wrap)
+priv fn scan_quoted_any(s: [u8], at: u64) -> u64 {
+    let e: u64 = if s[at] == '"' { scan_plain_str_at(s, at) } else { scan_plain_lit_at(s, at) }
+    if e > 0u64 { return e }
+    let i: u64 = at; cst_skip_quoted_slow(mut i, s); i
+}
+
+/// Scans one tight key segment (bare or single-line quoted) starting at `at`, returning end or `0`.
+@inline(always) @overflow(wrap)
+priv fn scan_key_seg_tight(s: [u8], at: u64) -> u64 {
+    if at >= s.len { return 0u64 }
+    let c: u8 = s[at]
+    if is_bare(c) { scan_bare_end(s, at) }
+    else if c == '"' || c == '\'' { scan_quoted_any(s, at) }
+    else { 0u64 }
+}
+
+/// Scans a whitespace-free bare or dotted-bare key `a.b.c` starting at `at`. Returns end or `0`.
+@inline(always) @overflow(wrap)
+priv fn scan_dotted_bare_tight(s: [u8], at: u64) -> u64 {
+    let n: u64 = s.len
+    if at >= n || !is_bare(s[at]) { return 0u64 }
+    let i: u64 = scan_bare_end(s, at)
+    while i + 1u64 < n && s[i] == '.' && is_bare(s[i + 1u64]) { i = scan_bare_end(s, i + 1u64) }
+    i
+}
+
+/// Scans a bare (or tight dotted-bare when `allow_dot`) `[k]` or `[[k]]` header. Returns end or `0`.
+@inline(always) @overflow(wrap)
+priv fn scan_bare_header(s: [u8], at: u64, allow_dot: bool, mut is_aot: bool, mut kf: u64, mut kt: u64) -> u64 {
+    let n: u64 = s.len
+    is_aot = at + 1u64 < n && s[at + 1u64] == '['
+    let i: u64 = at + (if is_aot { 2u64 } else { 1u64 })
+    if i < n && (s[i] == ' ' || s[i] == '\t') { cst_skip_ws(mut i, s) }
+    if i >= n || !is_bare(s[i]) { return 0u64 }
+    kf = i
+    kt = if allow_dot { scan_dotted_bare_tight(s, kf) } else { scan_bare_end(s, kf) }
+    i = kt
+    if i < n && (s[i] == ' ' || s[i] == '\t') { cst_skip_ws(mut i, s) }
+    let close: u64 = if is_aot { 2u64 } else { 1u64 }
+    if i + close > n || s[i] != ']' || (is_aot && s[i + 1u64] != ']') { return 0u64 }
+    i + close
+}
+
+/// Scans a comment-free, flat scalar array starting at `[`. Appends item spans when `collect` is true.
+@inline @overflow(wrap)
+priv fn scan_simple_array(s: [u8], vi: u64, collect: bool, mut ml: bool, mut out: Vec<Span>) -> u64 {
+    let n: u64 = s.len
+    let j: u64 = vi + 1u64
+    loop {
+        let nls: u64 = 0u64
+        while j < n {
+            let b: u8 = s[j]
+            if b == '\n' { ml = true; nls += 1u64; j += 1u64 } else if b == ' ' || b == '\t' { j += 1u64 } else { break }
+        }
+        if j >= n || s[j] == '#' || s[j] == '[' || s[j] == '{' { return 0u64 }
+        if s[j] == ']' { return j + 1u64 }
+        if collect && out.len() > 0u64 && nls >= 2u64 { return 0u64 }
+        let ee: u64 = scan_simple_scalar(s, j)
+        if ee == 0u64 { return 0u64 }
+        if collect { out.push(Span { start: j, end: ee }) }
+        j = ee
+        while j < n && (s[j] == ' ' || s[j] == '\t') { j += 1u64 }
+        if j < n && s[j] == ',' { j += 1u64 } else if j < n && s[j] == ']' { return j + 1u64 } else { return 0u64 }
+    }
+}
+
+@inline(always)
+priv fn sp_flush_comments(mut w: std.bytes.SpareWriter, s: [u8], mut pending: Vec<Span>, lead_blank: bool) -> bool {
+    if lead_blank && !sp_push_byte(mut w, '\n') { return false }
+    for sp in pending { if !sp_write_comment_trimmed(mut w, s, sp) || !sp_push_byte(mut w, '\n') { return false } }
+    pending.clear()
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_tail_eol(s: [u8], from: u64, mut ic_s: u64, mut ic_e: u64) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = from
+    if i < n && (s[i] == ' ' || s[i] == '\t') { cst_skip_ws(mut i, s) }
+    if i < n && s[i] == '#' { ic_s = i; ic_e = std.bytes.find_byte(s, i, n, '\n'); i = ic_e }
+    else { ic_e = 0u64 }
+    if i >= n { n } else if s[i] == '\n' { i + 1u64 } else { std.u64.MAX }
+}
+
+@inline(always) @overflow(wrap)
+priv fn sp_emit_inline_arr(mut w: std.bytes.SpareWriter, s: [u8], arr_s: [Span]) -> bool {
+    if !sp_push_byte(mut w, '[') { return false }
+    for idx in 0..arr_s.len {
+        if (idx > 0u64 && !sp_push_bytes(mut w, b", ")) || !sp_push_bytes(mut w, s[arr_s[idx].start..arr_s[idx].end]) { return false }
+    }
+    sp_push_byte(mut w, ']')
+}
+
+/// Emits a single-line, comment-free inline table `{ k = v, ... }` directly into `w`; returns end or `0`.
+@inline @overflow(wrap)
+priv fn sp_fmt_simple_inline(mut w: std.bytes.SpareWriter, s: [u8], vi: u64, mut arr_s: Vec<Span>) -> u64 {
+    let (n, j, first): (u64, u64, bool) = (s.len, vi + 1u64, true)
+    if j < n && (s[j] == ' ' || s[j] == '\t') { cst_skip_ws(mut j, s) }
+    if j >= n || s[j] == '\n' || s[j] == '#' { return 0u64 }
+    if s[j] == '}' { return if sp_push_bytes(mut w, b"{}") { j + 1u64 } else { 0u64 } }
+    if !sp_push_bytes(mut w, b"{ ") { return 0u64 }
+    loop {
+        let ke: u64 = scan_dotted_bare_tight(s, j)
+        let vv: u64 = ke
+        if ke == 0u64 || !scan_assign_ws(mut vv, s) || vv >= n || s[vv] == '{' || s[vv] == '\n' || s[vv] == '#' { return 0u64 }
+        if (!first && !sp_push_bytes(mut w, b", ")) || !sp_push_bytes(mut w, s[j..ke]) || !sp_push_bytes(mut w, b" = ") { return 0u64 }
+        let ve: u64 = if s[vv] == '[' {
+            let ml: bool = false; arr_s.clear()
+            let ae: u64 = scan_simple_array(s, vv, true, mut ml, mut arr_s)
+            if ae == 0u64 || ml || !sp_emit_inline_arr(mut w, s, arr_s.view_of()) { return 0u64 }
+            ae
+        } else {
+            let se: u64 = scan_simple_scalar(s, vv)
+            if se == 0u64 || !sp_push_bytes(mut w, s[vv..se]) { return 0u64 }
+            se
+        }
+        j = ve
+        if j < n && (s[j] == ' ' || s[j] == '\t') { cst_skip_ws(mut j, s) }
+        if j >= n { return 0u64 }
+        if s[j] == '}' { return if sp_push_bytes(mut w, b" }") { j + 1u64 } else { 0u64 } }
+        if s[j] != ',' { return 0u64 }
+        j += 1u64
+        if j < n && (s[j] == ' ' || s[j] == '\t') { cst_skip_ws(mut j, s) }
+        first = false
+    }
+}
+
+/// Zero-CST streaming formatter for already-validated LF-only unsorted TOML.
+@overflow(wrap)
+priv fn sp_fmt_stream(mut w: std.bytes.SpareWriter, s: [u8], opts: FmtOptions) -> bool {
+    let n: u64 = s.len
+    let (at, emitted_sec, sec_body, blk_b, blk_a): (u64, bool, bool, bool, bool) = (0u64, false, false, false, false)
+    let (pending, arr_s): (Vec<Span>, Vec<Span>) = ([], [])
+    let (ic_s, ic_e, kf, kt, is_aot): (u64, u64, u64, u64, bool) = (0u64, 0u64, 0u64, 0u64, false)
+    while at < n {
+        if s[at] == ' ' || s[at] == '\t' { cst_skip_ws(mut at, s) }
+        if at >= n { break }
+        let c: u8 = s[at]
+        if c == '\n' {
+            if pending.len() > 0u64 { blk_a = true } else if sec_body { blk_b = true }
+            at += 1u64; continue
+        }
+        if c == '#' {
+            let ce: u64 = std.bytes.find_byte(s, at, n, '\n')
+            if blk_a && pending.len() > 0u64 {
+                if !sp_flush_comments(mut w, s, mut pending, blk_b && sec_body) { return false }
+                emitted_sec = true; sec_body = true; blk_b = true; blk_a = false
+            }
+            pending.push(Span { start: at, end: ce })
+            at = if ce < n { ce + 1u64 } else { n }; continue
+        }
+        if c == '[' {
+            let he: u64 = scan_bare_header(s, at, true, mut is_aot, mut kf, mut kt)
+            if he == 0u64 { return false }
+            let next: u64 = scan_tail_eol(s, he, mut ic_s, mut ic_e)
+            if next == std.u64.MAX { return false }
+            at = next
+            if blk_a && pending.len() > 0u64 {
+                if !sp_flush_comments(mut w, s, mut pending, blk_b && sec_body) { return false }
+                emitted_sec = true
+            }
+            if !sp_flush_comments(mut w, s, mut pending, emitted_sec) { return false }
+            let (op, cl): ([u8], [u8]) = if is_aot { (b"[[", b"]]") } else { (b"[", b"]") }
+            if !sp_push_bytes(mut w, op) || !sp_push_bytes(mut w, s[kf..kt]) || !sp_push_bytes(mut w, cl) { return false }
+            if ic_e > 0u64 && (!sp_push_byte(mut w, ' ') || !sp_write_comment_trimmed(mut w, s, Span { start: ic_s, end: ic_e })) { return false }
+            if !sp_push_byte(mut w, '\n') { return false }
+            emitted_sec = true; sec_body = false; blk_b = false; blk_a = false; continue
+        }
+        kf = at
+        kt = if is_bare(c) { scan_bare_end(s, kf) } else { scan_key_seg_tight(s, kf) }
+        if kt == 0u64 { return false }
+        while kt < n && s[kt] == '.' {
+            kt = scan_key_seg_tight(s, kt + 1u64)
+            if kt == 0u64 { return false }
+        }
+        let vi: u64 = kt
+        if !scan_assign_ws(mut vi, s) || vi >= n { return false }
+        let (inl_mode, arr_mode, arr_ml): (bool, bool, bool) = (s[vi] == '{', s[vi] == '[', false)
+        let ve: u64 = 0u64
+        if !inl_mode {
+            arr_s.clear()
+            if arr_mode {
+                ve = scan_simple_array(s, vi, true, mut arr_ml, mut arr_s)
+            } else {
+                ve = if s[vi] == '"' || s[vi] == '\'' { scan_quoted_any(s, vi) } else { cst_scan_unquoted_scalar(s, vi) }
+            }
+            if ve == 0u64 { return false }
+        }
+        emitted_sec = true
+        if pending.len() > 0u64 {
+            if !sp_flush_comments(mut w, s, mut pending, blk_b && sec_body) { return false }
+            sec_body = true; blk_b = blk_a; blk_a = false
+        }
+        if blk_b && sec_body && !sp_push_byte(mut w, '\n') { return false }
+        blk_b = false; sec_body = true
+        if !sp_push_bytes(mut w, s[kf..kt]) || !sp_push_bytes(mut w, b" = ") { return false }
+        if inl_mode {
+            ve = sp_fmt_simple_inline(mut w, s, vi, mut arr_s)
+            if ve == 0u64 { return false }
+        } else if !arr_mode {
+            if !sp_push_bytes(mut w, s[vi..ve]) { return false }
+        } else if arr_s.len() == 0u64 {
+            if !sp_push_bytes(mut w, b"[]") { return false }
+        } else if !arr_ml {
+            if !sp_emit_inline_arr(mut w, s, arr_s.view_of()) { return false }
+        } else {
+            if !sp_push_bytes(mut w, b"[\n") { return false }
+            for sp in arr_s {
+                if !sp_write_indent(mut w, opts.indent) || !sp_push_bytes(mut w, s[sp.start..sp.end]) || !sp_push_bytes(mut w, b",\n") { return false }
+            }
+            if !sp_push_byte(mut w, ']') { return false }
+        }
+        let next: u64 = scan_tail_eol(s, ve, mut ic_s, mut ic_e)
+        if next == std.u64.MAX { return false }
+        at = next
+        if ic_e > 0u64 && (!sp_push_byte(mut w, ' ') || !sp_write_comment_trimmed(mut w, s, Span { start: ic_s, end: ic_e })) { return false }
+        if !sp_push_byte(mut w, '\n') { return false }
+    }
+    pending.len() == 0u64 || sp_flush_comments(mut w, s, mut pending, blk_b && sec_body)
+}
+
+/// Format TOML bytes canonically under `opts`, preserving all comments and exact scalar values.
+pub fn format_bytes_with(bytes: [u8], opts: FmtOptions) -> std.bytes.Bytes fails { Error } {
+    if opts.indent > MAX_INDENT {
+        fail err_at(bytes, 0u64, "indent must be between 0 and 64")
+    }
+    let has_cr: bool = check_bytes_with_cr(bytes, opts.spec)?
+    if !opts.sort_keys && !has_cr {
+        let cap: u64 = bytes.len * 2u64 + 256u64
+        let out = std.bytes.Bytes.with_capacity(cap)
+        let ok: bool = false
+        let _: u64 = out.write_spare(cap, { mut w: std.bytes.SpareWriter => ok = sp_fmt_stream(mut w, bytes, opts) })
+        if ok {
+            if !std.bytes.eq(out.view_of(), bytes) {
+                let dummy = std.bytes.Bytes.new()
+                let _ = parse_doc_checked(out.view_of(), "", false, .Skip, .Keep, [], opts.spec, mut dummy)?
+            }
+            return out
+        }
+    }
+    let doc: CstDoc = parse_cst_bytes_validated(bytes, opts.spec, opts.sort_keys, has_cr)?
+    let nsec: u64 = doc.sections.len()
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 64u64)
+    let order: Vec<u64> = if opts.sort_keys && nsec > 2 {
+        let rest: Vec<u64> = Vec.with_capacity(nsec - 1)
+        for i in 1..nsec { rest.push(i) }
+        rest.sort_by({ (a: u64, b: u64) -> std.Ordering =>
+            cmp_addr(doc.sections[a].addr.view_of(), doc.sections[b].addr.view_of())
+        })
+        rest
+    } else {
+        []
+    }
+    let emitted_sec: bool = false
+    for pos in 0..nsec {
+        let si: u64 = if pos > 0 && order.len() > 0 { order[pos - 1] } else { pos }
+        if !section_has_content(doc.sections[si]) { continue }
+        if emitted_sec { out.push_byte('\n') }
+        fmt_section(mut out, bytes, doc.sections[si], opts, has_cr)
+        emitted_sec = true
+    }
+    // Invariant gate: formatted output must always be spec-valid TOML under `opts.spec`.
+    check_bytes_with(out.view_of(), opts.spec)?
+    out
+}
+
+/// Format a TOML string canonically under `opts`.
+pub fn format_with(text: str, opts: FmtOptions) -> str fails { Error } {
+    let out: std.bytes.Bytes = format_bytes_with(text, opts)?
+    decode_bytes_owned(move out)?
+}
+
+/// Format a TOML 1.1 string canonically with default options (2-space indent, original key order).
+pub fn format(text: str) -> str fails { Error } {
+    format_with(text, FmtOptions {})?
+}

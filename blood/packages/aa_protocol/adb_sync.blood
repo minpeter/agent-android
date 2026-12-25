@@ -1,0 +1,270 @@
+/// Clean-room ADB `sync:` file-transfer sub-protocol (`STAT`/`SEND`/`RECV`/`DATA`/`DONE`/`OKAY`/`FAIL`/`QUIT`)
+/// plus `host:forward` / `host:killforward` port-forwarding helpers over TCP-5037.
+namespace aa_protocol;
+
+pub const SYNC_MAX_CHUNK: u64 = 65536u64
+pub const SYNC_MAX_PATH: u64 = 1024u64
+pub const SYNC_S_IFMT: u32 = 0xF000u32
+pub const SYNC_S_IFREG: u32 = 0x8000u32
+pub const SYNC_S_IFDIR: u32 = 0x4000u32
+
+@derive(Copy, Eq, Show)
+pub struct SyncStat {
+    pub mode: u32 = 0
+    pub size: u32 = 0
+    pub mtime: u32 = 0
+}
+
+pub fn SyncStat.exists(s: SyncStat) -> bool {
+    s.mode != 0u32
+}
+
+pub fn SyncStat.is_file(s: SyncStat) -> bool {
+    (s.mode & SYNC_S_IFMT) == SYNC_S_IFREG
+}
+
+pub fn SyncStat.is_dir(s: SyncStat) -> bool {
+    (s.mode & SYNC_S_IFMT) == SYNC_S_IFDIR
+}
+
+/// Encode one ADB `sync:` frame: `[id: 4 ASCII bytes][len: u32 LE][payload]`.
+pub fn encode_sync_request(id: str, payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    let ib: [u8] = id
+    if ib.len != 4 {
+        fail ProtocolError.InvalidFrame
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len)
+    out.push_bytes(ib)
+    out.push_u32_le(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Decode an 8-byte ADB `sync:` header into `(4-char id, u32 LE word)`.
+pub fn decode_sync_header(hdr: [u8]) -> (str, u32) fails { ProtocolError } {
+    if hdr.len < 8 {
+        fail ProtocolError.InvalidFrame
+    }
+    let id = slice_str(hdr, 0, 4)
+    let word = std.bytes.load_u32_le(hdr, 4)
+    (id, word)
+}
+
+priv fn net_send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { ProtocolError } {
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "ADB sync socket send failed" },
+    }
+}
+
+priv fn open_sync_fd(c: AdbClient) -> std.os.Fd needs { std.sys.Net } fails { ProtocolError } {
+    let fd = adb_connect_fd(c)?
+    let ok = try {
+        net_select_transport(fd, c.serial.clone())?
+        net_send_frame(fd, "sync:")?
+        net_read_status(fd)?
+        true
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let _ = ok
+    fd
+}
+
+priv fn send_sync_quit(fd: std.os.Fd) needs { std.sys.Net } {
+    let quit = std.bytes.Bytes.with_capacity(8)
+    quit.push_str("QUIT")
+    quit.push_u32_le(0u32)
+    let _ = try { std.sys.Net.send(fd, quit.view_of())? } catch { _ => {} }
+}
+
+/// Query remote file metadata (`STAT <path>`) over ADB `sync:`.
+pub fn AdbClient.sync_stat(c: AdbClient, remote_path: str) -> SyncStat needs { std.sys.Net } fails { ProtocolError } {
+    let clean = validate_remote_pull_path(remote_path)?
+    let fd = open_sync_fd(c)?
+    let res = try {
+        let req = encode_sync_request("STAT", clean)?
+        net_send_all(fd, req)?
+        let reply = net_read_exact(fd, 16)?
+        let (id, mode) = decode_sync_header(reply)?
+        if id != "STAT" {
+            fail ProtocolError.InvalidFrame
+        }
+        let size = std.bytes.load_u32_le(reply, 8)
+        let mtime = std.bytes.load_u32_le(reply, 12)
+        send_sync_quit(fd)
+        Result.Ok<SyncStat, ProtocolError>(SyncStat { mode, size, mtime })
+    } catch {
+        e => Result.Err<SyncStat, ProtocolError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Push raw bytes to `remote_path` with POSIX `mode` (e.g. `0o644`) via ADB `sync:` `SEND`/`DATA`/`DONE`.
+pub fn AdbClient.sync_send(
+    c: AdbClient,
+    remote_path: str,
+    mode: u32,
+    data: [u8],
+    mtime: u32,
+) needs { std.sys.Net } fails { ProtocolError } {
+    let clean = validate_remote_push_path(remote_path)?
+    let mode_word = (mode & 0x0FFFu32) | SYNC_S_IFREG
+    let spec = "${clean},${mode_word}"
+    let fd = open_sync_fd(c)?
+    let res = try {
+        let send_hdr = encode_sync_request("SEND", spec)?
+        net_send_all(fd, send_hdr)?
+
+        let pos: u64 = 0
+        let total = data.len
+        while pos < total {
+            let rem = total - pos
+            let take = if rem > SYNC_MAX_CHUNK { SYNC_MAX_CHUNK } else { rem }
+            let chunk = encode_sync_request("DATA", data[pos..pos + take])?
+            net_send_all(fd, chunk)?
+            pos += take
+        }
+
+        let done = std.bytes.Bytes.with_capacity(8)
+        done.push_str("DONE")
+        done.push_u32_le(mtime)
+        net_send_all(fd, done.view_of())?
+
+        let ack_hdr = net_read_exact(fd, 8)?
+        let (ack_id, ack_word) = decode_sync_header(ack_hdr)?
+        if ack_id == "OKAY" {
+            send_sync_quit(fd)
+            Result.Ok<bool, ProtocolError>(true)
+        } else if ack_id == "FAIL" {
+            let msg_len = std.num.min<u64>(ack_word.to_u64(), SYNC_MAX_CHUNK)
+            let msg_bytes = if msg_len > 0 { net_read_exact(fd, msg_len)? } else { [] }
+            let msg = std.text.from_utf8_lossy(msg_bytes)
+            Result.Err<bool, ProtocolError>(ProtocolError.AdbFail { msg: "sync SEND failed: ${msg}" })
+        } else {
+            Result.Err<bool, ProtocolError>(ProtocolError.InvalidFrame)
+        }
+    } catch {
+        e => Result.Err<bool, ProtocolError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+/// Pull a remote file over ADB `sync:` `RECV` up to `max_bytes`.
+pub fn AdbClient.sync_recv(c: AdbClient, remote_path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } fails { ProtocolError } {
+    let clean = validate_remote_pull_path(remote_path)?
+    let cap = if max_bytes == 0 { 16777216u64 } else { max_bytes }
+    let fd = open_sync_fd(c)?
+    let res = try {
+        let req = encode_sync_request("RECV", clean)?
+        net_send_all(fd, req)?
+        let out = std.bytes.Bytes.new()
+        loop {
+            let hdr = net_read_exact(fd, 8)?
+            let (id, word) = decode_sync_header(hdr)?
+            if id == "DATA" {
+                let n = word.to_u64()
+                if out.len() + n > cap {
+                    fail ProtocolError.AdbFail { msg: "sync RECV exceeded max_bytes (${cap})" }
+                }
+                if n > 0 {
+                    let chunk = net_read_exact(fd, n)?
+                    out.push_bytes(chunk)
+                }
+            } else if id == "DONE" {
+                break
+            } else if id == "FAIL" {
+                let msg_len = std.num.min<u64>(word.to_u64(), SYNC_MAX_CHUNK)
+                let msg_bytes = if msg_len > 0 { net_read_exact(fd, msg_len)? } else { [] }
+                let msg = std.text.from_utf8_lossy(msg_bytes)
+                fail ProtocolError.AdbFail { msg: "sync RECV failed: ${msg}" }
+            } else {
+                fail ProtocolError.InvalidFrame
+            }
+        }
+        send_sync_quit(fd)
+        Result.Ok<Vec<u8>, ProtocolError>(out.into_vec())
+    } catch {
+        e => Result.Err<Vec<u8>, ProtocolError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Build the ADB `host-serial:<serial>:forward:...` or `host:forward:...` command prefix.
+pub fn build_adb_forward_cmd(serial: Option<str>, local_spec: str, remote_spec: str) -> str {
+    match serial {
+        .Some(s) if !s.is_empty() => "host-serial:${s}:forward:${local_spec};${remote_spec}",
+        _ => "host:forward:${local_spec};${remote_spec}",
+    }
+}
+
+/// Build the ADB `killforward` command for removing a forwarded local port.
+pub fn build_adb_killforward_cmd(serial: Option<str>, local_spec: str) -> str {
+    match serial {
+        .Some(s) if !s.is_empty() => "host-serial:${s}:killforward:${local_spec}",
+        _ => "host:killforward:${local_spec}",
+    }
+}
+
+/// Forward an ephemeral local TCP port (`tcp:0`) to an Android `localabstract:<socket>`
+/// and return the allocated host TCP port.
+pub fn AdbClient.forward_tcp_to_abstract(c: AdbClient, abstract_socket: str) -> u16 needs { std.sys.Net } fails { ProtocolError } {
+    let cmd = build_adb_forward_cmd(c.serial.clone(), "tcp:0", "localabstract:${abstract_socket}")
+    let fd = adb_connect_fd(c)?
+    let res = try {
+        net_send_frame(fd, cmd)?
+        net_read_status(fd)?
+        // ADB server sends second OKAY for forward, then optional length-prefixed allocated port
+        net_read_status(fd)?
+        let port_bytes = net_read_len_prefixed(fd)?
+        let port_str = std.text.from_utf8_lossy(port_bytes).trim()
+        let .Some(p) = parse_u64_opt(port_str) else {
+            fail ProtocolError.Parse { msg: "Invalid forwarded TCP port: ${port_str}" }
+        }
+        if p == 0 || p > 65535 {
+            fail ProtocolError.Parse { msg: "Forwarded TCP port out of range: ${p}" }
+        }
+        Result.Ok<u16, ProtocolError>(p.to_u16())
+    } catch {
+        e => Result.Err<u16, ProtocolError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+}
+
+/// Remove a previously created `tcp:<port>` forward rule on the ADB server.
+pub fn AdbClient.remove_forward(c: AdbClient, local_port: u16) needs { std.sys.Net } fails { ProtocolError } {
+    let cmd = build_adb_killforward_cmd(c.serial.clone(), "tcp:${local_port}")
+    let fd = adb_connect_fd(c)?
+    let res = try {
+        net_send_frame(fd, cmd)?
+        net_read_status(fd)?
+        Result.Ok<bool, ProtocolError>(true)
+    } catch {
+        e => Result.Err<bool, ProtocolError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}

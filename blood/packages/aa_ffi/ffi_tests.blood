@@ -1,0 +1,396 @@
+namespace aa_ffi;
+
+test "openssl sha256 and sha1 vectors" {
+    provide { aa_ffi.Native } {
+        let h256 = sha256_hex("hello")?
+        assert h256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let h1 = hex_lower(sha1("hello")?)
+        assert h1 == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+    }
+}
+
+test "openssl hkdf and aes256-gcm roundtrip and tamper rejection" {
+    provide { aa_ffi.Native } {
+        let key = hkdf_sha256("ikm-secret", "salt-123", "adb-pairing-auth-v1", 32)?
+        assert key.len() == 32
+        let nonce = rand_bytes(12)?
+        let aad: [u8] = "header-aad"
+        let pt: [u8] = "agent-android-payload-0123456789"
+        let ct = aes256_gcm_seal(key, nonce, aad, pt)?
+        assert ct.len() == pt.len() + 16
+        let dec = aes256_gcm_open(key, nonce, aad, ct)?
+        assert dec.len() == pt.len()
+        assert dec[0] == pt[0]
+        assert dec[dec.len() - 1] == pt[pt.len() - 1]
+
+        // Flip a ciphertext bit -> must fail authentication
+        let bad = ct.clone()
+        bad[0] = bad[0] ^ 0x01u8
+        let tampered = try {
+            let _ = aes256_gcm_open(key, nonce, aad, bad)?
+            false
+        } catch {
+            FfiError.CryptoFailed { .. } => true,
+            _ => false,
+        }
+        assert tampered
+    }
+}
+
+test "openssl rsa2048 adb keygen sign and android pubkey 524 bytes" {
+    provide { aa_ffi.Native } {
+        let pem = rsa2048_generate_pem()?
+        assert pem.len() > 1500
+        let pubkey = rsa_android_pubkey(pem)?
+        assert pubkey.len() == 524
+        // First u32 LE must be 64 (2048 / 32)
+        assert pubkey[0] == 64u8
+        assert pubkey[1] == 0u8
+        // Last u32 LE is public exponent 65537 (0x00010001)
+        assert pubkey[520] == 1u8
+        assert pubkey[521] == 0u8
+        assert pubkey[522] == 1u8
+        assert pubkey[523] == 0u8
+
+        let tok = rand_bytes(20)?
+        let sig = rsa_sign_adb_token(pem, tok)?
+        assert sig.len() == 256
+    }
+}
+
+test "libusb and libavcodec native version and h264 lifecycle" {
+    provide { aa_ffi.Native } {
+        let uv = Native.usb_version()
+        assert uv >= 0x00010000u32
+        let adb_json = usb_discover_adb_json()?
+        assert adb_json.starts_with("[")
+        assert adb_json.ends_with("]")
+        let aoa_json = usb_discover_aoa_json()?
+        assert aoa_json.starts_with("[")
+
+        let av = Native.video_avcodec_version()
+        assert av > 0u32
+        let dec = Native.video_h264_decoder_new()
+        assert dec != 0u64
+        Native.video_h264_decoder_free(dec)
+    }
+}
+
+test "quickjs-ng sandbox eval, args, logs, async block, budget and read-only clamp" {
+    provide { aa_ffi.Native } {
+        let ver = qjs_version()?
+        assert ver.len() > 0
+
+        let ok = qjs_eval(
+            "console.log('hi', args.n); ({ sum: args.n + 21, hasPhone: typeof phone.status === 'function' })",
+            "{\"n\":21}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert ok.contains("\"ok\":true")
+        assert ok.contains("\"sum\":42")
+        assert ok.contains("\"hasPhone\":true")
+        assert ok.contains("\"hi 21\"")
+
+        // Reject Promise / async scripts synchronously
+        let async_res = qjs_eval(
+            "Promise.resolve(123)",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert async_res.contains("\"ok\":false")
+        assert async_res.contains("SCRIPT_ASYNC_UNSUPPORTED")
+
+        // Wall-clock interrupt budget enforcement
+        let timeout_res = qjs_eval(
+            "while (true) {}",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            80,
+            16,
+        )?
+        assert timeout_res.contains("\"ok\":false")
+        assert timeout_res.contains("SCRIPT_BUDGET_EXCEEDED")
+
+        // Monotonic read-only clamping blocks mutating SDK methods before IPC
+        let ro_res = qjs_eval(
+            "android.tap(100, 200)",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert ro_res.contains("\"ok\":false")
+        assert ro_res.contains("CONTROL_DISABLED")
+
+        // Operator-only methods are always blocked even when allow_control == true
+        let op_res = qjs_eval(
+            "__aa_rpc('resume', {})",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+        )?
+        assert op_res.contains("\"ok\":false")
+        assert op_res.contains("OPERATOR_ONLY")
+    }
+}
+
+test "onnx runtime lazy dlopen version and real model smoke" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let ver = ort_version()
+        // If libonnxruntime is present on host, verify version string & real model session load
+        if ver.len() > 0 {
+            assert ver.contains(".")
+            let home = std.sys.Env.var("HOME") ?? ""
+            let model_dir = std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") ?? "${home}/.cache/agent-android/models"
+            let model_path = "${model_dir}/aether_ui_detect.onnx"
+            let sess_opt = try {
+                Option.Some<u64>(ort_session_new(model_path, 2u32)?)
+            } catch {
+                _ => Option.None<u64>,
+            }
+            if sess_opt is .Some(sess) {
+                assert sess != 0u64
+                let info = ort_session_info_json(sess)?
+                assert info.contains("\"inputs\"")
+                assert info.contains("\"outputs\"")
+                ort_session_free(sess)
+            }
+        }
+    }
+}
+
+test "tls strict verify and adb pin validation reject invalid args and unreachable hosts" {
+    provide { aa_ffi.Native } {
+        // Strict TLS rejects empty host / port 0
+        let bad_host = try {
+            let _ = tls_connect_verified("", 443u16)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_host
+
+        // Strict TLS rejects closed local port (fails closed)
+        let bad_port = try {
+            let _ = tls_connect_verified("127.0.0.1", 1u16)?
+            false
+        } catch {
+            FfiError.TlsFailed { .. } => true,
+            _ => false,
+        }
+        assert bad_port
+
+        // ADB TLS rejects non-32-byte pin length upfront
+        let bad_pin_len: Vec<u8> = [1u8, 2u8, 3u8]
+        let empty_pem: Vec<u8> = []
+        let bad_pin = try {
+            let _ = tls_connect_adb("127.0.0.1", 5555u16, bad_pin_len, empty_pem, empty_pem)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_pin
+
+        // Peer cert sha256 rejects null handle
+        let bad_handle = try {
+            let _ = tls_peer_cert_sha256(0u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_handle
+
+        // FD upgrade rejects negative fd, EKM and read_exact reject null handle
+        let bad_fd = try {
+            let _ = tls_upgrade_fd_adb(-1i32, "127.0.0.1", empty_pem, empty_pem, empty_pem)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_fd
+
+        let bad_ekm = try {
+            let _ = tls_export_keying_material(0u64, "adb-label", 64u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_ekm
+
+        let bad_read = try {
+            let _ = tls_read_exact(0u64, 16u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_read
+    }
+}
+
+test "quickjs-ng persistent session preserves closures classes map set and clamps read-only" {
+    provide { aa_ffi.Native } {
+        let sid = "ffi-test-repl-session"
+        let _ = qjs_session_reset(sid)
+
+        // Turn 1: define closure, function, class, Map, Set, and __state entry
+        let t1 = qjs_session_eval(
+            sid,
+            "function makeAcc(base) { let n = base; return (d) => { n += d; return n; }; } globalThis.acc = makeAcc(10); class Counter { constructor(v) { this.v = v; } inc(k) { this.v += k; return this.v; } } globalThis.ctr = new Counter(100); globalThis.m = new Map([['a', 1]]); globalThis.s = new Set(['x']); __state.tag = 'turn1'; ({ acc: acc(5), ctr: ctr.inc(7), mSize: m.size, sHas: s.has('x') })",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            true,
+        )?
+        assert t1.contains("\"ok\":true")
+        assert t1.contains("\"persistent\":true")
+        assert t1.contains("\"eval_count\":1")
+        assert t1.contains("\"allow_control\":true")
+        assert t1.contains("\"acc\":15")
+        assert t1.contains("\"ctr\":107")
+        assert t1.contains("\"mSize\":1")
+        assert t1.contains("\"sHas\":true")
+
+        // Turn 2: mutate live closure/class/Map/Set and clamp allow_control -> false
+        let t2 = qjs_session_eval(
+            sid,
+            "m.set('b', args.v); s.add('y'); ({ acc: acc(args.v), ctr: ctr.inc(3), mb: m.get('b'), sSize: s.size, tag: __state.tag })",
+            "{\"v\":20}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t2.contains("\"ok\":true")
+        assert t2.contains("\"eval_count\":2")
+        assert t2.contains("\"allow_control\":false")
+        assert t2.contains("\"acc\":35")
+        assert t2.contains("\"ctr\":110")
+        assert t2.contains("\"mb\":20")
+        assert t2.contains("\"sSize\":2")
+        assert t2.contains("\"tag\":\"turn1\"")
+
+        // Turn 3: request allow_control: true -> monotonic clamping keeps it false & blocks tap
+        let t3_ok = qjs_session_eval(
+            sid,
+            "({ acc: acc(7), ctr: ctr.inc(5), mSize: m.size, sHasY: s.has('y') })",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t3_ok.contains("\"ok\":true")
+        assert t3_ok.contains("\"eval_count\":3")
+        assert t3_ok.contains("\"allow_control\":false")
+        assert t3_ok.contains("\"acc\":42")
+        assert t3_ok.contains("\"ctr\":115")
+        assert t3_ok.contains("\"mSize\":2")
+        assert t3_ok.contains("\"sHasY\":true")
+
+        let t3_blocked = qjs_session_eval(
+            sid,
+            "android.tap(10, 20)",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t3_blocked.contains("\"ok\":false")
+        assert t3_blocked.contains("CONTROL_DISABLED")
+
+        // List active sessions includes our session
+        let listed = qjs_session_list_json()
+        assert listed.contains(sid)
+        assert listed.contains("\"eval_count\":3")
+
+        // Reset with empty code recreates fresh session and clears prior globals
+        let r0 = qjs_session_eval(
+            sid,
+            "",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            true,
+        )?
+        assert r0.contains("\"ok\":true")
+        assert r0.contains("\"reset\":true")
+        assert r0.contains("\"eval_count\":0")
+
+        let after_reset = qjs_session_eval(
+            sid,
+            "({ hasAcc: typeof globalThis.acc !== 'undefined', hasCtr: typeof globalThis.ctr !== 'undefined', hasState: typeof __state === 'object' })",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert after_reset.contains("\"ok\":true")
+        assert after_reset.contains("\"eval_count\":1")
+        assert after_reset.contains("\"hasAcc\":false")
+        assert after_reset.contains("\"hasCtr\":false")
+        assert after_reset.contains("\"hasState\":true")
+
+        // Explicit qjs_session_reset returns true once, then false
+        assert qjs_session_reset(sid)
+        assert !qjs_session_reset(sid)
+    }
+}
+
+test "openssl self-signed x509 cert pem from rsa2048 key" {
+    provide { aa_ffi.Native } {
+        let key_pem = rsa2048_generate_pem()?
+        let cert_pem = crypto_self_signed_cert_pem(key_pem)?
+        let cert_bytes = std.bytes.Bytes.from_vec(move cert_pem)
+        let cert_str = try { cert_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+        assert cert_str.contains("-----BEGIN CERTIFICATE-----")
+        assert cert_str.contains("-----END CERTIFICATE-----")
+    }
+}

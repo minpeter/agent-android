@@ -1,0 +1,364 @@
+/// XML predefined and numeric character references, plus XML text/attribute escaping.
+namespace xml
+
+/// Parse a numeric character reference starting at `src[hit] == '&'`, `src[hit + 1] == '#'`.
+/// Returns `(cp, next_at)` on success (where `cp` is a valid XML 1.0 `Char`), or `(0, hit + 1)`.
+@inline(always) @overflow(wrap)
+priv fn parse_numeric_entity(src: [u8], hit: u64, n: u64) -> (u32, u64) {
+    if n - hit <= 2 { return (0u32, hit + 1) }
+    let v: u64 = 0
+    let i: u64 = 0
+    let ok = false
+    if src[hit + 2] == 'x' {
+        i = hit + 3
+        while i < n {
+            let b = src[i]
+            let d = std.enc.HEX_VALUES[b.to_u64()]
+            if d > 15u8 {
+                if b == ';' { ok = i > hit + 3 }
+                break
+            }
+            v = (v << 4) | d.to_u64()
+            if v > 0x10FFFF { break }
+            i += 1
+        }
+    } else {
+        i = hit + 2
+        while i < n {
+            let b = src[i]
+            let d = b - '0'
+            if d > 9u8 {
+                if b == ';' { ok = i > hit + 2 }
+                break
+            }
+            v = v * 10 + d.to_u64()
+            if v > 0x10FFFF { break }
+            i += 1
+        }
+    }
+    if ok {
+        let cp = v.to_u32()
+        if is_xml_char(cp) { return (cp, i + 1) }
+    }
+    (0u32, hit + 1)
+}
+
+/// Decode one XML entity at `src[hit] == '&'`, returning `(scalar, next_at)`.
+@inline(always) @overflow(wrap)
+priv fn decode_entity_at(src: [u8], hit: u64, n: u64) -> (u32, u64) {
+    if n >= 4 && hit <= n - 4 {
+        let w4 = std.bytes.load_u32_le(src, hit)
+        if w4 == 0x706d_6126u32 {
+            let na = if hit + 4 < n && src[hit + 4] == ';' { hit + 5 } else { hit + 1 }
+            return (38u32, na)
+        }
+        if w4 == 0x3b74_6c26u32 { return (60u32, hit + 4) }
+        if w4 == 0x3b74_6726u32 { return (62u32, hit + 4) }
+        if w4 == 0x6f75_7126u32 {
+            if n >= 6 && hit <= n - 6 && std.bytes.load_u16_le(src, hit + 4) == 0x3b74u16 { return (34u32, hit + 6) }
+            return (38u32, hit + 1)
+        }
+        if w4 == 0x6f70_6126u32 {
+            if n >= 6 && hit <= n - 6 && std.bytes.load_u16_le(src, hit + 4) == 0x3b73u16 { return (39u32, hit + 6) }
+            return (38u32, hit + 1)
+        }
+        if (w4 & 0xFFFFu32) == 0x2326u32 {
+            let (cp, na) = parse_numeric_entity(src, hit, n)
+            return if cp == 0u32 { (38u32, hit + 1) } else { (cp, na) }
+        }
+    }
+    (38u32, hit + 1)
+}
+
+/// Decode `src` starting from its first `&` at `first` directly into `w` (caller reserved `src.len`
+/// bytes; every decoded entity is strictly shorter than its encoded form, and unknown `&` emits 1).
+@inline(always) @overflow(wrap)
+priv fn decode_into_spare(src: [u8], first: u64, mut w: std.bytes.SpareWriter) {
+    let n = src.len
+    if first > 0 { w.push_bytes(src[0..first]) }
+    let hit = first
+    let vamp = std.simd.u8x32.splat('&')
+    let lim32 = if n >= 32 { n - 32 } else { 0 }
+    loop {
+        let (cp, next_at) = decode_entity_at(src, hit, n)
+        if cp < 0x80u32 {
+            w.push(cp.to_u8())
+        } else {
+            let u8buf: [u8; 4] = [0u8; 4]
+            let ulen = std.bytes.encode_utf8_at(mut u8buf, 0u64, cp) ?? 0u64
+            w.push_bytes(u8buf[0..ulen])
+        }
+        if next_at >= n { break }
+        if src[next_at] == '&' { hit = next_at; continue }
+        let nxt = if n >= 32 {
+            let probe = if next_at <= lim32 { next_at } else { lim32 }
+            let m = (std.simd.u8x32.load(src, probe) == vamp).bitmask() >> (next_at - probe).to_u32()
+            if m != 0u32 { next_at + m.trailing_zeros().to_u64() }
+            else if next_at >= lim32 { n }
+            else { find_byte_far(src, next_at + 32, n, '&') }
+        } else {
+            find_byte_short(src, next_at, n, '&')
+        }
+        w.push_bytes(src[next_at..nxt])
+        if nxt == n { break }
+        hit = nxt
+    }
+}
+
+/// Append `src` starting from its first `&` at `first` with entities decoded into `out`.
+priv fn decode_into_with_amp(src: [u8], first: u64, mut out: std.bytes.Bytes) {
+    let n = src.len
+    let _ = out.write_spare(n, |mut w: std.bytes.SpareWriter| {
+        decode_into_spare(src, first, mut w)
+    })
+}
+
+/// Append `src` with XML predefined entities and valid numeric character references decoded.
+/// Unknown names, malformed references and invalid numeric scalars stay verbatim; no external
+/// entity is ever loaded. Invalid UTF-8 is preserved in `out`.
+@inline(always)
+pub fn decode_into(src: [u8], mut out: std.bytes.Bytes) {
+    let n = src.len
+    if n == 0 { return }
+    let first = find_byte_fast(src, 0, n, '&')
+    if first == n {
+        out.push_bytes(src)
+        return
+    }
+    decode_into_with_amp(src, first, mut out)
+}
+
+/// `src` decoded to an owned UTF-8 string. Valid UTF-8 is exact; invalid UTF-8 becomes U+FFFD
+/// deterministically (one replacement per maximal ill-formed subsequence).
+pub fn decode(src: [u8]) -> str {
+    let n = src.len
+    if n == 0 { return "" }
+    let first = find_byte_fast(src, 0, n, '&')
+    if first == n {
+        return std.text.from_utf8_lossy(src)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    decode_into_with_amp(src, first, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv const ESC_TEXT_LO: [u8; 16] = [
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x07, 0x03,
+    0x03, 0x02, 0x02, 0x03, 0x0B, 0x03, 0x0B, 0x13,
+]
+priv const ESC_TEXT_HI: [u8; 16] = [
+    0x01, 0x02, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+]
+priv const ESC_ATTR_LO: [u8; 16] = [
+    0x01, 0x01, 0x03, 0x01, 0x01, 0x01, 0x03, 0x03,
+    0x01, 0x01, 0x01, 0x01, 0x05, 0x01, 0x05, 0x09,
+]
+priv const ESC_ATTR_HI: [u8; 16] = [
+    0x01, 0x01, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+]
+priv const ESC_TEXT_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(ESC_TEXT_LO)
+priv const ESC_TEXT_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(ESC_TEXT_HI)
+priv const ESC_ATTR_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(ESC_ATTR_LO)
+priv const ESC_ATTR_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(ESC_ATTR_HI)
+
+@inline(always) @overflow(wrap)
+priv fn lut_stop_vec32(v: simd<u8, 32>, lo: simd<u8, 32>, hi: simd<u8, 32>) -> simd<u8, 32> {
+    std.simd.u8x32.swizzle(lo, v & std.simd.u8x32.splat(15u8))
+        & std.simd.u8x32.swizzle(hi, v >> std.simd.u8x32.splat(4u8))
+}
+
+@inline(always) @overflow(wrap)
+priv fn find_lut_stop_wide(bytes: [u8], lo: simd<u8, 32>, hi: simd<u8, 32>) -> u64 {
+    let n = bytes.len
+    let zero = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0
+    if n >= 64 {
+        let lim = n - 64
+        while i <= lim {
+            let h0 = lut_stop_vec32(std.simd.u8x32.load(bytes, i), lo, hi)
+            let h1 = lut_stop_vec32(std.simd.u8x32.load(bytes, i + 32), lo, hi)
+            if ((h0 | h1) == zero).bitmask() != 0xFFFF_FFFFu32 {
+                let m = (h0 != zero).bitmask().to_u64() | ((h1 != zero).bitmask().to_u64() << 32)
+                return i + m.trailing_zeros()
+            }
+            i += 64
+        }
+    }
+    if i < n {
+        if n - i > 32 {
+            let m = (lut_stop_vec32(std.simd.u8x32.load(bytes, i), lo, hi) != zero).bitmask()
+            if m != 0u32 { return i + m.trailing_zeros().to_u64() }
+        }
+        let tail = n - 32
+        let mt = (lut_stop_vec32(std.simd.u8x32.load(bytes, tail), lo, hi) != zero).bitmask()
+        if mt != 0u32 { return tail + mt.trailing_zeros().to_u64() }
+    }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn find_escape_stop(bytes: [u8], is_attr: bool) -> u64 {
+    let n = bytes.len
+    if n >= 32 {
+        let lo = std.simd.u8x32.from_array(if is_attr { ESC_ATTR_LO32 } else { ESC_TEXT_LO32 })
+        let hi = std.simd.u8x32.from_array(if is_attr { ESC_ATTR_HI32 } else { ESC_TEXT_HI32 })
+        return find_lut_stop_wide(bytes, lo, hi)
+    }
+    if n >= 16 {
+        let lo = std.simd.u8x16.from_array(if is_attr { ESC_ATTR_LO } else { ESC_TEXT_LO })
+        let hi = std.simd.u8x16.from_array(if is_attr { ESC_ATTR_HI } else { ESC_TEXT_HI })
+        let m0 = lut_stop_mask16(std.simd.u8x16.load(bytes, 0), lo, hi)
+        if m0 != 0u32 { return m0.trailing_zeros().to_u64() }
+        if n > 16 {
+            let m1 = lut_stop_mask16(std.simd.u8x16.load(bytes, n - 16), lo, hi)
+            if m1 != 0u32 { return n - 16 + m1.trailing_zeros().to_u64() }
+        }
+        return n
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        let hit = if is_attr {
+            c < 32 || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' || c == 0xEF
+        } else {
+            (c < 32 && c != 9 && c != 10) || c == '&' || c == '<' || c == '>' || c == 0xEF
+        }
+        if hit { return i }
+        i += 1
+    }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_nonchar_ef(bytes: [u8], i: u64, n: u64) -> bool {
+    n - i >= 3 && bytes[i + 1] == 0xBF && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
+}
+
+@inline(always) @overflow(wrap)
+priv fn emit_escape_spare(mut w: std.bytes.SpareWriter, c: u8, is_attr: bool) {
+    let rep: [u8] = if c == '&' { b"&amp;" }
+        else if c == '<' { b"&lt;" }
+        else if c == '>' { b"&gt;" }
+        else if c == 13 { b"&#13;" }
+        else if is_attr {
+            if c == '"' { b"&quot;" }
+            else if c == '\'' { b"&apos;" }
+            else if c == 9 { b"&#9;" }
+            else if c == 10 { b"&#10;" }
+            else { return }
+        } else { return }
+    w.push_bytes(rep)
+}
+
+/// Escape `bytes[from..limit]` directly into `w` (zero staging buffer, zero STLF hazard) using a
+/// single unified 32-byte SIMD/scalar bitmask loop.
+@inline(always) @overflow(wrap)
+priv fn escape_chunk_spare(mut w: std.bytes.SpareWriter, bytes: [u8], from: u64, limit: u64, is_attr: bool) -> u64 {
+    let n = bytes.len
+    let lo = std.simd.u8x32.from_array(if is_attr { ESC_ATTR_LO32 } else { ESC_TEXT_LO32 })
+    let hi = std.simd.u8x32.from_array(if is_attr { ESC_ATTR_HI32 } else { ESC_TEXT_HI32 })
+    let zero = std.simd.u8x32.splat(0u8)
+    let start = from
+    let i = from
+    while i < limit {
+        let m: u32 = if n >= 32 {
+            let lim32 = n - 32
+            if i <= lim32 {
+                (lut_stop_vec32(std.simd.u8x32.load(bytes, i), lo, hi) != zero).bitmask()
+            } else {
+                (lut_stop_vec32(std.simd.u8x32.load(bytes, lim32), lo, hi) != zero).bitmask() >> (i - lim32).to_u32()
+            }
+        } else {
+            let sm: u32 = 0u32
+            let j = i
+            while j < limit {
+                let c = bytes[j]
+                let hit = if c == 0xEF { true }
+                    else if is_attr { c < 32 || c == '&' || c == '<' || c == '>' || c == '"' || c == '\'' }
+                    else { (c < 32 && c != 9 && c != 10) || c == '&' || c == '<' || c == '>' }
+                if hit { sm = sm | (1u32 << (j - i).to_u32()) }
+                j += 1
+            }
+            sm
+        }
+        if m == 0u32 && limit - i >= 32 && n - i >= 64 {
+            w.push_bytes(bytes[start..i + 32])
+            return i + 32
+        }
+        let base = i
+        let step: u64 = if limit - i >= 32 { 32 } else { limit - i }
+        while m != 0u32 {
+            let pos = base + m.trailing_zeros().to_u64()
+            if pos >= limit { break }
+            m = m & (m - 1u32)
+            if pos < start { continue }
+            let c = bytes[pos]
+            if c == 0xEF && !is_nonchar_ef(bytes, pos, n) { continue }
+            if pos > start { w.push_bytes(bytes[start..pos]) }
+            if c == 0xEF {
+                start = pos + 3
+            } else {
+                emit_escape_spare(mut w, c, is_attr)
+                start = pos + 1
+            }
+        }
+        i = base + step
+        if start > i { i = start }
+    }
+    if limit > start { w.push_bytes(bytes[start..limit]) }
+    if i > limit { i } else { limit }
+}
+
+@cold @overflow(wrap)
+priv fn next_escape_stop(bytes: [u8], from: u64, is_attr: bool) -> u64 {
+    let n = bytes.len
+    if from >= n { return n }
+    from + find_escape_stop(bytes[from..n], is_attr)
+}
+
+@cold
+priv fn escape_with_hit_spec(mut out: std.bytes.Bytes, bytes: [u8], first: u64, is_attr: bool) {
+    let n = bytes.len
+    let mul: u64 = if is_attr { 6 } else { 5 }
+    let start: u64 = 0
+    let pos = first
+    while pos < n {
+        if bytes[pos] == 0xEF && !is_nonchar_ef(bytes, pos, n) {
+            pos = next_escape_stop(bytes, pos + 1, is_attr)
+            continue
+        }
+        let clean = pos - start
+        let pref = if clean <= 512 { clean } else { 0 }
+        if clean > pref { out.push_bytes(bytes[start..pos]) }
+        let limit = if n - pos > 512 { pos + 512 } else { n }
+        let next_pos = limit
+        let p_start = pos - pref
+        let _ = out.write_spare(pref + (limit - pos) * mul, |mut w: std.bytes.SpareWriter| {
+            if pref > 0 { w.push_bytes(bytes[p_start..pos]) }
+            next_pos = escape_chunk_spare(mut w, bytes, pos, limit, is_attr)
+        })
+        start = next_pos
+        if start >= n { return }
+        pos = next_escape_stop(bytes, start, is_attr)
+    }
+    if start < n { out.push_bytes(bytes[start..n]) }
+}
+
+@inline(always)
+priv fn escape_str(mut out: std.bytes.Bytes, s: str, is_attr: bool) {
+    let bytes: [u8] = s
+    if bytes.len == 0 { return }
+    let first = find_escape_stop(bytes, is_attr)
+    if first >= bytes.len { out.push_bytes(bytes); return }
+    escape_with_hit_spec(mut out, bytes, first, is_attr)
+}
+
+/// Append `s` escaped for XML text: `& < >` and CR only; quotes stay literal, and invalid
+/// XML 1.0 control bytes plus `U+FFFE`/`U+FFFF` are dropped.
+pub fn escape_text(mut out: std.bytes.Bytes, s: str) { escape_str(mut out, s, false) }
+
+/// Append `s` escaped for a quoted XML attribute value: `& < > \" '`, CR, tab and LF; invalid
+/// XML 1.0 control bytes plus `U+FFFE`/`U+FFFF` are dropped.
+pub fn escape_attr(mut out: std.bytes.Bytes, s: str) { escape_str(mut out, s, true) }

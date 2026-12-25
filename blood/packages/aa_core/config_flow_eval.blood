@@ -1,0 +1,807 @@
+/// User TOML configuration (`UserConfig`), Maestro-style flow parsing + JUnit XML rendering,
+/// TaskEval postcondition evaluator, read-only SQLite SELECT validator, and QuickJS sync sandbox guard.
+namespace aa_core;
+
+// ---------------------------------------------------------------------------
+// 1. UserConfig (`config.toml`) via vendored `toml`
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct UserConfig {
+    pub serial: Option<str> = .None
+    pub lang: Option<str> = .None
+    pub model_dir: Option<str> = .None
+    pub direct_adb: Option<str> = .None
+    pub adb_host: Option<str> = .None
+    pub adb_port: Option<str> = .None
+    pub adb_path: Option<str> = .None
+    pub lock_policy: Option<str> = .None
+    pub trajectory_capture: Option<str> = .None
+    pub trajectory_dir: Option<str> = .None
+    pub trajectory_dual_capture: Option<str> = .None
+}
+
+pub fn UserConfig.default() -> UserConfig {
+    UserConfig {}
+}
+
+priv fn normalize_config_key(raw: str) -> str fails { CoreError } {
+    let k = ascii_lower(raw.trim()).replace("-", "_")
+    if k == "serial"
+        || k == "lang"
+        || k == "model_dir"
+        || k == "direct_adb"
+        || k == "adb_host"
+        || k == "adb_port"
+        || k == "adb_path"
+        || k == "lock_policy"
+        || k == "trajectory_capture"
+        || k == "trajectory_dir"
+        || k == "trajectory_dual_capture"
+    {
+        return k
+    }
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported config key '${raw}'")
+}
+
+priv fn parse_bool_config_str(key: str, raw: str) -> str fails { CoreError } {
+    let low = ascii_lower(raw.trim())
+    if low == "1" || low == "true" || low == "yes" || low == "on" { return "true" }
+    if low == "0" || low == "false" || low == "no" || low == "off" { return "false" }
+    fail CoreError.coded("INVALID_PARAMS", "Invalid ${key} '${raw}'; expected true or false")
+}
+
+pub fn UserConfig.get(c: UserConfig, key: str) -> Option<str> fails { CoreError } {
+    let k = normalize_config_key(key)?
+    if k == "serial" { return c.serial.clone() }
+    if k == "lang" { return c.lang.clone() }
+    if k == "model_dir" { return c.model_dir.clone() }
+    if k == "direct_adb" { return c.direct_adb.clone() }
+    if k == "adb_host" { return c.adb_host.clone() }
+    if k == "adb_port" { return c.adb_port.clone() }
+    if k == "adb_path" { return c.adb_path.clone() }
+    if k == "lock_policy" { return c.lock_policy.clone() }
+    if k == "trajectory_capture" { return c.trajectory_capture.clone() }
+    if k == "trajectory_dir" { return c.trajectory_dir.clone() }
+    c.trajectory_dual_capture.clone()
+}
+
+pub fn UserConfig.set(mut c: UserConfig, key: str, value: str) fails { CoreError } {
+    let k = normalize_config_key(key)?
+    let v = value.trim()
+    if v.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "Config value for '${key}' must not be empty.")
+    }
+    if k == "serial" {
+        c.serial = .Some(v)
+    } else if k == "lang" {
+        let low = ascii_lower(v)
+        if low != "en" && low != "ko" {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid lang '${v}'; expected en or ko")
+        }
+        c.lang = .Some(low)
+    } else if k == "model_dir" {
+        c.model_dir = .Some(v)
+    } else if k == "direct_adb" {
+        c.direct_adb = .Some(parse_bool_config_str(k, v)?)
+    } else if k == "adb_host" {
+        c.adb_host = .Some(v)
+    } else if k == "adb_port" {
+        let .Some(p) = parse_u64_opt(v) else {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid adb_port '${v}'; expected 1..=65535")
+        }
+        if p == 0 || p > 65535 {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid adb_port ${p}; expected 1..=65535")
+        }
+        c.adb_port = .Some("${p}")
+    } else if k == "adb_path" {
+        c.adb_path = .Some(v)
+    } else if k == "lock_policy" {
+        let .Some(lp) = LockPolicy.parse(v) else {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid lock_policy '${v}'; expected auto, strict, or advisory")
+        }
+        c.lock_policy = .Some(lp.as_str())
+    } else if k == "trajectory_capture" {
+        c.trajectory_capture = .Some(parse_bool_config_str(k, v)?)
+    } else if k == "trajectory_dir" {
+        c.trajectory_dir = .Some(v)
+    } else if k == "trajectory_dual_capture" {
+        c.trajectory_dual_capture = .Some(parse_bool_config_str(k, v)?)
+    }
+}
+
+pub fn UserConfig.unset(mut c: UserConfig, key: str) fails { CoreError } {
+    let k = normalize_config_key(key)?
+    if k == "serial" { c.serial = .None }
+    else if k == "lang" { c.lang = .None }
+    else if k == "model_dir" { c.model_dir = .None }
+    else if k == "direct_adb" { c.direct_adb = .None }
+    else if k == "adb_host" { c.adb_host = .None }
+    else if k == "adb_port" { c.adb_port = .None }
+    else if k == "adb_path" { c.adb_path = .None }
+    else if k == "lock_policy" { c.lock_policy = .None }
+    else if k == "trajectory_capture" { c.trajectory_capture = .None }
+    else if k == "trajectory_dir" { c.trajectory_dir = .None }
+    else if k == "trajectory_dual_capture" { c.trajectory_dual_capture = .None }
+}
+
+pub fn UserConfig.parsed_lock_policy(c: UserConfig) -> Option<LockPolicy> {
+    if c.lock_policy is .Some(raw) {
+        return LockPolicy.parse(raw)
+    }
+    .None
+}
+
+pub fn UserConfig.direct_adb_enabled(c: UserConfig) -> bool {
+    if c.direct_adb is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
+pub fn UserConfig.trajectory_capture_enabled(c: UserConfig) -> bool {
+    if c.trajectory_capture is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
+pub fn UserConfig.trajectory_dual_capture_enabled(c: UserConfig) -> bool {
+    if c.trajectory_dual_capture is .Some(v) {
+        let low = ascii_lower(v.trim())
+        return low == "true" || low == "1"
+    }
+    false
+}
+
+priv fn toml_val_to_str(root: toml.Value, key: str) -> Option<str> {
+    if root.get_str(key) is .Some(s) { return .Some(s) }
+    if root.get_int(key) is .Some(n) { return .Some("${n}") }
+    if root.get_bool(key) is .Some(b) { return .Some(if b { "true" } else { "false" }) }
+    .None
+}
+
+/// Load `UserConfig` from a TOML file at `path` using vendored `toml.parse`.
+/// Returns default empty `UserConfig` when the file does not exist.
+pub fn load_config_at(path: str) -> UserConfig needs { std.sys.Fs } fails { CoreError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail map_io_error(e, "stat config ${path}") }
+    if !exists {
+        return UserConfig.default()
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("CONFIG_READ_ERROR", "Failed to read config '${path}'"),
+        std.Malformed { .. } => fail CoreError.coded("CONFIG_PARSE_ERROR", "Config '${path}' is not valid UTF-8"),
+    }
+    let doc = try {
+        toml.parse(text)?
+    } catch {
+        err => fail CoreError.coded("CONFIG_PARSE_ERROR", "Invalid TOML in '${path}': ${std.text.show<toml.Error>(err)}"),
+    }
+    let cfg = UserConfig.default()
+    let keys: [str; 11] = [
+        "serial",
+        "lang",
+        "model_dir",
+        "direct_adb",
+        "adb_host",
+        "adb_port",
+        "adb_path",
+        "lock_policy",
+        "trajectory_capture",
+        "trajectory_dir",
+        "trajectory_dual_capture",
+    ]
+    for k in keys {
+        if toml_val_to_str(doc, k) is .Some(val) {
+            cfg.set(k, val)?
+        }
+    }
+    cfg
+}
+
+priv fn push_toml_opt(mut out: std.bytes.Bytes, key: str, val: Option<str>) {
+    if val is .Some(v) {
+        out.push_str(key)
+        out.push_str(" = ")
+        out.push_str(toml.format_toml_string(v))
+        out.push_byte('\n')
+    }
+}
+
+/// Serialize `UserConfig` to valid TOML (verified with `toml.check`) and write to `path`.
+pub fn save_config_at(path: str, cfg: UserConfig) needs { std.sys.Fs } fails { CoreError } {
+    let parent = try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        ensure_dir_exists(parent)?
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_toml_opt(mut out, "serial", cfg.serial.clone())
+    push_toml_opt(mut out, "lang", cfg.lang.clone())
+    push_toml_opt(mut out, "model_dir", cfg.model_dir.clone())
+    push_toml_opt(mut out, "direct_adb", cfg.direct_adb.clone())
+    push_toml_opt(mut out, "adb_host", cfg.adb_host.clone())
+    push_toml_opt(mut out, "adb_port", cfg.adb_port.clone())
+    push_toml_opt(mut out, "adb_path", cfg.adb_path.clone())
+    push_toml_opt(mut out, "lock_policy", cfg.lock_policy.clone())
+    push_toml_opt(mut out, "trajectory_capture", cfg.trajectory_capture.clone())
+    push_toml_opt(mut out, "trajectory_dir", cfg.trajectory_dir.clone())
+    push_toml_opt(mut out, "trajectory_dual_capture", cfg.trajectory_dual_capture.clone())
+    let rendered = out.into_str_lossy()
+    try {
+        toml.check(rendered)?
+    } catch {
+        err => fail CoreError.coded("CONFIG_ENCODE_ERROR", "Rendered invalid TOML: ${std.text.show<toml.Error>(err)}"),
+    }
+    try {
+        std.sys.write_text(path, rendered)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write config '${path}'"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Maestro-style FlowSpec parser + JUnit XML renderer
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum FlowCommand {
+    LaunchApp { app_id: str }
+    TapOn { target: str }
+    InputText { text: str }
+    AssertVisible { target: str }
+    Back
+    Scroll { direction: str }
+    Wait { ms: u64 }
+}
+
+@derive(Eq, Show)
+pub struct FlowSpec {
+    pub app_id: Option<str> = .None
+    pub name: str = "flow"
+    pub commands: Vec<FlowCommand> = []
+}
+
+priv fn unquote_yaml_scalar(raw: str) -> str {
+    let t = raw.trim()
+    let bs: [u8] = t
+    if bs.len >= 2 && ((bs[0] == '"' && bs[bs.len - 1] == '"') || (bs[0] == '\'' && bs[bs.len - 1] == '\'')) {
+        return slice_str(bs, 1, bs.len - 1)
+    }
+    t
+}
+
+priv fn split_colon_kv(line: str) -> Option<(str, str)> {
+    let bs: [u8] = line
+    for i in 0u64..bs.len {
+        if bs[i] == ':' {
+            let k = slice_str(bs, 0, i).trim()
+            let v = slice_str(bs, i + 1, bs.len).trim()
+            return .Some((k, v))
+        }
+    }
+    .None
+}
+
+/// Parse a Maestro-style YAML flow (`appId: ...`, `---`, `- launchApp`, `- tapOn`, `- inputText`,
+/// `- assertVisible`, `- back`, `- scroll`, `- wait`).
+pub fn parse_flow_str(yaml_like: str) -> FlowSpec fails { CoreError } {
+    let spec = FlowSpec {}
+    let in_body = false
+    let pending_cmd = ""
+    let lines = yaml_like.lines()
+
+    for raw_line in lines {
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if trimmed == "---" {
+            in_body = true
+            pending_cmd = ""
+            continue
+        }
+
+        if !in_body && !trimmed.starts_with("-") {
+            if split_colon_kv(trimmed) is .Some((k, v)) {
+                let kl = ascii_lower(k)
+                if kl == "appid" || kl == "app_id" {
+                    spec.app_id = .Some(unquote_yaml_scalar(v))
+                } else if kl == "name" {
+                    spec.name = unquote_yaml_scalar(v)
+                }
+            }
+            continue
+        }
+
+        in_body = true
+        if trimmed.starts_with("-") {
+            pending_cmd = ""
+            let bs: [u8] = trimmed
+            let item = slice_str(bs, 1, bs.len).trim()
+            if split_colon_kv(item) is .Some((cmd_raw, val_raw)) {
+                let cmd = ascii_lower(cmd_raw)
+                let val = unquote_yaml_scalar(val_raw)
+                if val.is_empty() {
+                    if cmd == "launchapp" || cmd == "launch_app" {
+                        let aid = match spec.app_id {
+                            .Some(a) => a.clone(),
+                            .None => "",
+                        }
+                        if !aid.is_empty() {
+                            spec.commands.push(.LaunchApp { app_id: move aid })
+                        } else {
+                            pending_cmd = cmd
+                        }
+                    } else if cmd == "back" {
+                        spec.commands.push(.Back)
+                    } else if cmd == "scroll" {
+                        spec.commands.push(.Scroll { direction: "down" })
+                    } else {
+                        pending_cmd = cmd
+                    }
+                } else {
+                    push_flow_cmd(mut spec, cmd, val)?
+                }
+            } else {
+                let bare = ascii_lower(unquote_yaml_scalar(item))
+                if bare == "launchapp" || bare == "launch_app" {
+                    let aid = match spec.app_id {
+                        .Some(a) => a.clone(),
+                        .None => "",
+                    }
+                    spec.commands.push(.LaunchApp { app_id: move aid })
+                } else if bare == "back" || bare == "presskey: back" {
+                    spec.commands.push(.Back)
+                } else if bare == "scroll" {
+                    spec.commands.push(.Scroll { direction: "down" })
+                } else {
+                    fail CoreError.coded("FLOW_PARSE_ERROR", "Unsupported bare flow step '${item}'")
+                }
+            }
+        } else if !pending_cmd.is_empty() {
+            // Indented mapping attribute for preceding command (e.g. `text: "Wi-Fi"`, `id: "btn"`, `direction: "up"`, `ms: 500`)
+            if split_colon_kv(trimmed) is .Some((sub_k, sub_v)) {
+                let sk = ascii_lower(sub_k)
+                let sv = unquote_yaml_scalar(sub_v)
+                if sk == "text" || sk == "label" || sk == "target" || sk == "id" || sk == "appid" || sk == "direction" || sk == "ms" {
+                    let arg = if sk == "id" { "id=${sv}" } else { sv }
+                    push_flow_cmd(mut spec, pending_cmd, arg)?
+                    pending_cmd = ""
+                }
+            }
+        }
+    }
+    spec
+}
+
+priv fn push_flow_cmd(mut spec: FlowSpec, cmd: str, val: str) fails { CoreError } {
+    if cmd == "launchapp" || cmd == "launch_app" {
+        spec.commands.push(.LaunchApp { app_id: val.clone() })
+    } else if cmd == "tapon" || cmd == "tap_on" {
+        spec.commands.push(.TapOn { target: val.clone() })
+    } else if cmd == "inputtext" || cmd == "input_text" {
+        spec.commands.push(.InputText { text: val.clone() })
+    } else if cmd == "assertvisible" || cmd == "assert_visible" {
+        spec.commands.push(.AssertVisible { target: val.clone() })
+    } else if cmd == "back" {
+        spec.commands.push(.Back)
+    } else if cmd == "scroll" {
+        spec.commands.push(.Scroll { direction: if val.is_empty() { "down" } else { ascii_lower(val) } })
+    } else if cmd == "wait" || cmd == "waitforanimationtoend" {
+        let ms = parse_u64_opt(val) ?? 500u64
+        spec.commands.push(.Wait { ms })
+    } else {
+        fail CoreError.coded("FLOW_PARSE_ERROR", "Unknown Maestro flow command '${cmd}'")
+    }
+}
+
+@derive(Eq, Show)
+pub struct JunitCase {
+    pub name: str
+    pub passed: bool
+    pub message: str = ""
+    pub time_secs: f64 = 0.0
+}
+
+@derive(Show)
+pub struct JunitSuite {
+    pub name: str
+    pub cases: Vec<JunitCase>
+}
+
+priv fn escape_xml(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bs: [u8] = raw
+    for b in bs {
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&apos;") }
+        else if b < 0x20u8 && b != '\t' && b != '\n' && b != '\r' {
+            // drop illegal XML control bytes
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Render a `JunitSuite` as a self-contained JUnit XML report string.
+pub fn render_junit_xml(suite: JunitSuite) -> str {
+    let tests = suite.cases.len()
+    let failures: u64 = 0
+    let total_ms: u64 = 0
+    for c in suite.cases {
+        if !c.passed { failures += 1 }
+        if c.time_secs > 0.0 {
+            total_ms += (c.time_secs * 1000.0).round().to_u64()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    out.push_str("<testsuites tests=\"${tests}\" failures=\"${failures}\" errors=\"0\" skipped=\"0\">\n")
+    out.push_str("  <testsuite name=\"${escape_xml(suite.name)}\" tests=\"${tests}\" failures=\"${failures}\" errors=\"0\" skipped=\"0\" time=\"${total_ms / 1000}.${total_ms % 1000}\">\n")
+    for c in suite.cases {
+        let cms: u64 = if c.time_secs > 0.0 { (c.time_secs * 1000.0).round().to_u64() } else { 0u64 }
+        out.push_str("    <testcase name=\"${escape_xml(c.name)}\" time=\"${cms / 1000}.${cms % 1000}\"")
+        if c.passed {
+            out.push_str(" />\n")
+        } else {
+            out.push_str(">\n")
+            out.push_str("      <failure message=\"${escape_xml(c.message)}\">${escape_xml(c.message)}</failure>\n")
+            out.push_str("    </testcase>\n")
+        }
+    }
+    out.push_str("  </testsuite>\n")
+    out.push_str("</testsuites>\n")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. TaskEvalSpec & Postcondition Evaluator
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum Postcondition {
+    PackageActive { package: str }
+    TextVisible { text: str }
+    ElementExists { selector: str }
+    NotTextVisible { text: str }
+}
+
+@derive(Eq, Show)
+pub struct TaskEvalSpec {
+    pub id: str
+    pub name: str
+    pub postconditions: Vec<Postcondition>
+}
+
+@derive(Show)
+pub struct EvalObservation {
+    pub foreground_package: str
+    pub elements: Vec<aa_vision.UiElement>
+    pub extra_text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PostconditionOutcome {
+    pub passed: bool
+    pub description: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct TaskEvalResult {
+    pub id: str
+    pub name: str
+    pub passed: bool
+    pub passed_count: u64
+    pub total_count: u64
+    pub outcomes: Vec<PostconditionOutcome>
+}
+
+priv fn obs_contains_text(obs: EvalObservation, needle: str) -> bool {
+    let nl = ascii_lower(normalize_selector_text(needle))
+    if nl.is_empty() { return true }
+    if ascii_lower(normalize_selector_text(obs.extra_text)).contains(nl) {
+        return true
+    }
+    for el in obs.elements {
+        if ascii_lower(normalize_selector_text(el.label)).contains(nl)
+            || ascii_lower(normalize_selector_text(el.text)).contains(nl)
+            || ascii_lower(normalize_selector_text(el.content_desc)).contains(nl)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluate a single `Postcondition` against an `EvalObservation`.
+pub fn evaluate_postcondition(cond: Postcondition, obs: EvalObservation) -> PostconditionOutcome {
+    match cond {
+        .PackageActive { package } => {
+            let fg = ascii_lower(obs.foreground_package.trim())
+            let want = ascii_lower(package.trim())
+            let ok = fg == want || fg.starts_with("${want}.")
+            PostconditionOutcome {
+                passed: ok,
+                description: "package_active(${package})",
+                detail: if ok { "foreground=${obs.foreground_package}" } else { "expected '${package}', got '${obs.foreground_package}'" },
+            }
+        }
+        .TextVisible { text } => {
+            let ok = obs_contains_text(obs, text)
+            PostconditionOutcome {
+                passed: ok,
+                description: "text_visible(${text})",
+                detail: if ok { "found '${text}'" } else { "text '${text}' not visible" },
+            }
+        }
+        .NotTextVisible { text } => {
+            let found = obs_contains_text(obs, text)
+            PostconditionOutcome {
+                passed: !found,
+                description: "not_text_visible(${text})",
+                detail: if !found { "'${text}' absent" } else { "text '${text}' still visible" },
+            }
+        }
+        .ElementExists { selector } => {
+            let parsed = try {
+                Result.Ok<SelectorQuery, CoreError>(SelectorQuery.parse_str(selector)?)
+            } catch {
+                e => Result.Err<SelectorQuery, CoreError>(move e),
+            }
+            match parsed {
+                .Ok(q) => {
+                    let hits = q.find_matches(obs.elements.view_of())
+                    let ok = !hits.is_empty()
+                    PostconditionOutcome {
+                        passed: ok,
+                        description: "element_exists(${selector})",
+                        detail: if ok { "matched ${hits.len()} element(s)" } else { "no element matched '${selector}'" },
+                    }
+                }
+                .Err(e) => PostconditionOutcome {
+                    passed: false,
+                    description: "element_exists(${selector})",
+                    detail: "invalid selector: ${e.message}",
+                },
+            }
+        }
+    }
+}
+
+/// Evaluate all postconditions in `spec` against `obs`.
+pub fn evaluate_task(spec: TaskEvalSpec, obs: EvalObservation) -> TaskEvalResult {
+    let outcomes: Vec<PostconditionOutcome> = []
+    let passed_count: u64 = 0
+    for c in spec.postconditions {
+        let res = evaluate_postcondition(c, obs)
+        if res.passed { passed_count += 1 }
+        outcomes.push(res)
+    }
+    let total_count = spec.postconditions.len()
+    let passed = passed_count == total_count
+    TaskEvalResult {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        passed,
+        passed_count,
+        total_count,
+        outcomes: move outcomes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Read-Only SQLite SELECT Query Validator
+// ---------------------------------------------------------------------------
+
+/// Return `true` iff `sql` is a strictly read-only single `SELECT` query without comments,
+/// multi-statement semicolons, or any write/DDL/PRAGMA/ATTACH keyword.
+pub fn validate_readonly_select_sql(sql: str) -> bool {
+    let trimmed = sql.trim()
+    if trimmed.is_empty() { return false }
+    // Allow a single trailing semicolon
+    let bs_raw: [u8] = trimmed
+    let end = bs_raw.len
+    while end > 0 && bs_raw[end - 1] == ';' {
+        end -= 1
+        break
+    }
+    let cleaned = slice_str(bs_raw, 0, end).trim()
+    if cleaned.is_empty() { return false }
+
+    let bs: [u8] = cleaned
+    let n = bs.len
+    let i: u64 = 0
+    let in_single = false
+    let in_double = false
+    let words: Vec<str> = []
+
+    while i < n {
+        let b = bs[i]
+        if in_single {
+            if b == '\'' {
+                if i + 1 < n && bs[i + 1] == '\'' { i += 2; continue }
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == '"' {
+                if i + 1 < n && bs[i + 1] == '"' { i += 2; continue }
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if b == '\'' { in_single = true; i += 1; continue }
+        if b == '"' { in_double = true; i += 1; continue }
+        // Reject unquoted semicolons and SQL comments (-- or /*)
+        if b == ';' { return false }
+        if b == '-' && i + 1 < n && bs[i + 1] == '-' { return false }
+        if b == '/' && i + 1 < n && bs[i + 1] == '*' { return false }
+
+        if is_ascii_alpha(b) || b == '_' {
+            let start = i
+            while i < n && (is_ascii_alnum(bs[i]) || bs[i] == '_') { i += 1 }
+            words.push(ascii_upper(slice_str(bs, start, i)))
+            continue
+        }
+        i += 1
+    }
+
+    if in_single || in_double || words.is_empty() { return false }
+    let first = words[0]
+    if first != "SELECT" && first != "WITH" { return false }
+
+    let has_select = false
+    for w in words {
+        if w == "SELECT" { has_select = true }
+        if w == "INSERT"
+            || w == "UPDATE"
+            || w == "DELETE"
+            || w == "DROP"
+            || w == "ALTER"
+            || w == "CREATE"
+            || w == "ATTACH"
+            || w == "DETACH"
+            || w == "PRAGMA"
+            || w == "VACUUM"
+            || w == "REPLACE"
+            || w == "REINDEX"
+            || w == "BEGIN"
+            || w == "COMMIT"
+            || w == "ROLLBACK"
+            || w == "SAVEPOINT"
+            || w == "RELEASE"
+            || w == "EXEC"
+            || w == "EXECUTE"
+        {
+            return false
+        }
+    }
+    has_select
+}
+
+// ---------------------------------------------------------------------------
+// 5. ScriptSandboxCheck (`SCRIPT_ASYNC_UNSUPPORTED`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct ScriptSandboxCheck {}
+
+priv fn strip_js_strings_and_comments(code: str) -> str {
+    let bs: [u8] = code
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let quote: u8 = 0u8
+    while i < n {
+        let b = bs[i]
+        if quote != 0u8 {
+            if b == '\\' && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+                out.push_byte(' ')
+            }
+            i += 1
+            continue
+        }
+        // Line comment //
+        if b == '/' && i + 1 < n && bs[i + 1] == '/' {
+            while i < n && bs[i] != '\n' { i += 1 }
+            out.push_byte('\n')
+            continue
+        }
+        // Block comment /* ... */
+        if b == '/' && i + 1 < n && bs[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(bs[i] == '*' && bs[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 }
+            out.push_byte(' ')
+            continue
+        }
+        if b == '\'' || b == '"' || b == '`' {
+            quote = b
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn contains_word_pair(tokens: [str], a: str, b: str) -> bool {
+    if tokens.len < 2 { return false }
+    for i in 0u64..(tokens.len - 1) {
+        if tokens[i] == a && tokens[i + 1] == b { return true }
+    }
+    false
+}
+
+/// Reject `async` functions/arrows, `await`, and `Promise` usage in synchronous QuickJS scripts
+/// with `SCRIPT_ASYNC_UNSUPPORTED`.
+pub fn validate_script_source(code: str) fails { CoreError } {
+    let scrubbed = strip_js_strings_and_comments(code)
+    let bs: [u8] = scrubbed
+    let n = bs.len
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if is_ascii_alpha(b) || b == '_' || b == '$' {
+            let start = i
+            while i < n && (is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '$') { i += 1 }
+            tokens.push(slice_str(bs, start, i))
+        } else if b == '(' || b == ')' || b == '.' || b == '=' || b == '>' {
+            if b == '=' && i + 1 < n && bs[i + 1] == '>' {
+                tokens.push("=>")
+                i += 2
+            } else {
+                tokens.push(slice_str(bs, i, i + 1))
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+
+    let is_async = contains_word_pair(tokens.view_of(), "async", "function")
+        || contains_word_pair(tokens.view_of(), "async", "(")
+        || contains_word_pair(tokens.view_of(), "new", "Promise")
+        || contains_word_pair(tokens.view_of(), "Promise", ".")
+    if !is_async {
+        for idx in 0u64..tokens.len() {
+            let t = tokens[idx]
+            if t == "await" {
+                is_async = true
+                break
+            }
+            if t == "async" && idx + 2 < tokens.len() && tokens[idx + 2] == "=>" {
+                is_async = true
+                break
+            }
+        }
+    }
+
+    if is_async {
+        fail CoreError.with_hint(
+            "SCRIPT_ASYNC_UNSUPPORTED",
+            "QuickJS Code Mode scripts are synchronous; async/await and Promise APIs are not supported.",
+            "Remove async/await and Promise usage — all android.* APIs execute synchronously.",
+        )
+    }
+}
+
+pub fn ScriptSandboxCheck.validate(code: str) fails { CoreError } {
+    validate_script_source(code)?
+}

@@ -1,0 +1,376 @@
+/// Honest outcome contract, CLI exit codes (`0/1/2/3/4`), canonical policy error classification,
+/// structured `CoreError`, and package-internal string/JSON utilities for `aa_core`.
+namespace aa_core;
+
+pub const EXIT_OK: i32 = 0i32
+pub const EXIT_FAILED: i32 = 1i32
+pub const EXIT_UNKNOWN: i32 = 2i32
+pub const EXIT_POLICY: i32 = 3i32
+pub const EXIT_WAIT_TIMEOUT: i32 = 4i32
+
+/// Honest delivery outcome contract for every device-facing operation.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Done
+    NotSent
+    Unknown
+}
+
+pub fn Outcome.as_str(o: Outcome) -> str {
+    match o {
+        .Done => "done",
+        .NotSent => "not_sent",
+        .Unknown => "unknown",
+    }
+}
+
+/// Structured error carried across `aa_core`, daemon IPC, MCP, and CLI.
+@derive(Eq, Show)
+pub struct CoreError {
+    pub code: str
+    pub message: str
+    pub outcome: Outcome = .NotSent
+    pub hint: Option<str> = .None
+    pub is_policy: bool = false
+}
+
+/// Canonical predicate for policy/safety/approval/path/`FLAG_SECURE` refusal error codes
+/// that MUST exit with `EXIT_POLICY` (`3`).
+pub fn is_policy_error_code(code: str) -> bool {
+    if code.starts_with("APPROVAL_") && code != "APPROVAL_PERSIST_FAILED" {
+        return true
+    }
+    if code.starts_with("PASSKEY_") {
+        return true
+    }
+    code == "CONTROL_DISABLED"
+        || code == "PAUSED_BY_HUMAN"
+        || code == "ESTOP_ACTIVE"
+        || code == "BLOCKED_SENSITIVE_APP"
+        || code == "BLOCKED_APP_LAUNCHER_TAP"
+        || code == "HIDDEN_KEYPAD_BLOCKED"
+        || code == "IRREVERSIBLE_ACTION_BLOCKED"
+        || code == "OUT_OF_SCOPE_APP"
+        || code == "BLOCKED_URI_SCHEME"
+        || code == "OPERATOR_ONLY"
+        || code == "AGENT_SELF_APPROVAL_BLOCKED"
+        || code == "AGENT_STOP_CONFIRMATION_REQUIRED"
+        || code == "RATE_LIMITED"
+        || code == "SESSION_TAINTED"
+        || code == "EPOCH_MISMATCH"
+        || code == "SECRET_DENIED"
+        || code == "SECRET_NOT_FOUND"
+        || code == "SECRET_SCOPE_DENIED"
+        || code == "SECRET_TRANSPORT_UNSAFE"
+        || code == "INPUT_QUARANTINED"
+        || code == "FLAG_SECURE_BLOCKED"
+        || code == "SECURE_WINDOW_ACTIVE"
+        || code == "UNSAFE_OUTPUT_PATH"
+        || code == "DUPLICATE_REQUEST_ID"
+        || code == "WEBVIEW_CDP_BLOCKED"
+        || code == "VLM_NOT_CONFIGURED"
+        || code == "VLM_SENSITIVE_BLOCKED"
+        || code == "VLM_FLAG_SECURE_BLOCKED"
+        || code == "VLM_INSECURE_URL"
+        || code == "SCRIPT_BUDGET_EXCEEDED"
+        || code == "SCRIPT_POLICY_DENIED"
+        || code == "SQLITE_READONLY_VIOLATION"
+        || code == "SQLITE_WRITE_FORBIDDEN"
+        || code == "CONTROL_LOCKED"
+        || code == "CONTROL_LOCK_NOT_HELD"
+        || code == "FIDES_TAINT_BLOCKED"
+        || code == "SECURITY_BINDING_INVALID"
+        || code == "PUSH_APPROVAL_REPLAYED"
+}
+
+pub fn CoreError.coded(code: str, message: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: .None,
+        is_policy: false,
+    }
+}
+
+pub fn CoreError.with_hint(code: str, message: str, hint: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: .Some(hint.clone()),
+        is_policy: false,
+    }
+}
+
+pub fn CoreError.policy(code: str, message: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: .None,
+        is_policy: true,
+    }
+}
+
+pub fn CoreError.policy_with_hint(code: str, message: str, hint: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: .Some(hint.clone()),
+        is_policy: true,
+    }
+}
+
+pub fn CoreError.unknown(code: str, message: str) -> CoreError {
+    CoreError {
+        code: code.clone(),
+        message: message.clone(),
+        outcome: .Unknown,
+        hint: .Some("Action may have reached the device; observe before retrying."),
+        is_policy: false,
+    }
+}
+
+pub fn CoreError.session_tainted(message: str) -> CoreError {
+    CoreError {
+        code: "SESSION_TAINTED",
+        message: message.clone(),
+        outcome: .NotSent,
+        hint: .Some("Session is tainted after an unknown outcome; run a fresh observe to clear taint before mutating."),
+        is_policy: true,
+    }
+}
+
+pub fn CoreError.exit_code(e: CoreError) -> i32 {
+    if e.is_policy || is_policy_error_code(e.code) {
+        return EXIT_POLICY
+    }
+    if e.outcome == .Unknown {
+        return EXIT_UNKNOWN
+    }
+    if e.code == "WAIT_TIMEOUT" || e.code == "WAIT_FOR_TIMEOUT" || e.code == "LOCK_WAIT_TIMEOUT" {
+        return EXIT_WAIT_TIMEOUT
+    }
+    EXIT_FAILED
+}
+
+/// Serialize `CoreError` as a compact single-line JSON string (zero embedded newlines).
+pub fn CoreError.to_json_str(e: CoreError) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"ok\":false,\"code\":")
+    std.json.push_str(mut out, e.code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"outcome\":")
+    std.json.push_str(mut out, e.outcome.as_str())
+    out.push_str(",\"exit_code\":")
+    out.push_i64(e.exit_code().to_i64())
+    out.push_str(",\"is_policy\":")
+    out.push_str(if e.is_policy || is_policy_error_code(e.code) { "true" } else { "false" })
+    if e.hint is .Some(h) {
+        out.push_str(",\"hint\":")
+        std.json.push_str(mut out, h)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn map_protocol_error(err: aa_protocol.ProtocolError, ambiguous_in_flight: bool) -> CoreError {
+    match err {
+        .InvalidFrame => {
+            if ambiguous_in_flight {
+                CoreError.unknown("ADB_PROTOCOL_FAULT", "Invalid ADB protocol frame")
+            } else {
+                CoreError.coded("ADB_PROTOCOL_FAULT", "Invalid ADB protocol frame")
+            }
+        }
+        .InvalidPath { msg } => CoreError.policy("UNSAFE_OUTPUT_PATH", msg),
+        .AdbFail { msg } => {
+            let code = aa_protocol.classify_adb_error_text(msg)
+            CoreError.coded(code, msg)
+        }
+        .Io { msg } => {
+            if ambiguous_in_flight {
+                CoreError.unknown("ADB_IO_ERROR", msg)
+            } else {
+                CoreError.coded("ADB_IO_ERROR", msg)
+            }
+        }
+        .Parse { msg } => CoreError.coded("PROTOCOL_PARSE_ERROR", msg),
+        .Crypto { msg } => CoreError.coded("CRYPTO_ERROR", msg),
+        .Unsupported { msg } => CoreError.coded("UNSUPPORTED", msg),
+        .NoDevice => CoreError.coded("DEVICE_NOT_FOUND", "No Android device connected"),
+    }
+}
+
+pub fn map_vision_error(err: aa_vision.VisionError) -> CoreError {
+    match err {
+        .ImageFailed { msg } => CoreError.coded("VISION_IMAGE_ERROR", msg),
+        .InvalidInput { msg } => CoreError.coded("VISION_INVALID_INPUT", msg),
+        .BudgetExceeded { msg } => CoreError.coded("VISION_BUDGET_EXCEEDED", msg),
+        .Crypto { msg } => CoreError.coded("CRYPTO_ERROR", msg),
+    }
+}
+
+pub fn map_io_error(err: std.sys.IoError, ctx: str) -> CoreError {
+    let detail = std.text.show<std.sys.IoError>(err)
+    CoreError.coded("IO_ERROR", "${ctx}: ${detail}")
+}
+
+// ---------------------------------------------------------------------------
+// Package-internal pure string / byte / JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_alpha(b)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn slice_str(bs: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= bs.len { return "" }
+    let end = if to <= bs.len { to } else { bs.len }
+    std.text.from_utf8_lossy(bs[from..end])
+}
+
+priv fn push_utf8_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+priv fn path_join(dir: str, leaf: str) -> str {
+    if dir.is_empty() { return leaf.clone() }
+    if dir.ends_with("/") {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+priv fn ensure_dir_exists(dir: str) needs { std.sys.Fs } fails { CoreError } {
+    if dir.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail map_io_error(e, "Failed to create directory ${dir}"),
+    }
+}
+
+priv fn wall_now_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return 0u64
+    }
+    (ts.ns / 1_000_000_000i64).to_u64()
+}
+
+priv fn wall_now_iso() -> str needs { std.sys.Clock } {
+    let s = wall_now_secs()
+    "epoch:${s}"
+}
+
+priv fn json_push_kv_str(mut out: std.bytes.Bytes, comma: bool, key: str, val: str) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+}
+
+priv fn json_push_kv_bool(mut out: std.bytes.Bytes, comma: bool, key: str, val: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if val { "true" } else { "false" })
+}
+
+priv fn json_push_kv_u64(mut out: std.bytes.Bytes, comma: bool, key: str, val: u64) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(val)
+}
+
+priv fn json_push_kv_i64(mut out: std.bytes.Bytes, comma: bool, key: str, val: i64) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_i64(val)
+}
+
+priv fn json_push_kv_raw(mut out: std.bytes.Bytes, comma: bool, key: str, raw: str) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(raw)
+}

@@ -1,0 +1,582 @@
+/// Table-section placement/deletion, fast-target scalar scanning, and set/delete ops.
+namespace toml;
+
+priv fn section_last_entry_info(sec: CstSection) -> Option<(Span, Span, Span)> {
+    let i: u64 = sec.items.len()
+    while i > 0 {
+        i -= 1
+        if sec.items[i] is .Entry(e) {
+            return .Some((e.line_span, e.indent_span, e.eol_span))
+        }
+    }
+    .None
+}
+
+priv fn section_has_dotted_prefix(sec: CstSection, key: str) -> bool {
+    for item in sec.items {
+        if item is .Entry(e) {
+            if e.keys.len() > 1 && e.keys[0].name == key { return true }
+        }
+    }
+    false
+}
+
+/// Resolved insertion site and surrounding whitespace for appending an entry into section `si`.
+@derive(Copy)
+priv struct SectionInsertPoint {
+    priv insert_at: u64,
+    priv needs_leading_eol: bool,
+    priv indent_start: u64,
+    priv indent_end: u64,
+    priv extra_trailing_eol: bool,
+}
+
+priv fn section_insert_point(src: [u8], doc: CstDoc, si: u64) -> SectionInsertPoint {
+    if section_last_entry_info(doc.sections[si]) is .Some((lspan, ispan, espan)) {
+        return SectionInsertPoint {
+            insert_at: lspan.end,
+            needs_leading_eol: espan.is_empty(),
+            indent_start: ispan.start,
+            indent_end: ispan.end,
+            extra_trailing_eol: false,
+        }
+    }
+    if si > 0u64 {
+        let hspan: Span = doc.sections[si].header_line_span
+        let heol: Span = doc.sections[si].header_eol_span
+        return SectionInsertPoint {
+            insert_at: hspan.end,
+            needs_leading_eol: heol.is_empty(),
+            indent_start: 0u64,
+            indent_end: 0u64,
+            extra_trailing_eol: false,
+        }
+    }
+    // Root section has no entries yet.
+    if doc.sections.len() > 1u64 {
+        let at: u64 = doc.sections[1].start_offset
+        return SectionInsertPoint {
+            insert_at: at,
+            needs_leading_eol: at > 0u64 && src[at - 1u64] != '\n',
+            indent_start: 0u64,
+            indent_end: 0u64,
+            extra_trailing_eol: true,
+        }
+    }
+    // No sections at all (empty or comment-only document).
+    SectionInsertPoint {
+        insert_at: src.len,
+        needs_leading_eol: src.len > 0u64 && src[src.len - 1u64] != '\n',
+        indent_start: 0u64,
+        indent_end: 0u64,
+        extra_trailing_eol: false,
+    }
+}
+
+priv fn append_single_key_line(
+    mut out: std.bytes.Bytes,
+    src: [u8],
+    indent_start: u64,
+    indent_end: u64,
+    needs_leading_eol: bool,
+    key: str,
+    val_bytes: [u8],
+    eol: [u8],
+    extra_trailing_eol: bool,
+) {
+    if needs_leading_eol { out.push_bytes(eol) }
+    if indent_end > indent_start { out.push_bytes(src[indent_start..indent_end]) }
+    write_toml_key_seg(mut out, key)
+    out.push_str(" = ")
+    out.push_bytes(val_bytes)
+    out.push_bytes(eol)
+    if extra_trailing_eol { out.push_bytes(eol) }
+}
+
+/// Insert `key_names = val_bytes` into an existing section `si`, matching its indent and EOL.
+priv fn insert_entry_in_section(
+    src: [u8],
+    doc: CstDoc,
+    si: u64,
+    key_names: [str],
+    val_bytes: [u8],
+) -> std.bytes.Bytes {
+    let eol: [u8] = eol_bytes(doc.crlf)
+    let pt: SectionInsertPoint = section_insert_point(src, doc, si)
+    let ins = std.bytes.Bytes.with_capacity(val_bytes.len + (pt.indent_end - pt.indent_start) + 40u64)
+    if pt.needs_leading_eol { ins.push_bytes(eol) }
+    if pt.indent_end > pt.indent_start { ins.push_bytes(src[pt.indent_start..pt.indent_end]) }
+    write_toml_key_path(mut ins, key_names)
+    ins.push_str(" = ")
+    ins.push_bytes(val_bytes)
+    ins.push_bytes(eol)
+    if pt.extra_trailing_eol { ins.push_bytes(eol) }
+    splice_one(src, pt.insert_at, pt.insert_at, ins.view_of())
+}
+
+priv fn addr_starts_with(full: [AddrPart], prefix: [AddrPart]) -> bool {
+    if prefix.len > full.len { return false }
+    addr_prefix_eq(full[0..prefix.len], prefix)
+}
+
+priv fn addr_has_aot(addr: [AddrPart]) -> bool {
+    for p in addr {
+        if p.aot_index is .Some { .. } { return true }
+    }
+    false
+}
+
+priv fn ends_with_blank_line(src: [u8], end: u64) -> bool {
+    if end == 0 { return false }
+    if end >= 4 && src[end - 4] == '\r' && src[end - 3] == '\n' && src[end - 2] == '\r' && src[end - 1] == '\n' {
+        return true
+    }
+    end >= 2 && src[end - 2] == '\n' && src[end - 1] == '\n'
+}
+
+priv fn starts_with_blank_line(src: [u8], at: u64) -> bool {
+    at < src.len && (src[at] == '\n' || (src[at] == '\r' && at + 1 < src.len && src[at + 1] == '\n'))
+}
+
+/// Append (or insert right after an owning `[[aot]]` group) a new `[header]` section with one entry.
+priv fn insert_new_table_section(
+    src: [u8],
+    doc: CstDoc,
+    owner_si: u64,
+    table_keys: [str],
+    entry_key: str,
+    val_bytes: [u8],
+) -> std.bytes.Bytes {
+    let eol: [u8] = eol_bytes(doc.crlf)
+    let insert_at: u64 = if owner_si > 0 && addr_has_aot(doc.sections[owner_si].addr.view_of()) {
+        let last_sub: u64 = owner_si
+        for si in owner_si + 1..doc.sections.len() {
+            if addr_starts_with(doc.sections[si].addr.view_of(), doc.sections[owner_si].addr.view_of()) {
+                last_sub = si
+            }
+        }
+        doc.sections[last_sub].end_offset
+    } else {
+        src.len
+    }
+    let block = std.bytes.Bytes.with_capacity(val_bytes.len + 64)
+    if insert_at > 0 {
+        if src[insert_at - 1] != '\n' { block.push_bytes(eol) }
+        if !ends_with_blank_line(src, insert_at) { block.push_bytes(eol) }
+    }
+    block.push_byte('[')
+    write_toml_key_path(mut block, table_keys)
+    block.push_byte(']')
+    block.push_bytes(eol)
+    write_toml_key_seg(mut block, entry_key)
+    block.push_str(" = ")
+    block.push_bytes(val_bytes)
+    block.push_bytes(eol)
+    if insert_at < src.len && !starts_with_blank_line(src, insert_at) {
+        block.push_bytes(eol)
+    }
+    splice_one(src, insert_at, insert_at, block.view_of())
+}
+
+/// Check if any prefix of `segs` points at an `[[array_of_tables]]` with an invalid or out-of-bounds index.
+priv fn check_aot_conflicts(doc: CstDoc, segs: [PathSeg], path: str) fails { EditError } {
+    for ac in doc.aot_counts {
+        if match_section_addr(doc, ac.prefix.view_of(), segs) is .Some(pi) && pi < segs.len {
+            let _ = seg_as_array_index(segs[pi], ac.count, path)?
+        }
+    }
+}
+
+// ── Single-op & batched SET / DEL execution ─────────────────────────────────────────────────
+
+priv struct FastTarget { priv sec: str, priv leaf: str, priv want_aot: bool, priv want_idx: u64, priv active: bool, priv start: u64, priv end: u64 }
+
+priv fn build_fast_target(segs: [PathSeg]) -> Option<FastTarget> {
+    let n: u64 = segs.len
+    if n == 0u64 { return .None }
+    let PathSeg.Key(leaf) = segs[n - 1u64] else { return .None }
+    if !is_valid_bare_key(leaf) { return .None }
+    let (want_aot, want_idx, ke): (bool, u64, u64) = (false, 0u64, n - 1u64)
+    if ke >= 2u64 && segs[ke - 1u64] is PathSeg.Index(ix) {
+        if ix < 0i64 { return .None }
+        want_aot = true; want_idx = ix.to_u64(); ke -= 1u64
+    }
+    let sec: str = ""
+    for i in 0u64..ke {
+        let PathSeg.Key(part) = segs[i] else { return .None }
+        if !is_valid_bare_key(part) { return .None }
+        if i > 0u64 { sec.push(".") }
+        sec.push(part)
+    }
+    .Some(FastTarget { sec: move sec, leaf: leaf.clone(), want_aot, want_idx, active: !want_aot && ke == 0u64, start: 0u64, end: 0u64 })
+}
+
+/// Skip one value in already-validated LF-only TOML, returning the offset immediately after it.
+@overflow(wrap)
+priv fn skip_validated_value(s: [u8], vi: u64) -> u64 {
+    let n: u64 = s.len
+    if vi >= n { return n }
+    let c: u8 = s[vi]
+    if c == '"' || c == '\'' { return scan_quoted_any(s, vi) }
+    if c == '[' { let ae: u64 = skip_plain_str_array(s, vi); if ae > 0u64 { return ae } }
+    if c != '[' && c != '{' { return cst_scan_unquoted_scalar(s, vi) }
+    let (depth, i): (u64, u64) = (1u64, vi + 1u64)
+    while i < n && depth > 0u64 {
+        let b: u8 = s[i]
+        if b == '[' || b == '{' { depth += 1u64; i += 1u64 }
+        else if b == ']' || b == '}' { depth -= 1u64; i += 1u64 }
+        else if b == '"' || b == '\'' { i = scan_quoted_any(s, i) }
+        else if b == '#' { i = std.bytes.find_byte(s, i + 1u64, n, '\n') }
+        else { i += 1u64 }
+    }
+    i
+}
+
+/// Zero-CST single-pass scanner locating existing bare-key entries in validated LF-only TOML.
+/// Covers root, `[a.b]`, and `[[a.b]][i]` (i >= 0); bails conservatively on any AoT prefix aliasing.
+@overflow(wrap)
+priv fn scan_fast_targets(src: [u8], mut targets: Vec<FastTarget>, want_line: bool) -> bool {
+    let nt: u64 = targets.len()
+    if nt == 0u64 || nt > 64u64 { return false }
+    let (active_mask, found_mask, aot_mask, dot_mask): (u64, u64, u64, u64) = (0u64, 0u64, 0u64, 0u64)
+    let seens: [u64; 64] = [0u64; 64]
+    for ti in 0u64..nt {
+        let bit: u64 = 1u64 << ti
+        if targets[ti].active { active_mask = active_mask | bit }
+        if targets[ti].want_aot { aot_mask = aot_mask | bit }
+        if bytes_contain(targets[ti].sec, '.') { dot_mask = dot_mask | bit }
+    }
+    let all_mask: u64 = if nt == 64u64 { std.u64.MAX } else { (1u64 << nt) - 1u64 }
+    let (n, at, found): (u64, u64, u64) = (src.len, 0u64, 0u64)
+    let (kf, kt, is_aot): (u64, u64, bool) = (0u64, 0u64, false)
+    while at < n {
+        let line_start: u64 = at
+        if src[at] == ' ' || src[at] == '\t' { cst_skip_ws(mut at, src) }
+        if at >= n { break }
+        let c: u8 = src[at]
+        if c == '\n' { at += 1u64; continue }
+        if c == '#' { let nl: u64 = std.bytes.find_byte(src, at, n, '\n'); at = if nl < n { nl + 1u64 } else { n }; continue }
+        if c == '[' {
+            let he: u64 = scan_bare_header(src, at, true, mut is_aot, mut kf, mut kt)
+            if he == 0u64 {
+                if at + 1u64 < n && src[at + 1u64] == '[' { return false }
+                active_mask = 0u64
+                at = std.bytes.find_byte(src, at, n, '\n')
+                continue
+            }
+            let hslice: [u8] = src[kf..kt]
+            active_mask = 0u64
+            if is_aot && dot_mask != 0u64 {
+                let dm: u64 = dot_mask
+                while dm != 0u64 {
+                    let ti: u64 = dm.trailing_zeros()
+                    dm = dm & (dm - 1u64)
+                    let sb: [u8] = targets[ti].sec
+                    if sb.len > hslice.len && sb[hslice.len] == '.' && bytes_eq_short(sb[0u64..hslice.len], hslice) { return false }
+                }
+            }
+            let rem: u64 = (all_mask & (found_mask ^ std.u64.MAX)) & (if is_aot { aot_mask } else { aot_mask ^ std.u64.MAX })
+            while rem != 0u64 {
+                let ti: u64 = rem.trailing_zeros()
+                let bit: u64 = 1u64 << ti
+                rem = rem & (rem - 1u64)
+                if bytes_eq_short(hslice, targets[ti].sec) {
+                    if !is_aot { active_mask = active_mask | bit }
+                    else { let cur: u64 = seens[ti]; seens[ti] = cur + 1u64; if cur == targets[ti].want_idx { active_mask = active_mask | bit } }
+                }
+            }
+            at = if he < n && src[he] == '\n' { he + 1u64 } else { std.bytes.find_byte(src, he, n, '\n') }
+            continue
+        }
+        kf = at; kt = scan_key_seg_tight(src, kf)
+        if kt == 0u64 { return false }
+        let single_bare: bool = is_bare(c)
+        if single_bare && kt < n && src[kt] == '.' {
+            single_bare = false
+            kt = scan_dotted_bare_tight(src, kf)
+            if kt == 0u64 { return false }
+        }
+        let vi: u64 = kt
+        if !scan_assign_ws(mut vi, src) || vi >= n { return false }
+        let ve: u64 = if src[vi] == '"' { scan_plain_str_at(src, vi) } else { 0u64 }
+        if ve == 0u64 { ve = skip_validated_value(src, vi) }
+        if ve < n && !is_stmt_end_byte(src[ve]) { return false }
+        let eol: u64 = if ve < n && src[ve] == '\n' { ve + 1u64 } else {
+            let nl: u64 = std.bytes.find_byte(src, ve, n, '\n')
+            if nl < n { nl + 1u64 } else { n }
+        }
+        if active_mask != 0u64 && single_bare {
+            let kslice: [u8] = src[kf..kt]
+            let am: u64 = active_mask
+            while am != 0u64 {
+                let ti: u64 = am.trailing_zeros()
+                let bit: u64 = 1u64 << ti
+                am = am & (am - 1u64)
+                if bytes_eq_short(kslice, targets[ti].leaf) {
+                    found_mask = found_mask | bit; active_mask = active_mask & (bit ^ std.u64.MAX)
+                    targets[ti].start = if want_line { line_start } else { vi }; targets[ti].end = if want_line { eol } else { ve }
+                    found += 1u64
+                    if found == nt { return true }
+                }
+            }
+        }
+        at = eol
+    }
+    false
+}
+
+priv fn try_fast_entry_span(src: [u8], segs: [PathSeg], want_line: bool) -> Option<Span> {
+    let targets: Vec<FastTarget> = [build_fast_target(segs)?]
+    if scan_fast_targets(src, mut targets, want_line) { .Some(Span { start: targets[0].start, end: targets[0].end }) } else { .None }
+}
+
+priv fn is_plain_scalar_bytes(vb: [u8]) -> bool {
+    let (at, payload): (u64, u64) = (0u64, 0u64)
+    vb.len > 0u64 && scan_keep_scalar_at(vb, mut at, true, mut payload) != 0u64 && at == vb.len
+}
+
+priv fn try_fast_replace_batch(src: [u8], ops: [EditOp], spec: Spec) -> Option<std.bytes.Bytes> fails { EditError } {
+    let n: u64 = ops.len()
+    if n == 0u64 || n > 64u64 { return .None }
+    let targets: Vec<FastTarget> = Vec.with_capacity(n)
+    let repls: Vec<std.bytes.Bytes> = Vec.with_capacity(n)
+    let all_plain: bool = true
+    for k in 0u64..n {
+        let .Set { path, raw_value, as_string } = ops[k] else { return .None }
+        let segs: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => if k == 0u64 { fail EditError.Parse(e) } else { return .None } }
+        let val_buf: std.bytes.Bytes = try { prepare_value_bytes(raw_value, as_string, spec)? } catch { e => if k == 0u64 { fail e } else { return .None } }
+        let t: FastTarget = build_fast_target(segs.view_of())?
+        for j in 0u64..k {
+            if targets[j].want_aot == t.want_aot && targets[j].want_idx == t.want_idx
+                && bytes_eq_short(targets[j].sec, t.sec) && bytes_eq_short(targets[j].leaf, t.leaf) { return .None }
+        }
+        all_plain = all_plain && is_plain_scalar_bytes(val_buf.view_of())
+        targets.push(move t); repls.push(move val_buf)
+    }
+    if !scan_fast_targets(src, mut targets, false) { return .None }
+    let batch = edit_batch_new()
+    for k in 0u64..n {
+        let rv: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut repls[k], std.bytes.Bytes.new())
+        if !try_add_replace(mut batch, src, false, targets[k].start, targets[k].end, move rv) { return .None }
+    }
+    let next: std.bytes.Bytes = apply_splices(src, mut batch)
+    if !all_plain && !(try { let _ = check_bytes_with_cr(next.view_of(), spec)?; true } catch { Error { .. } => false }) { return .None }
+    .Some(move next)
+}
+
+priv enum OpStep {
+    Noop,
+    Applied { bytes: std.bytes.Bytes },
+    Replace { start: u64, end: u64, repl: std.bytes.Bytes },
+    InsertKey { section_idx: u64, key: str, point: SectionInsertPoint, val_buf: std.bytes.Bytes },
+    DeleteEntry { section_idx: u64, start: u64, end: u64 },
+    Fallback,
+}
+
+priv fn apply_set_doc(
+    src: [u8],
+    doc: CstDoc,
+    path: str,
+    raw_value: str,
+    as_string: bool,
+    spec: Spec,
+    mode: ApplyMode,
+) -> OpStep fails { EditError } {
+    let segs: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
+    let val_buf: std.bytes.Bytes = prepare_value_bytes(raw_value, as_string, spec)?
+    apply_set_parsed(src, doc, path, segs.view_of(), move val_buf, mode)?
+}
+
+priv fn apply_set_parsed(
+    src: [u8],
+    doc: CstDoc,
+    path: str,
+    segs: [PathSeg],
+    move val_buf: std.bytes.Bytes,
+    mode: ApplyMode,
+) -> OpStep fails { EditError } {
+    // 1. Look for existing entry or descent into an array / inline table value.
+    let best_si: u64 = 0u64
+    let best_consumed: u64 = 0u64
+    let exact_section: Option<u64> = .None
+    for si in 0..doc.sections.len() {
+        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs) else {
+            continue
+        }
+        if consumed == segs.len {
+            exact_section = .Some(si)
+            continue
+        }
+        if consumed >= best_consumed {
+            best_consumed = consumed
+            best_si = si
+        }
+        let rem: [PathSeg] = segs[consumed..segs.len]
+        for item in doc.sections[si].items {
+            let .Entry(entry) = item else { continue }
+            let ek: [KeySegment] = entry.keys.view_of()
+            if ek.len == rem.len && keys_match_prefix(ek, rem) {
+                return match mode {
+                    .Immediate => .Applied(splice_one(src, entry.value_span.start, entry.value_span.end, val_buf.view_of())),
+                    .BatchFresh | .Batch => .Replace {
+                        start: entry.value_span.start,
+                        end: entry.value_span.end,
+                        repl: move val_buf,
+                    },
+                }
+            }
+            if ek.len < rem.len && keys_match_prefix(ek, rem) {
+                return match set_in_value(src, entry.value, rem[ek.len..rem.len], val_buf.view_of(), doc.crlf, path, mode)? {
+                    .Replace(sp) => match mode {
+                        .Immediate => .Applied(splice_one(src, sp.start, sp.end, val_buf.view_of())),
+                        .BatchFresh | .Batch => .Replace { start: sp.start, end: sp.end, repl: move val_buf },
+                    },
+                    .Applied(edited) => .Applied(move edited),
+                    .Fallback => .Fallback,
+                }
+            }
+            if rem.len < ek.len && segs_match_key_prefix(rem, ek) {
+                fail EditError.Conflict {
+                    path: path.clone(),
+                    msg: "path '$path' is an existing table; set a key inside it or delete it first",
+                }
+            }
+        }
+    }
+
+    // 2. Reject overwriting an existing [table] / [[aot]] section directly unless deleted first.
+    if exact_section is .Some { .. } {
+        fail EditError.Conflict {
+            path: path.clone(),
+            msg: "path '$path' is an existing table section; set a key inside it or delete it first",
+        }
+    }
+    for si in 1..doc.sections.len() {
+        if section_under_target(doc, doc.sections[si].addr.view_of(), segs) {
+            fail EditError.Conflict {
+                path: path.clone(),
+                msg: "path '$path' is an existing table or array of tables; set a key inside it or delete it first",
+            }
+        }
+    }
+
+    // 3. Check for out-of-bounds or non-integer index into an existing [[array_of_tables]].
+    check_aot_conflicts(doc, segs, path)?
+
+    // 4. Insert new key (into existing section, dotted table in existing section, or new [table]).
+    let rem: [PathSeg] = segs[best_consumed..segs.len]
+    let rem_names: Vec<str> = collect_key_names(rem, path)?
+    if rem_names.len() == 1u64 {
+        if mode is .BatchFresh | .Batch {
+            let key: str = rem_names.pop() ?? ""
+            return .InsertKey {
+                section_idx: best_si,
+                key: move key,
+                point: section_insert_point(src, doc, best_si),
+                val_buf: move val_buf,
+            }
+        }
+        return .Applied(insert_entry_in_section(src, doc, best_si, rem_names.view_of(), val_buf.view_of()))
+    }
+    if mode is .Batch { return .Fallback }
+    if section_has_dotted_prefix(doc.sections[best_si], rem_names[0]) {
+        return .Applied(insert_entry_in_section(src, doc, best_si, rem_names.view_of(), val_buf.view_of()))
+    }
+    let table_keys: Vec<str> = Vec.with_capacity(doc.sections[best_si].header_keys.len() + rem_names.len() - 1)
+    for hk in doc.sections[best_si].header_keys { table_keys.push(hk.name.clone()) }
+    let last_key: str = rem_names.pop() ?? ""
+    for name in move rem_names { table_keys.push(move name) }
+    .Applied(insert_new_table_section(src, doc, best_si, table_keys.view_of(), last_key, val_buf.view_of()))
+}
+
+/// Compute deletion range for a `[table]` / `[[aot]]` section, tidying blank separator lines.
+priv fn section_delete_range(src: [u8], sec: CstSection, is_last: bool) -> ByteRange {
+    let start: u64 = sec.start_offset
+    let end: u64 = sec.end_offset
+    if is_last && start > 0 {
+        // Trim one preceding blank line before the deleted trailing section.
+        if prev_blank_line_start(src, start) is .Some(prev_start) { start = prev_start }
+    }
+    ByteRange { start, end }
+}
+
+priv fn apply_del_doc(
+    src: [u8],
+    doc: CstDoc,
+    path: str,
+    if_exists: bool,
+    spec: Spec,
+    mode: ApplyMode,
+) -> OpStep fails { EditError } {
+    let segs: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
+
+    // 1. Check for exact entry match or nested array / inline-table deletion.
+    let dotted_del: Vec<ByteRange> = []
+    for si in 0..doc.sections.len() {
+        let .Some(consumed) = match_section_addr(doc, doc.sections[si].addr.view_of(), segs.view_of()) else {
+            continue
+        }
+        if consumed >= segs.len() { continue }
+        let rem: [PathSeg] = segs.view_of()[consumed..segs.len()]
+        for item in doc.sections[si].items {
+            let .Entry(entry) = item else { continue }
+            let ek: [KeySegment] = entry.keys.view_of()
+            if ek.len == rem.len && keys_match_prefix(ek, rem) {
+                let r: ByteRange = expand_blank_around_line(src, entry.line_span.start, entry.line_span.end)
+                return match mode {
+                    .Immediate => .Applied(splice_one(src, r.start, r.end, b"")),
+                    .BatchFresh | .Batch => .DeleteEntry { section_idx: si, start: r.start, end: r.end },
+                }
+            }
+            if ek.len < rem.len && keys_match_prefix(ek, rem) {
+                if mode is .Batch { return .Fallback }
+                match del_in_value(src, entry.value, rem[ek.len()..rem.len()], path) {
+                    .Some(edited) => return .Applied(move edited),
+                    .None => {
+                        if if_exists { return .Noop }
+                        fail EditError.NotFound { path: path.clone() }
+                    },
+                }
+            }
+            if rem.len < ek.len && segs_match_key_prefix(rem, ek) {
+                if mode is .Batch { return .Fallback }
+                dotted_del.push(expand_blank_around_line(src, entry.line_span.start, entry.line_span.end))
+            }
+        }
+    }
+
+    // While splices are pending, a missing path may refer to a key inserted or reshaped by an
+    // earlier op in the batch, and section deletions shift `[[aot]]` indices / trailing-blank rules.
+    if mode is .Batch { return .Fallback }
+
+    // 2. Check for `[table]` / `[[aot]]` section(s) matching or underneath `segs`.
+    // Find the last kept section once from the back so `all_tail` is O(1) instead of O(N) per section.
+    let nsec: u64 = doc.sections.len()
+    let last_kept: u64 = 0u64
+    let scan: u64 = nsec
+    while scan > 1u64 {
+        scan -= 1u64
+        if !section_under_target(doc, doc.sections[scan].addr.view_of(), segs.view_of()) {
+            last_kept = scan
+            break
+        }
+    }
+    if last_kept > 1u64 {
+        for si in 1..last_kept {
+            if section_under_target(doc, doc.sections[si].addr.view_of(), segs.view_of()) {
+                dotted_del.push(section_delete_range(src, doc.sections[si], false))
+            }
+        }
+    }
+    for si in last_kept + 1u64..nsec {
+        dotted_del.push(section_delete_range(src, doc.sections[si], true))
+    }
+
+    if dotted_del.len() > 0 {
+        return .Applied(delete_ranges(src, move dotted_del))
+    }
+    if if_exists { return .Noop }
+    fail EditError.NotFound { path: path.clone() }
+}
+
+// ── Single-pass batch splice accumulator ────────────────────────────────────────────────────

@@ -1,0 +1,628 @@
+// Kernel: match_un_plain_direct_bool steps 4 bytes per iteration with speculative masked direct-DFA loads before falling back to scalar.
+// Reference: pkg/regex/find/forward.blood#pike_search
+// Test: pkg/regex/l2_regex_fast_tests.blood#match_un_plain_direct_bool 4x unroll handles all lane alignments and special transitions
+/// Anchored and unanchored flat-DFA scan loops accelerated by range, skip, Teddy, and lead/inner prefilters.
+namespace regex
+
+/// Start index of the idle-checking tail inside a haystack of `len` bytes for a pattern needing at
+/// least `min_bytes` bytes. The tail is empty when `min_bytes <= 1` (EOF acceptance is handled
+/// separately); from this index onward only an in-flight match can finish, and by
+/// [[match_unanchored]]'s invariant an idle start state holds no partial match.
+@inline(always)
+@overflow(wrap)
+priv fn un_tail_stop(len: u64, min_bytes: u64) -> u64
+    requires min_bytes <= len
+{
+    if min_bytes > 1u64 { len - min_bytes + 1u64 } else { len }
+}
+
+@overflow(wrap)
+priv fn match_un_plain_direct_bool(m: Matcher, d: [u8], from: u64) -> bool {
+    let dtrans: [u16] = m.un.direct.slice(0, m.un.direct.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let dmask: u64 = dtrans.len - 1u64
+    let amask: u64 = accepts.len - 1u64
+    if !un_direct_ok(dtrans, accepts, dmask, amask, 2u64) { return false }
+    let min_bytes: u64 = m.prog.min_bytes
+    if from > d.len || d.len - from < min_bytes { return false }
+    let two_starts: bool = m.word_mask != 0u64 && accepts.len > 2u64
+    let init: u64 = un_init_direct(m, d, from, two_starts)
+    if accepts[init & amask] != 0u64 && match_accept(m, accepts[init & amask], init, true, d, from) { return true }
+    let idle_lim: u64 = if two_starts { 512u64 } else { 256u64 }
+    let stop: u64 = un_tail_stop(d.len, min_bytes)
+    // Slice once so the unrolled loop needs no per-byte `i < d.len()` check. On the first special
+    // transition (match, dead, conditional accept, or wide UTF-8) or trailing < 4 bytes, fall
+    // straight through to the flat scalar loop over full `d` so multi-byte scalars starting before
+    // `stop` can decode past it and break-heavy inputs (such as `$` or dense non-ASCII) neither
+    // re-probe speculatively nor incur nested-loop register spills.
+    let head: [u8] = d[0u64..stop]
+    let s: u64 = init << 8u64
+    let i: u64 = from
+    let win_lo: u64 = from
+    if i < head.len() && head[i] < 128u8 {
+        while head.len() - i >= 4u64 {
+            let e0: u32 = dtrans[(s + head[i].to_u64()) & dmask].to_u32()
+            let e1: u32 = dtrans[(e0.to_u64() + head[i + 1u64].to_u64()) & dmask].to_u32()
+            let e2: u32 = dtrans[(e1.to_u64() + head[i + 2u64].to_u64()) & dmask].to_u32()
+            let e3: u32 = dtrans[(e2.to_u64() + head[i + 3u64].to_u64()) & dmask].to_u32()
+            if (e0 | e1 | e2 | e3) >= DPURE_MATCH_BIT { break }
+            s = e3.to_u64()
+            i += 4u64
+        }
+    }
+    while i < stop {
+        match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, idle_lim, two_starts, false, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(_) => return true,
+            .Dead => return false,
+        }
+    }
+    while i < d.len {
+        if s <= idle_lim { return false }
+        match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, idle_lim, two_starts, false, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(_) => return true,
+            .Dead => return false,
+        }
+    }
+    un_eof_accepts(m, accepts, s >> 8u64, amask)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match_un_plain_direct_win(m: Matcher, d: [u8], from: u64, two_starts: bool) -> FwdStep {
+    let dtrans: [u16] = m.un.direct.slice(0, m.un.direct.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let dmask: u64 = dtrans.len - 1u64
+    let amask: u64 = accepts.len - 1u64
+    let min_accepts: u64 = if two_starts { 3u64 } else { 2u64 }
+    if !un_direct_ok(dtrans, accepts, dmask, amask, min_accepts) { return .Overflow }
+    let init: u64 = un_init_direct(m, d, from, two_starts)
+    if accepts[init & amask] != 0u64 && match_accept(m, accepts[init & amask], init, true, d, from) { return .Match(from) }
+    let idle_lim: u64 = if two_starts { 512u64 } else { 256u64 }
+    let s: u64 = init << 8u64
+    let win_lo: u64 = from
+    let i: u64 = from
+    while i < d.len {
+        match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, idle_lim, two_starts, true, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    .NoMatch
+}
+
+@overflow(wrap)
+priv fn match_un_plain_direct_win1(m: Matcher, d: [u8], from: u64) -> FwdStep {
+    match_un_plain_direct_win(m, d, from, false)
+}
+
+@overflow(wrap)
+priv fn match_un_plain_direct_win2(m: Matcher, d: [u8], from: u64) -> FwdStep {
+    match_un_plain_direct_win(m, d, from, true)
+}
+
+/// Anchored flat-DFA membership test (compact frame keeps `trans`/`tmask` in hardware registers).
+@overflow(wrap)
+priv fn match_run_anchored(m: Matcher, d: [u8]) -> bool {
+    let trans: [u32] = m.fwd.trans.slice(0, m.fwd.trans.len())
+    let accepts: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if trans.len == 0 || accepts.len < 2 || (trans.len & tmask) != 0 || (accepts.len & amask) != 0 { return false }
+    if accepts[1] != 0 && match_accept(m, accepts[1], 1, false, d, 0) { return true }
+    let dtrans: [u16] = m.fwd.direct.slice(0, m.fwd.direct.len())
+    let dmask: u64 = dtrans.len - 1u64
+    if dtrans.len >= 512u64 && dtrans.len <= DIRECT_MAX_ENTRIES && (dtrans.len & dmask) == 0u64 {
+        let ds: u64 = 256u64
+        let di: u64 = 0u64
+        while di < d.len {
+            let e: u32 = dtrans[(ds + d[di].to_u64()) & dmask].to_u32()
+            if e < DPURE_MATCH_BIT { ds = e.to_u64(); di = di + 1u64; continue }
+            if e >= DDEAD_U32 {
+                if e == DDEAD_U32 { return false }
+                let wr: FwdWideRes = match_fwd_direct_wide(m, d, di, ds >> 8u64)
+                if wr.e == 0u32 { return false }
+                ds = wr.st; di = wr.i
+                if wr.e >= PURE_MATCH_BIT && ((wr.e & PURE_MATCH_BIT) != 0u32 || match_accept(m, accepts[(ds >> 8u64) & amask], ds >> 8u64, false, d, di)) {
+                    return true
+                }
+                continue
+            }
+            ds = (e & DSTATE_MASK).to_u64(); di = di + 1u64
+            if (e & DPURE_MATCH_BIT) != 0u32 || match_accept(m, accepts[(ds >> 8u64) & amask], ds >> 8u64, false, d, di) { return true }
+        }
+        return (accepts[(ds >> 8u64) & amask] & (1u64 << (m.stride & 63u64))) != 0u64
+    }
+    let shift: u32 = m.fwd.shift.to_u32() & 31u32
+    let s: u32 = (1u32 << shift) & STATE_MASK
+    let i: u64 = 0
+    while i < d.len {
+        let b: u8 = d[i]
+        if b < 128u8 {
+            let e: u32 = trans[(s.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask]
+            if e == 0u32 { return false }
+            if e < PURE_MATCH_BIT { s = e; i = i + 1; continue }
+            s = e & STATE_MASK
+            if (e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(s >> shift).to_u64() & amask], (s >> shift).to_u64(), false, d, i + 1) { return true }
+            i = i + 1
+        } else {
+            let ws: WideStep = match_wide_step(m, d, i)
+            if ws.width == 0 { return false }
+            let e: u32 = trans[(s.to_u64() + ws.cls) & tmask]
+            if e == 0u32 { return false }
+            s = e & STATE_MASK
+            if e >= PURE_MATCH_BIT && ((e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[(s >> shift).to_u64() & amask], (s >> shift).to_u64(), false, d, i + ws.width)) {
+                return true
+            }
+            i = i + ws.width
+        }
+    };
+    (accepts[(s >> shift).to_u64() & amask] & (1u64 << (m.stride & 63))) != 0
+}
+
+/// Unanchored flat-DFA membership test dispatching to compact 4-arg loops (zero register spills,
+/// local `tmask`/`amask` lets LLVM eliminate every inner-loop bounds check).
+@overflow(wrap)
+priv fn match_run_unanchored(m: Matcher, d: [u8], from: u64) -> bool {
+    if m.teddy is .Some(td) { return match_un_teddy(m, td, d, from, true) is .Match(_) }
+    if inner_ready(m.inner, d, from) {
+        let hit: u64 = inner_find_hit(m.inner, d, from)
+        if hit >= d.len { return false }
+        let floor: u64 = inner_start_floor(m.inner, d, from, hit)
+        let step: FwdStep = if m.un.direct.len() >= 512u64 {
+            match_un_inner_seeded_direct(m, d, floor, hit, true)
+        } else {
+            match_un_inner_seeded(m, d, floor, hit, true)
+        }
+        return step is .Match(_)
+    }
+    if (m.lead is LeadSkip.Exact { .. }) && m.word_mask == 0 && !m.ill_prev_word
+        && !m.word_uni && m.prog.lead_lit.len >= 2
+    {
+        return match_un_lead_exact_bool(m, d, from)
+    }
+    if !(m.lead is LeadSkip.None) { return match_un_lead(m, d, from, true) is .Match(_) }
+    if !(m.skip is SkipKind.None) { return match_un_skip(m, d, from, true) is .Match(_) }
+    if m.un.direct.len() >= 512u64 { return match_un_plain_direct_bool(m, d, from) }
+    match_un_plain(m, d, from, true) is .Match(_)
+}
+
+/// Plain unanchored flat-DFA loop (no prefilter). Local `tmask`/`amask` proves zero bounds checks.
+@overflow(wrap)
+priv fn match_un_plain(m: Matcher, d: [u8], from: u64, is_bool: bool) -> FwdStep {
+    if m.un.direct.len() >= 512u64 {
+        if is_bool { return if match_un_plain_direct_bool(m, d, from) { .Match(from) } else { .NoMatch } }
+        if m.word_mask == 0u64 || m.un.accepts.len() <= 2u64 { return match_un_plain_direct_win1(m, d, from) }
+        return match_un_plain_direct_win2(m, d, from)
+    }
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let min_bytes: u64 = m.prog.min_bytes
+    if is_bool && (from > d.len || d.len - from < min_bytes) { return .NoMatch }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let init: u64 = if start_w != start && from > 0 && match_prev_word_bytes(m, d, from) { 2 } else { 1 }
+    if accepts[init & amask] != 0 && match_accept(m, accepts[init & amask], init, true, d, from) { return .Match(from) }
+    let s: u32 = if init == 2 { start_w } else { start }
+    let i: u64 = from
+    let win_lo: u64 = from
+    if is_bool {
+        let stop: u64 = un_tail_stop(d.len, min_bytes)
+        while i < stop {
+            match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, false, mut s, mut i, mut win_lo) {
+                .Cont => (),
+                .Matched(_) => return .Match(from),
+                .Dead => return .NoMatch,
+            }
+        }
+        while i < d.len {
+            if s <= start_w { return .NoMatch }
+            match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, false, mut s, mut i, mut win_lo) {
+                .Cont => (),
+                .Matched(_) => return .Match(from),
+                .Dead => return .NoMatch,
+            }
+        }
+        return un_eof_step(m, accepts, (s >> shift).to_u64(), amask, from, true)
+    }
+    while i < d.len {
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, true, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    .NoMatch
+}
+
+/// Unanchored flat-DFA scan for `SkipKind.Range` (zero per-byte enum dispatch; 16B scalar lead-in
+/// stays at ~1 cyc/B on dense ranges like `a..o` while jumping to 64B AVX2 `skip_range` on sparse runs).
+@overflow(wrap)
+priv fn match_un_range_direct(m: Matcher, d: [u8], from: u64, lo: u8, span: u8, is_bool: bool) -> FwdStep {
+    let dtrans: [u16] = m.un.direct.slice(0, m.un.direct.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let dmask: u64 = dtrans.len - 1u64
+    let amask: u64 = accepts.len - 1u64
+    if !un_direct_ok(dtrans, accepts, dmask, amask, 2u64) { return un_bad_table(is_bool) }
+    let two_starts: bool = m.word_mask != 0u64 && accepts.len > 2u64
+    let start_w: u64 = if two_starts { 512u64 } else { 256u64 }
+    let s: u64 = un_init_direct(m, d, from, two_starts) << 8u64
+    let win_lo: u64 = from
+    let i: u64 = from
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w && (d[i] - lo) > span {
+            let hit: u64 = un_range_hit(d, i, lo, span)
+            if hit >= d.len { return .NoMatch }
+            un_jump_direct(m, d, hit, two_starts, mut s, mut i, mut win_lo)
+        }
+        match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, start_w, two_starts, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, s >> 8u64, amask, win_lo, is_bool)
+}
+
+@overflow(wrap)
+priv fn match_un_range(m: Matcher, d: [u8], from: u64, lo: u8, span: u8, is_bool: bool) -> FwdStep {
+    if m.un.direct.len() >= 512u64 { return match_un_range_direct(m, d, from, lo, span, is_bool) }
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let s: u32 = un_init_compact(m, d, from, start, start_w)
+    let win_lo: u64 = from
+    let i: u64 = from
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w && (d[i] - lo) > span {
+            let hit: u64 = un_range_hit(d, i, lo, span)
+            if hit >= d.len { return .NoMatch }
+            un_jump_compact(m, d, hit, start, start_w, mut s, mut i, mut win_lo)
+        }
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, (s >> shift).to_u64(), amask, win_lo, is_bool)
+}
+
+/// Unanchored flat-DFA scan accelerated by `m.skip` (`Byte`/`Byte2`/`Byte3`/`Fold2`/`Fold3`/`Range`).
+@overflow(wrap)
+priv fn match_un_skip(m: Matcher, d: [u8], from: u64, is_bool: bool) -> FwdStep {
+    if m.skip is SkipKind.Range { lo, span } {
+        if m.un.direct.len() >= 512u64 { return match_un_range_direct(m, d, from, lo, span, is_bool) }
+        return match_un_range(m, d, from, lo, span, is_bool)
+    }
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let is_single: bool = false
+    let is_fold: bool = false
+    let ka: u8 = 0u8; let kb: u8 = 0u8; let kc: u8 = 0u8
+    match m.skip {
+        SkipKind.Byte { b } => { is_single = true; ka = b; kb = b; kc = b },
+        SkipKind.Byte2 { a, b } => { ka = a; kb = b; kc = b },
+        SkipKind.Byte3 { a, b, c } => { ka = a; kb = b; kc = c },
+        SkipKind.Fold2 { a, b } => { is_fold = true; ka = a; kb = b; kc = b },
+        SkipKind.Fold3 { a, b, c } => { is_fold = true; ka = a; kb = b; kc = c },
+        _ => (),
+    }
+    let fmask: u8 = if is_fold { 32u8 } else { 0u8 }
+    let s: u32 = un_init_compact(m, d, from, start, start_w)
+    let win_lo: u64 = from
+    let i: u64 = from
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w {
+            let v: u8 = d[i] | fmask
+            if v != ka && v != kb && v != kc {
+                let hit: u64 = if is_single { std.bytes.find_byte(d, i + 1, d.len, ka) }
+                    else if is_fold { skip_fold3(d, i + 1, ka, kb, kc) }
+                    else { std.bytes.find_byte3(d, i + 1, d.len, ka, kb, kc) }
+                if hit >= d.len { return .NoMatch }
+                un_jump_compact(m, d, hit, start, start_w, mut s, mut i, mut win_lo)
+            }
+        }
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, (s >> shift).to_u64(), amask, win_lo, is_bool)
+}
+
+/// Unanchored flat-DFA scan accelerated by multi-literal SIMD `Teddy` prefilter.
+@overflow(wrap)
+priv fn match_un_teddy(m: Matcher, td: Teddy, d: [u8], from: u64, is_bool: bool) -> FwdStep {
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let s: u32 = un_init_compact(m, d, from, start, start_w)
+    let win_lo: u64 = from
+    let i: u64 = from
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w {
+            let hit: u64 = td.find_candidate_at(d, i)
+            if hit >= d.len { return .NoMatch }
+            if hit > i { un_jump_compact(m, d, hit, start, start_w, mut s, mut i, mut win_lo) }
+        }
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, (s >> shift).to_u64(), amask, win_lo, is_bool)
+}
+
+/// Teddy prefix-prefiltered forward-DFA search used when `m.un` overflowed while `m.fwd` built,
+/// with a strict linear-time work budget falling back to `bytes_search_fwd64` / `bytes_search_slow`.
+@overflow(wrap)
+priv fn search_teddy_fwd(m: Matcher, td: Teddy, d: [u8], from: u64) -> Option<Span> {
+    let at: u64 = from
+    let failed: u64 = 0
+    while at < d.len {
+        let lo: u64 = td.find_candidate_at(d, at)
+        if lo >= d.len { return .None }
+        match str_fwd_longest(m, d, lo, if failed == 0 { std.u64.MAX } else { 64 }) {
+            .Overflow => return if m.accepts.len() <= 64 { bytes_search_fwd64(m, d, lo) } else { bytes_search_slow(m, d, lo) },
+            .Match(hi) => return .Some(Span { lo, hi }),
+            .NoMatch => (),
+        }
+        failed = failed + 1
+        if failed >= 32 && failed * 64 > (lo - from + 64) {
+            return if m.accepts.len() <= 64 { bytes_search_fwd64(m, d, lo) } else { bytes_search_slow(m, d, lo) }
+        }
+        let w: u64 = match_utf8(d, lo)
+        at = lo + (if w == 0 { 1 } else { w })
+    }
+    .None
+}
+
+/// Next candidate `>= i` for exact `lit` (`lit.len >= 2`); skips `find` on hits and `<= 64`B tails.
+@inline
+@overflow(wrap)
+priv fn lead_exact_hit(d: [u8], i: u64, lit: [u8], b0: u8, b1: u8, blast: u8) -> u64
+    requires i <= d.len && lit.len >= 2
+{
+    let rem: u64 = d.len - i
+    let loff: u64 = lit.len - 1
+    if rem < lit.len { return d.len }
+    if d[i] == b0 && d[i + 1] == b1 && d[i + loff] == blast { return i }
+    if rem == lit.len { return d.len }
+    if rem <= 64u64 {
+        let lim: u64 = d.len - loff
+        let p: u64 = i + 1
+        let misses: u64 = 0
+        while p < lim {
+            let hit: u64 = std.bytes.find_byte(d, p, lim, b0)
+            if hit >= lim { return d.len }
+            if d[hit + 1] == b1 && d[hit + loff] == blast { return hit }
+            misses = misses + 1
+            p = hit + 1
+            if misses >= 2u64 { return std.bytes.find(d, p, d.len, lit) }
+        }
+        return d.len
+    }
+    std.bytes.find(d, i + 1, d.len, lit)
+}
+
+/// Bool-only exact-lead unanchored ASCII DFA scan without word-boundary transitions.
+@overflow(wrap)
+priv fn match_un_lead_exact_bool(m: Matcher, d: [u8], from: u64) -> bool {
+    let lit: [u8] = m.prog.lead_lit
+    if from > d.len || lit.len < 2 || d.len - from < lit.len { return false }
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return false }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let o1: u64 = 0u64; let c1: u8 = lit[0]; let o2: u64 = 1u64; let c2: u8 = lit[1]
+    if m.lead is LeadSkip.Exact { o1: po1, c1: pc1, o2: po2, c2: pc2, .. } {
+        if po1 < lit.len && po2 < lit.len { o1 = po1; c1 = pc1; o2 = po2; c2 = pc2 }
+    }
+    let s: u32 = start
+    let i: u64 = from
+    let win: u64 = from
+    while i < d.len {
+        if s == start {
+            let hit: u64 = un_lead_exact_hit(d, i, lit, o1, c1, o2, c2)
+            if hit >= d.len { return false }
+            i = hit
+            win = hit
+        }
+        let b: u8 = d[i]
+        if b >= 128u8 { return match_un_lead(m, d, win, true) is .Match(_) }
+        let e: u32 = trans[(s.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask]
+        if e == 0u32 { return false }
+        if e < PURE_MATCH_BIT {
+            s = e
+            i = i + 1
+            continue
+        }
+        s = e & STATE_MASK
+        i = i + 1
+        let idx: u64 = (s >> shift).to_u64()
+        if (e & PURE_MATCH_BIT) != 0 || match_accept(m, accepts[idx & amask], idx, true, d, i) {
+            return true
+        }
+    }
+    un_eof_accepts(m, accepts, (s >> shift).to_u64(), amask)
+}
+
+/// Unanchored flat-DFA scan accelerated by `Copy` `m.lead` + borrowed `m.prog.lead_lit` slice.
+@overflow(wrap)
+priv fn match_un_lead(m: Matcher, d: [u8], from: u64, is_bool: bool) -> FwdStep {
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let lead: LeadSkip = m.lead
+    let lit: [u8] = m.prog.lead_lit
+    let s: u32 = un_init_compact(m, d, from, start, start_w)
+    let win_lo: u64 = from
+    let i: u64 = from
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w {
+            let hit: u64 = match lead {
+                LeadSkip.Exact { o1, c1, o2, c2, .. } => if lit.len >= 2u64 && o1 < lit.len && o2 < lit.len {
+                    un_lead_exact_hit(d, i, lit, o1, c1, o2, c2)
+                } else {
+                    lead_next(lead, lit, d, i)
+                },
+                LeadSkip.Fold { o1, c1, m1, o2, c2, m2, .. } => if d.len - i < lit.len {
+                    d.len
+                } else if o1 < lit.len && o2 < lit.len {
+                    if (d[i + o1] | m1) == c1 && (d[i + o2] | m2) == c2 {
+                        i
+                    } else {
+                        lead_next(lead, lit, d, i + 1)
+                    }
+                } else {
+                    lead_next(lead, lit, d, i)
+                },
+                LeadSkip.Byte3 { a, b: b3, c } => if d[i] == a || d[i] == b3 || d[i] == c {
+                    i
+                } else {
+                    std.bytes.find_byte3(d, i + 1, d.len, a, b3, c)
+                },
+                LeadSkip.None => i,
+            }
+            if hit >= d.len { return .NoMatch }
+            if hit > i { un_jump_compact(m, d, hit, start, start_w, mut s, mut i, mut win_lo) }
+        }
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, (s >> shift).to_u64(), amask, win_lo, is_bool)
+}
+
+/// Unanchored flat-DFA scan accelerated by `m.inner` starting at an already-located `first_hit`.
+@overflow(wrap)
+priv fn match_un_inner_seeded_direct(m: Matcher, d: [u8], from: u64, first_hit: u64, is_bool: bool) -> FwdStep {
+    let dtrans: [u16] = m.un.direct.slice(0, m.un.direct.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let dmask: u64 = dtrans.len - 1u64
+    let amask: u64 = accepts.len - 1u64
+    if !un_direct_ok(dtrans, accepts, dmask, amask, 2u64) { return un_bad_table(is_bool) }
+    let two_starts: bool = m.word_mask != 0u64 && accepts.len > 2u64
+    let start_w: u64 = if two_starts { 512u64 } else { 256u64 }
+    let min_b: u64 = inner_min_before(m.inner)
+    let s: u64 = un_init_direct(m, d, from, two_starts) << 8u64
+    let win_lo: u64 = from
+    let i: u64 = from
+    if !is_bool {
+        let scan_lim: u64 = if first_hit < min_b { 0u64 } else if first_hit - min_b < d.len { first_hit - min_b + 1u64 } else { d.len }
+        while i < d.len {
+            if s <= start_w && i >= scan_lim {
+                let hit: u64 = inner_find_hit(m.inner, d, i)
+                if hit >= d.len { return .NoMatch }
+                scan_lim = if hit < min_b { 0u64 } else if hit - min_b < d.len { hit - min_b + 1u64 } else { d.len }
+                let floor: u64 = inner_start_floor(m.inner, d, i, hit)
+                if floor > i { un_jump_direct(m, d, floor, two_starts, mut s, mut i, mut win_lo) }
+            }
+            while i < d.len {
+                let e: u32 = dtrans[(s + d[i].to_u64()) & dmask].to_u32()
+                if e < DPURE_MATCH_BIT {
+                    s = e.to_u64(); i = i + 1u64
+                    if s <= start_w { win_lo = i; if i >= scan_lim { break } }
+                    continue
+                }
+                match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, start_w, two_starts, true, mut s, mut i, mut win_lo) {
+                    .Cont => if s <= start_w && i >= scan_lim { break },
+                    .Matched(pos) => return .Match(pos),
+                    .Dead => return .NoMatch,
+                }
+            }
+        }
+        return .NoMatch
+    }
+    let next_hit: u64 = first_hit
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w && i + min_b > next_hit {
+            let hit: u64 = inner_find_hit(m.inner, d, i)
+            if hit >= d.len { return .NoMatch }
+            next_hit = hit
+            let floor: u64 = inner_start_floor(m.inner, d, i, hit)
+            if floor > i { un_jump_direct(m, d, floor, two_starts, mut s, mut i, mut win_lo) }
+        }
+        match match_un_direct_step(m, d, dtrans, dmask, accepts, amask, start_w, two_starts, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, s >> 8u64, amask, win_lo, is_bool)
+}
+
+@overflow(wrap)
+priv fn match_un_inner_seeded(m: Matcher, d: [u8], from: u64, first_hit: u64, is_bool: bool) -> FwdStep {
+    if m.un.direct.len() >= 512u64 { return match_un_inner_seeded_direct(m, d, from, first_hit, is_bool) }
+    let trans: [u32] = m.un.trans.slice(0, m.un.trans.len())
+    let accepts: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let tmask: u64 = trans.len - 1
+    let amask: u64 = accepts.len - 1
+    if !un_compact_ok(trans, accepts, tmask, amask) { return un_bad_table(is_bool) }
+    let shift: u32 = m.un.shift.to_u32() & 31u32
+    let start: u32 = (1u32 << shift) & STATE_MASK
+    let start_w: u32 = un_start_word(m, accepts, shift, start)
+    let min_b: u64 = inner_min_before(m.inner)
+    let s: u32 = un_init_compact(m, d, from, start, start_w)
+    let win_lo: u64 = from
+    let i: u64 = from
+    let next_hit: u64 = first_hit
+    let track_win: bool = !is_bool
+    while i < d.len {
+        if s <= start_w && i + min_b > next_hit {
+            let hit: u64 = inner_find_hit(m.inner, d, i)
+            if hit >= d.len { return .NoMatch }
+            next_hit = hit
+            let floor: u64 = inner_start_floor(m.inner, d, i, hit)
+            if floor > i { un_jump_compact(m, d, floor, start, start_w, mut s, mut i, mut win_lo) }
+        }
+        match match_un_compact_step(m, d, trans, tmask, accepts, amask, shift, start, start_w, track_win, mut s, mut i, mut win_lo) {
+            .Cont => (),
+            .Matched(pos) => return .Match(pos),
+            .Dead => return .NoMatch,
+        }
+    }
+    un_eof_step(m, accepts, (s >> shift).to_u64(), amask, win_lo, is_bool)
+}

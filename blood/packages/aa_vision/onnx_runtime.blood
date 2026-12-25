@@ -1,0 +1,1150 @@
+/// Lazy-`dlopen` ONNX Runtime (`libonnxruntime.so`) vision adapter, model manifest / SHA-256
+/// verifier, RGBA->NCHW FP32 letterboxing preprocessor, and YOLOv8/v9/AetherUI tensor decoder + NMS.
+namespace aa_vision;
+
+pub const AETHER_UI_DETECT_FILENAME: str = "aether_ui_detect.onnx"
+pub const AETHER_UI_OMEGA_FILENAME: str = "aether_ui_omega_detect.onnx"
+pub const DEFAULT_ONNX_MODEL_FILENAME: str = "icon_detect_v3.onnx"
+pub const PPOCR_DET_FILENAME: str = "ppocr_det.onnx"
+pub const PPOCR_REC_FILENAME: str = "ppocr_rec.onnx"
+pub const NER_ONNX_MODEL_FILENAME: str = "ner_pii.onnx"
+
+pub const PINNED_AETHER_COMMIT: str = "6d785bd75c00d24bce3f78d5762a50cfc4402b57"
+pub const PINNED_AETHER_NANO_SHA256: str =
+    "572a31466a8cb8ea4199c6bebc9a03c2b1af6939af9621a60be4ff71ccfb264e"
+pub const PINNED_AETHER_FAST_SHA256: str =
+    "9e97006d19d5ca2a931c754ba24adda4b148e546c83dfff556fabbeed23479fb"
+pub const PINNED_AETHER_M_SHA256: str =
+    "772ca887776435265c64584fa42eb8de517309af731945d595852a2f5725b977"
+pub const PINNED_AETHER_S_SHA256: str =
+    "1556a55b443a71c021fb9ffbf967b599cc9bdbcb6dd5e4ae93b2559cc0d8b65e"
+pub const PINNED_AETHER_PRO_SHA256: str =
+    "89d115cf7fa3ba7adb2ea6742ed879608deb4b4f12e66ce4ba17c7851fb6595a"
+pub const PINNED_AETHER_OMEGA_S_SHA256: str =
+    "3e8f4c053cbd2120400ebf6464afe25fb92ba1a5bae743791ff0fd41eac39295"
+pub const PINNED_AETHER_OMEGA_PRO_SHA256: str =
+    "62da87b1488416cb1f63127b05cf2ca2739ebb6ed58912a867308e9f874b2967"
+
+pub const DARK_MODE_LUMA_THRESHOLD: f64 = 85.0
+pub const DARK_MODE_GAMMA: f64 = 0.60
+pub const DEFAULT_VISION_RAW_TAIL_CONF: f64 = 0.15
+pub const DEFAULT_VISION_RAW_MAX_BOXES: u64 = 150
+
+/// Canonical execution provider name normalization (`cuda`, `directml`, `coreml`, `webgpu`, `dnnl`, `cpu`).
+pub fn normalize_ep_name(name: str) -> Option<str> {
+    let low = ascii_lower_vis(name.trim())
+    if low == "cuda" || low == "cudaexecutionprovider" { return .Some("cuda") }
+    if low == "directml" || low == "dml" || low == "dmlexecutionprovider" { return .Some("directml") }
+    if low == "coreml" || low == "coremlexecutionprovider" { return .Some("coreml") }
+    if low == "webgpu" || low == "webgpuexecutionprovider" { return .Some("webgpu") }
+    if low == "dnnl" || low == "onednn" || low == "dnnlexecutionprovider" { return .Some("dnnl") }
+    if low == "cpu" || low == "cpuexecutionprovider" { return .Some("cpu") }
+    .None
+}
+
+/// Build the deduplicated EP fallback cascade, always terminating in `"cpu"`.
+pub fn execution_provider_cascade(override_csv: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if override_csv is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            for part in trimmed.split(",") {
+                if normalize_ep_name(part) is .Some(ep) {
+                    push_unique_ep(mut out, ep)
+                }
+            }
+            if !out.is_empty() {
+                push_unique_ep(mut out, "cpu")
+                return out
+            }
+        }
+    }
+    out.push("cuda")
+    out.push("directml")
+    out.push("coreml")
+    out.push("webgpu")
+    out.push("cpu")
+    out
+}
+
+/// Resolve ONNX Runtime intra-op thread count clamped to `1..=16` (default `4`).
+pub fn resolve_ort_intra_threads(override_val: Option<str>) -> u32 {
+    if override_val is .Some(raw) {
+        let parsed = try {
+            std.num.parse_u64(raw.trim())?
+        } catch {
+            _ => 0u64,
+        }
+        if parsed >= 1 {
+            return std.num.clamp<u64>(parsed, 1, 16).to_u32()
+        }
+    }
+    4u32
+}
+
+priv fn ascii_lower_vis(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+priv fn push_unique_ep(mut xs: Vec<str>, ep: str) {
+    for x in xs {
+        if x == ep { return }
+    }
+    xs.push(ep.clone())
+}
+
+/// Return the dynamically loaded ONNX Runtime version (`""` if `libonnxruntime.so` is unavailable).
+pub fn onnx_runtime_version() -> str needs { aa_ffi.Native } {
+    aa_ffi.ort_version()
+}
+
+/// Safe RAII-style wrapper around a dynamically loaded ONNX Runtime session handle.
+@derive(Show)
+pub struct OnnxSession {
+    pub handle: u64
+    pub model_path: str
+    pub intra_threads: u32
+}
+
+/// Open an ONNX model session via lazy `dlopen` (`libonnxruntime.so`).
+pub fn OnnxSession.open(model_path: str, intra_threads: u32) -> OnnxSession needs { aa_ffi.Native } fails { VisionError } {
+    let threads = std.num.clamp<u32>(intra_threads, 1u32, 16u32)
+    let h = try {
+        aa_ffi.ort_session_new(model_path, threads)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX session load failed for ${model_path} (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Invalid ONNX model path: ${model_path}" },
+    }
+    OnnxSession { handle: h, model_path: model_path.clone(), intra_threads: threads }
+}
+
+/// Return input/output tensor metadata JSON for this open ONNX session.
+pub fn OnnxSession.info_json(s: OnnxSession) -> str needs { aa_ffi.Native } fails { VisionError } {
+    try {
+        aa_ffi.ort_session_info_json(s.handle)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX session info failed (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Closed ONNX session" },
+    }
+}
+
+/// Run a single-input single-output FP32 inference pass.
+pub fn OnnxSession.run_f32(
+    s: OnnxSession,
+    in_name: str,
+    in_shape: [i64],
+    in_data_bytes: [u8],
+    out_name: str,
+    max_out_bytes: u64,
+) -> aa_ffi.OrtRunOutput needs { aa_ffi.Native } fails { VisionError } {
+    try {
+        aa_ffi.ort_run_f32(s.handle, in_name, in_shape, in_data_bytes, out_name, max_out_bytes)?
+    } catch {
+        aa_ffi.FfiError.OnnxFailed { code } => fail VisionError.ImageFailed { msg: "ONNX inference failed (code ${code})" },
+        _ => fail VisionError.InvalidInput { msg: "Invalid ONNX run inputs" },
+    }
+}
+
+/// Release the native ONNX Runtime session handle.
+pub fn OnnxSession.close(mut s: OnnxSession) needs { aa_ffi.Native } {
+    if s.handle != 0u64 {
+        aa_ffi.ort_session_free(s.handle)
+        s.handle = 0u64
+    }
+}
+
+/// Verify an on-disk ONNX model file against an expected lowercase SHA-256 hex digest.
+pub fn verify_model_file_sha256(path: str, expected_sha256: str) -> bool needs { std.sys.Fs, aa_ffi.Native } fails { VisionError } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail VisionError.ImageFailed { msg: "Failed to read model file: ${path}" },
+    }
+    let got = frame_sha256_hex(data)?
+    ascii_lower_vis(got) == ascii_lower_vis(expected_sha256.trim())
+}
+
+/// Metadata for an installed or missing ONNX model file inside a model directory.
+@derive(Show)
+pub struct ModelSlotStatus {
+    pub slot: str
+    pub filename: str
+    pub path: str
+    pub present: bool
+    pub size_bytes: u64 = 0
+}
+
+/// Inspect standard `agent-android` ONNX model slots in `model_dir` and return compact JSON.
+pub fn scan_model_dir_json(model_dir: str) -> str needs { std.sys.Fs, aa_ffi.Native } {
+    let ort_ver = onnx_runtime_version()
+    let slots: Vec<(str, str)> = [
+        ("aether_ui_detect", AETHER_UI_DETECT_FILENAME),
+        ("aether_ui_omega", AETHER_UI_OMEGA_FILENAME),
+        ("icon_detect", DEFAULT_ONNX_MODEL_FILENAME),
+        ("ppocr_det", PPOCR_DET_FILENAME),
+        ("ppocr_rec", PPOCR_REC_FILENAME),
+        ("ner_pii", NER_ONNX_MODEL_FILENAME),
+        ("siglip2_vision", SIGLIP2_VISION_INT8_FILENAME),
+        ("siglip2_prototypes", SIGLIP2_PROTOTYPES_FILENAME),
+    ]
+    let out = "{\"onnx_runtime_available\":${!ort_ver.is_empty()},\"onnx_runtime_version\":\"${json_esc_vis(ort_ver)}\",\"model_dir\":\"${json_esc_vis(model_dir)}\",\"models\":["
+    let idx: u64 = 0
+    for pair in slots {
+        let (slot_name, fname) = pair
+        let full = if model_dir.ends_with("/") { "${model_dir}${fname}" } else { "${model_dir}/${fname}" }
+        let present = try {
+            std.sys.Fs.exists(full)?
+        } catch {
+            _ => false,
+        }
+        let sz: u64 = if present {
+            try {
+                let st = std.sys.Fs.stat(full)?
+                st.len
+            } catch {
+                _ => 0u64,
+            }
+        } else {
+            0u64
+        }
+        if idx > 0 { out.push(",") }
+        out.push("{\"slot\":\"${slot_name}\",\"filename\":\"${fname}\",\"path\":\"${json_esc_vis(full)}\",\"present\":${present},\"size_bytes\":${sz}}")
+        idx += 1
+    }
+    out.push("]}")
+    out
+}
+
+priv fn json_esc_vis(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else { out.push_byte(b) }
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Letterbox RGBA -> NCHW FP32 preprocessing & YOLO / AetherUI decoding + NMS
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct LetterboxSpec {
+    pub src_w: u32
+    pub src_h: u32
+    pub dst_w: u32
+    pub dst_h: u32
+    pub scale: f64
+    pub pad_x: u32
+    pub pad_y: u32
+}
+
+/// Compute aspect-ratio preserving letterbox parameters from `(src_w, src_h)` into `(dst_w, dst_h)`.
+pub fn compute_letterbox(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> LetterboxSpec {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return LetterboxSpec { src_w, src_h, dst_w, dst_h, scale: 1.0, pad_x: 0, pad_y: 0 }
+    }
+    let sx = dst_w.to_f64() / src_w.to_f64()
+    let sy = dst_h.to_f64() / src_h.to_f64()
+    let scale = if sx < sy { sx } else { sy }
+    let scaled_w = (src_w.to_f64() * scale).round().to_u32()
+    let scaled_h = (src_h.to_f64() * scale).round().to_u32()
+    let pad_x = if dst_w > scaled_w { (dst_w - scaled_w) / 2u32 } else { 0u32 }
+    let pad_y = if dst_h > scaled_h { (dst_h - scaled_h) / 2u32 } else { 0u32 }
+    LetterboxSpec { src_w, src_h, dst_w, dst_h, scale, pad_x, pad_y }
+}
+
+/// Preprocess an RGBA `image.Image` into a letterboxed `[1, 3, dst_h, dst_w]` NCHW FP32 LE byte buffer
+/// normalized to `[0.0, 1.0]` with `114/255` YOLO letterbox padding.
+pub fn preprocess_rgba_letterbox_nchw(
+    img: image.Image,
+    dst_w: u32,
+    dst_h: u32,
+) -> (LetterboxSpec, Vec<u8>) fails { VisionError } {
+    if img.w == 0 || img.h == 0 || dst_w == 0 || dst_h == 0 {
+        fail VisionError.InvalidInput { msg: "Zero image or target dimension for letterbox" }
+    }
+    let spec = compute_letterbox(img.w, img.h, dst_w, dst_h)
+    let plane = dst_w.to_u64() * dst_h.to_u64()
+    let pad_f: f64 = 114.0 / 255.0
+    let pad_val = pad_f.to_f32().to_bits()
+    let r_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let g_plane = std.bytes.Bytes.with_capacity(plane * 4)
+    let b_plane = std.bytes.Bytes.with_capacity(plane * 4)
+
+    let scaled_w = (img.w.to_f64() * spec.scale).round().to_u32()
+    let scaled_h = (img.h.to_f64() * spec.scale).round().to_u32()
+    let inv_scale = if spec.scale > 0.0 { 1.0 / spec.scale } else { 1.0 }
+
+    for dy in 0u32..dst_h {
+        let in_y = dy >= spec.pad_y && dy < (spec.pad_y + scaled_h)
+        let sy_u64 = if in_y {
+            let raw_sy = ((dy - spec.pad_y).to_f64() * inv_scale).to_u64()
+            if raw_sy >= img.h.to_u64() { img.h.to_u64() - 1 } else { raw_sy }
+        } else {
+            0u64
+        }
+        let row_base = sy_u64 * img.w.to_u64() * 4
+
+        for dx in 0u32..dst_w {
+            if in_y && dx >= spec.pad_x && dx < (spec.pad_x + scaled_w) {
+                let raw_sx = ((dx - spec.pad_x).to_f64() * inv_scale).to_u64()
+                let sx_u64 = if raw_sx >= img.w.to_u64() { img.w.to_u64() - 1 } else { raw_sx }
+                let off = row_base + sx_u64 * 4
+                let rf = (img.pixels[off].to_f64() / 255.0).to_f32()
+                let gf = (img.pixels[off + 1].to_f64() / 255.0).to_f32()
+                let bf = (img.pixels[off + 2].to_f64() / 255.0).to_f32()
+                r_plane.push_u32_le(rf.to_bits())
+                g_plane.push_u32_le(gf.to_bits())
+                b_plane.push_u32_le(bf.to_bits())
+            } else {
+                r_plane.push_u32_le(pad_val)
+                g_plane.push_u32_le(pad_val)
+                b_plane.push_u32_le(pad_val)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(plane * 12)
+    out.push_bytes(r_plane.view_of())
+    out.push_bytes(g_plane.view_of())
+    out.push_bytes(b_plane.view_of())
+    (spec, out.into_vec())
+}
+
+@derive(Copy, Show)
+pub struct RawYoloDet {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+    pub conf: f64
+    pub class_id: u32
+}
+
+priv fn read_f32_le_as_f64(buf: [u8], elem_idx: u64) -> f64 {
+    let bits = std.bytes.load_u32_le(buf, elem_idx * 4)
+    std.f32.from_bits(bits).to_f64()
+}
+
+priv fn semantic_role_for_class(num_classes: u64, class_id: u32) -> str {
+    if num_classes == 10 {
+        if class_id == 0u32 { return "button" }
+        if class_id == 1u32 { return "icon_button" }
+        if class_id == 2u32 { return "nav_back_close" }
+        if class_id == 3u32 { return "search_field" }
+        if class_id == 4u32 { return "switch" }
+        if class_id == 5u32 { return "tab" }
+        if class_id == 6u32 { return "list_row" }
+        if class_id == 7u32 { return "keyboard_key" }
+        if class_id == 8u32 { return "media_map_control" }
+        if class_id == 9u32 { return "chip_or_link" }
+    }
+    "ui_element"
+}
+
+/// Decode a YOLOv8/v9/AetherUI FP32 output tensor with shape `[1, 4+C, N]` (channel-first)
+/// OR `[1, N, 4+C]` (anchor-first) into unletterboxed, NMS-filtered `UiElement`s.
+pub fn decode_yolo_detections(
+    shape: [i64],
+    data_bytes: [u8],
+    spec: LetterboxSpec,
+    conf_thresh: f64,
+    iou_thresh: f64,
+    max_dets: u64,
+) -> Vec<UiElement> fails { VisionError } {
+    if shape.len != 3 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 {
+        fail VisionError.InvalidInput { msg: "Expected 3D YOLO output tensor [1, D1, D2]" }
+    }
+    let d1 = shape[1].to_u64()
+    let d2 = shape[2].to_u64()
+    let total_elems = d1 * d2
+    if data_bytes.len < total_elems * 4 {
+        fail VisionError.InvalidInput { msg: "Truncated YOLO FP32 output buffer" }
+    }
+
+    // Channel-first [1, 4+C, N] when (d1 <= d2 && d1 >= 5) or (d2 < 5 && d1 >= 5)
+    let channel_first = if d2 < 5 && d1 >= 5 { true } else if d1 < 5 && d2 >= 5 { false } else { d1 <= d2 }
+    let channels = if channel_first { d1 } else { d2 }
+    let num_anchors = if channel_first { d2 } else { d1 }
+    if channels < 5 {
+        fail VisionError.InvalidInput { msg: "YOLO tensor must have >= 5 channels (cx,cy,w,h,cls...)" }
+    }
+    let num_classes = channels - 4
+    let inv_scale = if spec.scale > 0.0 { 1.0 / spec.scale } else { 1.0 }
+
+    let cands: Vec<RawYoloDet> = []
+    for a in 0u64..num_anchors {
+        let best_conf = 0.0
+        let best_cls: u32 = 0u32
+        for c in 0u64..num_classes {
+            let idx = if channel_first { (4 + c) * num_anchors + a } else { a * channels + (4 + c) }
+            let sc = read_f32_le_as_f64(data_bytes, idx)
+            if sc > best_conf {
+                best_conf = sc
+                best_cls = c.to_u32()
+            }
+        }
+        if best_conf < conf_thresh { continue }
+
+        let cx_idx = if channel_first { a } else { a * channels }
+        let cy_idx = if channel_first { num_anchors + a } else { a * channels + 1 }
+        let bw_idx = if channel_first { 2 * num_anchors + a } else { a * channels + 2 }
+        let bh_idx = if channel_first { 3 * num_anchors + a } else { a * channels + 3 }
+
+        let cx = read_f32_le_as_f64(data_bytes, cx_idx)
+        let cy = read_f32_le_as_f64(data_bytes, cy_idx)
+        let bw = read_f32_le_as_f64(data_bytes, bw_idx)
+        let bh = read_f32_le_as_f64(data_bytes, bh_idx)
+        if bw <= 1.0 || bh <= 1.0 { continue }
+
+        let x1 = std.f64.clamp((cx - bw * 0.5 - spec.pad_x.to_f64()) * inv_scale, 0.0, spec.src_w.to_f64())
+        let y1 = std.f64.clamp((cy - bh * 0.5 - spec.pad_y.to_f64()) * inv_scale, 0.0, spec.src_h.to_f64())
+        let x2 = std.f64.clamp((cx + bw * 0.5 - spec.pad_x.to_f64()) * inv_scale, 0.0, spec.src_w.to_f64())
+        let y2 = std.f64.clamp((cy + bh * 0.5 - spec.pad_y.to_f64()) * inv_scale, 0.0, spec.src_h.to_f64())
+        if x2 <= x1 + 1.0 || y2 <= y1 + 1.0 { continue }
+
+        cands.push(RawYoloDet { x1, y1, x2, y2, conf: best_conf, class_id: best_cls })
+    }
+
+    // Sort candidates descending by confidence (simple insertion sort — N after thresholding is small)
+    for i in 1u64..cands.len() {
+        let key = cands[i]
+        let j = i
+        while j > 0 && cands[j - 1].conf < key.conf {
+            cands[j] = cands[j - 1]
+            j -= 1
+        }
+        cands[j] = key
+    }
+
+    // Class-agnostic greedy IoU NMS
+    let kept: Vec<UiElement> = []
+    let cap = if max_dets == 0 { 100u64 } else { max_dets }
+    for cand in cands {
+        if kept.len() >= cap { break }
+        let bx = cand.x1.round().to_i64()
+        let by = cand.y1.round().to_i64()
+        let bw = (cand.x2 - cand.x1).round().to_i64()
+        let bh = (cand.y2 - cand.y1).round().to_i64()
+        let bbox = BBox.new(bx, by, bw, bh)
+
+        let suppressed = false
+        for prev in kept {
+            if BBox.iou(bbox, prev.bounds) >= iou_thresh {
+                suppressed = true
+                break
+            }
+        }
+        if suppressed { continue }
+
+        let idx_num = kept.len() + 1
+        let role = semantic_role_for_class(num_classes, cand.class_id)
+        kept.push(UiElement {
+            ref_id: "@v${idx_num}",
+            label: role.clone(),
+            role,
+            bounds: bbox,
+            source: "onnx",
+            confidence: cand.conf,
+            clickable: true,
+            enabled: true,
+        })
+    }
+    kept
+}
+
+/// End-to-end ONNX UI detection: letterbox RGBA image -> run ONNX session -> YOLO decode + NMS.
+pub fn detect_ui_elements_onnx(
+    sess: OnnxSession,
+    img: image.Image,
+    in_name: str,
+    out_name: str,
+    target_w: u32,
+    target_h: u32,
+    conf_thresh: f64,
+    iou_thresh: f64,
+) -> Vec<UiElement> needs { aa_ffi.Native } fails { VisionError } {
+    let (spec, tensor_bytes) = preprocess_rgba_letterbox_nchw(img, target_w, target_h)?
+    let in_shape: Vec<i64> = [1i64, 3i64, target_h.to_i64(), target_w.to_i64()]
+    // Up to 8 MiB output buffer (enough for [1, 14, 12096] FP32)
+    let out = sess.run_f32(in_name, in_shape, tensor_bytes, out_name, 8388608u64)?
+    decode_yolo_detections(out.shape, out.data_bytes, spec, conf_thresh, iou_thresh, 100u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Vision v2 Model Registry, AetherUI Variants, Dark-Mode Gamma, Symbol-Soup OCR
+// Filter, and D-FINE Raw-Tail Decoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AetherModelVariant {
+    NanoV1
+    FastV5
+    MV5
+    SV1
+    ProV2
+    OmegaSV2
+    OmegaProV1
+}
+
+pub fn AetherModelVariant.hf_filename(v: AetherModelVariant) -> str {
+    match v {
+        .NanoV1 => "aether-v6-nano.onnx",
+        .FastV5 => "aether-v6-fast.onnx",
+        .MV5 => "aether-v6-m.onnx",
+        .SV1 => "aether-v6-s.onnx",
+        .ProV2 => "aether-pro-v2.onnx",
+        .OmegaSV2 => "aether-v6-omega-s.onnx",
+        .OmegaProV1 => "aether-omega-pro-v1.onnx",
+    }
+}
+
+pub fn AetherModelVariant.max_side(v: AetherModelVariant) -> u32 {
+    match v {
+        .NanoV1 | .FastV5 => 640u32,
+        .MV5 | .SV1 | .OmegaSV2 => 768u32,
+        .ProV2 | .OmegaProV1 => 960u32,
+    }
+}
+
+pub fn AetherModelVariant.is_dynamic(v: AetherModelVariant) -> bool {
+    match v {
+        .NanoV1 | .FastV5 | .MV5 | .SV1 | .OmegaSV2 => true,
+        .ProV2 | .OmegaProV1 => false,
+    }
+}
+
+pub fn AetherModelVariant.slot_filename(v: AetherModelVariant) -> str {
+    match v {
+        .NanoV1 | .FastV5 | .MV5 | .SV1 | .ProV2 => AETHER_UI_DETECT_FILENAME,
+        .OmegaSV2 | .OmegaProV1 => AETHER_UI_OMEGA_FILENAME,
+    }
+}
+
+pub fn AetherModelVariant.pinned_sha256(v: AetherModelVariant) -> str {
+    match v {
+        .NanoV1 => PINNED_AETHER_NANO_SHA256,
+        .FastV5 => PINNED_AETHER_FAST_SHA256,
+        .MV5 => PINNED_AETHER_M_SHA256,
+        .SV1 => PINNED_AETHER_S_SHA256,
+        .ProV2 => PINNED_AETHER_PRO_SHA256,
+        .OmegaSV2 => PINNED_AETHER_OMEGA_S_SHA256,
+        .OmegaProV1 => PINNED_AETHER_OMEGA_PRO_SHA256,
+    }
+}
+
+pub fn AetherModelVariant.is_omega(v: AetherModelVariant) -> bool {
+    match v {
+        .OmegaSV2 | .OmegaProV1 => true,
+        _ => false,
+    }
+}
+
+pub fn AetherModelVariant.identify_by_sha256(hex: str) -> Option<AetherModelVariant> {
+    let h = ascii_lower_vis(hex.trim())
+    if h == PINNED_AETHER_NANO_SHA256 { return .Some(.NanoV1) }
+    if h == PINNED_AETHER_FAST_SHA256 { return .Some(.FastV5) }
+    if h == PINNED_AETHER_M_SHA256 { return .Some(.MV5) }
+    if h == PINNED_AETHER_S_SHA256 { return .Some(.SV1) }
+    if h == PINNED_AETHER_PRO_SHA256 { return .Some(.ProV2) }
+    if h == PINNED_AETHER_OMEGA_S_SHA256 { return .Some(.OmegaSV2) }
+    if h == PINNED_AETHER_OMEGA_PRO_SHA256 { return .Some(.OmegaProV1) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum VisionModelTier {
+    Core
+    Full
+}
+
+pub fn VisionModelTier.as_str(t: VisionModelTier) -> str {
+    match t {
+        .Core => "core",
+        .Full => "full",
+    }
+}
+
+pub fn VisionModelTier.parse(raw: str) -> Option<VisionModelTier> {
+    let low = ascii_lower_vis(raw.trim())
+    if low == "core" || low == "minimal" || low == "lite" { return .Some(.Core) }
+    if low == "full" || low == "all" { return .Some(.Full) }
+    .None
+}
+
+@derive(Show)
+pub struct VisionModelSpec {
+    pub id: str,
+    pub filename: str,
+    pub url: str,
+    pub sha256: str,
+    pub license: str,
+    pub size_hint_mb: u32,
+}
+
+/// Strictly enforce permissive SPDX license allowlist (`MIT`, `Apache-2.0`, `BSD-3-Clause`).
+pub fn is_permissive_vision_license(license: str) -> bool {
+    let t = license.trim()
+    t == "MIT" || t == "Apache-2.0" || t == "BSD-3-Clause"
+}
+
+/// Return the pinned, permissively licensed Vision v2 model manifest (including SigLIP2 INT8).
+pub fn vision_model_manifest() -> Vec<VisionModelSpec> {
+    [
+        VisionModelSpec {
+            id: "aether_ui_nano",
+            filename: AETHER_UI_DETECT_FILENAME,
+            url: "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-fast.onnx",
+            sha256: PINNED_AETHER_FAST_SHA256,
+            license: "Apache-2.0",
+            size_hint_mb: 21u32,
+        },
+        VisionModelSpec {
+            id: "aether_ui_omega",
+            filename: AETHER_UI_OMEGA_FILENAME,
+            url: "https://huggingface.co/minpeter/aether/resolve/6d785bd75c00d24bce3f78d5762a50cfc4402b57/aether-v6-omega-s.onnx",
+            sha256: PINNED_AETHER_OMEGA_S_SHA256,
+            license: "Apache-2.0",
+            size_hint_mb: 39u32,
+        },
+        VisionModelSpec {
+            id: "icon_detect_v3",
+            filename: DEFAULT_ONNX_MODEL_FILENAME,
+            url: "https://huggingface.co/truelife2/OmniParser-v2.0-icon_detect_v3-omni/resolve/c273812667fcbc2ea7c36631ab91418a5ae87019/icon_detect_v3.model.onnx",
+            sha256: "bae87b7b7f7a78e300ac02549d0c098dc8b07b81817ac08cf832884bc5a374f2",
+            license: "MIT",
+            size_hint_mb: 222u32,
+        },
+        VisionModelSpec {
+            id: "ppocr_det",
+            filename: PPOCR_DET_FILENAME,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/detection/v5/det.onnx",
+            sha256: "61824840edf6e74581898930b8091b1b2318f4b2705a2e8a40ad3de7ac480133",
+            license: "Apache-2.0",
+            size_hint_mb: 84u32,
+        },
+        VisionModelSpec {
+            id: "ppocr_rec",
+            filename: PPOCR_REC_FILENAME,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/rec.onnx",
+            sha256: "322f140154c820fcb83c3d24cfe42c9ec70dd1a1834163306a7338136e4f1eaa",
+            license: "Apache-2.0",
+            size_hint_mb: 13u32,
+        },
+        VisionModelSpec {
+            id: "ppocr_dict",
+            filename: PPOCR_DICT_FILENAME,
+            url: "https://huggingface.co/monkt/paddleocr-onnx/resolve/7b02d0a30a07ba2b92ad1ff5a8941ae2c633de65/languages/korean/dict.txt",
+            sha256: "a88071c68c01707489baa79ebe0405b7beb5cca229f4fc94cc3ef992328802d7",
+            license: "Apache-2.0",
+            size_hint_mb: 1u32,
+        },
+        VisionModelSpec {
+            id: "ner_pii",
+            filename: NER_ONNX_MODEL_FILENAME,
+            url: "https://huggingface.co/onnx-community/multilang-pii-ner-ONNX/resolve/730c579658f8258600cc8a069b2fad1615289201/onnx/model_int8.onnx",
+            sha256: "1d02f3829ad90d95dea5e64d35f5528f96d7b223c1e056a96075c6229a484356",
+            license: "MIT",
+            size_hint_mb: 266u32,
+        },
+        VisionModelSpec {
+            id: "ner_pii_tokenizer",
+            filename: "tokenizer.json",
+            url: "https://huggingface.co/onnx-community/multilang-pii-ner-ONNX/resolve/730c579658f8258600cc8a069b2fad1615289201/tokenizer.json",
+            sha256: "8373f9cd3d27591e1924426bcc1c8799bc5a9affc4fc857982c5d66668dd1f41",
+            license: "MIT",
+            size_hint_mb: 17u32,
+        },
+        VisionModelSpec {
+            id: "icon_cls_visual",
+            filename: "icon_cls/visual.onnx",
+            url: "https://huggingface.co/onnx-community/dinov2-small/resolve/8b1f705a3a7f6f062f6bdd21986c1583d3ef105d/onnx/model.onnx",
+            sha256: "f22797eabf810a75e41de68d378541ebea372122b25c4ce3ef25ff618250c20a",
+            license: "Apache-2.0",
+            size_hint_mb: 85u32,
+        },
+        VisionModelSpec {
+            id: "icon_cls_prototypes",
+            filename: "icon_cls/icon_prototypes.json",
+            url: "",
+            sha256: "",
+            license: "MIT",
+            size_hint_mb: 1u32,
+        },
+        VisionModelSpec {
+            id: SIGLIP2_MODEL_ID,
+            filename: SIGLIP2_VISION_INT8_FILENAME,
+            url: "",
+            sha256: "",
+            license: SIGLIP2_LICENSE,
+            size_hint_mb: SIGLIP2_APPROX_SIZE_MIB.round().to_u32(),
+        },
+    ]
+}
+
+/// Look up a `VisionModelSpec` by its stable `id`.
+pub fn vision_model_spec(id: str) -> Option<VisionModelSpec> {
+    let manifest = vision_model_manifest()
+    for i in 0u64..manifest.len() {
+        if manifest[i].id == id {
+            let m = manifest[i]
+            return .Some(VisionModelSpec {
+                id: m.id.clone(),
+                filename: m.filename.clone(),
+                url: m.url.clone(),
+                sha256: m.sha256.clone(),
+                license: m.license.clone(),
+                size_hint_mb: m.size_hint_mb,
+            })
+        }
+    }
+    .None
+}
+
+/// Return `true` when `spec` belongs to `tier`.
+pub fn VisionModelTier.includes(t: VisionModelTier, spec: VisionModelSpec) -> bool {
+    if spec.url.is_empty() || spec.sha256.is_empty() {
+        return false
+    }
+    match t {
+        .Core => spec.id == "aether_ui_nano"
+            || spec.id == "ppocr_det"
+            || spec.id == "ppocr_rec"
+            || spec.id == "ppocr_dict",
+        .Full => spec.id == "aether_ui_nano"
+            || spec.id == "aether_ui_omega"
+            || spec.id == "ppocr_det"
+            || spec.id == "ppocr_rec"
+            || spec.id == "ppocr_dict"
+            || spec.id == "ner_pii"
+            || spec.id == "ner_pii_tokenizer"
+            || spec.id == "icon_cls_visual",
+    }
+}
+
+/// Return manifest entries belonging to `tier`.
+pub fn vision_models_for_tier(tier: VisionModelTier) -> Vec<VisionModelSpec> {
+    let manifest = vision_model_manifest()
+    let out: Vec<VisionModelSpec> = []
+    for i in 0u64..manifest.len() {
+        let m = manifest[i]
+        let copy = VisionModelSpec {
+            id: m.id.clone(),
+            filename: m.filename.clone(),
+            url: m.url.clone(),
+            sha256: m.sha256.clone(),
+            license: m.license.clone(),
+            size_hint_mb: m.size_hint_mb,
+        }
+        if tier.includes(copy) {
+            out.push(VisionModelSpec {
+                id: m.id.clone(),
+                filename: m.filename.clone(),
+                url: m.url.clone(),
+                sha256: m.sha256.clone(),
+                license: m.license.clone(),
+                size_hint_mb: m.size_hint_mb,
+            })
+        }
+    }
+    out
+}
+
+/// Approximate total download size in MiB for `tier`.
+pub fn VisionModelTier.total_size_hint_mb(t: VisionModelTier) -> u32 {
+    let specs = vision_models_for_tier(t)
+    let sum: u32 = 0u32
+    for i in 0u64..specs.len() {
+        sum += specs[i].size_hint_mb
+    }
+    sum
+}
+
+/// Select which cached `Aether` detector slot label to run based on semantic-role preference.
+pub fn select_aether_detector_slot(
+    has_primary: bool,
+    has_omega: bool,
+    prefer_semantic_roles: bool,
+) -> Option<str> {
+    if prefer_semantic_roles && has_omega {
+        .Some("aether-ui-omega")
+    } else if has_primary {
+        .Some("aether-ui")
+    } else if has_omega {
+        .Some("aether-ui-omega")
+    } else {
+        .None
+    }
+}
+
+/// Mean Rec.601 luma (`0.0..=255.0`) over an RGBA `image.Image`. Empty images return `255.0`.
+pub fn compute_mean_luma(img: image.Image) -> f64 {
+    let n = img.w.to_u64() * img.h.to_u64()
+    if n == 0 {
+        return 255.0
+    }
+    let sum: u64 = 0
+    for i in 0u64..n {
+        let off = i * 4
+        sum += 299u64 * img.pixels[off].to_u64()
+            + 587u64 * img.pixels[off + 1].to_u64()
+            + 114u64 * img.pixels[off + 2].to_u64()
+    }
+    sum.to_f64() / (1000.0 * n.to_f64())
+}
+
+/// Smooth dark-mode gamma ramp: `<= 70.0 -> 0.60`, `>= 100.0 -> 1.00`, linear in between.
+pub fn compute_dark_mode_gamma(luma: f64) -> f64 {
+    if luma <= 70.0 {
+        DARK_MODE_GAMMA
+    } else if luma >= 100.0 {
+        1.0
+    } else {
+        let t = (luma - 70.0) / 30.0
+        DARK_MODE_GAMMA + (1.0 - DARK_MODE_GAMMA) * t
+    }
+}
+
+/// Classify coarse UI appearance (`"dark" | "light" | "unknown"`) from mean luma (`0..=255`).
+pub fn appearance_from_luma(luma_mean: f64) -> str {
+    if luma_mean < DARK_MODE_LUMA_THRESHOLD {
+        "dark"
+    } else if luma_mean >= 145.0 {
+        "light"
+    } else {
+        "unknown"
+    }
+}
+
+/// Compute stride-aligned minimal-pad `(canvas_h, canvas_w)` preserving aspect ratio.
+pub fn compute_dynamic_canvas(
+    orig_w: u32,
+    orig_h: u32,
+    max_side: u32,
+    stride: u32,
+    min_side: u32,
+) -> (u32, u32) {
+    let ow = std.num.max<u32>(1u32, orig_w).to_f64()
+    let oh = std.num.max<u32>(1u32, orig_h).to_f64()
+    let st = std.num.max<u32>(1u32, stride)
+    let ms = std.num.max<u32>(st, max_side)
+    let mns = std.num.min<u32>(min_side, ms)
+    let scale = ms.to_f64() / std.f64.max(ow, oh)
+    let nw = std.num.max<u32>(1u32, (ow * scale).round().to_u32())
+    let nh = std.num.max<u32>(1u32, (oh * scale).round().to_u32())
+    let cw_raw = ((nw + st - 1u32) / st) * st
+    let ch_raw = ((nh + st - 1u32) / st) * st
+    let cw = std.num.clamp<u32>(cw_raw, mns, ms)
+    let ch = std.num.clamp<u32>(ch_raw, mns, ms)
+    (ch, cw)
+}
+
+priv fn onnxv2_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn onnxv2_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn onnxv2_is_ascii_punct(b: u8) -> bool {
+    (b >= 33u8 && b <= 47u8)
+        || (b >= 58u8 && b <= 64u8)
+        || (b >= 91u8 && b <= 96u8)
+        || (b >= 123u8 && b <= 126u8)
+}
+
+/// Returns `true` when UTF-8 bytes contain any Hangul/CJK/Kana script codepoint.
+priv fn onnxv2_has_cjk_or_hangul(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            i += 1
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1 < n {
+            i += 2
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2 < n {
+            let b1 = s.byte(i + 1)
+            let b2 = s.byte(i + 2)
+            let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+                || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+                || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+                || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+                || (cp >= 0x3040u32 && cp <= 0x30FFu32)
+            {
+                return true
+            }
+            i += 3
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3 < n {
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Returns `true` when an OCR string looks like icon-row symbol soup (e.g. `"o Q 0 -> A i :"`
+/// or `"0□→A"`) rather than real text. Protects Hangul/CJK, 3+ letter words, 3+ digit numbers,
+/// numeric keypads (`"1 2 3"`), `"OK"`, `"100%"`.
+pub fn is_symbol_soup_ocr_label(label: str) -> bool {
+    let trimmed = label.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    if onnxv2_has_cjk_or_hangul(trimmed) {
+        return false
+    }
+    let cur_alpha: u64 = 0
+    let max_alpha: u64 = 0
+    let cur_digit: u64 = 0
+    let max_digit: u64 = 0
+    let non_ascii_symbols: u64 = 0
+    let punct_count: u64 = 0
+    let alnum_chars: u64 = 0
+
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b < 128u8 {
+            if onnxv2_is_ascii_alpha(b) {
+                cur_alpha += 1
+                if cur_alpha > max_alpha { max_alpha = cur_alpha }
+                cur_digit = 0
+                alnum_chars += 1
+            } else if onnxv2_is_ascii_digit(b) {
+                cur_digit += 1
+                if cur_digit > max_digit { max_digit = cur_digit }
+                cur_alpha = 0
+                alnum_chars += 1
+            } else {
+                cur_alpha = 0
+                cur_digit = 0
+                if onnxv2_is_ascii_punct(b) { punct_count += 1 }
+            }
+            i += 1
+        } else {
+            cur_alpha = 0
+            cur_digit = 0
+            if (b & 0xC0u8) != 0x80u8 {
+                non_ascii_symbols += 1
+            }
+            i += 1
+        }
+    }
+
+    if max_alpha >= 3 || max_digit >= 3 {
+        return false
+    }
+
+    // Split on ASCII whitespace
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for k in 0u64..n {
+        let b = trimmed.byte(k)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if cur.len() > 0 {
+                tokens.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0 {
+        tokens.push(cur.into_str_lossy())
+    }
+
+    if tokens.len() < 3 {
+        if non_ascii_symbols >= 2 && alnum_chars <= 3 {
+            return true
+        }
+        if tokens.len() == 1 && punct_count >= 3 && alnum_chars <= 1 {
+            return true
+        }
+        return false
+    }
+
+    // Preserve numeric keypads / sequences like "1 2 3"
+    let all_digits = true
+    let short_alnum_tokens: u64 = 0
+    for ti in 0u64..tokens.len() {
+        let tok = tokens[ti]
+        let tok_alnum: u64 = 0
+        for ci in 0u64..tok.len() {
+            let b = tok.byte(ci)
+            if !onnxv2_is_ascii_digit(b) {
+                all_digits = false
+            }
+            if onnxv2_is_ascii_alpha(b) || onnxv2_is_ascii_digit(b) {
+                tok_alnum += 1
+            }
+        }
+        if tok_alnum <= 1 {
+            short_alnum_tokens += 1
+        }
+    }
+    if all_digits {
+        return false
+    }
+    short_alnum_tokens * 10 >= tokens.len() * 7
+}
+
+/// Filter wide symbol-soup OCR hallucinations that span across `>= 2` smaller UI icons
+/// or carry low confidence (`< 0.75`), keeping real text, numbers, and CJK intact.
+pub fn filter_symbol_soup_ocr_elements(
+    texts: [UiElement],
+    icons: [UiElement],
+) -> Vec<UiElement> {
+    let out: Vec<UiElement> = Vec.with_capacity(texts.len())
+    for i in 0u64..texts.len() {
+        let t = texts[i]
+        if !is_symbol_soup_ocr_label(t.label) {
+            out.push(t.clone())
+            continue
+        }
+        if t.confidence < 0.75 {
+            continue
+        }
+        let covered_icons: u64 = 0
+        let t_area = t.bounds.area()
+        for j in 0u64..icons.len() {
+            let ic = icons[j]
+            let ic_area = ic.bounds.area()
+            if ic_area > 0 && ic_area < t_area {
+                let cx = ic.bounds.center_x()
+                let cy = ic.bounds.center_y()
+                if cx >= t.bounds.x && cx <= t.bounds.x2() && cy >= t.bounds.y && cy <= t.bounds.y2() {
+                    covered_icons += 1
+                }
+            }
+        }
+        if covered_icons < 2 {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// Pre-fusion UI detector prediction retained in trajectory `vision_raw`.
+@derive(Show)
+pub struct RawAetherBox {
+    pub bounds: BBox,
+    pub confidence: f64,
+    pub role: str,
+    pub role_confidence: f64,
+}
+
+priv fn onnxv2_sigmoid(x: f64) -> f64 {
+    let xc = std.f64.clamp(x, -20.0, 20.0)
+    1.0 / (1.0 + std.f64.exp(-xc))
+}
+
+/// Decode D-FINE / AetherUI raw low-confidence tail predictions (`prob >= raw_tail_conf`)
+/// sorted descending by confidence and capped at `max_boxes`.
+pub fn decode_dfine_raw_tail_xy(
+    logits: [f32],
+    num_queries: u64,
+    num_classes: u64,
+    pred_boxes: [f32],
+    input_w: f64,
+    input_h: f64,
+    pad_x: f64,
+    pad_y: f64,
+    scale_x: f64,
+    scale_y: f64,
+    orig_w: u32,
+    orig_h: u32,
+    raw_tail_conf: f64,
+    max_boxes: u64,
+) -> Vec<RawAetherBox> {
+    let out: Vec<RawAetherBox> = []
+    if num_queries == 0
+        || num_classes == 0
+        || !scale_x.is_finite()
+        || !scale_y.is_finite()
+        || scale_x <= 0.0
+        || scale_y <= 0.0
+        || max_boxes == 0
+        || logits.len() < num_queries * num_classes
+        || pred_boxes.len() < num_queries * 4
+    {
+        return out
+    }
+
+    for q in 0u64..num_queries {
+        let base_l = q * num_classes
+        let best_cls: u32 = 0u32
+        let best_prob = 0.0
+        for ci in 0u64..num_classes {
+            let v = logits[base_l + ci].to_f64()
+            if !v.is_finite() { continue }
+            let p = onnxv2_sigmoid(v)
+            if p > best_prob {
+                best_prob = p
+                best_cls = ci.to_u32()
+            }
+        }
+        if best_prob < raw_tail_conf {
+            continue
+        }
+        let base_b = q * 4
+        let bx0 = pred_boxes[base_b].to_f64()
+        let by0 = pred_boxes[base_b + 1].to_f64()
+        let bw0 = pred_boxes[base_b + 2].to_f64()
+        let bh0 = pred_boxes[base_b + 3].to_f64()
+        if !bx0.is_finite() || !by0.is_finite() || !bw0.is_finite() || !bh0.is_finite() {
+            continue
+        }
+        let cx = bx0 * input_w
+        let cy = by0 * input_h
+        let bw = bw0 * input_w
+        let bh = bh0 * input_h
+        let x1 = std.f64.clamp((cx - bw * 0.5 - pad_x) / scale_x, 0.0, orig_w.to_f64())
+        let y1 = std.f64.clamp((cy - bh * 0.5 - pad_y) / scale_y, 0.0, orig_h.to_f64())
+        let x2 = std.f64.clamp((cx + bw * 0.5 - pad_x) / scale_x, 0.0, orig_w.to_f64())
+        let y2 = std.f64.clamp((cy + bh * 0.5 - pad_y) / scale_y, 0.0, orig_h.to_f64())
+        let px_w = (x2 - x1).round().to_i64()
+        let px_h = (y2 - y1).round().to_i64()
+        if px_w < 8 || px_h < 8 {
+            continue
+        }
+        let role = if num_classes == 10 {
+            semantic_role_for_class(num_classes, best_cls)
+        } else {
+            "button"
+        }
+        let conf_r = (best_prob * 10000.0).round() / 10000.0
+        out.push(RawAetherBox {
+            bounds: BBox.new(x1.round().to_i64(), y1.round().to_i64(), px_w, px_h),
+            confidence: conf_r,
+            role,
+            role_confidence: conf_r,
+        })
+    }
+
+    out.sort_by({ (a: RawAetherBox, b: RawAetherBox) -> std.Ordering =>
+        if a.confidence > b.confidence { .Less }
+        else if a.confidence < b.confidence { .Greater }
+        else { .Equal }
+    })
+    if out.len() > max_boxes {
+        out.truncate(max_boxes)
+    }
+    out
+}

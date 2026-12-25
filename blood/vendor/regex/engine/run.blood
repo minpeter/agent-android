@@ -1,0 +1,448 @@
+/// A positive run needs one counter. Expanding every start into an NFA thread or every
+/// subset into a DFA row loses that fact, especially on long runs and near misses.
+namespace regex
+
+priv enum RunAtom {
+    Bytes { set: std.bytes.ByteSet },
+    /// The ASCII set extends runs, the starts set skips nonmembers, and the usual
+    /// Unicode page map classifies high bytes after a valid scalar decodes.
+    Scalars { ascii: std.bytes.ByteSet, wide: u64, starts: std.bytes.ByteSet },
+    Literal { unit: str },
+}
+
+/// A counted transition. Bounds are scalar counts for Scalars, byte lengths otherwise.
+priv struct CountedRun {
+    priv atom: RunAtom,
+    priv min: u64,
+    priv max: u64,
+    priv lazy: bool,
+    /// Sole matching byte (`0..=255`) when `atom` is a single-byte `Bytes` set, else `256`.
+    priv single: u16 = 256u16,
+    priv groups: RunGroups,
+}
+
+/// Extract the sole byte of a `Single` `ByteSet`, or `256` otherwise.
+priv fn run_single_of(set: std.bytes.ByteSet) -> u16 {
+    if !(set.mode() is .Single) { return 256u16 }
+    let bm: [u64; 4] = set.bitmap()
+    for w: u64 in 0..4 {
+        if bm[w] != 0u64 {
+            return (w * 64u64 + bm[w].trailing_zeros()).to_u16()
+        }
+    }
+    256u16
+}
+
+/// A byte sequence over one interned set is a run too. A greedy optional byte goes
+/// to the first position that can take it. At any save point the consumed length is
+/// `required + min(room, total_extra)`, even in the last copy of a fixed repetition.
+@derive(Copy)
+priv struct RunPrefix { priv required: u64 = 0, priv room: u64 = 0 }
+
+@derive(Copy)
+priv struct RunSave { priv slot: u64, priv prefix: RunPrefix }
+
+priv enum RunGroups {
+    Unit { outer: u64 },
+    Sequence { saves: Vec<RunSave> },
+}
+
+priv fn add_copies(base: RunPrefix, body: RunPrefix, copies: u64) -> RunPrefix {
+    RunPrefix {
+        required: base.required + body.required * copies,
+        room: pat_saturating_add(base.room, pat_saturating_mul(body.room, copies)),
+    }
+}
+
+/// Only a single symbol can vary in count. `(aa)?`, for instance, cannot yield one `a`.
+/// A fixed count can copy a whole sequence: shift its saves to just before the final copy.
+priv fn run_sequence(parts: buf<Part>, id: u64, mut at: RunPrefix, mut saves: Vec<RunSave>) -> bool {
+    match parts.get(id) {
+        .Sym { .. } => at.required += 1,
+        .Capture { idx, body, .. } => {
+            saves.push(RunSave { slot: 2 * idx, prefix: at })
+            if !run_sequence(parts, body, mut at, mut saves) { return false }
+            saves.push(RunSave { slot: 2 * idx + 1, prefix: at })
+        },
+        .Series(kids) => {
+            for i in 0..kids.len() {
+                if !run_sequence(parts, kids.get(i), mut at, mut saves) { return false }
+            }
+        },
+        .Repeat { body, min, max, possessive: false, lazy: false } => {
+            if parts.get(body) is .Sym {
+                at.required += min
+                at.room = pat_saturating_add(at.room, max - min)
+            } else {
+                if min == 0 || min != max { return false }
+                let start = saves.len()
+                let unit = RunPrefix {}
+                if !run_sequence(parts, body, mut unit, mut saves) { return false }
+                let prefix = add_copies(at, unit, min - 1)
+                for i in start..saves.len() {
+                    saves[i].prefix = add_copies(prefix, saves[i].prefix, 1)
+                }
+                at = add_copies(prefix, unit, 1)
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn sequence_plan(p: Parsed, masks: buf<u64>) -> Option<CountedRun> {
+    if p.sets.len() != 1 { return .None }
+    let .Some(.Bytes(ascii)) = run_symbol(p, masks, 0) else { return .None }
+    let at = RunPrefix {}
+    let saves: Vec<RunSave> = []
+    if !run_sequence(p.parts, p.root, mut at, mut saves) { return .None }
+    let max: u64 = pat_saturating_add(at.required, at.room)
+    // Variable-length single-set sequences (`at.room > 0`, including unbounded `max == std.u64.MAX`
+    // such as `a*a{8}`) use the 8-byte `at.required` cutoff once `max >= 16`, so runs like
+    // `a?^25 a^25` and captured `(a?){25}a{25}` use one counter instead of a DFA. Unlike `run_plan`
+    // (which accepts single-symbol `+` and bounded repeats like `a{2,16}` with `min < 8`, while
+    // rejecting unbounded `a{2,}` below 16), `sequence_plan` keeps `at.required < 8` on the
+    // ordinary DFA/PikeVM even when `max == std.u64.MAX` (e.g. `a*a{7}`). Fixed exact sequences
+    // (`at.room == 0`) keep the 64-byte cutoff so short literals stay on `LeadSkip.Exact`.
+    let min_req: u64 = if at.room > 0u64 && max >= 16u64 { 8u64 } else { 64u64 }
+    if at.required < min_req { return .None }
+    let single: u16 = run_single_of(ascii)
+    .Some(CountedRun {
+        atom: .Bytes(ascii),
+        min: at.required, max, lazy: false, single,
+        groups: .Sequence(move saves),
+    })
+}
+
+priv fn run_symbol(p: Parsed, masks: buf<u64>, set: u64) -> Option<RunAtom> {
+    if p.raw_bytes {
+        let (bm, wide) = pike_byte_mask(p.sets.get(set))
+        if wide { return .None }
+        return .Some(.Bytes(std.bytes.ByteSet.from_bitmap([bm.w0, bm.w1, bm.w2, bm.w3])))
+    }
+    let mask = set_to_mask(p.sets.get(set))
+    let ascii = std.bytes.ByteSet.from_bitmap([mask.lo, mask.hi, 0, 0])
+    if !mask.wide { return .Some(.Bytes(ascii)) }
+    // A high byte may begin a valid scalar. The page map settles it after the skip.
+    let starts = std.bytes.ByteSet.from_bitmap([mask.lo, mask.hi, std.u64.MAX, std.u64.MAX])
+    .Some(.Scalars { ascii, wide: masks.get(set), starts })
+}
+
+priv fn run_atom(p: Parsed, masks: buf<u64>, body: u64) -> Option<RunAtom> {
+    if p.parts.get(body) is .Sym(set) { return run_symbol(p, masks, set) }
+    // Bound the per-candidate work of std.bytes.find even for a highly periodic unit.
+    // A capture strictly inside the unit needs general Save instructions.
+    if pat_has_capture(p.parts, body) { return .None }
+    let .Some(unit) = pat_literal_arm(p.parts, p.sets, body) else { return .None }
+    if unit.len() == 0 || unit.len() > PREFILTER_MAX_REQS { return .None }
+    .Some(.Literal(move unit))
+}
+
+/// Read the tree, never the source spelling. Only parentheses may enclose the run or its
+/// unit, so the open-paren numbering alone tells which captures span the final iteration.
+priv fn run_plan(p: Parsed, masks: buf<u64>) -> Option<CountedRun> {
+    let id = p.root
+    let outer: u64 = 0
+    while p.parts.get(id) is .Capture { body, .. } {
+        outer += 1
+        id = body
+    }
+    if p.parts.get(id) is .Series { return sequence_plan(p, masks) }
+    let .Repeat { body, min, max, possessive: false, lazy } = p.parts.get(id) else { return .None }
+    if min == 0 { return .None }
+    // Small runs already fit the ordinary DFA. A single-class `+` still profits from
+    // skipping entire ASCII stretches and decoding a matching scalar just once.
+    let inner = pat_bare_root(p.parts, body)
+    if min == max && !(p.parts.get(inner) is .Sym) {
+        // A nested fixed repeat can have saves inside the unit: (a{1000}){1000}.
+        if sequence_plan(p, masks) is .Some(seq) { return .Some(move seq) }
+    }
+    if min < 16 && (max < 16 || max == std.u64.MAX) {
+        if min != 1 || max != std.u64.MAX || lazy { return .None }
+        if !(p.parts.get(inner) is .Sym) { return .None }
+    }
+    let .Some(atom) = run_atom(p, masks, inner) else { return .None }
+    let width: u64 = match atom { .Bytes { .. } | .Scalars { .. } => 1, .Literal(unit) => unit.len() }
+    let single: u16 = if atom is .Bytes(set) { run_single_of(set) } else { 256u16 }
+    .Some(CountedRun {
+        atom: move atom, min: min * width, max: pat_saturating_mul(max, width), lazy, single,
+        groups: .Unit(outer),
+    })
+}
+
+priv fn counted_program(p: Parsed, masks: buf<u64>) -> Option<PikeProg> {
+    let .Some(run) = run_plan(p, masks) else { return .None }
+    let prog = empty_pike_prog()
+    prog.min_bytes = run.min
+    prog.byte_mode = p.raw_bytes || p.byte_mode
+    prog.captures = p.captures
+    prog.names = pike_clone_names(p.capture_names)
+    prog.has_names = pike_has_names(prog.names)
+    prog.run = .Some(move run)
+    .Some(move prog)
+}
+
+/// For small bounds a block search beats repeated probes on sparse input.
+priv const RUN_BLOCK: u64 = 64
+
+/// First offset in `d[from..end]` not equal to `c`, or `end` when every byte equals `c`.
+@inline
+@overflow(wrap)
+priv fn run_find_not_byte(c: u8, d: [u8], from: u64, end: u64) -> u64 requires from <= end && end <= d.len {
+    let rem: u64 = end - from
+    if rem >= 32u64 {
+        let pos: u64 = from
+        let lim: u64 = end - 32u64
+        while pos < lim {
+            let m: u32 = (std.simd.u8x32.load(d, pos) != c).bitmask()
+            if m != 0u32 { return pos + m.trailing_zeros().to_u64() }
+            pos += 32u64
+        }
+        let tail: u32 = (std.simd.u8x32.load(d, lim) != c).bitmask()
+        if tail != 0u32 { return lim + tail.trailing_zeros().to_u64() }
+        return end
+    }
+    if rem >= 16u64 {
+        let m0: u32 = (std.simd.u8x16.load(d, from) != c).bitmask()
+        if m0 != 0u32 { return from + m0.trailing_zeros().to_u64() }
+        let lim: u64 = end - 16u64
+        if lim > from {
+            let m1: u32 = (std.simd.u8x16.load(d, lim) != c).bitmask()
+            if m1 != 0u32 { return lim + m1.trailing_zeros().to_u64() }
+        }
+        return end
+    }
+    let pos: u64 = from
+    while pos < end {
+        if d[pos] != c { return pos }
+        pos += 1u64
+    }
+    end
+}
+
+/// Earliest start `>= from` in `d` where both `d[at]` and `d[at + need - 1]` equal `c`,
+/// using a 128-byte SIMD first-byte gate with a second-byte check at `need - 1`. Returns the
+/// tail position once fewer than 32 candidate starts remain.
+@overflow(wrap)
+priv fn run_skip_pair(c: u8, d: [u8], from: u64, need: u64) -> u64 requires need >= 1u64 && from <= d.len && need <= d.len - from {
+    let starts: u64 = d.len - need + 1u64
+    let probe: u64 = need - 1u64
+    let s1: [u8] = d[0..starts]
+    let s2: [u8] = d[probe..probe + starts]
+    if s1.len != starts || s2.len != starts { return from }
+    let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+    let at: u64 = from
+    if starts >= 128u64 {
+        let lim128: u64 = starts - 128u64
+        while at <= lim128 {
+            let c0 = std.simd.u8x32.load(s1, at) == vc
+            let c1 = std.simd.u8x32.load(s1, at + 32u64) == vc
+            let c2 = std.simd.u8x32.load(s1, at + 64u64) == vc
+            let c3 = std.simd.u8x32.load(s1, at + 96u64) == vc
+            if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
+                let ha: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vc)).bitmask().to_u64()
+                    | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vc)).bitmask().to_u64() << 32u64)
+                if ha != 0u64 { return at + ha.trailing_zeros() }
+                let hb: u64 = (c2 & (std.simd.u8x32.load(s2, at + 64u64) == vc)).bitmask().to_u64()
+                    | ((c3 & (std.simd.u8x32.load(s2, at + 96u64) == vc)).bitmask().to_u64() << 32u64)
+                if hb != 0u64 { return at + 64u64 + hb.trailing_zeros() }
+            }
+            at += 128u64
+        }
+    }
+    if starts >= 32u64 {
+        let lim32: u64 = starts - 32u64
+        while at <= lim32 {
+            let m: u32 = ((std.simd.u8x32.load(s1, at) == vc) & (std.simd.u8x32.load(s2, at) == vc)).bitmask()
+            if m != 0u32 { return at + m.trailing_zeros().to_u64() }
+            at += 32u64
+        }
+    }
+    at
+}
+
+/// Single-byte specialization of `run_bytes`, avoiding `ByteSet` copying and mode dispatch.
+@overflow(wrap)
+priv fn run_single_byte(c: u8, d: [u8], from: u64, need: u64, limit: u64) -> Option<Span> requires need >= 1u64 && from <= d.len {
+    let len: u64 = d.len
+    let at: u64 = from
+    let probe_off: u64 = need - 1u64
+    while need <= len - at {
+        if d[at + probe_off] != c {
+            at += need
+            let left: u64 = len - at
+            if need > left { return .None }
+            if need < RUN_BLOCK {
+                if need == 1u64 {
+                    at = std.bytes.find_byte(d, at, len, c)
+                } else if left >= need + 31u64 {
+                    at = run_skip_pair(c, d, at, need)
+                }
+            }
+            continue
+        }
+        let rem: u64 = len - at
+        let end: u64 = at + (if limit < rem { limit } else { rem })
+        let stop: u64 = run_find_not_byte(c, d, at, end)
+        if stop - at >= need { return .Some(Span { lo: at, hi: stop }) }
+        at = stop + 1u64
+    }
+    .None
+}
+
+/// Test the last required byte first. A blocker rules out all `need` starts at once.
+/// Otherwise extend to the first nonmember with SIMD. Failed runs are disjoint.
+priv fn run_bytes(set: std.bytes.ByteSet, d: [u8], from: u64, need: u64, limit: u64) -> Option<Span> {
+    let at = from
+    while need <= d.len() - at {
+        if !set.contains(d[at + need - 1]) {
+            at += need
+            if need < RUN_BLOCK && at < d.len() { at = set.find_first(d, at) ?? d.len() }
+            continue
+        }
+        let end = at + std.num.min(limit, d.len() - at)
+        let stop = set.find_first_not(d[0..end], at) ?? end
+        if stop - at >= need { return .Some(Span { lo: at, hi: stop }) }
+        at = stop + 1
+    }
+    .None
+}
+
+/// With wide members only an ASCII nonmember at the probe is a certain blocker. A high
+/// byte could be part of a scalar, so walk those in order and let invalid bytes end a run.
+priv fn run_scalars(
+    ascii: std.bytes.ByteSet, mask: u64, starts: std.bytes.ByteSet, alpha: Alphabet,
+    d: [u8], from: u64, need: u64, limit: u64,
+) -> Option<Span> {
+    let at = if alpha.raw_ill { align_utf8_ceil(d, from) } else { from }
+    let no_ascii = ascii.mode() is .Empty
+    while need <= d.len() - at {
+        if no_ascii {
+            at = std.bytes.find_non_ascii(d, at, d.len())
+            if need > d.len() - at { break }
+        }
+        let probe = d[at + need - 1]
+        if probe < 128 && !ascii.contains(probe) {
+            at += need
+            if need < RUN_BLOCK { at = starts.find_first(d, at) ?? d.len() }
+            continue
+        }
+        let lo = at
+        let n: u64 = 0
+        while at < d.len() && n < limit {
+            if d[at] < 128 {
+                let end = at + std.num.min(limit - n, d.len() - at)
+                let stop = ascii.find_first_not(d[0..end], at) ?? end
+                n += stop - at
+                at = stop
+                if at == end || d[at] < 128 { break }
+            }
+            let step = pike_step(alpha, d, at)
+            if step.width == 0 || ((mask >> step.cls) & 1) == 0 { break }
+            n += 1
+            at += step.width
+        }
+        if n >= need { return .Some(Span { lo, hi: at }) }
+        if at == d.len() { break }
+        at = if alpha.raw_ill { align_utf8_ceil(d, at + 1) } else { at + 1 }
+    }
+    .None
+}
+
+/// `d[start..pos]` repeats the first unit. Extend by comparing two slices one period apart.
+priv fn run_period_end(d: [u8], start: u64, width: u64, end: u64) -> u64 {
+    let pos = start + width
+    while end - pos >= 32 {
+        let a = std.simd.u8x32.load(d, pos - width)
+        let b = std.simd.u8x32.load(d, pos)
+        let diff = (a != b).bitmask()
+        if diff != 0 { return pos + diff.to_u64().trailing_zeros() }
+        pos += 32
+    }
+    while pos < end && d[pos] == d[pos - width] { pos += 1 }
+    pos
+}
+
+priv fn run_literal(unit: [u8], d: [u8], from: u64, need: u64, limit: u64) -> Option<Span> {
+    let at = from
+    let last = d.len() - need
+    while at <= last {
+        let lo = std.bytes.find(d, at, last + unit.len(), unit)
+        if lo > last { break }
+        let end = lo + std.num.min(limit, d.len() - lo)
+        let stop = run_period_end(d, lo, unit.len(), end)
+        if stop - lo >= need {
+            return .Some(Span { lo, hi: stop - (stop - lo) % unit.len() })
+        }
+        // The unequal pair at stop-width and stop eliminates every start through
+        // stop-width. Keep the last width-1 bytes: the next unit can overlap them.
+        at = stop - unit.len() + 1
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum RunQuery { Any, First, Longest, Whole }
+
+@inline
+priv fn run_find(run: CountedRun, alpha: Alphabet, d: [u8], from: u64, query: RunQuery) -> Option<Span> {
+    let n: u64 = d.len
+    if from > n || run.min == 0u64 || run.min > n - from { return .None }
+    let whole = query is .Whole
+    let shortest = query is .Any || (run.lazy && query is .First)
+    let limit = if shortest { run.min } else { run.max }
+    if run.single < 256u16 {
+        if whole && n > limit { return .None }
+        if whole && n == 0u64 { return .None }
+        let need: u64 = if whole { n } else { run.min }
+        let hit = run_single_byte(run.single.to_u8(), d, from, need, limit)
+        if whole && hit is .Some(sp) && (sp.lo != 0u64 || sp.hi != n) { return .None }
+        return hit
+    }
+    let hit: Option<Span> = match run.atom {
+        .Bytes(set) => {
+            if whole && n > limit { return .None }
+            run_bytes(set, d, from, if whole { n } else { run.min }, limit)
+        },
+        .Scalars { ascii, wide, starts } => run_scalars(ascii, wide, starts, alpha, d, from, run.min, limit),
+        .Literal(unit) => {
+            if whole && (n > limit || n % unit.len() != 0) { return .None }
+            run_literal(unit, d, from, if whole { n } else { run.min }, limit)
+        },
+    }
+    if whole && hit is .Some(sp) && (sp.lo != 0 || sp.hi != n) { return .None }
+    hit
+}
+
+/// The implicit start/end saves and every explicit capture are known from the one span.
+priv fn run_slots(run: CountedRun, d: [u8], sp: Span, nslots: u64, mut w: PikeWork) {
+    if nslots < 2 { return }
+    w.best_slots.set(0, sp.lo)
+    w.best_slots.set(1, sp.hi)
+    if nslots == 2 { return }
+    match run.groups {
+        .Unit(outer) => {
+            let last = match run.atom {
+                .Bytes { .. } => sp.hi - 1,
+                .Scalars { .. } => {
+                    // In lossy mode a stray continuation byte is a 1-byte unit, so only keep
+                    // the backed-up offset when a valid UTF-8 scalar ends right at `sp.hi`.
+                    let p = align_utf8_floor(d, sp.lo, sp.hi - 1)
+                    if match_utf8(d, p) == sp.hi - p { p } else { sp.hi - 1 }
+                },
+                .Literal(unit) => sp.hi - unit.len(),
+            }
+            for i in 1..(nslots / 2) {
+                w.best_slots.set(i * 2, if i <= outer { sp.lo } else { last })
+                w.best_slots.set(i * 2 + 1, sp.hi)
+            }
+        },
+        .Sequence(saves) => {
+            let extra = sp.hi - sp.lo - run.min
+            for save in saves {
+                let n = save.prefix.required + std.num.min(save.prefix.room, extra)
+                w.best_slots.set(save.slot, sp.lo + n)
+            }
+        },
+    }
+}

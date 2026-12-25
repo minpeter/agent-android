@@ -1,0 +1,801 @@
+/// Token, attribute, limit and error types shared by the XML scanner.
+namespace xml
+
+/// What a scanned token is.
+@derive(Eq, Show, Copy)
+pub enum TokenKind {
+    Text
+    StartTag
+    EndTag
+    EmptyTag
+    Comment
+    Cdata
+    Pi
+    Declaration
+}
+
+/// One token with byte offsets into `Scanner.buffer()`. The offsets stay valid until the next
+/// `Scanner.push`, which compacts consumed bytes. `name` is the qualified tag name or PI target
+/// (and the keyword of a declaration) and empty for text, comments and CDATA. `prefix_end` marks
+/// the colon before `local_start`; both equal `name_start` for an unprefixed name. `body` is the
+/// inner payload: raw text, comment/CDATA content, PI data after its target, declaration bytes
+/// after `<!`, or for tags the bytes after the qualified name through the closing delimiter.
+@derive(Eq, Show, Copy)
+pub struct Token {
+    pub kind: TokenKind
+    pub start: u64
+    pub end: u64
+    pub name_start: u64
+    pub name_end: u64
+    pub prefix_end: u64
+    pub local_start: u64
+    pub body_start: u64
+    pub body_end: u64
+    pub attr_count: u64
+}
+
+/// One attribute of a tag, with offsets into the same buffer as its `Token`. Names keep their
+/// namespace prefix; `quote` is the original `"` or `'` delimiter byte.
+@derive(Eq, Show, Copy)
+pub struct Attribute {
+    pub name_start: u64
+    pub name_end: u64
+    pub prefix_end: u64
+    pub local_start: u64
+    pub value_start: u64
+    pub value_end: u64
+    pub quote: u8
+}
+
+/// Attribute iterator over a start or empty tag, in document order.
+@derive(Copy)
+pub struct Attributes {
+    priv at: u64
+    priv limit: u64
+    priv done: bool
+    priv need_space: bool
+}
+
+@inline(always)
+priv fn Attributes.open(at: u64, limit: u64, done: bool) -> Attributes {
+    Attributes { at, limit, done, need_space: false }
+}
+
+/// Scanner limits and attribute checks. A single pending token (including text and markup) may
+/// not exceed `max_token_bytes`, one tag may not hold more than `max_attributes` attributes, and
+/// `Scanner.try_push` rejects chunks that would push unread bytes past `max_buffer_bytes` (`0`
+/// defaults to `2 * max_token_bytes`, saturating at `std.u64.MAX`). When `reject_duplicate_attrs`
+/// is `true`, a tag repeating a qualified attribute name fails `Error.Malformed` with
+/// `Fault.BadAttribute` (XML 1.0 §3.1 WFC: Unique Att Spec).
+@derive(Eq, Show, Copy)
+pub struct Options {
+    pub max_token_bytes: u64 = 16_777_216
+    pub max_attributes: u64 = 65_536
+    pub max_buffer_bytes: u64 = 0
+    pub reject_duplicate_attrs: bool = true
+}
+
+/// Default options: 16 MiB per pending token, 65,536 attributes per tag, `max_buffer_bytes = 0`
+/// (effective 32 MiB via `try_push`), and duplicate qualified attributes rejected.
+pub fn Options.standard() -> Options { Options {} }
+
+/// The syntax fault behind `Error.Malformed`.
+@derive(Eq, Show, Copy)
+pub enum Fault {
+    MissingName
+    BadName
+    MissingEquals
+    MissingQuote
+    BadAttribute
+    BadMarkup
+    InvalidComment
+    InvalidPi
+    UnexpectedCdataEnd
+    InvalidUtf8
+    InvalidChar
+}
+
+/// A deterministic scanner failure. Offsets are absolute byte offsets in the fed stream.
+/// `Truncated` points at the start of the unfinished token; `TooLarge` and
+/// `TooManyAttributes` point at the token or offending attribute; `WrongState` is returned
+/// after an earlier failure or after pushing bytes past `finish`.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Malformed { at: u64, fault: Fault }
+    Truncated { at: u64 }
+    TooLarge { at: u64, cap: u64 }
+    TooManyAttributes { at: u64, cap: u64 }
+    WrongState { at: u64 }
+}
+
+/// One pull from `Scanner.next`. `NeedMore` asks for another `push` or `finish`; `Eof` is the
+/// clean end after `finish` at a token boundary.
+@derive(Eq, Show, Copy)
+pub enum Step {
+    Token { token: Token }
+    NeedMore
+    Eof
+}
+
+/// Outcome of decoding one UTF-8 scalar at `buf[at]` within `buf[0..end]`.
+@derive(Eq, Show, Copy)
+priv enum Utf8Step {
+    Scalar { cp: u32, width: u64 }
+    Incomplete { seen: u64 }
+    Invalid { seen: u64 }
+}
+
+/// Decode a non-ASCII RFC 3629 UTF-8 scalar starting at `buf[at]` within `buf[0..end]`
+/// (`at < end <= buf.len`) via `std.bytes.decode_utf8_at`, mapping truncation to `Incomplete`
+/// and malformed bytes to `Invalid`.
+@cold
+priv fn decode_utf8_non_ascii(buf: [u8], at: u64, end: u64) -> Utf8Step {
+    try {
+        let dec = std.bytes.decode_utf8_at(buf[0..end], at)?
+        .Scalar { cp: dec.c, width: dec.len }
+    } catch {
+        std.Malformed { at: err_at } => {
+            if err_at >= end { .Incomplete { seen: end - at } }
+            else { .Invalid { seen: err_at - at + 1 } }
+        },
+    }
+}
+
+/// Decode one RFC 3629 UTF-8 scalar starting at `buf[at]` within `buf[0..end]` (`at < end <= buf.len`).
+/// Refuses lone continuations, overlong forms, UTF-16 surrogates (`U+D800..U+DFFF`) and code points
+/// above `U+10FFFF` as `Invalid`, and reports valid prefixes cut off at `end` as `Incomplete`.
+@inline(always)
+priv fn decode_utf8(buf: [u8], at: u64, end: u64) -> Utf8Step {
+    let b0 = buf[at]
+    if b0 < 0x80 { return .Scalar { cp: b0.to_u32(), width: 1 } }
+    decode_utf8_non_ascii(buf, at, end)
+}
+
+/// ASCII byte-class table: bit 0 = NameStartChar, bit 1 = NameChar, bit 2 = XML space,
+/// bit 3 = plain XML 1.0 text ASCII (tab/LF/CR and 0x20..=0x7F except `<` and `>`),
+/// bit 4 = NCNameChar (NameChar other than `:`).
+priv const XML_CHAR_CLASS: [u8; 256] = [
+     0,  0,  0,  0,  0,  0,  0,  0,  0, 12, 12,  0,  0, 12,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    12,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8,  8, 26, 26,  8,
+    26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 11,  8,  0,  8,  0,  8,
+     8, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,  8,  8,  8,  8, 27,
+     8, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
+    27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,  8,  8,  8,  8,  8,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+]
+
+@inline(always)
+priv fn is_xml_space(b: u8) -> bool {
+    (XML_CHAR_CLASS[b.to_u64()] & 4) != 0
+}
+
+/// Whether `cp` is an XML 1.0 `Char` scalar.
+@inline(always)
+priv fn is_xml_char(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0D
+        || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF)
+}
+
+@cold
+priv fn is_name_start_char_non_ascii(cp: u32) -> bool {
+    (cp >= 0xC0 && cp <= 0xD6)
+        || (cp >= 0xD8 && cp <= 0xF6)
+        || (cp >= 0xF8 && cp <= 0x2FF)
+        || (cp >= 0x370 && cp <= 0x37D)
+        || (cp >= 0x37F && cp <= 0x1FFF)
+        || (cp >= 0x200C && cp <= 0x200D)
+        || (cp >= 0x2070 && cp <= 0x218F)
+        || (cp >= 0x2C00 && cp <= 0x2FEF)
+        || (cp >= 0x3001 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFDCF)
+        || (cp >= 0xFDF0 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0xEFFFF)
+}
+
+/// Whether `cp` is an XML 1.0 (Fifth Edition) `NameStartChar` scalar.
+@inline(always)
+priv fn is_name_start_char(cp: u32) -> bool {
+    if cp < 0x80 {
+        return (XML_CHAR_CLASS[cp.to_u64()] & 1) != 0
+    }
+    is_name_start_char_non_ascii(cp)
+}
+
+@cold
+priv fn is_name_char_non_ascii(cp: u32) -> bool {
+    is_name_start_char_non_ascii(cp)
+        || cp == 0xB7
+        || (cp >= 0x0300 && cp <= 0x036F)
+        || (cp >= 0x203F && cp <= 0x2040)
+}
+
+/// Whether `cp` is an XML 1.0 (Fifth Edition) `NameChar` scalar.
+@inline(always)
+priv fn is_name_char(cp: u32) -> bool {
+    if cp < 0x80 {
+        return (XML_CHAR_CLASS[cp.to_u64()] & 2) != 0
+    }
+    is_name_char_non_ascii(cp)
+}
+
+@cold
+priv fn name_fault(cp: u32) -> Fault {
+    if cp < 0x80 && (is_xml_space(cp.to_u8()) || cp == '>' || cp == '/') {
+        Fault.MissingName
+    } else {
+        Fault.BadName
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn lut_stop_mask16(v: simd<u8, 16>, lo: simd<u8, 16>, hi: simd<u8, 16>) -> u32 {
+    let hit = std.simd.u8x16.swizzle(lo, v & std.simd.u8x16.splat(15u8))
+        & std.simd.u8x16.swizzle(hi, v >> std.simd.u8x16.splat(4u8))
+    (hit != std.simd.u8x16.splat(0u8)).bitmask()
+}
+
+/// First offset in `from..limit` that is not an ASCII XML 1.0 `NameChar`.
+@inline(always) @overflow(wrap)
+priv fn skip_ascii_name_in(buf: [u8], from: u64, limit: u64) -> u64 {
+    let lim = if limit < buf.len { limit } else { buf.len }
+    let q = from
+    while q < lim && (XML_CHAR_CLASS[buf[q].to_u64()] & 2) != 0 { q += 1 }
+    q
+}
+
+/// Scan an ASCII qualified name starting at `start` (caller checked `buf[start]` is ASCII
+/// `NameStartChar`), returning `(name_end, prefix_end, local_start)`.
+@inline(always) @overflow(wrap)
+priv fn scan_ascii_qname_in(buf: [u8], start: u64, limit: u64) -> (u64, u64, u64) {
+    let lim = if limit < buf.len { limit } else { buf.len }
+    let q = start + 1
+    if buf[start] != ':' {
+        while q < lim && (XML_CHAR_CLASS[buf[q].to_u64()] & 16) != 0 { q += 1 }
+        if q >= lim || buf[q] != ':' { return (q, start, start) }
+    } else {
+        q = start
+    }
+    let pe = q
+    q += 1
+    while q < lim {
+        let b = buf[q]
+        if (XML_CHAR_CLASS[b.to_u64()] & 2) == 0 { break }
+        if b == ':' { pe = q }
+        q += 1
+    }
+    (q, pe, pe + 1)
+}
+
+/// First offset of `needle` in `buf[from..to]`, or `to`, using AVX2-safe `u8x32`/`u8x16`
+/// (never `u8x64`) with explicit `to - K` guards and an overlapping SIMD tail.
+@inline(always) @overflow(wrap)
+priv fn find_byte_far(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let lim_end = if to < buf.len { to } else { buf.len }
+    if from >= lim_end { return to }
+    let q = from
+    let vn = std.simd.u8x32.splat(needle)
+    if lim_end >= 64 {
+        let lim = lim_end - 64
+        while q <= lim {
+            let c0 = std.simd.u8x32.load(buf, q) == vn
+            let c1 = std.simd.u8x32.load(buf, q + 32) == vn
+            if (c0 | c1).bitmask() != 0u32 {
+                let m = c0.bitmask().to_u64() | (c1.bitmask().to_u64() << 32)
+                return q + m.trailing_zeros()
+            }
+            q += 64
+        }
+    }
+    if lim_end >= 32 && q <= lim_end - 32 {
+        let m = (std.simd.u8x32.load(buf, q) == vn).bitmask()
+        if m != 0 { return q + m.trailing_zeros().to_u64() }
+        q += 32
+    }
+    if q < lim_end {
+        if lim_end >= 32 {
+            let tail = lim_end - 32
+            let shift = (q - tail).to_u32()
+            let m = (std.simd.u8x32.load(buf, tail) == vn).bitmask() >> shift
+            if m != 0u32 { return q + m.trailing_zeros().to_u64() }
+            return to
+        }
+    }
+    while q < lim_end {
+        if buf[q] == needle { return q }
+        q += 1
+    }
+    to
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_eq_mask64(w: u64, pat: u64) -> u64 {
+    let x = w ^ pat
+    (x - 0x0101_0101_0101_0101u64) & ~x & 0x8080_8080_8080_8080u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn find_byte_short_inline(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    let rem = to - from
+    if buf.len - from >= 16 {
+        let vn = std.simd.u8x16.splat(needle)
+        let m0 = (std.simd.u8x16.load(buf, from) == vn).bitmask()
+        if m0 != 0 {
+            let pos = from + m0.trailing_zeros().to_u64()
+            return if pos < to { pos } else { to }
+        }
+        if rem <= 16 { return to }
+        let tail = to - 16
+        let m1 = (std.simd.u8x16.load(buf, tail) == vn).bitmask()
+        if m1 != 0 { return tail + m1.trailing_zeros().to_u64() }
+        return to
+    }
+    if rem >= 8 {
+        let pat = needle.to_u64() * 0x0101_0101_0101_0101u64
+        let m0 = swar_eq_mask64(std.bytes.load_u64_le(buf, from), pat)
+        if m0 != 0 { return from + (m0.trailing_zeros() >> 3) }
+        if rem > 8 {
+            let tail = to - 8
+            let m1 = swar_eq_mask64(std.bytes.load_u64_le(buf, tail), pat)
+            if m1 != 0 { return tail + (m1.trailing_zeros() >> 3) }
+        }
+        return to
+    }
+    let q = from
+    while q < to {
+        if buf[q] == needle { return q }
+        q += 1
+    }
+    to
+}
+
+@cold @overflow(wrap)
+priv fn find_byte_short(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    find_byte_short_inline(buf, from, to, needle)
+}
+
+@cold
+priv fn find_byte_far_cold(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    find_byte_far(buf, from, to, needle)
+}
+
+/// Nibble-lookup tables matching ASCII XML 1.0 `NameChar` (`[A-Za-z0-9:_.-]`).
+priv const NAME_LUT_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x0A, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E, 0x0E,
+    0x0E, 0x0E, 0x2E, 0x04, 0x04, 0x05, 0x05, 0x14,
+])
+priv const NAME_LUT_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x00, 0x00, 0x01, 0x22, 0x04, 0x18, 0x04, 0x08,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+])
+
+@inline(always) @overflow(wrap)
+priv fn nonname_mask32(v: simd<u8, 32>, lo: simd<u8, 32>, hi: simd<u8, 32>) -> u32 {
+    let hit = std.simd.u8x32.swizzle(lo, v & std.simd.u8x32.splat(15u8))
+        & std.simd.u8x32.swizzle(hi, v >> std.simd.u8x32.splat(4u8))
+    (hit == std.simd.u8x32.splat(0u8)).bitmask()
+}
+
+/// Lean inline 32-byte probe for callers where `buf.len - from >= 32` almost always holds
+/// (e.g. `Attributes.next` scanning inside the full scanner buffer).
+@inline(always) @overflow(wrap)
+priv fn find_byte_wide(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    if from >= to || to > buf.len { return to }
+    if buf.len - from >= 32 {
+        let m = (std.simd.u8x32.load(buf, from) == std.simd.u8x32.splat(needle)).bitmask()
+        if m != 0 {
+            let pos = from + m.trailing_zeros().to_u64()
+            return if pos < to { pos } else { to }
+        }
+        if to - from <= 32 { return to }
+        return find_byte_far_cold(buf, from + 32, to, needle)
+    }
+    find_byte_short(buf, from, to, needle)
+}
+
+/// Fast-path double-quote scan forwarding constant `34u8` into `@inline(always)` `find_byte_wide`.
+@inline(always) @overflow(wrap)
+priv fn find_dquote_wide(buf: [u8], from: u64, to: u64) -> u64 {
+    find_byte_wide(buf, from, to, 34u8)
+}
+
+@inline(always) @overflow(wrap)
+priv fn find_byte_fast(buf: [u8], from: u64, to: u64, needle: u8) -> u64 {
+    if from >= to || to > buf.len { return to }
+    let avail = buf.len - from
+    if avail >= 32 {
+        let vn = std.simd.u8x32.splat(needle)
+        let m = (std.simd.u8x32.load(buf, from) == vn).bitmask()
+        if m != 0 {
+            let pos = from + m.trailing_zeros().to_u64()
+            return if pos < to { pos } else { to }
+        }
+        let rem = to - from
+        if rem <= 32 { return to }
+        if rem <= 64 {
+            let tail = to - 32
+            let m1 = (std.simd.u8x32.load(buf, tail) == vn).bitmask()
+            if m1 != 0 { return tail + m1.trailing_zeros().to_u64() }
+            return to
+        }
+        return find_byte_far(buf, from + 32, to, needle)
+    }
+    find_byte_short_inline(buf, from, to, needle)
+}
+
+/// The colon split of an XML name: `(prefix_end, local_start)`, split at the last colon.
+@inline(always) @overflow(wrap)
+priv fn split_name(buf: [u8], start: u64, end: u64) -> (u64, u64) {
+    let i = end
+    while i > start {
+        i -= 1
+        if buf[i] == ':' { return (i, i + 1) }
+    }
+    (start, start)
+}
+
+@inline(always)
+priv fn slice_span(buf: [u8], from: u64, to: u64) -> [u8] {
+    if from <= to && to <= buf.len { buf[from..to] } else { buf[0..0] }
+}
+
+/// The token's qualified name bytes (tag name, PI target or declaration keyword), or empty.
+@inline(always)
+pub fn Token.qualified(t: Token, buf: [u8]) -> [u8] {
+    slice_span(buf, t.name_start, t.name_end)
+}
+
+/// The token name after its last colon, or the whole name when unprefixed.
+@inline(always)
+pub fn Token.local(t: Token, buf: [u8]) -> [u8] {
+    slice_span(buf, t.local_start, t.name_end)
+}
+
+/// The token name before its last colon, or empty when unprefixed.
+@inline(always)
+pub fn Token.prefix(t: Token, buf: [u8]) -> [u8] {
+    slice_span(buf, t.name_start, t.prefix_end)
+}
+
+/// Whether the token's local name equals `name` byte for byte.
+@inline(always)
+pub fn Token.named(t: Token, buf: [u8], name: str) -> bool {
+    std.bytes.eq(slice_span(buf, t.local_start, t.name_end), name)
+}
+
+/// The token's inner payload bytes; see `Token.body_start`.
+@inline(always)
+pub fn Token.content(t: Token, buf: [u8]) -> [u8] {
+    slice_span(buf, t.body_start, t.body_end)
+}
+
+/// Iterate the attributes of a start or empty tag; other kinds answer an empty iterator.
+@inline(always) @overflow(wrap)
+pub fn Token.attrs(t: Token, buf: [u8]) -> Attributes {
+    let start_ok = t.kind is .StartTag || t.kind is .EmptyTag
+    let limit: u64 = if t.kind is .StartTag && t.end > t.start {
+        t.end - 1
+    } else if t.kind is .EmptyTag && t.end > t.start && t.end - t.start >= 2 {
+        t.end - 2
+    } else {
+        t.start
+    }
+    let _ = buf
+    Attributes.open(t.name_end, limit, !start_ok || t.name_end >= limit)
+}
+
+@cold @overflow(wrap)
+priv fn attr_name_non_ascii_finish(buf: [u8], name_start: u64, start_q: u64, n: u64, start_pe: u64) -> (u64, u64) {
+    let q = start_q
+    let prefix_end = start_pe
+    if q == name_start {
+        if buf[q] < 0x80 { return (0, prefix_end) }
+        match decode_utf8_non_ascii(buf, q, n) {
+            .Scalar { cp, width } => {
+                if !is_name_start_char_non_ascii(cp) { return (0, prefix_end) }
+                q += width
+            },
+            .Incomplete { .. } | .Invalid { .. } => return (0, prefix_end),
+        }
+    }
+    while q < n {
+        let b = buf[q]
+        let cls = XML_CHAR_CLASS[b.to_u64()]
+        if (cls & 2) != 0 {
+            if b == ':' { prefix_end = q }
+            q += 1
+            continue
+        }
+        if b == '=' || (cls & 4) != 0 { break }
+        if b < 0x80 { return (0, prefix_end) }
+        match decode_utf8_non_ascii(buf, q, n) {
+            .Scalar { cp, width } => {
+                if !is_name_char_non_ascii(cp) { return (0, prefix_end) }
+                q += width
+            },
+            .Incomplete { .. } | .Invalid { .. } => return (0, prefix_end),
+        }
+    }
+    (q, prefix_end)
+}
+
+@cold @overflow(wrap)
+priv fn attr_next_slow(mut a: Attributes, buf: [u8], n: u64) -> Option<Attribute> {
+    let at = a.at
+    while at < n && is_xml_space(buf[at]) { at += 1 }
+    if at >= n || (a.need_space && at == a.at) {
+        a.done = true
+        return .None
+    }
+    let name_start = at
+    let prefix_end = name_start
+    let b0 = buf[name_start]
+    let name_end = name_start
+    if (XML_CHAR_CLASS[b0.to_u64()] & 1) != 0 {
+        let (ne, pe, _) = scan_ascii_qname_in(buf, name_start, n)
+        name_end = ne
+        prefix_end = pe
+    }
+    if name_end == name_start || (name_end < n && buf[name_end] != '=' && !is_xml_space(buf[name_end])) {
+        let (ne, pe) = attr_name_non_ascii_finish(buf, name_start, name_end, n, prefix_end)
+        if ne == 0 { a.done = true; return .None }
+        name_end = ne
+        prefix_end = pe
+    }
+    let local_start = if prefix_end > name_start || b0 == ':' { prefix_end + 1 } else { name_start }
+    let eq = name_end
+    while eq < n && is_xml_space(buf[eq]) { eq += 1 }
+    if eq >= n || buf[eq] != '=' {
+        a.done = true
+        return .None
+    }
+    let vq = eq + 1
+    while vq < n && is_xml_space(buf[vq]) { vq += 1 }
+    if vq >= n {
+        a.done = true
+        return .None
+    }
+    let quote = buf[vq]
+    if quote != '"' && quote != '\'' {
+        a.done = true
+        return .None
+    }
+    let value_start = vq + 1
+    let value_end = find_byte_fast(buf, value_start, n, quote)
+    if value_end >= n {
+        a.done = true
+        return .None
+    }
+    a.at = value_end + 1
+    a.need_space = true
+    .Some(Attribute { name_start, name_end, prefix_end, local_start, value_start, value_end, quote })
+}
+
+/// Parse the next attribute from a validated tag. Returns `None` at the tag terminator.
+@inline(always) @overflow(wrap)
+pub fn Attributes.next(mut a: Attributes, buf: [u8]) -> Option<Attribute> {
+    if a.done { return .None }
+    let n: u64 = if a.limit < buf.len { a.limit } else { buf.len }
+    let at = a.at
+    if at >= n {
+        a.done = true
+        return .None
+    }
+    let first = buf[at]
+    if first == ' ' {
+        at += 1
+        if at >= n {
+            a.done = true
+            return .None
+        }
+    } else if a.need_space || is_xml_space(first) {
+        return attr_next_slow(mut a, buf, n)
+    }
+    let b0 = buf[at]
+    if (XML_CHAR_CLASS[b0.to_u64()] & 1) == 0 {
+        return attr_next_slow(mut a, buf, n)
+    }
+    let (name_end, prefix_end, local_start) = scan_ascii_qname_in(buf, at, n)
+    if name_end >= n {
+        a.done = true
+        return .None
+    }
+    let eq_b = buf[name_end]
+    if eq_b != '=' {
+        return attr_next_slow(mut a, buf, n)
+    }
+    let vq = name_end + 1
+    if vq >= n {
+        a.done = true
+        return .None
+    }
+    let quote = buf[vq]
+    let value_start = vq + 1
+    let value_end = if quote == '"' {
+        find_dquote_wide(buf, value_start, n)
+    } else if quote == '\'' {
+        find_byte_wide(buf, value_start, n, '\'')
+    } else {
+        return attr_next_slow(mut a, buf, n)
+    }
+    if value_end >= n {
+        a.done = true
+        return .None
+    }
+    a.at = value_end + 1
+    a.need_space = true
+    .Some(Attribute { name_start: at, name_end, prefix_end, local_start, value_start, value_end, quote })
+}
+
+@cold @overflow(wrap)
+priv fn token_attr_slow(at: u64, n: u64, need_space: bool, buf: [u8], target: [u8], qualified: bool) -> Option<Attribute> {
+    let it = Attributes { at, limit: n, done: false, need_space }
+    while it.next(buf) is .Some(a) {
+        let s = if qualified { a.qualified(buf) } else { a.local(buf) }
+        if s.len == target.len && std.bytes.eq(s, target) { return .Some(a) }
+    }
+    .None
+}
+
+@cold @overflow(wrap)
+priv fn token_attr_build(buf: [u8], at: u64, name_end: u64, cmp_start: u64, target: [u8], qualified: bool, value_start: u64, value_end: u64, quote: u8) -> Option<Attribute> {
+    if target.len > 1 && !std.bytes.eq(buf[cmp_start + 1..name_end], target[1..target.len]) {
+        return .None
+    }
+    let (prefix_end, local_start) = split_name(buf, at, name_end)
+    if qualified || local_start == cmp_start {
+        return .Some(Attribute { name_start: at, name_end, prefix_end, local_start, value_start, value_end, quote })
+    }
+    .None
+}
+
+@inline(always) @overflow(wrap)
+priv fn token_attr_scan(t: Token, buf: [u8], target: [u8], qualified: bool) -> Option<Attribute> {
+    let it = t.attrs(buf)
+    if it.done { return .None }
+    let n = if it.limit < buf.len { it.limit } else { buf.len }
+    let at = it.at
+    let need_space = false
+    let tlen = target.len
+    let tb0: u8 = if tlen > 0 { target[0] } else { 0u8 }
+    let blen = buf.len
+    let nlo = std.simd.u8x32.from_array(NAME_LUT_LO32)
+    let nhi = std.simd.u8x32.from_array(NAME_LUT_HI32)
+    let vdq = std.simd.u8x32.splat(34u8)
+    let win: u64 = 0
+    let win_end: u64 = 0
+    let m_non: u64 = 0u64
+    let m_dq: u64 = 0u64
+    loop {
+        if at >= n { return .None }
+        let c = buf[at]
+        if c == ' ' {
+            at += 1
+            if at >= n { return .None }
+            c = buf[at]
+        } else if need_space || is_xml_space(c) {
+            return token_attr_slow(at, n, need_space, buf, target, qualified)
+        }
+        if (XML_CHAR_CLASS[c.to_u64()] & 1) == 0 {
+            return token_attr_slow(at, n, false, buf, target, qualified)
+        }
+        let ns = at + 1
+        if ns >= n { return .None }
+        if ns >= win_end && blen - ns >= 64 {
+            let v0 = std.simd.u8x32.load(buf, ns)
+            let v1 = std.simd.u8x32.load(buf, ns + 32)
+            win = ns; win_end = ns + 64
+            m_non = nonname_mask32(v0, nlo, nhi).to_u64() | (nonname_mask32(v1, nlo, nhi).to_u64() << 32)
+            m_dq = (v0 == vdq).bitmask().to_u64() | ((v1 == vdq).bitmask().to_u64() << 32)
+        }
+        let name_end: u64 = if ns < win_end {
+            let nm = m_non >> (ns - win)
+            if nm != 0u64 { ns + nm.trailing_zeros() } else { skip_ascii_name_in(buf, win_end, n) }
+        } else {
+            skip_ascii_name_in(buf, ns, n)
+        }
+        if name_end >= n { return .None }
+        if buf[name_end] != '=' {
+            return token_attr_slow(at, n, false, buf, target, qualified)
+        }
+        let vq = name_end + 1
+        if vq >= n { return .None }
+        let quote = buf[vq]
+        let value_start = vq + 1
+        let value_end: u64 = if quote == '"' {
+            if value_start < win_end {
+                let dm = m_dq >> (value_start - win)
+                if dm != 0u64 {
+                    let pos = value_start + dm.trailing_zeros()
+                    if pos < n { pos } else { n }
+                } else if win_end >= n { n } else { find_byte_far_cold(buf, win_end, n, 34u8) }
+            } else if blen - value_start >= 64 {
+                let v0 = std.simd.u8x32.load(buf, value_start)
+                let v1 = std.simd.u8x32.load(buf, value_start + 32)
+                win = value_start; win_end = value_start + 64
+                m_non = nonname_mask32(v0, nlo, nhi).to_u64() | (nonname_mask32(v1, nlo, nhi).to_u64() << 32)
+                m_dq = (v0 == vdq).bitmask().to_u64() | ((v1 == vdq).bitmask().to_u64() << 32)
+                if m_dq != 0u64 {
+                    let pos = value_start + m_dq.trailing_zeros()
+                    if pos < n { pos } else { n }
+                } else if win_end >= n { n } else { find_byte_far_cold(buf, win_end, n, 34u8) }
+            } else {
+                find_dquote_wide(buf, value_start, n)
+            }
+        } else if quote == '\'' {
+            find_byte_wide(buf, value_start, n, 39u8)
+        } else {
+            return token_attr_slow(at, n, false, buf, target, qualified)
+        }
+        if value_end >= n { return .None }
+        let alen = name_end - at
+        if alen == tlen || (!qualified && alen > tlen && buf[name_end - tlen - 1] == ':') {
+            let cmp_start = name_end - tlen
+            if tlen == 0 || buf[cmp_start] == tb0 {
+                if token_attr_build(buf, at, name_end, cmp_start, target, qualified, value_start, value_end, quote) is .Some(found) {
+                    return .Some(found)
+                }
+            }
+        }
+        at = value_end + 1
+        need_space = true
+    }
+    .None
+}
+
+/// The first attribute of `t` whose local name equals `name`.
+@inline
+pub fn Token.attr(t: Token, buf: [u8], name: str) -> Option<Attribute> {
+    token_attr_scan(t, buf, name, false)
+}
+
+/// The first attribute of `t` whose qualified name equals `qualified`.
+@inline
+pub fn Token.attr_qualified(t: Token, buf: [u8], qualified: str) -> Option<Attribute> {
+    token_attr_scan(t, buf, qualified, true)
+}
+
+/// The attribute's qualified name bytes.
+@inline(always)
+pub fn Attribute.qualified(a: Attribute, buf: [u8]) -> [u8] {
+    slice_span(buf, a.name_start, a.name_end)
+}
+
+/// The attribute name after its last colon, or the whole name when unprefixed.
+@inline(always)
+pub fn Attribute.local(a: Attribute, buf: [u8]) -> [u8] {
+    slice_span(buf, a.local_start, a.name_end)
+}
+
+/// The attribute name before its last colon, or empty when unprefixed.
+@inline(always)
+pub fn Attribute.prefix(a: Attribute, buf: [u8]) -> [u8] {
+    slice_span(buf, a.name_start, a.prefix_end)
+}
+
+/// Whether the attribute's local name equals `name` byte for byte.
+@inline(always)
+pub fn Attribute.named(a: Attribute, buf: [u8], name: str) -> bool {
+    std.bytes.eq(slice_span(buf, a.local_start, a.name_end), name)
+}
+
+/// The attribute value bytes as written, with entities still encoded.
+@inline(always)
+pub fn Attribute.raw_value(a: Attribute, buf: [u8]) -> [u8] {
+    slice_span(buf, a.value_start, a.value_end)
+}
+
+/// The attribute value with XML entities decoded.
+pub fn Attribute.value(a: Attribute, buf: [u8]) -> str {
+    decode(a.raw_value(buf))
+}

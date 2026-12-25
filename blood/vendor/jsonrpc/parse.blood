@@ -1,0 +1,1315 @@
+/// Strict, zero-allocation JSON-RPC 2.0 parsers built on `std.json.Pull`.
+///
+/// Every parser validates complete RFC 8259 JSON syntax (including UTF-8, escapes, depth caps,
+/// and trailing bytes) before reporting semantic JSON-RPC errors, ensuring syntax errors always
+/// produce `-32700` (Parse error) rather than `-32600` (Invalid Request).
+///
+/// Internal pull helpers fail a compact 16-byte `Copy` `ParseFail` instead of the `str`-owning
+/// `Error` struct, keeping hot parse loops free of `drop<Str>` cleanup and large SRET buffers.
+namespace jsonrpc
+
+@derive(Copy, std.Eq)
+priv struct ByteSpan {
+    priv off: u32,
+    priv len: u32,
+}
+
+priv const EMPTY_SPAN: ByteSpan = ByteSpan { off: 0u32, len: 0u32 };
+
+/// Hard cap on single payload byte length (`2 GiB - 1`) so compact 8-byte `ByteSpan` offsets never overflow.
+pub const MAX_SAFE_PAYLOAD_BYTES: u64 = 0x7FFF_FFFFu64;
+
+@derive(Copy, std.Eq)
+priv enum ParseFailKind {
+    Parse,
+    InvalidRequest,
+    InvalidResponse,
+    InvalidMessage,
+    PayloadTooLarge,
+    BatchEmpty,
+    BatchTooLarge,
+}
+
+/// Compact `Copy` internal parser failure converted to `Error` only at public API boundaries.
+@derive(Copy, std.Eq)
+priv struct ParseFail {
+    priv kind: ParseFailKind,
+    priv at: u64,
+}
+
+@cold
+priv fn fail_to_error(f: ParseFail) -> Error {
+    match f.kind {
+        .Parse => parse_err("parse error", f.at),
+        .InvalidRequest => invalid_req_err("invalid JSON-RPC 2.0 request", f.at),
+        .InvalidResponse => invalid_resp_err("invalid JSON-RPC 2.0 response", f.at),
+        .InvalidMessage => invalid_msg_err("invalid JSON-RPC 2.0 message", f.at),
+        .PayloadTooLarge => Error { kind: .PayloadTooLarge, code: ERR_INVALID_REQUEST, message: "payload exceeds maximum size", data: .None, at: f.at },
+        .BatchEmpty => Error { kind: .BatchEmpty, code: ERR_INVALID_REQUEST, message: "empty JSON-RPC batch", data: .None, at: f.at },
+        .BatchTooLarge => Error { kind: .BatchTooLarge, code: ERR_INVALID_REQUEST, message: "batch exceeds maximum length", data: .None, at: f.at },
+    }
+}
+
+@inline
+priv fn slice_span(src: [u8], sp: ByteSpan) -> [u8] from { src } {
+    let off: u64 = sp.off.to_u64()
+    src[off .. off + sp.len.to_u64()]
+}
+
+@inline
+priv fn effective_max_payload(options: Options) -> u64 {
+    if options.max_payload_bytes < MAX_SAFE_PAYLOAD_BYTES {
+        options.max_payload_bytes
+    } else {
+        MAX_SAFE_PAYLOAD_BYTES
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum IdSpan {
+    Int { value: i64 },
+    RawStr { span: ByteSpan },
+    Null,
+}
+
+@inline
+priv fn id_span_to_view(src: [u8], id: IdSpan) -> IdView from { src } {
+    match id {
+        IdSpan.Int { value } => IdView.Int { value },
+        IdSpan.RawStr { span } => IdView.RawStr { raw: slice_span(src, span) },
+        IdSpan.Null => IdView.Null,
+    }
+}
+
+@derive(Copy)
+priv struct ErrorObjectSpan {
+    priv valid: bool,
+    priv code: i32,
+    priv message_span: ByteSpan,
+    priv data_span: ByteSpan,
+    priv has_data: bool,
+}
+
+@derive(Copy)
+priv struct RequestSpan {
+    priv id: Option<IdSpan>,
+    priv method_span: ByteSpan,
+    priv params_span: ByteSpan,
+    priv has_params: bool,
+}
+
+@derive(Copy)
+priv enum IncomingSpanItem {
+    Call { call: RequestSpan },
+    Invalid { id: IdSpan, code: i32 },
+}
+
+@derive(Copy)
+priv struct ResponseSpan {
+    priv id: IdSpan,
+    priv is_error: bool,
+    priv result_span: ByteSpan,
+    priv error_code: i32,
+    priv error_message_span: ByteSpan,
+    priv error_data_span: ByteSpan,
+    priv has_error_data: bool,
+}
+
+@inline
+priv fn incoming_span_to_view(src: [u8], item: IncomingSpanItem) -> IncomingViewItem from { src } {
+    match item {
+        IncomingSpanItem.Call { call } => {
+            let id_view: Option<IdView> = match call.id {
+                .Some(id) => .Some(id_span_to_view(src, id)),
+                .None => .None,
+            }
+            IncomingViewItem.Call {
+                call: RequestView {
+                    id: id_view,
+                    method_raw: slice_span(src, call.method_span),
+                    params_raw: slice_span(src, call.params_span),
+                    has_params: call.has_params,
+                },
+            }
+        },
+        IncomingSpanItem.Invalid { id, code } => {
+            IncomingViewItem.Invalid { id: id_span_to_view(src, id), code }
+        },
+    }
+}
+
+@inline
+priv fn response_span_to_view(src: [u8], sp: ResponseSpan) -> ResponseView from { src } {
+    ResponseView {
+        id: id_span_to_view(src, sp.id),
+        is_error: sp.is_error,
+        result_raw: slice_span(src, sp.result_span),
+        error_code: sp.error_code,
+        error_message_raw: slice_span(src, sp.error_message_span),
+        error_data_raw: slice_span(src, sp.error_data_span),
+        has_error_data: sp.has_error_data,
+    }
+}
+
+@inline
+priv fn has_backslash(raw: [u8]) -> bool {
+    std.bytes.find_byte(raw, 0u64, raw.len(), '\\') < raw.len()
+}
+
+/// Reads a JSON string at `p` and returns its unquoted `ByteSpan` without scanning for escapes
+/// or holding any borrow on `p`.
+@inline(always)
+priv fn pull_str_span(mut p: std.json.Pull) -> ByteSpan fails { ParseFail } {
+    let len: u64 = {
+        let raw: [u8] = try {
+            p.read_str_raw()?
+        } catch {
+            std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+        }
+        raw.len()
+    }
+    let end: u64 = p.offset()
+    ByteSpan { off: (end - 1u64 - len).to_u32(), len: len.to_u32() }
+}
+
+/// Reads any complete JSON value at `p` and returns its trimmed `ByteSpan` without holding
+/// any borrow on `p`.
+@inline(always)
+priv fn pull_raw_span(mut p: std.json.Pull) -> ByteSpan fails { ParseFail } {
+    let len: u64 = {
+        let raw: [u8] = try {
+            p.read_raw()?
+        } catch {
+            std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+        }
+        raw.len()
+    }
+    let end: u64 = p.offset()
+    ByteSpan { off: (end - len).to_u32(), len: len.to_u32() }
+}
+
+@inline(always)
+priv fn pull_skip(mut p: std.json.Pull) fails { ParseFail } {
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+}
+
+@inline(always)
+priv fn pull_peek(p: std.json.Pull) -> std.json.Kind fails { ParseFail } {
+    try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+}
+
+/// Classified JSON-RPC 2.0 envelope object key.
+@derive(Copy, std.Eq)
+priv enum KeyKind {
+    End,
+    Jsonrpc,
+    Method,
+    Params,
+    Id,
+    Result,
+    Error,
+    Code,
+    Message,
+    Data,
+    Other,
+}
+
+@cold
+priv fn classify_escaped_key(key: [u8]) -> KeyKind {
+    if !has_backslash(key) {
+        return .Other
+    }
+    if std.json.key_eq(key, "id") { return .Id }
+    if std.json.key_eq(key, "jsonrpc") { return .Jsonrpc }
+    if std.json.key_eq(key, "method") { return .Method }
+    if std.json.key_eq(key, "params") { return .Params }
+    if std.json.key_eq(key, "result") { return .Result }
+    if std.json.key_eq(key, "error") { return .Error }
+    if std.json.key_eq(key, "code") { return .Code }
+    if std.json.key_eq(key, "message") { return .Message }
+    if std.json.key_eq(key, "data") { return .Data }
+    .Other
+}
+
+/// Pulls and classifies the next object field key using inline word loads (zero calls for plain
+/// ASCII keys) without keeping any borrow on `p`.
+@inline(always)
+priv fn pull_next_key(mut p: std.json.Pull) -> KeyKind fails { ParseFail } {
+    let kind: KeyKind = .End
+    {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+        }
+        match key_opt {
+            .None => kind = .End,
+            .Some(key) => {
+                let n: u64 = key.len()
+                if n == 2u64 {
+                    kind = if key[0u64] == 'i' && key[1u64] == 'd' { .Id } else { .Other }
+                } else if n == 6u64 {
+                    let w0: u32 = std.bytes.load_u32_le(key, 0u64)
+                    if w0 == 0x6874_656du32 && key[4u64] == 'o' && key[5u64] == 'd' {
+                        kind = .Method
+                    } else if w0 == 0x6172_6170u32 && key[4u64] == 'm' && key[5u64] == 's' {
+                        kind = .Params
+                    } else if w0 == 0x7573_6572u32 && key[4u64] == 'l' && key[5u64] == 't' {
+                        kind = .Result
+                    } else {
+                        kind = .Other
+                    }
+                } else if n == 7u64 {
+                    let w0: u32 = std.bytes.load_u32_le(key, 0u64)
+                    let w3: u32 = std.bytes.load_u32_le(key, 3u64)
+                    if w0 == 0x6e6f_736au32 && w3 == 0x6370_726eu32 {
+                        kind = .Jsonrpc
+                    } else if w0 == 0x7373_656du32 && w3 == 0x6567_6173u32 {
+                        kind = .Message
+                    } else {
+                        kind = classify_escaped_key(key)
+                    }
+                } else if n == 5u64 {
+                    kind = if std.bytes.load_u32_le(key, 0u64) == 0x6f72_7265u32 && key[4u64] == 'r' { .Error } else { .Other }
+                } else if n == 4u64 {
+                    let w0: u32 = std.bytes.load_u32_le(key, 0u64)
+                    if w0 == 0x6564_6f63u32 {
+                        kind = .Code
+                    } else if w0 == 0x6174_6164u32 {
+                        kind = .Data
+                    } else {
+                        kind = .Other
+                    }
+                } else if n > 7u64 {
+                    kind = classify_escaped_key(key)
+                } else {
+                    kind = .Other
+                }
+            },
+        }
+    }
+    kind
+}
+
+/// Validates that `bytes` contains exactly one well-formed RFC 8259 UTF-8 JSON value.
+pub fn validate_json_value_bytes(bytes: [u8]) fails { Error } {
+    if bytes.len() == 0u64 {
+        fail Error { kind: .InvalidData, code: ERR_PARSE_ERROR, message: "empty JSON value", data: .None, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidData, code: ERR_PARSE_ERROR, message: "invalid JSON value", data: .None, at },
+    }
+    if !p.at_end() {
+        fail Error { kind: .InvalidData, code: ERR_PARSE_ERROR, message: "trailing data after JSON value", data: .None, at: p.offset() }
+    }
+}
+
+/// Validates that `bytes` contains exactly one JSON Array or Object (JSON-RPC 2.0 Section 4.2 `params`).
+pub fn validate_params_bytes(bytes: [u8]) fails { Error } {
+    if bytes.len() == 0u64 {
+        fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "empty params JSON", data: .None, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let k: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "invalid params JSON", data: .None, at },
+    }
+    if !(k is .Array || k is .Object) {
+        fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "params must be a JSON array or object", data: .None, at: p.offset() }
+    }
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { at, .. } => fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "invalid params JSON", data: .None, at },
+    }
+    if !p.at_end() {
+        fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "trailing data after params JSON", data: .None, at: p.offset() }
+    }
+}
+
+/// Cold fallback when a JSON number in `id` or `error.code` did not parse as `i64`:
+/// skips the value to distinguish a valid non-i64 JSON number (`-32600`) from malformed JSON (`-32700`).
+@cold
+priv fn skip_invalid_number_pull(mut p: std.json.Pull) fails { ParseFail } {
+    pull_skip(mut p)?
+}
+
+/// Consumes one JSON value at `p`'s position as a JSON-RPC 2.0 `IdSpan` (zero borrows on `p`).
+@inline
+priv fn parse_id_span_pull(mut p: std.json.Pull) -> Option<IdSpan> fails { ParseFail } {
+    let k: std.json.Kind = pull_peek(p)?
+    match k {
+        .Number => {
+            let parsed: Option<i64> = try {
+                .Some(p.read_i64()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            match parsed {
+                .Some(value) => .Some(IdSpan.Int { value }),
+                .None => {
+                    skip_invalid_number_pull(mut p)?
+                    .None
+                },
+            }
+        },
+        .Str => {
+            let span: ByteSpan = pull_str_span(mut p)?
+            .Some(IdSpan.RawStr { span })
+        },
+        .Null => {
+            try {
+                p.read_null()?
+            } catch {
+                std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+            }
+            .Some(IdSpan.Null)
+        },
+        _ => {
+            pull_skip(mut p)?
+            .None
+        },
+    }
+}
+
+/// Parses one JSON-RPC 2.0 Error object at `p`'s position into an `ErrorObjectSpan`.
+priv fn parse_error_object_span_pull(mut p: std.json.Pull) -> ErrorObjectSpan fails { ParseFail } {
+    let k: std.json.Kind = pull_peek(p)?
+    if !(k is .Object) {
+        pull_skip(mut p)?
+        return ErrorObjectSpan {
+            valid: false,
+            code: 0i32,
+            message_span: EMPTY_SPAN,
+            data_span: EMPTY_SPAN,
+            has_data: false,
+        }
+    }
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+    let valid: bool = true
+    let has_code: bool = false
+    let code: i32 = 0i32
+    let has_message: bool = false
+    let message_span: ByteSpan = EMPTY_SPAN
+    let has_data: bool = false
+    let data_span: ByteSpan = EMPTY_SPAN
+    loop {
+        let key: KeyKind = pull_next_key(mut p)?
+        match key {
+            .End => break,
+            .Code => {
+                if has_code {
+                    valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_code = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Number {
+                        let parsed: Option<i64> = try {
+                            .Some(p.read_i64()?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match parsed {
+                            .Some(v) => {
+                                if v >= -2147483648i64 && v <= 2147483647i64 {
+                                    code = v.to_i32()
+                                } else {
+                                    valid = false
+                                }
+                            },
+                            .None => {
+                                skip_invalid_number_pull(mut p)?
+                                valid = false
+                            },
+                        }
+                    } else {
+                        valid = false
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Message => {
+                if has_message {
+                    valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_message = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Str {
+                        message_span = pull_str_span(mut p)?
+                    } else {
+                        valid = false
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Data => {
+                if has_data {
+                    valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_data = true
+                    data_span = pull_raw_span(mut p)?
+                }
+            },
+            _ => {
+                pull_skip(mut p)?
+            },
+        }
+    }
+    ErrorObjectSpan {
+        valid: valid && has_code && has_message,
+        code,
+        message_span,
+        data_span,
+        has_data,
+    }
+}
+
+@cold
+priv fn is_escaped_version_2_0(raw: [u8]) -> bool {
+    std.json.key_eq(raw, "2.0")
+}
+
+/// Checks whether the string at `p` equals `"2.0"` without holding any borrow on `p`.
+@inline(always)
+priv fn pull_is_version_2_0(mut p: std.json.Pull) -> bool fails { ParseFail } {
+    let vk: std.json.Kind = pull_peek(p)?
+    if vk is .Str {
+        let ok: bool = {
+            let raw_ver: [u8] = try { p.read_str_raw()? } catch { std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at } }
+            let n: u64 = raw_ver.len()
+            if n == 3u64 {
+                raw_ver[0u64] == '2' && raw_ver[1u64] == '.' && raw_ver[2u64] == '0'
+            } else if n > 3u64 {
+                is_escaped_version_2_0(raw_ver)
+            } else {
+                false
+            }
+        }
+        return ok
+    }
+    pull_skip(mut p)?
+    false
+}
+
+/// Parses one JSON object at `p`'s position as an `IncomingSpanItem` (zero borrows on `p`,
+/// zero `str` drops).
+priv fn parse_request_object_span_pull(mut p: std.json.Pull) -> IncomingSpanItem fails { ParseFail } {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+    let has_jsonrpc: bool = false
+    let jsonrpc_ok: bool = false
+    let has_method: bool = false
+    let method_span: ByteSpan = EMPTY_SPAN
+    let has_params: bool = false
+    let params_span: ByteSpan = EMPTY_SPAN
+    let has_id: bool = false
+    let id_valid: bool = true
+    let id_val: IdSpan = IdSpan.Null
+    let invalid: bool = false
+
+    loop {
+        let key: KeyKind = pull_next_key(mut p)?
+        match key {
+            .End => break,
+            .Jsonrpc => {
+                if has_jsonrpc {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_jsonrpc = true
+                    if pull_is_version_2_0(mut p)? {
+                        jsonrpc_ok = true
+                    } else {
+                        invalid = true
+                    }
+                }
+            },
+            .Method => {
+                if has_method {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_method = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Str {
+                        method_span = pull_str_span(mut p)?
+                    } else {
+                        invalid = true
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Params => {
+                if has_params {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_params = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Array || vk is .Object {
+                        params_span = pull_raw_span(mut p)?
+                    } else {
+                        invalid = true
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Id => {
+                if has_id {
+                    invalid = true
+                    id_valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_id = true
+                    match parse_id_span_pull(mut p)? {
+                        .Some(iv) => id_val = iv,
+                        .None => {
+                            invalid = true
+                            id_valid = false
+                        },
+                    }
+                }
+            },
+            _ => {
+                pull_skip(mut p)?
+            },
+        }
+    }
+
+    if !has_jsonrpc || !jsonrpc_ok || !has_method || invalid {
+        let err_id: IdSpan = if has_id && id_valid { id_val } else { IdSpan.Null }
+        return IncomingSpanItem.Invalid { id: err_id, code: ERR_INVALID_REQUEST }
+    }
+    let req_id: Option<IdSpan> = if has_id { .Some(id_val) } else { .None }
+    IncomingSpanItem.Call {
+        call: RequestSpan {
+            id: req_id,
+            method_span,
+            params_span,
+            has_params,
+        },
+    }
+}
+
+@inline
+priv fn record_invalid(mut first_invalid: Option<u64>, at: u64) {
+    if first_invalid is .None {
+        first_invalid = .Some(at)
+    }
+}
+
+@inline
+priv fn empty_response_span() -> ResponseSpan {
+    ResponseSpan {
+        id: IdSpan.Null,
+        is_error: false,
+        result_span: EMPTY_SPAN,
+        error_code: 0i32,
+        error_message_span: EMPTY_SPAN,
+        error_data_span: EMPTY_SPAN,
+        has_error_data: false,
+    }
+}
+
+/// Parses one JSON object at `p`'s position as a `ResponseSpan` (zero borrows on `p`, zero `str` drops).
+/// Semantic envelope errors are recorded in `first_invalid` (keeping the first invalid byte offset)
+/// rather than returned early, so callers can finish validating trailing bytes and later batch syntax
+/// as RFC 8259 parse errors before reporting `ParseFailKind.InvalidResponse`.
+priv fn parse_response_object_span_pull(
+    mut p: std.json.Pull,
+    mut first_invalid: Option<u64>,
+) -> ResponseSpan fails { ParseFail } {
+    let start_at: u64 = p.offset()
+    let k: std.json.Kind = pull_peek(p)?
+    if !(k is .Object) {
+        pull_skip(mut p)?
+        record_invalid(mut first_invalid, start_at)
+        return empty_response_span()
+    }
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+    let has_jsonrpc: bool = false
+    let jsonrpc_ok: bool = false
+    let has_id: bool = false
+    let id_valid: bool = true
+    let id_val: IdSpan = IdSpan.Null
+    let has_result: bool = false
+    let result_span: ByteSpan = EMPTY_SPAN
+    let has_error: bool = false
+    let err_sp: ErrorObjectSpan = ErrorObjectSpan {
+        valid: false,
+        code: 0i32,
+        message_span: EMPTY_SPAN,
+        data_span: EMPTY_SPAN,
+        has_data: false,
+    }
+    let invalid: bool = false
+
+    loop {
+        let key: KeyKind = pull_next_key(mut p)?
+        match key {
+            .End => break,
+            .Jsonrpc => {
+                if has_jsonrpc {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_jsonrpc = true
+                    if pull_is_version_2_0(mut p)? {
+                        jsonrpc_ok = true
+                    } else {
+                        invalid = true
+                    }
+                }
+            },
+            .Id => {
+                if has_id {
+                    invalid = true
+                    id_valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_id = true
+                    match parse_id_span_pull(mut p)? {
+                        .Some(iv) => id_val = iv,
+                        .None => {
+                            invalid = true
+                            id_valid = false
+                        },
+                    }
+                }
+            },
+            .Result => {
+                if has_result {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_result = true
+                    result_span = pull_raw_span(mut p)?
+                }
+            },
+            .Error => {
+                if has_error {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_error = true
+                    err_sp = parse_error_object_span_pull(mut p)?
+                    if !err_sp.valid {
+                        invalid = true
+                    }
+                }
+            },
+            _ => {
+                pull_skip(mut p)?
+            },
+        }
+    }
+
+    if !has_jsonrpc || !jsonrpc_ok || !has_id || !id_valid || invalid || has_result == has_error {
+        record_invalid(mut first_invalid, start_at)
+        return empty_response_span()
+    }
+    ResponseSpan {
+        id: id_val,
+        is_error: has_error,
+        result_span,
+        error_code: err_sp.code,
+        error_message_span: err_sp.message_span,
+        error_data_span: err_sp.data_span,
+        has_error_data: err_sp.has_data,
+    }
+}
+
+/// Parses one JSON response object, checks `p.at_end()` first so trailing bytes fail with
+/// `ParseFailKind.Parse`, and then fails `ParseFailKind.InvalidResponse` at the object start if it was semantically
+/// invalid.
+@inline
+priv fn parse_response_object_span_eof(mut p: std.json.Pull) -> ResponseSpan fails { ParseFail } {
+    let first_invalid: Option<u64> = .None
+    let sp: ResponseSpan = parse_response_object_span_pull(mut p, mut first_invalid)?
+    if !p.at_end() {
+        fail ParseFail { kind: .Parse, at: p.offset() }
+    }
+    if first_invalid is .Some(at) {
+        fail ParseFail { kind: .InvalidResponse, at }
+    }
+    sp
+}
+
+/// Internal reusable-scratch batch parser storing `Copy` integer spans (`IncomingSpanItem`).
+priv fn parse_incoming_spans_into(
+    src: [u8],
+    options: Options,
+    mut out: Vec<IncomingSpanItem>,
+) -> bool fails { ParseFail } {
+    out.clear()
+    if src.len() > effective_max_payload(options) {
+        fail ParseFail { kind: .PayloadTooLarge, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    let k: std.json.Kind = pull_peek(p)?
+    match k {
+        .Object => {
+            let item: IncomingSpanItem = parse_request_object_span_pull(mut p)?
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            out.push(item)
+            false
+        },
+        .Array => {
+            try {
+                p.enter_array()?
+            } catch {
+                std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+            }
+            let count: u64 = 0u64
+            loop {
+                let elem_opt: Option<std.json.Kind> = try {
+                    p.next_elem_kind()?
+                } catch {
+                    std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+                }
+                let ek: std.json.Kind = match elem_opt {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                count += 1u64
+                if count > options.max_batch_len {
+                    fail ParseFail { kind: .BatchTooLarge, at: p.offset() }
+                }
+                if ek is .Object {
+                    let item: IncomingSpanItem = parse_request_object_span_pull(mut p)?
+                    out.push(item)
+                } else {
+                    pull_skip(mut p)?
+                    out.push(IncomingSpanItem.Invalid { id: IdSpan.Null, code: ERR_INVALID_REQUEST })
+                }
+            }
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            if count == 0u64 {
+                fail ParseFail { kind: .BatchEmpty, at: 0u64 }
+            }
+            true
+        },
+        _ => {
+            pull_skip(mut p)?
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            out.push(IncomingSpanItem.Invalid { id: IdSpan.Null, code: ERR_INVALID_REQUEST })
+            false
+        },
+    }
+}
+
+/// Internal reusable-scratch response parser storing `Copy` integer spans (`ResponseSpan`).
+priv fn parse_response_spans_into(
+    src: [u8],
+    options: Options,
+    mut out: Vec<ResponseSpan>,
+) -> bool fails { ParseFail } {
+    out.clear()
+    if src.len() > effective_max_payload(options) {
+        fail ParseFail { kind: .PayloadTooLarge, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    let k: std.json.Kind = pull_peek(p)?
+    match k {
+        .Object => {
+            let rv: ResponseSpan = parse_response_object_span_eof(mut p)?
+            out.push(rv)
+            false
+        },
+        .Array => {
+            try {
+                p.enter_array()?
+            } catch {
+                std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+            }
+            let count: u64 = 0u64
+            let first_invalid: Option<u64> = .None
+            loop {
+                let elem_opt: Option<std.json.Kind> = try {
+                    p.next_elem_kind()?
+                } catch {
+                    std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+                }
+                if elem_opt is .None {
+                    break
+                }
+                count += 1u64
+                if count > options.max_batch_len {
+                    fail ParseFail { kind: .BatchTooLarge, at: p.offset() }
+                }
+                let rv: ResponseSpan = parse_response_object_span_pull(mut p, mut first_invalid)?
+                if first_invalid is .None {
+                    out.push(rv)
+                }
+            }
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            if first_invalid is .Some(at) {
+                out.clear()
+                fail ParseFail { kind: .InvalidResponse, at }
+            }
+            if count == 0u64 {
+                fail ParseFail { kind: .BatchEmpty, at: 0u64 }
+            }
+            true
+        },
+        _ => {
+            pull_skip(mut p)?
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            fail ParseFail { kind: .InvalidResponse, at: 0u64 }
+        },
+    }
+}
+
+priv fn parse_request_span_single(src: [u8], options: Options) -> RequestSpan fails { ParseFail } {
+    if src.len() > effective_max_payload(options) {
+        fail ParseFail { kind: .PayloadTooLarge, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    let k: std.json.Kind = pull_peek(p)?
+    if !(k is .Object) {
+        pull_skip(mut p)?
+        if !p.at_end() {
+            fail ParseFail { kind: .Parse, at: p.offset() }
+        }
+        fail ParseFail { kind: .InvalidRequest, at: 0u64 }
+    }
+    let item: IncomingSpanItem = parse_request_object_span_pull(mut p)?
+    if !p.at_end() {
+        fail ParseFail { kind: .Parse, at: p.offset() }
+    }
+    match item {
+        IncomingSpanItem.Call { call } => call,
+        .Invalid { .. } => fail ParseFail { kind: .InvalidRequest, at: 0u64 },
+    }
+}
+
+/// Zero-allocation parser for a single incoming JSON-RPC 2.0 request or notification object.
+pub fn parse_request_view(src: [u8]) -> RequestView from { src } fails { Error } {
+    parse_request_view_with(src, Options.default())?
+}
+
+/// Zero-allocation parser for a single incoming JSON-RPC 2.0 request or notification with `options`.
+pub fn parse_request_view_with(src: [u8], options: Options) -> RequestView from { src } fails { Error } {
+    let call: RequestSpan = try {
+        parse_request_span_single(src, options)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    let id_view: Option<IdView> = match call.id {
+        .Some(id) => .Some(id_span_to_view(src, id)),
+        .None => .None,
+    }
+    RequestView {
+        id: id_view,
+        method_raw: slice_span(src, call.method_span),
+        params_raw: slice_span(src, call.params_span),
+        has_params: call.has_params,
+    }
+}
+
+/// Parses an owned incoming JSON-RPC 2.0 server payload (single or batch) from UTF-8 text.
+pub fn parse_incoming(text: str) -> Incoming fails { Error } {
+    parse_incoming_bytes_with(text, Options.default())?
+}
+
+/// Parses an owned incoming JSON-RPC 2.0 server payload (single or batch) from raw bytes.
+pub fn parse_incoming_bytes(bytes: [u8]) -> Incoming fails { Error } {
+    parse_incoming_bytes_with(bytes, Options.default())?
+}
+
+/// Parses an owned incoming JSON-RPC 2.0 server payload with explicit `options`.
+pub fn parse_incoming_bytes_with(bytes: [u8], options: Options) -> Incoming fails { Error } {
+    if bytes.len() > effective_max_payload(options) {
+        fail fail_to_error(ParseFail { kind: .PayloadTooLarge, at: 0u64 })
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let k: std.json.Kind = try {
+        pull_peek(p)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    if k is .Object {
+        let sp: IncomingSpanItem = try {
+            let item: IncomingSpanItem = parse_request_object_span_pull(mut p)?
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            item
+        } catch {
+            ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+        }
+        let item: IncomingItem = incoming_view_to_owned(incoming_span_to_view(bytes, sp))?
+        return Incoming.Single { item }
+    }
+    let spans: Vec<IncomingSpanItem> = []
+    let is_batch: bool = try {
+        parse_incoming_spans_into(bytes, options, mut spans)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    if !is_batch {
+        let item: IncomingItem = incoming_view_to_owned(incoming_span_to_view(bytes, spans[0u64]))?
+        return Incoming.Single { item }
+    }
+    let items: Vec<IncomingItem> = Vec.with_capacity<IncomingItem>(spans.len())
+    for sp in spans {
+        items.push(incoming_view_to_owned(incoming_span_to_view(bytes, sp))?)
+    }
+    Incoming.Batch { items }
+}
+
+priv fn incoming_view_to_owned(v: IncomingViewItem) -> IncomingItem fails { Error } {
+    match v {
+        IncomingViewItem.Call { call } => call.to_incoming_item()?,
+        IncomingViewItem.Invalid { id, code } => {
+            let owned_id: Id = id.to_id()?
+            let err: RpcError = if code == ERR_PARSE_ERROR {
+                RpcError.parse_error()
+            } else {
+                RpcError.invalid_request()
+            }
+            IncomingItem.Invalid { id: owned_id, error: err }
+        },
+    }
+}
+
+priv fn parse_response_span_single(src: [u8], options: Options) -> ResponseSpan fails { ParseFail } {
+    if src.len() > effective_max_payload(options) {
+        fail ParseFail { kind: .PayloadTooLarge, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    parse_response_object_span_eof(mut p)?
+}
+
+/// Zero-allocation parser for a single JSON-RPC 2.0 response object.
+pub fn parse_response_view(src: [u8]) -> ResponseView from { src } fails { Error } {
+    parse_response_view_with(src, Options.default())?
+}
+
+/// Zero-allocation parser for a single JSON-RPC 2.0 response object with `options`.
+pub fn parse_response_view_with(src: [u8], options: Options) -> ResponseView from { src } fails { Error } {
+    let sp: ResponseSpan = try {
+        parse_response_span_single(src, options)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    response_span_to_view(src, sp)
+}
+
+/// Parses a single owned `Response` from UTF-8 JSON text.
+pub fn parse_response(text: str) -> Response fails { Error } {
+    parse_response_bytes(text)?
+}
+
+/// Parses a single owned `Response` from raw JSON bytes.
+pub fn parse_response_bytes(bytes: [u8]) -> Response fails { Error } {
+    let rv: ResponseView = parse_response_view(bytes)?
+    rv.to_response()?
+}
+
+/// Parses a single or batched owned `ResponsePacket` from UTF-8 JSON text.
+pub fn parse_response_packet(text: str) -> ResponsePacket fails { Error } {
+    parse_response_packet_bytes_with(text, Options.default())?
+}
+
+/// Parses a single or batched owned `ResponsePacket` from raw JSON bytes.
+pub fn parse_response_packet_bytes(bytes: [u8]) -> ResponsePacket fails { Error } {
+    parse_response_packet_bytes_with(bytes, Options.default())?
+}
+
+/// Parses a single or batched owned `ResponsePacket` with explicit `options`.
+pub fn parse_response_packet_bytes_with(bytes: [u8], options: Options) -> ResponsePacket fails { Error } {
+    if bytes.len() > effective_max_payload(options) {
+        fail fail_to_error(ParseFail { kind: .PayloadTooLarge, at: 0u64 })
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let k: std.json.Kind = try {
+        pull_peek(p)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    if k is .Object {
+        let sp: ResponseSpan = try {
+            parse_response_object_span_eof(mut p)?
+        } catch {
+            ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+        }
+        return ResponsePacket.Single { response: response_span_to_view(bytes, sp).to_response()? }
+    }
+    let spans: Vec<ResponseSpan> = []
+    let is_batch: bool = try {
+        parse_response_spans_into(bytes, options, mut spans)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    if !is_batch {
+        return ResponsePacket.Single { response: response_span_to_view(bytes, spans[0u64]).to_response()? }
+    }
+    let resps: Vec<Response> = Vec.with_capacity<Response>(spans.len())
+    for sp in spans {
+        resps.push(response_span_to_view(bytes, sp).to_response()?)
+    }
+    ResponsePacket.Batch { responses: resps }
+}
+
+/// Parses one bidirectional JSON-RPC 2.0 `Message` (`Request`, `Notification`, or `Response`).
+///
+/// Designed for peers such as LSP servers/clients that both send and receive requests on one stream.
+pub fn parse_message(text: str) -> Message fails { Error } {
+    parse_message_bytes_with(text, Options.default())?
+}
+
+/// Parses one bidirectional JSON-RPC 2.0 `Message` from raw bytes.
+pub fn parse_message_bytes(bytes: [u8]) -> Message fails { Error } {
+    parse_message_bytes_with(bytes, Options.default())?
+}
+
+@derive(Copy)
+priv enum ParsedMsgSpan {
+    Incoming { item: IncomingSpanItem },
+    Resp { resp: ResponseSpan },
+}
+
+priv fn parse_message_span(bytes: [u8], options: Options) -> ParsedMsgSpan fails { ParseFail } {
+    if bytes.len() > effective_max_payload(options) {
+        fail ParseFail { kind: .PayloadTooLarge, at: 0u64 }
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let k: std.json.Kind = pull_peek(p)?
+    if !(k is .Object) {
+        pull_skip(mut p)?
+        if !p.at_end() {
+            fail ParseFail { kind: .Parse, at: p.offset() }
+        }
+        fail ParseFail { kind: .InvalidMessage, at: 0u64 }
+    }
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { at, .. } => fail ParseFail { kind: .Parse, at },
+    }
+    let has_jsonrpc: bool = false
+    let jsonrpc_ok: bool = false
+    let has_id: bool = false
+    let id_valid: bool = true
+    let id_val: IdSpan = IdSpan.Null
+    let has_method: bool = false
+    let method_span: ByteSpan = EMPTY_SPAN
+    let has_params: bool = false
+    let params_span: ByteSpan = EMPTY_SPAN
+    let has_result: bool = false
+    let result_span: ByteSpan = EMPTY_SPAN
+    let has_error: bool = false
+    let err_sp: ErrorObjectSpan = ErrorObjectSpan {
+        valid: false,
+        code: 0i32,
+        message_span: EMPTY_SPAN,
+        data_span: EMPTY_SPAN,
+        has_data: false,
+    }
+    let invalid: bool = false
+
+    loop {
+        let key: KeyKind = pull_next_key(mut p)?
+        match key {
+            .End => break,
+            .Jsonrpc => {
+                if has_jsonrpc {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_jsonrpc = true
+                    if pull_is_version_2_0(mut p)? {
+                        jsonrpc_ok = true
+                    } else {
+                        invalid = true
+                    }
+                }
+            },
+            .Id => {
+                if has_id {
+                    invalid = true
+                    id_valid = false
+                    pull_skip(mut p)?
+                } else {
+                    has_id = true
+                    match parse_id_span_pull(mut p)? {
+                        .Some(iv) => id_val = iv,
+                        .None => {
+                            invalid = true
+                            id_valid = false
+                        },
+                    }
+                }
+            },
+            .Method => {
+                if has_method {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_method = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Str {
+                        method_span = pull_str_span(mut p)?
+                    } else {
+                        invalid = true
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Params => {
+                if has_params {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_params = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if vk is .Array || vk is .Object {
+                        params_span = pull_raw_span(mut p)?
+                    } else {
+                        invalid = true
+                        pull_skip(mut p)?
+                    }
+                }
+            },
+            .Result => {
+                if has_result {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_result = true
+                    result_span = pull_raw_span(mut p)?
+                }
+            },
+            .Error => {
+                if has_error {
+                    invalid = true
+                    pull_skip(mut p)?
+                } else {
+                    has_error = true
+                    err_sp = parse_error_object_span_pull(mut p)?
+                    if !err_sp.valid {
+                        invalid = true
+                    }
+                }
+            },
+            _ => {
+                pull_skip(mut p)?
+            },
+        }
+    }
+    if !p.at_end() {
+        fail ParseFail { kind: .Parse, at: p.offset() }
+    }
+    if !has_jsonrpc || !jsonrpc_ok || invalid {
+        fail ParseFail { kind: .InvalidMessage, at: 0u64 }
+    }
+    if has_method {
+        if has_result || has_error {
+            fail ParseFail { kind: .InvalidMessage, at: 0u64 }
+        }
+        return ParsedMsgSpan.Incoming {
+            item: IncomingSpanItem.Call {
+                call: RequestSpan {
+                    id: if has_id { .Some(id_val) } else { .None },
+                    method_span,
+                    params_span,
+                    has_params,
+                },
+            },
+        }
+    }
+    if has_params || !has_id || !id_valid || has_result == has_error {
+        fail ParseFail { kind: .InvalidMessage, at: 0u64 }
+    }
+    ParsedMsgSpan.Resp {
+        resp: ResponseSpan {
+            id: id_val,
+            is_error: has_error,
+            result_span,
+            error_code: err_sp.code,
+            error_message_span: err_sp.message_span,
+            error_data_span: err_sp.data_span,
+            has_error_data: err_sp.has_data,
+        },
+    }
+}
+
+/// Parses one bidirectional JSON-RPC 2.0 `Message` from raw bytes with explicit `options`.
+pub fn parse_message_bytes_with(bytes: [u8], options: Options) -> Message fails { Error } {
+    let parsed: ParsedMsgSpan = try {
+        parse_message_span(bytes, options)?
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    match parsed {
+        ParsedMsgSpan.Incoming { item } => match incoming_view_to_owned(incoming_span_to_view(bytes, item))? {
+            IncomingItem.Request { request } => Message.Request { request },
+            IncomingItem.Notification { notification } => Message.Notification { notification },
+            IncomingItem.Invalid { .. } => fail invalid_msg_err("invalid JSON-RPC 2.0 message", 0u64),
+        },
+        ParsedMsgSpan.Resp { resp } => Message.Response { response: response_span_to_view(bytes, resp).to_response()? },
+    }
+}
+
+/// Parses one standalone JSON-RPC 2.0 `Id` from raw UTF-8 JSON bytes.
+pub fn parse_id_bytes(bytes: [u8]) -> Id fails { Error } {
+    if bytes.len() > MAX_SAFE_PAYLOAD_BYTES {
+        fail fail_to_error(ParseFail { kind: .PayloadTooLarge, at: 0u64 })
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let id_opt: Option<IdSpan> = try {
+        let got: Option<IdSpan> = parse_id_span_pull(mut p)?
+        if !p.at_end() {
+            fail ParseFail { kind: .Parse, at: p.offset() }
+        }
+        got
+    } catch {
+        ParseFail { kind, at } => fail fail_to_error(ParseFail { kind, at }),
+    }
+    match id_opt {
+        .Some(iv) => id_span_to_view(bytes, iv).to_id()?,
+        .None => fail invalid_req_err("invalid JSON-RPC id", 0u64),
+    }
+}
+
+/// Parses one standalone JSON-RPC 2.0 `Id` from a JSON string slice.
+pub fn parse_id(text: str) -> Id fails { Error } {
+    parse_id_bytes(text)?
+}

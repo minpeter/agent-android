@@ -1,0 +1,893 @@
+/// Color distance & region matching (RGB Euclidean, Redmean, OKLab), normalized NCC/SAD
+/// template matching, Tesseract TSV parsing, hybrid AX/Vision fusion, and Vision DAG execution.
+namespace aa_vision;
+
+// --- Pure-Blood f64 math helpers (full 53-bit IEEE-754 precision) ---
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m >= 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g = 0.5 * (m + 1.0)
+    for _ in 0u32..10u32 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+priv fn cbrt_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0
+    }
+    let neg = x < 0.0
+    let m: f64 = if neg { -x } else { x }
+    let scale: f64 = 1.0
+    while m >= 8.0 {
+        m = m * 0.125
+        scale = scale * 2.0
+    }
+    while m < 0.125 {
+        m = m * 8.0
+        scale = scale * 0.5
+    }
+    let g = 0.5 * (m + 1.0)
+    for _ in 0u32..12u32 {
+        g = (2.0 * g + m / (g * g)) / 3.0
+    }
+    let res = g * scale
+    if neg { -res } else { res }
+}
+
+/// Compute `x^2.4` for `x in [0, 1]` using exact fifth-root Newton-Raphson (`x^2.4 = x^2 * (x^(1/5))^2`).
+priv fn pow24_unit(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    if x >= 1.0 {
+        return 1.0
+    }
+    let g: f64 = 0.7
+    for _ in 0u32..16u32 {
+        let g2 = g * g
+        let g4 = g2 * g2
+        g = (4.0 * g + x / g4) / 5.0
+    }
+    x * x * g * g
+}
+
+// --- Color parsing & perceptual color distances ---
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(h) = hex_nibble(hi) else { return .None }
+    let .Some(l) = hex_nibble(lo) else { return .None }
+    .Some((h << 4) | l)
+}
+
+/// Parse `#RRGGBB`, `RRGGBB`, `0xRRGGBB`, `#RGB`, `r,g,b`, or `rgb(r, g, b)` into `(r, g, b)`.
+pub fn parse_rgb_spec(spec: str) -> Option<(u8, u8, u8)> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let inner = if (trimmed.starts_with("rgb(") || trimmed.starts_with("RGB(")) && trimmed.ends_with(")") {
+        trimmed[4u64..(trimmed.len() - 1)].trim()
+    } else {
+        trimmed
+    }
+
+    if inner.contains(",") {
+        let parts = inner.split(",")
+        if parts.len() != 3 {
+            return .None
+        }
+        let r_res = try { std.num.parse_u64(parts[0].trim())? } catch { _ => return .None }
+        let g_res = try { std.num.parse_u64(parts[1].trim())? } catch { _ => return .None }
+        let b_res = try { std.num.parse_u64(parts[2].trim())? } catch { _ => return .None }
+        if r_res > 255 || g_res > 255 || b_res > 255 {
+            return .None
+        }
+        return .Some((r_res.to_u8(), g_res.to_u8(), b_res.to_u8()))
+    }
+
+    let hex = if inner.starts_with("#") {
+        inner[1u64..inner.len()].clone()
+    } else if inner.starts_with("0x") || inner.starts_with("0X") {
+        inner[2u64..inner.len()].clone()
+    } else {
+        inner
+    }
+
+    if hex.len() == 6 {
+        let .Some(r) = parse_hex_byte(hex.byte(0), hex.byte(1)) else { return .None }
+        let .Some(g) = parse_hex_byte(hex.byte(2), hex.byte(3)) else { return .None }
+        let .Some(b) = parse_hex_byte(hex.byte(4), hex.byte(5)) else { return .None }
+        return .Some((r, g, b))
+    }
+    if hex.len() == 3 {
+        let .Some(r) = hex_nibble(hex.byte(0)) else { return .None }
+        let .Some(g) = hex_nibble(hex.byte(1)) else { return .None }
+        let .Some(b) = hex_nibble(hex.byte(2)) else { return .None }
+        return .Some((r * 17u8, g * 17u8, b * 17u8))
+    }
+    .None
+}
+
+/// Plain Euclidean distance between two sRGB colors.
+pub fn rgb_euclidean_distance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> f64 {
+    let dr = r1.to_f64() - r2.to_f64()
+    let dg = g1.to_f64() - g2.to_f64()
+    let db = b1.to_f64() - b2.to_f64()
+    sqrt_f64(dr * dr + dg * dg + db * db)
+}
+
+/// Redmean weighted perceptual sRGB distance.
+pub fn rgb_redmean_distance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> f64 {
+    let rmean = (r1.to_f64() + r2.to_f64()) / 2.0
+    let dr = r1.to_f64() - r2.to_f64()
+    let dg = g1.to_f64() - g2.to_f64()
+    let db = b1.to_f64() - b2.to_f64()
+    sqrt_f64((2.0 + rmean / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rmean) / 256.0) * db * db)
+}
+
+priv fn srgb_to_linear(c: u8) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        pow24_unit((v + 0.055) / 1.055)
+    }
+}
+
+/// Convert sRGB `(r, g, b)` to OKLab `(L, a, b)`.
+pub fn rgb_to_oklab(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let lr = srgb_to_linear(r)
+    let lg = srgb_to_linear(g)
+    let lb = srgb_to_linear(b)
+    let l = cbrt_f64(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb)
+    let m = cbrt_f64(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb)
+    let s = cbrt_f64(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb)
+    (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+}
+
+/// Euclidean distance between two sRGB colors in OKLab perceptual space.
+pub fn oklab_distance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) -> f64 {
+    let a = rgb_to_oklab(r1, g1, b1)
+    let b = rgb_to_oklab(r2, g2, b2)
+    let dl = a.0 - b.0
+    let da = a.1 - b.1
+    let db = a.2 - b.2
+    sqrt_f64(dl * dl + da * da + db * db)
+}
+
+// --- Color-region & template matching ---
+
+@derive(Copy, Show)
+pub struct TemplateMatch {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    score: f64,
+}
+
+@derive(Copy)
+priv struct ColorComponent {
+    m: TemplateMatch,
+    pixel_count: u64,
+}
+
+/// Find 8-connected regions in `png_bytes` whose RGB Euclidean distance to `(target_r, target_g, target_b)`
+/// is `<= max_dist` and contain at least `min_pixels` pixels, sorted largest-first.
+pub fn match_color_regions_png(
+    png_bytes: [u8],
+    target_r: u8,
+    target_g: u8,
+    target_b: u8,
+    max_dist: f64,
+    min_pixels: u64,
+) -> Vec<TemplateMatch> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if max_dist < 0.0 {
+        fail VisionError.InvalidInput { msg: "max_dist must be non-negative" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "match_color_regions_png decode")
+    }
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let total = wu * hu
+    let visited: Vec<u8> = Vec.filled(total, 0u8)
+    let mask: Vec<u8> = Vec.filled(total, 0u8)
+    let dists: Vec<f64> = Vec.filled(total, 0.0)
+
+    let max_d2 = max_dist * max_dist
+    for p in 0u64..total {
+        let off = p * 4
+        let dr = img.pixels[off].to_f64() - target_r.to_f64()
+        let dg = img.pixels[off + 1].to_f64() - target_g.to_f64()
+        let db = img.pixels[off + 2].to_f64() - target_b.to_f64()
+        let d2 = dr * dr + dg * dg + db * db
+        if d2 <= max_d2 {
+            mask[p] = 1u8
+            dists[p] = sqrt_f64(d2)
+        }
+    }
+
+    let comps: Vec<ColorComponent> = []
+    let stack: Vec<u64> = []
+    let min_req = if min_pixels < 1 { 1u64 } else { min_pixels }
+
+    for start in 0u64..total {
+        if mask[start] == 0u8 || visited[start] != 0u8 {
+            continue
+        }
+        visited[start] = 1u8
+        stack.clear()
+        stack.push(start)
+
+        let min_x = start % wu
+        let max_x = min_x
+        let min_y = start / wu
+        let max_y = min_y
+        let count: u64 = 0
+        let dist_sum: f64 = 0.0
+
+        while stack.len() > 0 {
+            let cur = try { stack.pop()? } catch { _ => break }
+            let cx = cur % wu
+            let cy = cur / wu
+            count += 1
+            dist_sum += dists[cur]
+            if cx < min_x { min_x = cx }
+            if cx > max_x { max_x = cx }
+            if cy < min_y { min_y = cy }
+            if cy > max_y { max_y = cy }
+
+            let dy_start = if cy > 0 { cy - 1 } else { 0u64 }
+            let dy_end = if cy + 1 < hu { cy + 1 } else { hu - 1 }
+            let dx_start = if cx > 0 { cx - 1 } else { 0u64 }
+            let dx_end = if cx + 1 < wu { cx + 1 } else { wu - 1 }
+
+            let ny = dy_start
+            while ny <= dy_end {
+                let nx = dx_start
+                while nx <= dx_end {
+                    let ni = ny * wu + nx
+                    if mask[ni] != 0u8 && visited[ni] == 0u8 {
+                        visited[ni] = 1u8
+                        stack.push(ni)
+                    }
+                    nx += 1
+                }
+                ny += 1
+            }
+        }
+
+        if count >= min_req {
+            let avg_d = dist_sum / count.to_f64()
+            let score = if max_dist <= 0.0 {
+                1.0
+            } else {
+                std.f64.max(0.0, std.f64.min(1.0, 1.0 - avg_d / (max_dist + 1.0)))
+            }
+            comps.push(ColorComponent {
+                m: TemplateMatch {
+                    x: min_x.to_u32(),
+                    y: min_y.to_u32(),
+                    width: (max_x - min_x + 1).to_u32(),
+                    height: (max_y - min_y + 1).to_u32(),
+                    score,
+                },
+                pixel_count: count,
+            })
+        }
+    }
+
+    comps.sort_by({ (a: ColorComponent, b: ColorComponent) -> std.Ordering =>
+        if a.pixel_count > b.pixel_count { .Less }
+        else if a.pixel_count < b.pixel_count { .Greater }
+        else if a.m.y < b.m.y { .Less }
+        else if a.m.y > b.m.y { .Greater }
+        else if a.m.x < b.m.x { .Less }
+        else if a.m.x > b.m.x { .Greater }
+        else { .Equal }
+    })
+
+    let out: Vec<TemplateMatch> = Vec.with_capacity(comps.len())
+    for c in comps {
+        out.push(c.m)
+    }
+    out
+}
+
+priv fn score_patch_ncc(
+    hay: [u8],
+    hw: u64,
+    needle: [u8],
+    nw: u64,
+    nh: u64,
+    ox: u64,
+    oy: u64,
+    n_mean_r: f64,
+    n_mean_g: f64,
+    n_mean_b: f64,
+    n_energy: f64,
+    n_count: u64,
+) -> f64 {
+    if n_count == 0 {
+        return 0.0
+    }
+    if n_energy < 1e-6 {
+        // Solid-color template fallback: 1.0 - MSE / 255^2
+        let se = 0.0
+        for ny in 0u64..nh {
+            let h_row = (oy + ny) * hw
+            let n_row = ny * nw
+            for nx in 0u64..nw {
+                let ni = (n_row + nx) * 4
+                if needle[ni + 3] < 128u8 {
+                    continue
+                }
+                let hi = (h_row + ox + nx) * 4
+                let dr = hay[hi].to_f64() - needle[ni].to_f64()
+                let dg = hay[hi + 1].to_f64() - needle[ni + 1].to_f64()
+                let db = hay[hi + 2].to_f64() - needle[ni + 2].to_f64()
+                se += dr * dr + dg * dg + db * db
+            }
+        }
+        let mse = se / (3.0 * n_count.to_f64())
+        return std.f64.max(0.0, 1.0 - mse / (255.0 * 255.0))
+    }
+
+    // Compute haystack patch channel means over masked pixels
+    let sum_r = 0.0
+    let sum_g = 0.0
+    let sum_b = 0.0
+    for ny in 0u64..nh {
+        let h_row = (oy + ny) * hw
+        let n_row = ny * nw
+        for nx in 0u64..nw {
+            let ni = (n_row + nx) * 4
+            if needle[ni + 3] < 128u8 {
+                continue
+            }
+            let hi = (h_row + ox + nx) * 4
+            sum_r += hay[hi].to_f64()
+            sum_g += hay[hi + 1].to_f64()
+            sum_b += hay[hi + 2].to_f64()
+        }
+    }
+    let inv_n = 1.0 / n_count.to_f64()
+    let h_mean_r = sum_r * inv_n
+    let h_mean_g = sum_g * inv_n
+    let h_mean_b = sum_b * inv_n
+
+    let dot = 0.0
+    let h_energy = 0.0
+    for ny in 0u64..nh {
+        let h_row = (oy + ny) * hw
+        let n_row = ny * nw
+        for nx in 0u64..nw {
+            let ni = (n_row + nx) * 4
+            if needle[ni + 3] < 128u8 {
+                continue
+            }
+            let hi = (h_row + ox + nx) * 4
+            let hr = hay[hi].to_f64() - h_mean_r
+            let hg = hay[hi + 1].to_f64() - h_mean_g
+            let hb = hay[hi + 2].to_f64() - h_mean_b
+            let nr = needle[ni].to_f64() - n_mean_r
+            let ng = needle[ni + 1].to_f64() - n_mean_g
+            let nb = needle[ni + 2].to_f64() - n_mean_b
+            dot += hr * nr + hg * ng + hb * nb
+            h_energy += hr * hr + hg * hg + hb * hb
+        }
+    }
+    if h_energy < 1e-6 {
+        return 0.0
+    }
+    dot / sqrt_f64(h_energy * n_energy)
+}
+
+/// Normalized Cross-Correlation (NCC) template matcher with alpha-mask support and solid-color MSE fallback.
+pub fn match_template_png(haystack_png: [u8], needle_png: [u8], min_score: f64) -> Option<TemplateMatch> fails { VisionError } {
+    if haystack_png.len() == 0 || needle_png.len() == 0 {
+        fail VisionError.InvalidInput { msg: "haystack and needle PNG must be non-empty" }
+    }
+    let caps = image.Caps.default()
+    let hay = try { image.decode(haystack_png, caps)? } catch {
+        err => fail map_image_error(err, "match_template_png decode haystack")
+    }
+    let needle = try { image.decode(needle_png, caps)? } catch {
+        err => fail map_image_error(err, "match_template_png decode needle")
+    }
+    if needle.w == 0 || needle.h == 0 || needle.w > hay.w || needle.h > hay.h {
+        return .None
+    }
+
+    let hw = hay.w.to_u64()
+    let hh = hay.h.to_u64()
+    let nw = needle.w.to_u64()
+    let nh = needle.h.to_u64()
+    let hay_px = hay.pixels.view_of()
+    let ned_px = needle.pixels.view_of()
+
+    // Precompute needle channel means and centered energy over opaque pixels (alpha >= 128).
+    let n_count: u64 = 0
+    let nr_sum = 0.0
+    let ng_sum = 0.0
+    let nb_sum = 0.0
+    for p in 0u64..(nw * nh) {
+        let i = p * 4
+        if ned_px[i + 3] >= 128u8 {
+            nr_sum += ned_px[i].to_f64()
+            ng_sum += ned_px[i + 1].to_f64()
+            nb_sum += ned_px[i + 2].to_f64()
+            n_count += 1
+        }
+    }
+    if n_count == 0 {
+        return .None
+    }
+    let n_mean_r = nr_sum / n_count.to_f64()
+    let n_mean_g = ng_sum / n_count.to_f64()
+    let n_mean_b = nb_sum / n_count.to_f64()
+    let n_energy = 0.0
+    for p in 0u64..(nw * nh) {
+        let i = p * 4
+        if ned_px[i + 3] >= 128u8 {
+            let dr = ned_px[i].to_f64() - n_mean_r
+            let dg = ned_px[i + 1].to_f64() - n_mean_g
+            let db = ned_px[i + 2].to_f64() - n_mean_b
+            n_energy += dr * dr + dg * dg + db * db
+        }
+    }
+
+    let max_ox = hw - nw
+    let max_oy = hh - nh
+    let step: u64 = if (max_ox + 1) * (max_oy + 1) > 4096 { 2u64 } else { 1u64 }
+
+    let best_score = -2.0
+    let best_x: u64 = 0
+    let best_y: u64 = 0
+
+    let oy: u64 = 0
+    while oy <= max_oy {
+        let ox: u64 = 0
+        while ox <= max_ox {
+            let sc = score_patch_ncc(
+                hay_px, hw, ned_px, nw, nh, ox, oy,
+                n_mean_r, n_mean_g, n_mean_b, n_energy, n_count,
+            )
+            if sc > best_score {
+                best_score = sc
+                best_x = ox
+                best_y = oy
+            }
+            ox += step
+        }
+        oy += step
+    }
+
+    if step > 1 {
+        let rx0 = if best_x > step { best_x - step } else { 0u64 }
+        let ry0 = if best_y > step { best_y - step } else { 0u64 }
+        let rx1 = std.num.min<u64>(max_ox, best_x + step)
+        let ry1 = std.num.min<u64>(max_oy, best_y + step)
+        let ry = ry0
+        while ry <= ry1 {
+            let rx = rx0
+            while rx <= rx1 {
+                let sc = score_patch_ncc(
+                    hay_px, hw, ned_px, nw, nh, rx, ry,
+                    n_mean_r, n_mean_g, n_mean_b, n_energy, n_count,
+                )
+                if sc > best_score {
+                    best_score = sc
+                    best_x = rx
+                    best_y = ry
+                }
+                rx += 1
+            }
+            ry += 1
+        }
+    }
+
+    if best_score >= min_score {
+        .Some(TemplateMatch {
+            x: best_x.to_u32(),
+            y: best_y.to_u32(),
+            width: needle.w,
+            height: needle.h,
+            score: best_score,
+        })
+    } else {
+        .None
+    }
+}
+
+// --- OCR TSV parsing & AX/Vision fusion ---
+
+priv struct TsvLineGroup {
+    key: str,
+    words: Vec<str>,
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+    conf_sum: f64,
+    conf_n: u64,
+}
+
+/// Parse Tesseract TSV (`level\tpage\tblock\tpar\tline\tword\tleft\ttop\twidth\theight\tconf\ttext`),
+/// grouping words on the same `(page, block, par, line)` into line-level `UiElement`s.
+pub fn parse_tesseract_tsv(tsv: str, img_w: u32, img_h: u32) -> Vec<UiElement> {
+    let lines = tsv.lines()
+    let groups: Vec<TsvLineGroup> = []
+    let key_to_idx: Map<str, u64> = Map.new()
+
+    for line_idx in 0u64..lines.len() {
+        let line = lines[line_idx]
+        if line_idx == 0 && line.starts_with("level") {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 12 {
+            continue
+        }
+        let word = cols[11].trim()
+        if word.is_empty() {
+            continue
+        }
+        let conf = try { std.num.parse_f64(cols[10].trim())? } catch { _ => -1.0 }
+        if conf < 0.0 {
+            continue
+        }
+        let left = try { std.num.parse_i64(cols[6].trim())? } catch { _ => 0i64 }
+        let top = try { std.num.parse_i64(cols[7].trim())? } catch { _ => 0i64 }
+        let width = try { std.num.parse_i64(cols[8].trim())? } catch { _ => 0i64 }
+        let height = try { std.num.parse_i64(cols[9].trim())? } catch { _ => 0i64 }
+        if width <= 0 || height <= 0 {
+            continue
+        }
+        let x1 = if img_w > 0 { std.num.clamp<i64>(left, 0i64, img_w.to_i64()) } else { left }
+        let y1 = if img_h > 0 { std.num.clamp<i64>(top, 0i64, img_h.to_i64()) } else { top }
+        let x2 = if img_w > 0 { std.num.clamp<i64>(left + width, 0i64, img_w.to_i64()) } else { left + width }
+        let y2 = if img_h > 0 { std.num.clamp<i64>(top + height, 0i64, img_h.to_i64()) } else { top + height }
+        if x2 <= x1 || y2 <= y1 {
+            continue
+        }
+
+        let key = "${cols[1].trim()}:${cols[2].trim()}:${cols[3].trim()}:${cols[4].trim()}"
+        if key_to_idx.lookup(key) is .Some(gi) {
+            groups[gi].words.push(move word)
+            if x1 < groups[gi].x1 { groups[gi].x1 = x1 }
+            if y1 < groups[gi].y1 { groups[gi].y1 = y1 }
+            if x2 > groups[gi].x2 { groups[gi].x2 = x2 }
+            if y2 > groups[gi].y2 { groups[gi].y2 = y2 }
+            groups[gi].conf_sum += conf
+            groups[gi].conf_n += 1
+        } else {
+            let new_idx = groups.len()
+            let ws: Vec<str> = []
+            ws.push(move word)
+            key_to_idx.insert(key.clone(), new_idx)
+            groups.push(TsvLineGroup {
+                key,
+                words: move ws,
+                x1,
+                y1,
+                x2,
+                y2,
+                conf_sum: conf,
+                conf_n: 1u64,
+            })
+        }
+    }
+
+    let out: Vec<UiElement> = Vec.with_capacity(groups.len())
+    for i in 0u64..groups.len() {
+        let g = groups[i]
+        let joined = std.text.join(g.words, " ")
+        let avg_unit = if g.conf_n > 0 {
+            let u = (g.conf_sum / g.conf_n.to_f64()) / 100.0
+            let clamped = std.f64.max(0.0, std.f64.min(1.0, u))
+            (clamped * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        }
+        out.push(UiElement {
+            ref_id: "@e${i + 1}",
+            label: joined.clone(),
+            role: "text",
+            bounds: BBox { x: g.x1, y: g.y1, width: g.x2 - g.x1, height: g.y2 - g.y1 },
+            source: "ocr",
+            confidence: avg_unit,
+            clickable: true,
+            enabled: true,
+            text: move joined,
+        })
+    }
+    out
+}
+
+/// Fuse Accessibility elements with Vision/OCR detections (`IoU >= iou_threshold` deduplicates,
+/// preserving AX metadata whenever both overlap) and re-number `@e1..@eN`.
+pub fn fuse_ax_and_vision(ax: [UiElement], vision: [UiElement], iou_threshold: f64) -> Vec<UiElement> {
+    let fused: Vec<UiElement> = Vec.with_capacity(ax.len() + vision.len())
+    for a in ax {
+        fused.push(a.clone())
+    }
+    for v in vision {
+        let overlaps = false
+        for a in ax {
+            if BBox.iou(a.bounds, v.bounds) >= iou_threshold {
+                overlaps = true
+                break
+            }
+        }
+        if !overlaps {
+            fused.push(v.clone())
+        }
+    }
+    for i in 0u64..fused.len() {
+        fused[i].ref_id = "@e${i + 1}"
+    }
+    fused
+}
+
+/// Select the best matching `UiElement` for `query` (case-insensitive exact > prefix > substring,
+/// breaking ties by higher confidence, clickable preference, and tighter label length).
+pub fn select_best_vision_candidate(elements: [UiElement], query: str) -> Option<UiElement> {
+    let q = ascii_lower(query.trim())
+    if q.is_empty() {
+        return .None
+    }
+    let has_best = false
+    let best_idx: u64 = 0
+    let best_tier: u32 = 0
+    let best_score: f64 = -1.0
+
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let lbl = ascii_lower(effective_label(el))
+        if lbl.is_empty() {
+            continue
+        }
+        let tier: u32 = if lbl == q {
+            3u32
+        } else if lbl.starts_with(q) {
+            2u32
+        } else if lbl.contains(q) {
+            1u32
+        } else {
+            0u32
+        }
+        if tier == 0 {
+            continue
+        }
+        let clk_bonus = if el.clickable { 0.05 } else { 0.0 }
+        let len_penalty = (lbl.len().to_f64() - q.len().to_f64()) * 0.001
+        let score = el.confidence + clk_bonus - len_penalty
+        if !has_best || tier > best_tier || (tier == best_tier && score > best_score) {
+            has_best = true
+            best_idx = i
+            best_tier = tier
+            best_score = score
+        }
+    }
+
+    if has_best {
+        .Some(elements[best_idx].clone())
+    } else {
+        .None
+    }
+}
+
+// --- Vision DAG execution ---
+
+@derive(Eq, Show)
+pub enum RecognitionSpec {
+    TextContains { needle: str }
+    RoleEquals { role: str }
+    Always
+}
+
+@derive(Eq, Show)
+pub enum DagAction {
+    TapMatch
+    Back
+    StopSuccess
+    StopFail { reason: str }
+}
+
+@derive(Show)
+pub struct VisionNode {
+    id: str,
+    recognition: RecognitionSpec,
+    action: DagAction,
+    next_on_match: str = "",
+    next_on_miss: str = "",
+}
+
+@derive(Show)
+pub struct VisionDag {
+    entry: str,
+    nodes: Vec<VisionNode>,
+    max_steps: u64 = 16,
+}
+
+@derive(Eq, Show)
+pub struct DagTraceEntry {
+    step: u64,
+    node_id: str,
+    matched: bool,
+    matched_ref: str,
+    action_taken: str,
+}
+
+@derive(Show)
+pub struct DagRunResult {
+    succeeded: bool,
+    steps: u64,
+    terminal_node: str,
+    trace: Vec<DagTraceEntry>,
+}
+
+priv fn find_dag_node(nodes: [VisionNode], id: str) -> Option<u64> {
+    for i in 0u64..nodes.len() {
+        if nodes[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn eval_recognition(spec: RecognitionSpec, elements: [UiElement]) -> (bool, str) {
+    match spec {
+        .Always => {
+            let r = if elements.len() > 0 { elements[0].ref_id.clone() } else { "" }
+            (true, move r)
+        },
+        .TextContains { needle } => {
+            let n = ascii_lower(needle.trim())
+            if n.is_empty() {
+                return (false, "")
+            }
+            for el in elements {
+                let lbl = ascii_lower(effective_label(el))
+                if lbl.contains(n) {
+                    return (true, el.ref_id.clone())
+                }
+            }
+            (false, "")
+        },
+        .RoleEquals { role } => {
+            let target = ascii_lower(role.trim())
+            for el in elements {
+                if ascii_lower(el.role.trim()) == target {
+                    return (true, el.ref_id.clone())
+                }
+            }
+            (false, "")
+        },
+    }
+}
+
+priv fn dag_action_name(action: DagAction) -> str {
+    match action {
+        .TapMatch => "tap_match",
+        .Back => "back",
+        .StopSuccess => "stop_success",
+        .StopFail { reason } => "stop_fail:${reason}",
+    }
+}
+
+/// Deterministically execute a `VisionDag` over a snapshot of `UiElement`s with bounded `max_steps`.
+pub fn execute_vision_dag(dag: VisionDag, elements: [UiElement]) -> DagRunResult {
+    let trace: Vec<DagTraceEntry> = []
+    let current = dag.entry.clone()
+    let step: u64 = 0
+    let last_node: str = ""
+
+    while step < dag.max_steps && !current.is_empty() {
+        let .Some(ni) = find_dag_node(dag.nodes.view_of(), current) else {
+            return DagRunResult {
+                succeeded: false,
+                steps: step,
+                terminal_node: move current,
+                trace: move trace,
+            }
+        }
+        let node = dag.nodes[ni]
+        step += 1
+        last_node = node.id.clone()
+        let (matched, matched_ref) = eval_recognition(node.recognition, elements)
+        let action_taken = if matched { dag_action_name(node.action) } else { "miss" }
+
+        trace.push(DagTraceEntry {
+            step,
+            node_id: node.id.clone(),
+            matched,
+            matched_ref: move matched_ref,
+            action_taken: move action_taken,
+        })
+
+        if matched {
+            match node.action {
+                .StopSuccess => {
+                    return DagRunResult {
+                        succeeded: true,
+                        steps: step,
+                        terminal_node: node.id.clone(),
+                        trace: move trace,
+                    }
+                },
+                .StopFail { .. } => {
+                    return DagRunResult {
+                        succeeded: false,
+                        steps: step,
+                        terminal_node: node.id.clone(),
+                        trace: move trace,
+                    }
+                },
+                .TapMatch | .Back => {
+                    if node.next_on_match.is_empty() {
+                        return DagRunResult {
+                            succeeded: true,
+                            steps: step,
+                            terminal_node: node.id.clone(),
+                            trace: move trace,
+                        }
+                    }
+                    current = node.next_on_match.clone()
+                },
+            }
+        } else {
+            if node.next_on_miss.is_empty() {
+                return DagRunResult {
+                    succeeded: false,
+                    steps: step,
+                    terminal_node: node.id.clone(),
+                    trace: move trace,
+                }
+            }
+            current = node.next_on_miss.clone()
+        }
+    }
+
+    DagRunResult {
+        succeeded: false,
+        steps: step,
+        terminal_node: move last_node,
+        trace: move trace,
+    }
+}

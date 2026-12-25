@@ -1,0 +1,574 @@
+/// SigLIP 2 INT8 (strictly Apache-2.0) zero-shot icon semantics spec, NCHW f32 preprocessing,
+/// L2 normalization, cosine similarity & logit scaling, lazy-`dlopen` ONNX session wrapper,
+/// semantic region ranking, and prototype matching for `aa_vision`.
+namespace aa_vision;
+
+pub const SIGLIP2_MODEL_ID: str = "onnx-community/siglip2-base-patch16-224-ONNX"
+pub const SIGLIP2_VISION_INT8_FILENAME: str = "icon_cls/siglip2_vision_int8.onnx"
+pub const SIGLIP2_PROTOTYPES_FILENAME: str = "icon_cls/siglip2_icon_prototypes.json"
+pub const SIGLIP2_LICENSE: str = "Apache-2.0"
+pub const SIGLIP2_ENCODER_ID: str = "siglip2-base-patch16-224-int8"
+pub const SIGLIP2_INPUT_SIZE: u32 = 224u32
+pub const SIGLIP2_EMBED_DIM: u64 = 768u64
+pub const SIGLIP2_APPROX_SIZE_MIB: f64 = 90.2
+pub const SIGLIP2_DEFAULT_MIN_SIM: f64 = 0.22
+pub const SIGLIP2_DEFAULT_MIN_MARGIN: f64 = 0.02
+pub const SIGLIP2_REJECT_PREFIX: str = "__reject"
+pub const SIGLIP2_DEFAULT_LOGIT_SCALE: f64 = 10.0
+pub const SIGLIP2_DEFAULT_LOGIT_BIAS: f64 = -10.0
+pub const SIGLIP2_PAD_RATIO: f64 = 0.15
+
+// ---------------------------------------------------------------------------
+// Private helpers (uniquely prefixed `siglip_`)
+// ---------------------------------------------------------------------------
+
+priv fn siglip_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m >= 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g = 0.5 * (m + 1.0)
+    for _ in 0u32..10u32 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+priv fn siglip_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn siglip_sigmoid(x: f64) -> f64 {
+    let clamped = std.f64.clamp(x, -40.0, 40.0)
+    1.0 / (1.0 + std.f64.exp(-clamped))
+}
+
+priv fn siglip_sample_bilinear(img: image.Image, fx: f64, fy: f64) -> (f64, f64, f64) {
+    let max_x = (img.w - 1u32).to_f64()
+    let max_y = (img.h - 1u32).to_f64()
+    let cx = std.f64.clamp(fx, 0.0, max_x)
+    let cy = std.f64.clamp(fy, 0.0, max_y)
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let x1 = if x0 + 1 < img.w.to_u64() { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < img.h.to_u64() { y0 + 1 } else { y0 }
+    let tx = cx - x0.to_f64()
+    let ty = cy - y0.to_f64()
+    let w = img.w.to_u64()
+
+    let i00 = (y0 * w + x0) * 4
+    let i10 = (y0 * w + x1) * 4
+    let i01 = (y1 * w + x0) * 4
+    let i11 = (y1 * w + x1) * 4
+
+    let w00 = (1.0 - tx) * (1.0 - ty)
+    let w10 = tx * (1.0 - ty)
+    let w01 = (1.0 - tx) * ty
+    let w11 = tx * ty
+
+    let r = img.pixels[i00].to_f64() * w00
+        + img.pixels[i10].to_f64() * w10
+        + img.pixels[i01].to_f64() * w01
+        + img.pixels[i11].to_f64() * w11
+    let g = img.pixels[i00 + 1].to_f64() * w00
+        + img.pixels[i10 + 1].to_f64() * w10
+        + img.pixels[i01 + 1].to_f64() * w01
+        + img.pixels[i11 + 1].to_f64() * w11
+    let b = img.pixels[i00 + 2].to_f64() * w00
+        + img.pixels[i10 + 2].to_f64() * w10
+        + img.pixels[i01 + 2].to_f64() * w01
+        + img.pixels[i11 + 2].to_f64() * w11
+    (r, g, b)
+}
+
+// ---------------------------------------------------------------------------
+// Model Spec, Filenames, License Gate & Runtime Status
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct SiglipModelSpec {
+    pub model_id: str,
+    pub encoder_id: str,
+    pub vision_onnx_relpath: str,
+    pub prototypes_relpath: str,
+    pub license: str,
+    pub input_size: u32,
+    pub embed_dim: u64,
+    pub approx_size_mib: f64,
+    pub normalization: str,
+}
+
+@derive(Eq, Show)
+pub struct SiglipRuntimeStatus {
+    pub model_id: str,
+    pub license: str,
+    pub vision_onnx_ready: bool,
+    pub prototypes_ready: bool,
+    pub active_backend: str,
+    pub vision_onnx_path: str,
+    pub prototypes_path: str,
+}
+
+@derive(Show)
+pub struct SiglipConfig {
+    pub input_size: u32 = SIGLIP2_INPUT_SIZE,
+    pub embed_dim: u64 = SIGLIP2_EMBED_DIM,
+    pub mean_r: f64 = 0.5,
+    pub mean_g: f64 = 0.5,
+    pub mean_b: f64 = 0.5,
+    pub std_r: f64 = 0.5,
+    pub std_g: f64 = 0.5,
+    pub std_b: f64 = 0.5,
+    pub pad_ratio: f64 = SIGLIP2_PAD_RATIO,
+    pub min_sim: f64 = SIGLIP2_DEFAULT_MIN_SIM,
+    pub min_margin: f64 = SIGLIP2_DEFAULT_MIN_MARGIN,
+    pub logit_scale: f64 = SIGLIP2_DEFAULT_LOGIT_SCALE,
+    pub logit_bias: f64 = SIGLIP2_DEFAULT_LOGIT_BIAS,
+    pub input_name: str = "pixel_values",
+    pub output_name: str = "image_embeds",
+    pub intra_threads: u32 = 4u32,
+}
+
+/// Return the canonical Apache-2.0 SigLIP 2 INT8 model specification.
+pub fn siglip2_int8_model_spec() -> SiglipModelSpec {
+    SiglipModelSpec {
+        model_id: SIGLIP2_MODEL_ID,
+        encoder_id: SIGLIP2_ENCODER_ID,
+        vision_onnx_relpath: SIGLIP2_VISION_INT8_FILENAME,
+        prototypes_relpath: SIGLIP2_PROTOTYPES_FILENAME,
+        license: SIGLIP2_LICENSE,
+        input_size: SIGLIP2_INPUT_SIZE,
+        embed_dim: SIGLIP2_EMBED_DIM,
+        approx_size_mib: SIGLIP2_APPROX_SIZE_MIB,
+        normalization: "[-1, 1] (mean=0.5, std=0.5)",
+    }
+}
+
+/// Return `(vision_onnx_relpath, prototypes_relpath)` for SigLIP 2 INT8.
+pub fn siglip_model_filenames() -> (str, str) {
+    (SIGLIP2_VISION_INT8_FILENAME, SIGLIP2_PROTOTYPES_FILENAME)
+}
+
+/// Verify that a model license is permissive and commercially usable (strictly rejecting
+/// `apple-amlr`, non-commercial, and copyleft licenses).
+pub fn is_permissive_siglip_license(license: str) -> bool {
+    let low = siglip_ascii_lower(license.trim())
+    if low.is_empty()
+        || low.contains("apple-amlr")
+        || low.contains("amlr")
+        || low.contains("non-commercial")
+        || low.contains("nc-")
+        || low.contains("gpl")
+    {
+        return false
+    }
+    low == "apache-2.0"
+        || low == "mit"
+        || low == "bsd-3-clause"
+        || low == "bsd-2-clause"
+        || low == "isc"
+        || low == "cc0-1.0"
+}
+
+/// Inspect SigLIP 2 INT8 model installation status without loading model weights.
+pub fn siglip2_status(model_dir: str) -> SiglipRuntimeStatus needs { std.sys.Fs, aa_ffi.Native } {
+    let base = if model_dir.ends_with("/") { model_dir.clone() } else { "${model_dir}/" }
+    let onnx_path = "${base}${SIGLIP2_VISION_INT8_FILENAME}"
+    let proto_path = "${base}${SIGLIP2_PROTOTYPES_FILENAME}"
+    let vision_onnx_ready = try { std.sys.Fs.exists(onnx_path)? } catch { _ => false }
+    let prototypes_ready = try { std.sys.Fs.exists(proto_path)? } catch { _ => false }
+    let ort_ready = !onnx_runtime_version().is_empty()
+    let active_backend = if ort_ready && vision_onnx_ready && prototypes_ready {
+        "siglip2_int8_onnx"
+    } else {
+        "offline_procedural_fallback"
+    }
+    SiglipRuntimeStatus {
+        model_id: SIGLIP2_MODEL_ID,
+        license: SIGLIP2_LICENSE,
+        vision_onnx_ready,
+        prototypes_ready,
+        active_backend,
+        vision_onnx_path: onnx_path,
+        prototypes_path: proto_path,
+    }
+}
+
+/// Canonical bilingual mobile UI icon label bank plus negative rejection classes.
+pub fn siglip_canonical_icon_labels() -> Vec<str> {
+    [
+        "back", "forward", "close", "search", "settings", "home", "hamburger",
+        "more_vert", "more_horiz", "share", "send", "trash", "edit", "plus",
+        "minus", "check", "refresh", "star", "heart", "bookmark", "bell",
+        "camera", "mic", "cart", "lock", "filter", "play", "pause", "phone",
+        "message", "profile", "location", "download", "copy", "qr_code", "eye",
+        "calendar", "clock",
+        "__reject_photo", "__reject_avatar", "__reject_plain_text",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Preprocessing (Context-Padded Crop -> Bilinear Resize -> NCHW f32 [-1, 1])
+// ---------------------------------------------------------------------------
+
+/// Crop `bounds` from `img` with optional context padding (`cfg.pad_ratio`), bilinearly
+/// resize to `cfg.input_size x cfg.input_size`, and pack into contiguous NCHW
+/// `[1, 3, H, W]` `f32` normalized by `(px / 255.0 - mean) / std` (`[-1.0, 1.0]` by default).
+pub fn siglip_preprocess_crop(
+    img: image.Image,
+    bounds: BBox,
+    cfg: SiglipConfig,
+) -> Vec<f32> fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidInput { msg: "SigLIP input image has zero dimensions." }
+    }
+    if cfg.input_size == 0u32 {
+        fail VisionError.InvalidInput { msg: "SigLIP input_size must be > 0." }
+    }
+    let wi = img.w.to_i64()
+    let hi = img.h.to_i64()
+
+    let use_box = if bounds.width > 0 && bounds.height > 0 {
+        bounds
+    } else {
+        BBox.new(0i64, 0i64, wi, hi)
+    }
+
+    let pad_ratio = if cfg.pad_ratio.is_finite() && cfg.pad_ratio > 0.0 {
+        std.f64.clamp(cfg.pad_ratio, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let pad_x = (use_box.width.to_f64() * pad_ratio).round().to_i64()
+    let pad_y = (use_box.height.to_f64() * pad_ratio).round().to_i64()
+
+    let x0 = std.num.clamp<i64>(use_box.x - pad_x, 0i64, wi - 1)
+    let y0 = std.num.clamp<i64>(use_box.y - pad_y, 0i64, hi - 1)
+    let x1 = std.num.clamp<i64>(use_box.x2() + pad_x, x0 + 1, wi)
+    let y1 = std.num.clamp<i64>(use_box.y2() + pad_y, y0 + 1, hi)
+    let cw = (x1 - x0).to_f64()
+    let ch = (y1 - y0).to_f64()
+
+    let dst = cfg.input_size.to_u64()
+    let plane = dst * dst
+    let out: Vec<f32> = Vec.filled(3 * plane, 0.0f32)
+    let std_r = if cfg.std_r > 1e-6 { cfg.std_r } else { 0.5 }
+    let std_g = if cfg.std_g > 1e-6 { cfg.std_g } else { 0.5 }
+    let std_b = if cfg.std_b > 1e-6 { cfg.std_b } else { 0.5 }
+
+    let sx = cw / dst.to_f64()
+    let sy = ch / dst.to_f64()
+
+    for dy in 0u64..dst {
+        let fy = y0.to_f64() + (dy.to_f64() + 0.5) * sy - 0.5
+        let row_off = dy * dst
+        for dx in 0u64..dst {
+            let fx = x0.to_f64() + (dx.to_f64() + 0.5) * sx - 0.5
+            let (rf, gf, bf) = siglip_sample_bilinear(img, fx, fy)
+            let idx = row_off + dx
+            out[idx] = ((rf / 255.0 - cfg.mean_r) / std_r).to_f32()
+            out[plane + idx] = ((gf / 255.0 - cfg.mean_g) / std_g).to_f32()
+            out[2 * plane + idx] = ((bf / 255.0 - cfg.mean_b) / std_b).to_f32()
+        }
+    }
+    out
+}
+
+/// Pack an `f32` slice into little-endian bytes for `OnnxSession.run_f32`.
+pub fn siglip_f32_to_le_bytes(vals: [f32]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals {
+        buf.push_u32_le(v.to_bits())
+    }
+    buf.into_vec()
+}
+
+/// Unpack little-endian IEEE-754 `f32` bytes returned by `OnnxSession.run_f32`.
+pub fn siglip_le_bytes_to_f32(bytes: [u8]) -> Vec<f32> {
+    let n = bytes.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let bits = std.bytes.load_u32_le(bytes, i * 4)
+        out.push(std.f32.from_bits(bits))
+    }
+    out
+}
+
+/// Convenience helper returning the LE `f32` NCHW byte tensor directly for ONNX Runtime.
+pub fn siglip_preprocess_crop_bytes(
+    img: image.Image,
+    bounds: BBox,
+    cfg: SiglipConfig,
+) -> Vec<u8> fails { VisionError } {
+    let tensor = siglip_preprocess_crop(img, bounds, cfg)?
+    siglip_f32_to_le_bytes(tensor.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// L2 Normalization, Cosine Similarity, Logit Scaling & Semantic Ranking
+// ---------------------------------------------------------------------------
+
+/// L2-normalize an `f32` embedding vector. Returns a zero vector of equal length when norm is 0.
+pub fn l2_normalize_f32(v: [f32]) -> Vec<f32> {
+    let n = v.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    if n == 0 {
+        return out
+    }
+    let sum_sq = 0.0
+    for i in 0u64..n {
+        let xf = v[i].to_f64()
+        if !xf.is_finite() {
+            return out
+        }
+        sum_sq += xf * xf
+    }
+    let norm = siglip_sqrt(sum_sq)
+    if norm <= 1e-12 {
+        return out
+    }
+    for i in 0u64..n {
+        out[i] = (v[i].to_f64() / norm).to_f32()
+    }
+    out
+}
+
+/// Pure-Blood cosine similarity between two equal-length finite non-zero `f32` vectors.
+pub fn cosine_similarity_f32(a: [f32], b: [f32]) -> Option<f64> {
+    if a.len() == 0 || a.len() != b.len() {
+        return .None
+    }
+    let dot = 0.0
+    let na = 0.0
+    let nb = 0.0
+    for i in 0u64..a.len() {
+        let xf = a[i].to_f64()
+        let yf = b[i].to_f64()
+        if !xf.is_finite() || !yf.is_finite() {
+            return .None
+        }
+        dot += xf * yf
+        na += xf * xf
+        nb += yf * yf
+    }
+    let denom = siglip_sqrt(na * nb)
+    if denom <= 1e-12 {
+        return .None
+    }
+    .Some(std.f64.clamp(dot / denom, -1.0, 1.0))
+}
+
+/// Apply SigLIP temperature logit scaling (`cosine * logit_scale + logit_bias`) and sigmoid probability.
+pub fn siglip_logit_and_prob(cosine: f64, logit_scale: f64, logit_bias: f64) -> (f64, f64) {
+    let logit = cosine * logit_scale + logit_bias
+    (logit, siglip_sigmoid(logit))
+}
+
+@derive(Show)
+pub struct SiglipCropEmbedding {
+    pub ref_id: str,
+    pub label: str,
+    pub bounds: BBox,
+    pub embedding: Vec<f32>,
+}
+
+@derive(Show)
+pub struct SiglipCandidateScore {
+    pub index: u64,
+    pub ref_id: str,
+    pub label: str,
+    pub bounds: BBox,
+    pub cosine: f64,
+    pub logit: f64,
+    pub probability: f64,
+}
+
+/// Rank embedded UI region crops against `query_embedding` by descending cosine similarity
+/// with SigLIP logit scaling and sigmoid probability.
+pub fn rank_crops_by_embedding(
+    query_embedding: [f32],
+    crops: [SiglipCropEmbedding],
+    cfg: SiglipConfig,
+) -> Vec<SiglipCandidateScore> {
+    let ranked: Vec<SiglipCandidateScore> = []
+    for i in 0u64..crops.len() {
+        let c = crops[i]
+        if cosine_similarity_f32(query_embedding, c.embedding.view_of()) is .Some(cos) {
+            let (logit, prob) = siglip_logit_and_prob(cos, cfg.logit_scale, cfg.logit_bias)
+            ranked.push(SiglipCandidateScore {
+                index: i,
+                ref_id: c.ref_id.clone(),
+                label: c.label.clone(),
+                bounds: c.bounds,
+                cosine: (cos * 10000.0).round() / 10000.0,
+                logit: (logit * 10000.0).round() / 10000.0,
+                probability: (prob * 10000.0).round() / 10000.0,
+            })
+        }
+    }
+    ranked.sort_by({ (a: SiglipCandidateScore, b: SiglipCandidateScore) -> std.Ordering =>
+        if a.cosine > b.cosine { .Less }
+        else if a.cosine < b.cosine { .Greater }
+        else if a.index < b.index { .Less }
+        else if a.index > b.index { .Greater }
+        else { .Equal }
+    })
+    ranked
+}
+
+// ---------------------------------------------------------------------------
+// Prototype Bank Matching & ONNX Session Wrapper
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct SiglipPrototype {
+    pub label: str,
+    pub embedding: Vec<f32>,
+}
+
+@derive(Show)
+pub struct SiglipPrototypeSet {
+    pub encoder: str,
+    pub embed_dim: u64,
+    pub prototypes: Vec<SiglipPrototype>,
+}
+
+@derive(Show)
+pub struct SiglipMatch {
+    pub label: str,
+    pub score: f64,
+    pub margin: f64,
+    pub backend: str,
+}
+
+/// Match a single embedding vector against a prototype bank.
+/// Rejects non-Apache encoders (`mobileclip`, `fastvlm`, `amlr`), negative-class winners
+/// (`__reject*`), and candidates failing `min_sim` or `min_margin` against runner-up classes.
+pub fn match_siglip_prototype(
+    embedding: [f32],
+    protos: SiglipPrototypeSet,
+    min_sim: f64,
+    min_margin: f64,
+) -> Option<SiglipMatch> {
+    let enc_low = siglip_ascii_lower(protos.encoder.trim())
+    if enc_low.contains("mobileclip") || enc_low.contains("fastvlm") || enc_low.contains("amlr") {
+        return .None
+    }
+    if protos.prototypes.len() == 0 {
+        return .None
+    }
+
+    let has_best = false
+    let best_label = ""
+    let best_sim = -2.0
+    let has_second = false
+    let second_sim = -2.0
+
+    for i in 0u64..protos.prototypes.len() {
+        let p = protos.prototypes[i]
+        let .Some(sim) = cosine_similarity_f32(embedding, p.embedding.view_of()) else {
+            return .None
+        }
+        if !has_best {
+            has_best = true
+            best_label = p.label.clone()
+            best_sim = sim
+        } else if sim > best_sim {
+            if p.label != best_label {
+                if !has_second || best_sim > second_sim {
+                    second_sim = best_sim
+                    has_second = true
+                }
+            }
+            best_label = p.label.clone()
+            best_sim = sim
+        } else if p.label != best_label {
+            if !has_second || sim > second_sim {
+                second_sim = sim
+                has_second = true
+            }
+        }
+    }
+
+    if !has_best || best_label.starts_with(SIGLIP2_REJECT_PREFIX) {
+        return .None
+    }
+    let margin = if has_second { best_sim - second_sim } else { best_sim }
+    if best_sim < min_sim || margin < min_margin {
+        return .None
+    }
+    let backend = if protos.encoder.trim().is_empty() { SIGLIP2_ENCODER_ID } else { protos.encoder.clone() }
+    .Some(SiglipMatch {
+        label: best_label,
+        score: (best_sim * 10000.0).round() / 10000.0,
+        margin: (margin * 10000.0).round() / 10000.0,
+        backend,
+    })
+}
+
+/// ONNX Runtime session wrapper for SigLIP 2 vision embedding extraction via `OnnxSession`.
+@derive(Show)
+pub struct SiglipSession {
+    pub session: OnnxSession,
+    pub config: SiglipConfig,
+}
+
+/// Open a SigLIP 2 vision encoder ONNX model via lazy-`dlopen` ONNX Runtime.
+pub fn SiglipSession.open(model_path: str, cfg: SiglipConfig) -> SiglipSession needs { aa_ffi.Native } fails { VisionError } {
+    let sess = OnnxSession.open(model_path, cfg.intra_threads)?
+    SiglipSession { session: sess, config: cfg.clone() }
+}
+
+/// Preprocess a crop from `img` and run SigLIP 2 ONNX inference, returning an L2-normalized
+/// `f32` embedding of length `s.config.embed_dim`.
+pub fn SiglipSession.embed_crop(
+    s: SiglipSession,
+    img: image.Image,
+    bounds: BBox,
+) -> Vec<f32> needs { aa_ffi.Native } fails { VisionError } {
+    let in_bytes = siglip_preprocess_crop_bytes(img, bounds, s.config)?
+    let sz = s.config.input_size.to_i64()
+    let in_shape: Vec<i64> = [1i64, 3i64, sz, sz]
+    let max_out_bytes = std.num.max<u64>(4096u64, s.config.embed_dim * 16)
+    let out = s.session.run_f32(
+        s.config.input_name,
+        in_shape,
+        in_bytes.view_of(),
+        s.config.output_name,
+        max_out_bytes,
+    )?
+    let raw_f32 = siglip_le_bytes_to_f32(out.data_bytes.view_of())
+    if raw_f32.len() < s.config.embed_dim {
+        fail VisionError.ImageFailed {
+            msg: "SigLIP 2 output length ${raw_f32.len()} < expected ${s.config.embed_dim}",
+        }
+    }
+    let clipped: Vec<f32> = Vec.with_capacity(s.config.embed_dim)
+    for i in 0u64..s.config.embed_dim {
+        clipped.push(raw_f32[i])
+    }
+    l2_normalize_f32(clipped.view_of())
+}
+
+/// Close the underlying ONNX Runtime session handle.
+pub fn SiglipSession.close(mut s: SiglipSession) needs { aa_ffi.Native } {
+    s.session.close()
+}

@@ -1,0 +1,469 @@
+/// Android Accessibility tree parsers (UIAutomator XML via `xml.Scanner` and Helper JSON via `std.json`).
+namespace aa_protocol;
+
+/// Parse UIAutomator bounds string `"[x1,y1][x2,y2]"` into `AxBounds`.
+pub fn parse_bounds(raw: str) -> Option<AxBounds> {
+    let t = raw.trim()
+    let bs: [u8] = t
+    let n = bs.len
+    let i: u64 = 0
+
+    if i >= n || bs[i] != '[' { return .None }
+    i += 1
+    let .Some((x1, i1)) = parse_signed_int(bs, i) else { return .None }
+    i = skip_ws_bytes(bs, i1)
+    if i >= n || bs[i] != ',' { return .None }
+    i += 1
+    let .Some((y1, i2)) = parse_signed_int(bs, i) else { return .None }
+    i = skip_ws_bytes(bs, i2)
+    if i >= n || bs[i] != ']' { return .None }
+    i += 1
+    if i >= n || bs[i] != '[' { return .None }
+    i += 1
+    let .Some((x2, i3)) = parse_signed_int(bs, i) else { return .None }
+    i = skip_ws_bytes(bs, i3)
+    if i >= n || bs[i] != ',' { return .None }
+    i += 1
+    let .Some((y2, i4)) = parse_signed_int(bs, i) else { return .None }
+    i = skip_ws_bytes(bs, i4)
+    if i >= n || bs[i] != ']' { return .None }
+    i = skip_ws_bytes(bs, i + 1)
+    if i != n { return .None }
+
+    let w = if x2 > x1 { x2 - x1 } else { 0 }
+    let h = if y2 > y1 { y2 - y1 } else { 0 }
+    .Some(AxBounds { x: x1, y: y1, width: w, height: h })
+}
+
+priv fn skip_ws_bytes(bs: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bs.len && is_ascii_ws(bs[i]) { i += 1 }
+    i
+}
+
+priv fn parse_signed_int(bs: [u8], start: u64) -> Option<(i64, u64)> {
+    let i = skip_ws_bytes(bs, start)
+    let n = bs.len
+    if i >= n { return .None }
+    let num_start = i
+    if bs[i] == '-' || bs[i] == '+' { i += 1 }
+    let digit_start = i
+    while i < n && is_ascii_digit(bs[i]) { i += 1 }
+    if i == digit_start { return .None }
+    let s = slice_str(bs, num_start, i)
+    let .Some(v) = parse_i64_opt(s) else { return .None }
+    .Some((v, i))
+}
+
+priv fn attr_str_from_tok(tok: xml.Token, buf: [u8], name: str) -> str {
+    if tok.attr(buf, name) is .Some(a) {
+        a.value(buf)
+    } else {
+        ""
+    }
+}
+
+priv fn attr_bool_from_tok(tok: xml.Token, buf: [u8], name: str, default_val: bool) -> bool {
+    if tok.attr(buf, name) is .Some(a) {
+        let low = ascii_lower(a.value(buf).trim())
+        if low == "true" { return true }
+        if low == "false" { return false }
+    }
+    default_val
+}
+
+/// Parse UIAutomator XML output using vendored `xml.Scanner`.
+/// Enforces defense-in-depth password redaction (`password="true"` -> empty `text`).
+pub fn parse_uiautomator_xml(xml_text: str) -> AxDumpResult fails { ProtocolError } {
+    let lowered = ascii_lower(xml_text)
+    if lowered.contains("could not get idle state") {
+        fail ProtocolError.Parse { msg: "AX_IDLE_TIMEOUT: UIAutomator timed out waiting for idle state" }
+    }
+    if lowered.contains("null root node") {
+        fail ProtocolError.Parse { msg: "AX_NULL_ROOT: UIAutomator returned a null root node" }
+    }
+
+    let xml_start: u64 = try {
+        xml_text.find("<hierarchy")?
+    } catch {
+        NotFound { .. } => try {
+            xml_text.find("<node")?
+        } catch {
+            NotFound { .. } => fail ProtocolError.Parse { msg: "UIAutomator XML missing <hierarchy> or <node>" },
+        },
+    }
+
+    let raw_bs: [u8] = xml_text
+    let xml_slice = raw_bs[xml_start..raw_bs.len]
+
+    let scanner = xml.Scanner.new()
+    scanner.push(xml_slice)
+    scanner.finish()
+
+    let nodes: Vec<AxNode> = []
+    let depth: u64 = 0
+    let screen_w: u32 = 0u32
+    let screen_h: u32 = 0u32
+    let root_bounds_set = false
+
+    loop {
+        let step = try {
+            scanner.next()?
+        } catch {
+            xml.Error.Malformed { at, .. } => fail ProtocolError.Parse { msg: "Malformed UIAutomator XML at byte ${at}" },
+            xml.Error.Truncated { at } => fail ProtocolError.Parse { msg: "Truncated UIAutomator XML at byte ${at}" },
+            xml.Error.TooLarge { at, .. } => fail ProtocolError.Parse { msg: "Oversized UIAutomator XML token at byte ${at}" },
+            xml.Error.TooManyAttributes { at, .. } => fail ProtocolError.Parse { msg: "Too many XML attributes at byte ${at}" },
+            xml.Error.WrongState { at } => fail ProtocolError.Parse { msg: "XML scanner invalid state at byte ${at}" },
+        }
+        match step {
+            .Eof | .NeedMore => break,
+            .Token { token } => {
+                let buf = scanner.buffer()
+                if (token.kind is .StartTag || token.kind is .EmptyTag) && token.named(buf, "node") {
+                    let idx_str = attr_str_from_tok(token, buf, "index")
+                    let index = parse_u64_opt(idx_str) ?? nodes.len()
+                    let password = attr_bool_from_tok(token, buf, "password", false)
+                    let raw_text = normalize_ax_text(attr_str_from_tok(token, buf, "text"))
+                    let text = if password { "" } else { raw_text }
+                    let content_desc = normalize_ax_text(attr_str_from_tok(token, buf, "content-desc"))
+                    let resource_id = attr_str_from_tok(token, buf, "resource-id")
+                    let class_name = attr_str_from_tok(token, buf, "class")
+                    let package_name = attr_str_from_tok(token, buf, "package")
+                    let hint = normalize_ax_text(attr_str_from_tok(token, buf, "hint"))
+                    let bounds_str = attr_str_from_tok(token, buf, "bounds")
+                    let bounds = parse_bounds(bounds_str) ?? AxBounds {}
+                    let clickable = attr_bool_from_tok(token, buf, "clickable", false)
+                    let enabled = attr_bool_from_tok(token, buf, "enabled", true)
+                    let focused = attr_bool_from_tok(token, buf, "focused", false)
+                    let checked = attr_bool_from_tok(token, buf, "checked", false)
+                    let selected = attr_bool_from_tok(token, buf, "selected", false)
+                    let scrollable = attr_bool_from_tok(token, buf, "scrollable", false)
+                    let role = normalize_role(class_name)
+                    let editable = attr_bool_from_tok(token, buf, "editable", role == "input")
+
+                    if !root_bounds_set && bounds.is_valid() {
+                        let rx2 = bounds.x + bounds.width
+                        let ry2 = bounds.y + bounds.height
+                        if rx2 > 0 && ry2 > 0 {
+                            screen_w = rx2.to_u32()
+                            screen_h = ry2.to_u32()
+                            root_bounds_set = true
+                        }
+                    } else if bounds.is_valid() {
+                        let rx2 = bounds.x + bounds.width
+                        let ry2 = bounds.y + bounds.height
+                        if rx2 > screen_w.to_i64() { screen_w = rx2.to_u32() }
+                        if ry2 > screen_h.to_i64() { screen_h = ry2.to_u32() }
+                    }
+
+                    nodes.push(AxNode {
+                        index,
+                        text,
+                        content_desc,
+                        resource_id,
+                        class_name,
+                        package_name,
+                        role,
+                        bounds,
+                        clickable,
+                        enabled,
+                        focused,
+                        checked,
+                        selected,
+                        scrollable,
+                        password,
+                        editable,
+                        hint,
+                        depth,
+                    })
+
+                    if token.kind is .StartTag {
+                        depth += 1
+                    }
+                } else if token.kind is .EndTag && token.named(buf, "node") {
+                    if depth > 0 { depth -= 1 }
+                }
+            },
+        }
+    }
+
+    AxDumpResult {
+        nodes,
+        screen_width: screen_w,
+        screen_height: screen_h,
+        source: "uiautomator_xml",
+    }
+}
+
+priv fn json_get_opt(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(obj.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+priv fn json_str_field(obj: std.json.Value, k1: str, k2: str) -> str {
+    let v = json_get_opt(obj, k1)
+    if v.is_none() && !k2.is_empty() { v = json_get_opt(obj, k2) }
+    match v {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+}
+
+priv fn json_bool_field(obj: std.json.Value, k1: str, k2: str, default_val: bool) -> bool {
+    let v = json_get_opt(obj, k1)
+    if v.is_none() && !k2.is_empty() { v = json_get_opt(obj, k2) }
+    match v {
+        .Some(.Bool { value }) => value,
+        _ => default_val,
+    }
+}
+
+priv fn json_i64_field(obj: std.json.Value, k1: str, k2: str, default_val: i64) -> i64 {
+    let v = json_get_opt(obj, k1)
+    if v.is_none() && !k2.is_empty() { v = json_get_opt(obj, k2) }
+    match v {
+        .Some(.Number { value }) => parse_i64_opt(value.text) ?? default_val,
+        _ => default_val,
+    }
+}
+
+priv fn json_u64_field(obj: std.json.Value, k1: str, k2: str, default_val: u64) -> u64 {
+    let v = json_get_opt(obj, k1)
+    if v.is_none() && !k2.is_empty() { v = json_get_opt(obj, k2) }
+    match v {
+        .Some(.Number { value }) => parse_u64_opt(value.text) ?? default_val,
+        _ => default_val,
+    }
+}
+
+priv fn parse_json_bounds(obj: std.json.Value) -> AxBounds {
+    match json_get_opt(obj, "bounds") {
+        .Some(.Str { value }) => parse_bounds(value) ?? AxBounds {},
+        .Some(.Object { keys, values }) => {
+            let bobj = std.json.Value.Object { keys, values }
+            let x = json_i64_field(bobj, "x", "left", 0)
+            let y = json_i64_field(bobj, "y", "top", 0)
+            let w_raw = json_i64_field(bobj, "width", "", -1)
+            let h_raw = json_i64_field(bobj, "height", "", -1)
+            let width = if w_raw >= 0 {
+                w_raw
+            } else {
+                let right = json_i64_field(bobj, "right", "", x)
+                if right > x { right - x } else { 0 }
+            }
+            let height = if h_raw >= 0 {
+                h_raw
+            } else {
+                let bottom = json_i64_field(bobj, "bottom", "", y)
+                if bottom > y { bottom - y } else { 0 }
+            }
+            AxBounds { x, y, width, height }
+        },
+        _ => AxBounds {},
+    }
+}
+
+/// Parse AgentHelper JSON accessibility dump using `std.json`.
+pub fn parse_helper_ax_json(json_text: str) -> AxDumpResult fails { ProtocolError } {
+    let root = try {
+        std.json.decode<std.json.Value>(json_text)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid helper AX JSON" },
+    }
+
+    let screen_w: u32 = 0u32
+    let screen_h: u32 = 0u32
+    let list_val: std.json.Value = match root {
+        .List { items } => .List { items },
+        .Object { keys, values } => {
+            let obj = std.json.Value.Object { keys, values }
+            screen_w = json_u64_field(obj, "screen_width", "width", 0).to_u32()
+            screen_h = json_u64_field(obj, "screen_height", "height", 0).to_u32()
+            match json_get_opt(obj, "nodes") {
+                .Some(nval) => nval,
+                .None => fail ProtocolError.Parse { msg: "Helper AX JSON object missing 'nodes' array" },
+            }
+        },
+        _ => fail ProtocolError.Parse { msg: "Helper AX JSON must be an object or array" },
+    }
+
+    let nodes: Vec<AxNode> = []
+    match list_val {
+        .List { items } => {
+            let count = items.len()
+            for i in 0..count {
+                let item = items.get(i).clone()
+                let password = json_bool_field(item, "password", "isPassword", false)
+                let raw_text = normalize_ax_text(json_str_field(item, "text", ""))
+                let text = if password { "" } else { raw_text }
+                let content_desc = normalize_ax_text(json_str_field(item, "content_desc", "contentDesc"))
+                let resource_id = json_str_field(item, "resource_id", "resourceId")
+                let class_name = json_str_field(item, "class_name", "className")
+                if class_name.is_empty() {
+                    class_name = json_str_field(item, "class", "")
+                }
+                let package_name = json_str_field(item, "package_name", "package")
+                let explicit_role = json_str_field(item, "role", "")
+                let role = if explicit_role.is_empty() { normalize_role(class_name) } else { explicit_role }
+                let bounds = parse_json_bounds(item)
+                let clickable = json_bool_field(item, "clickable", "", false)
+                let enabled = json_bool_field(item, "enabled", "", true)
+                let focused = json_bool_field(item, "focused", "", false)
+                let checked = json_bool_field(item, "checked", "", false)
+                let selected = json_bool_field(item, "selected", "", false)
+                let scrollable = json_bool_field(item, "scrollable", "", false)
+                let editable = json_bool_field(item, "editable", "", role == "input")
+                let hint = normalize_ax_text(json_str_field(item, "hint", "hintText"))
+                let depth = json_u64_field(item, "depth", "", 0)
+                let index = json_u64_field(item, "index", "", i)
+
+                if bounds.is_valid() {
+                    let rx2 = bounds.x + bounds.width
+                    let ry2 = bounds.y + bounds.height
+                    if rx2 > screen_w.to_i64() { screen_w = rx2.to_u32() }
+                    if ry2 > screen_h.to_i64() { screen_h = ry2.to_u32() }
+                }
+
+                nodes.push(AxNode {
+                    index,
+                    text,
+                    content_desc,
+                    resource_id,
+                    class_name,
+                    package_name,
+                    role,
+                    bounds,
+                    clickable,
+                    enabled,
+                    focused,
+                    checked,
+                    selected,
+                    scrollable,
+                    password,
+                    editable,
+                    hint,
+                    depth,
+                })
+            }
+        },
+        _ => fail ProtocolError.Parse { msg: "Helper AX JSON 'nodes' field must be an array" },
+    }
+
+    AxDumpResult {
+        nodes,
+        screen_width: screen_w,
+        screen_height: screen_h,
+        source: "helper_json",
+    }
+}
+
+/// Normalize NBSP (`U+00A0`), narrow NBSP (`U+202F`), and thin space (`U+2009`) to ASCII space.
+pub fn normalize_ax_text(s: str) -> str {
+    let out = ""
+    let changed = false
+    for cp in s.chars() {
+        if cp == 0x00A0u32 || cp == 0x202Fu32 || cp == 0x2009u32 {
+            out.push(" ")
+            changed = true
+        } else {
+            std.text.push_scalar(mut out, cp)
+        }
+    }
+    if changed { out } else { s.clone() }
+}
+
+priv fn ime_prefix_matches(pkg: str, prefix: str) -> bool {
+    if !pkg.starts_with(prefix) { return false }
+    if pkg.len() == prefix.len() { return true }
+    let next_b = pkg.byte(prefix.len())
+    next_b == '.' || next_b == '_'
+}
+
+/// Return `true` when `pkg` belongs to a known soft-keyboard (IME) package.
+pub fn is_ime_package(pkg: str) -> bool {
+    let t = pkg.trim()
+    if t.is_empty() { return false }
+    ime_prefix_matches(t, "com.google.android.inputmethod")
+        || ime_prefix_matches(t, "com.samsung.android.honeyboard")
+        || ime_prefix_matches(t, "com.sec.android.inputmethod")
+        || ime_prefix_matches(t, "com.touchtype.swiftkey")
+        || ime_prefix_matches(t, "com.baidu.input")
+        || ime_prefix_matches(t, "com.sohu.inputmethod")
+        || ime_prefix_matches(t, "com.iflytek.inputmethod")
+        || ime_prefix_matches(t, "jp.co.omronsoft")
+        || ime_prefix_matches(t, "com.android.inputmethod")
+        || ime_prefix_matches(t, "com.navercorp.android.smartboard")
+}
+
+/// Detect whether the accessibility tree contains an Android runtime permission dialog.
+pub fn detect_permission_dialog(nodes: [AxNode]) -> bool {
+    for n in nodes {
+        let pkg = ascii_lower(n.package_name)
+        if pkg.contains("permissioncontroller") || pkg.contains("packageinstaller") {
+            return true
+        }
+        let rid = ascii_lower(n.resource_id)
+        if rid.contains("permission_allow") || rid.contains("permission_deny") || rid.contains("grant_dialog") {
+            return true
+        }
+    }
+    false
+}
+
+/// Fold Jetpack Compose fake wrapper pairs (clickable unlabeled container + immediate child
+/// at `depth + 1` with contained bounds carrying the text/content_desc).
+pub fn fold_compose_fake_nodes(nodes: [AxNode]) -> Vec<AxNode> {
+    let out: Vec<AxNode> = []
+    let n = nodes.len
+    let i: u64 = 0
+    while i < n {
+        let cur = nodes[i]
+        if i + 1 < n {
+            let next = nodes[i + 1]
+            let parent_unlabeled = cur.text.trim().is_empty() && cur.content_desc.trim().is_empty()
+            let child_labeled = !next.text.trim().is_empty() || !next.content_desc.trim().is_empty()
+            let parent_generic = cur.role == "container" || cur.role == "unknown" || cur.role == "button"
+            let bounds_match = cur.bounds == next.bounds || cur.bounds.contains(next.bounds)
+            if cur.clickable
+                && parent_unlabeled
+                && parent_generic
+                && child_labeled
+                && next.depth == cur.depth + 1
+                && bounds_match
+                && !next.clickable
+            {
+                let merged_rid = if cur.resource_id.is_empty() { next.resource_id.clone() } else { cur.resource_id.clone() }
+                let merged_hint = if cur.hint.is_empty() { next.hint.clone() } else { cur.hint.clone() }
+                out.push(AxNode {
+                    index: cur.index,
+                    text: next.text.clone(),
+                    content_desc: next.content_desc.clone(),
+                    resource_id: merged_rid,
+                    class_name: cur.class_name.clone(),
+                    package_name: cur.package_name.clone(),
+                    role: if next.role == "button" || next.role == "checkbox" || next.role == "toggle" {
+                        next.role.clone()
+                    } else {
+                        cur.role.clone()
+                    },
+                    bounds: cur.bounds,
+                    clickable: true,
+                    enabled: cur.enabled && next.enabled,
+                    focused: cur.focused || next.focused,
+                    checked: cur.checked || next.checked,
+                    selected: cur.selected || next.selected,
+                    scrollable: cur.scrollable || next.scrollable,
+                    password: cur.password || next.password,
+                    editable: cur.editable || next.editable,
+                    hint: merged_hint,
+                    depth: cur.depth,
+                })
+                i += 2
+                continue
+            }
+        }
+        out.push(cur.clone())
+        i += 1
+    }
+    out
+}

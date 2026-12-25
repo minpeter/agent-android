@@ -1,0 +1,775 @@
+/// Shared protocol data types, error enum, and pure helpers for `aa_protocol`.
+namespace aa_protocol;
+
+@derive(Eq, Show)
+pub enum ProtocolError {
+    InvalidFrame
+    InvalidPath { msg: str }
+    AdbFail { msg: str }
+    Io { msg: str }
+    Parse { msg: str }
+    Crypto { msg: str }
+    Unsupported { msg: str }
+    NoDevice
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceStatus {
+    Online
+    Offline
+    Unauthorized
+    Recovery
+    Unknown
+}
+
+pub fn DeviceStatus.as_str(s: DeviceStatus) -> str {
+    match s {
+        .Online => "device",
+        .Offline => "offline",
+        .Unauthorized => "unauthorized",
+        .Recovery => "recovery",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn DeviceStatus.from_str(s: str) -> DeviceStatus {
+    let low = ascii_lower(s.trim())
+    if low == "device" { return .Online }
+    if low == "offline" { return .Offline }
+    if low == "unauthorized" || low == "authorizing" { return .Unauthorized }
+    if low == "recovery" || low == "sideload" || low == "bootloader" || low == "rescue" { return .Recovery }
+    .Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Portrait
+    Landscape
+    ReversePortrait
+    ReverseLandscape
+}
+
+pub fn Orientation.from_rotation(rot: u32) -> Orientation {
+    match rot % 4u32 {
+        0u32 => .Portrait,
+        1u32 => .Landscape,
+        2u32 => .ReversePortrait,
+        _ => .ReverseLandscape,
+    }
+}
+
+pub fn Orientation.as_str(o: Orientation) -> str {
+    match o {
+        .Portrait => "portrait",
+        .Landscape => "landscape",
+        .ReversePortrait => "reverse_portrait",
+        .ReverseLandscape => "reverse_landscape",
+    }
+}
+
+@derive(Eq, Show)
+pub struct AdbDevice {
+    pub serial: str
+    pub status: DeviceStatus
+    pub product: str = ""
+    pub model: str = ""
+    pub device: str = ""
+    pub transport_id: str = ""
+    pub transport_kind: str = "usb"
+}
+
+@derive(Copy, Eq, Show)
+pub struct AxBounds {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 0
+    pub height: i64 = 0
+}
+
+pub fn AxBounds.center_x(b: AxBounds) -> i64 {
+    b.x + b.width / 2
+}
+
+pub fn AxBounds.center_y(b: AxBounds) -> i64 {
+    b.y + b.height / 2
+}
+
+pub fn AxBounds.area(b: AxBounds) -> i64 {
+    if b.width <= 0 || b.height <= 0 { return 0 }
+    b.width * b.height
+}
+
+pub fn AxBounds.is_valid(b: AxBounds) -> bool {
+    b.width > 0 && b.height > 0
+}
+
+pub fn AxBounds.intersects(a: AxBounds, b: AxBounds) -> bool {
+    if !a.is_valid() || !b.is_valid() { return false }
+    let ax2 = a.x + a.width
+    let ay2 = a.y + a.height
+    let bx2 = b.x + b.width
+    let by2 = b.y + b.height
+    a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y
+}
+
+pub fn AxBounds.contains(outer: AxBounds, inner: AxBounds) -> bool {
+    if !outer.is_valid() || !inner.is_valid() { return false }
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && (inner.x + inner.width) <= (outer.x + outer.width)
+        && (inner.y + inner.height) <= (outer.y + outer.height)
+}
+
+pub fn AxBounds.contains_point(b: AxBounds, px: i64, py: i64) -> bool {
+    if !b.is_valid() { return false }
+    px >= b.x && py >= b.y && px < (b.x + b.width) && py < (b.y + b.height)
+}
+
+@derive(Eq, Show)
+pub struct AxNode {
+    pub index: u64 = 0
+    pub text: str = ""
+    pub content_desc: str = ""
+    pub resource_id: str = ""
+    pub class_name: str = ""
+    pub package_name: str = ""
+    pub role: str = "unknown"
+    pub bounds: AxBounds = AxBounds {}
+    pub clickable: bool = false
+    pub enabled: bool = true
+    pub focused: bool = false
+    pub checked: bool = false
+    pub selected: bool = false
+    pub scrollable: bool = false
+    pub password: bool = false
+    pub editable: bool = false
+    pub hint: str = ""
+    pub depth: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AxDumpResult {
+    pub nodes: Vec<AxNode>
+    pub screen_width: u32 = 0
+    pub screen_height: u32 = 0
+    pub source: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayState {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rotation: u32 = 0
+    pub orientation: Orientation = .Portrait
+    pub density_dpi: u32 = 0
+    pub awake: bool = false
+    pub screen_on: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ForegroundState {
+    pub package_name: str = ""
+    pub activity: str = ""
+    pub window: str = ""
+    pub is_keyguard: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FlagSecureState {
+    pub flag_secure: bool = false
+    pub window_name: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AuthState {
+    pub keyguard_locked: bool = false
+    pub biometric_prompt: bool = false
+    pub credential_type: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CallState {
+    pub in_call: bool = false
+    pub ringing: bool = false
+    pub state_name: str = "idle"
+}
+
+@derive(Eq, Show)
+pub struct BannerState {
+    pub has_banner: bool = false
+    pub package_name: str = ""
+    pub title: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct NotificationEntry {
+    pub key: str = ""
+    pub package_name: str = ""
+    pub title: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AppInfo {
+    pub package_name: str = ""
+    pub path: str = ""
+    pub is_system: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ScreenCapture {
+    pub png_bytes: Vec<u8>
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: str = "png"
+    pub flag_secure_blocked: bool = false
+}
+
+/// Maximum numeric Android user ID accepted by `--user <id>` Work Profile / Private Space isolation.
+pub const MAX_ANDROID_USER_ID: u32 = 99999u32
+
+/// Strictly validated numeric Android user ID (`0` = primary, `10+` = Work Profile / Private Space).
+@derive(Copy, Eq, Show)
+pub struct AndroidUserId {
+    pub id: u32 = 0u32
+}
+
+pub fn AndroidUserId.primary() -> AndroidUserId {
+    AndroidUserId { id: 0u32 }
+}
+
+pub fn AndroidUserId.new(id: u32) -> AndroidUserId fails { ProtocolError } {
+    if id > MAX_ANDROID_USER_ID {
+        fail ProtocolError.Parse { msg: "INVALID_USER_ID: Android user ID ${id} exceeds max ${MAX_ANDROID_USER_ID}" }
+    }
+    AndroidUserId { id }
+}
+
+/// Parse a strictly numeric user ID (`"0"`, `"10"`, `"u11"`). Rejects `"all"` / `"current"`.
+pub fn AndroidUserId.parse(raw: str) -> AndroidUserId fails { ProtocolError } {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    let digits = if bs.len > 0 && bs[0] == 'u' {
+        slice_str(bs, 1, bs.len)
+    } else {
+        trimmed
+    }
+    let dbs: [u8] = digits
+    if dbs.len == 0 {
+        fail ProtocolError.Parse { msg: "INVALID_USER_ID: Invalid Android user ID '${raw}'" }
+    }
+    for b in dbs {
+        if !is_ascii_digit(b) {
+            fail ProtocolError.Parse { msg: "INVALID_USER_ID: Invalid Android user ID '${raw}'" }
+        }
+    }
+    let .Some(v) = parse_u32_opt(digits) else {
+        fail ProtocolError.Parse { msg: "INVALID_USER_ID: Android user ID '${raw}' overflows u32" }
+    }
+    AndroidUserId.new(v)?
+}
+
+pub fn AndroidUserId.window_prefix(u: AndroidUserId) -> str {
+    "u${u.id}"
+}
+
+pub fn AndroidUserId.to_cli_args(u: AndroidUserId) -> Vec<str> {
+    ["--user", "${u.id}"]
+}
+
+/// Parsed Android user entry from `pm list users` (`UserInfo{id:name:flags} [running]`).
+@derive(Eq, Show)
+pub struct AndroidUserInfo {
+    pub id: u32 = 0u32
+    pub name: str = ""
+    pub flags_hex: str = ""
+    pub flags: u32 = 0u32
+    pub running: bool = false
+    pub is_managed_profile: bool = false
+    pub is_primary: bool = false
+}
+
+/// Structured result of `validate_window_user_isolation`.
+@derive(Eq, Show)
+pub struct WindowUserIsolationReport {
+    pub expected_user: AndroidUserId = AndroidUserId {}
+    pub observed_users: Vec<u32> = []
+    pub isolated: bool = false
+    pub violating_windows: Vec<str> = []
+}
+
+/// Enhanced IME / soft-keyboard state parsed from `dumpsys input_method`.
+@derive(Eq, Show)
+pub struct ImeState {
+    pub shown: bool = false
+    pub input_view_shown: bool = false
+    pub window_visible: bool = false
+    pub current_method_id: str = ""
+    pub height_px: u32 = 0u32
+}
+
+/// Rich status-bar notification parsed from `dumpsys notification --noredact` (v0.11.0).
+@derive(Eq, Show)
+pub struct StructuredNotification {
+    pub package: str = ""
+    pub key: str = ""
+    pub channel_id: str = ""
+    pub title: str = ""
+    pub text: str = ""
+    pub sub_text: str = ""
+    pub posted_at_ms: Option<i64> = .None
+    pub ongoing: bool = false
+    pub snoozed: bool = false
+    pub category: str = ""
+    pub importance: Option<i32> = .None
+    pub uid: Option<u32> = .None
+    pub actions: Vec<str> = []
+}
+
+/// Battery telemetry parsed from `dumpsys battery`.
+@derive(Eq, Show)
+pub struct BatteryState {
+    pub level: Option<u32> = .None
+    pub scale: Option<u32> = .None
+    pub temperature_c: Option<f64> = .None
+    pub voltage_mv: Option<u32> = .None
+    pub status: Option<str> = .None
+    pub health: Option<str> = .None
+    pub ac_powered: bool = false
+    pub usb_powered: bool = false
+    pub wireless_powered: bool = false
+    pub present: bool = false
+}
+
+/// Android `PowerManager.THERMAL_STATUS_*` severity levels.
+@derive(Copy, Eq, Show)
+pub enum ThermalSeverity {
+    None
+    Light
+    Moderate
+    Severe
+    Critical
+    Emergency
+    Shutdown
+    Unknown
+}
+
+pub fn ThermalSeverity.from_status_code(code: i32) -> ThermalSeverity {
+    match code {
+        0i32 => .None,
+        1i32 => .Light,
+        2i32 => .Moderate,
+        3i32 => .Severe,
+        4i32 => .Critical,
+        5i32 => .Emergency,
+        6i32 => .Shutdown,
+        _ => .Unknown,
+    }
+}
+
+pub fn ThermalSeverity.severity_rank(s: ThermalSeverity) -> u8 {
+    match s {
+        .Unknown | .None => 0u8,
+        .Light => 1u8,
+        .Moderate => 2u8,
+        .Severe => 3u8,
+        .Critical => 4u8,
+        .Emergency => 5u8,
+        .Shutdown => 6u8,
+    }
+}
+
+pub fn ThermalSeverity.is_throttling(s: ThermalSeverity) -> bool {
+    s.severity_rank() >= 3u8
+}
+
+pub fn ThermalSeverity.as_str(s: ThermalSeverity) -> str {
+    match s {
+        .None => "none",
+        .Light => "light",
+        .Moderate => "moderate",
+        .Severe => "severe",
+        .Critical => "critical",
+        .Emergency => "emergency",
+        .Shutdown => "shutdown",
+        .Unknown => "unknown",
+    }
+}
+
+/// Individual thermal sensor reading parsed from `dumpsys thermalservice`.
+@derive(Eq, Show)
+pub struct ThermalSensorReading {
+    pub name: str = ""
+    pub sensor_type: str = ""
+    pub temperature_c: f64 = 0.0
+    pub status: ThermalSeverity = .Unknown
+}
+
+/// Device thermal state parsed from `dumpsys thermalservice`.
+@derive(Eq, Show)
+pub struct ThermalState {
+    pub severity: ThermalSeverity = .Unknown
+    pub status_code: Option<i32> = .None
+    pub max_temperature_c: Option<f64> = .None
+    pub skin_temperature_c: Option<f64> = .None
+    pub sensors: Vec<ThermalSensorReading> = []
+}
+
+/// Combined battery & thermal telemetry snapshot.
+@derive(Eq, Show)
+pub struct DevicePowerThermalTelemetry {
+    pub battery: BatteryState = BatteryState {}
+    pub thermal: ThermalState = ThermalState {}
+}
+
+/// Structured Android 11+ `ApplicationExitInfo` record parsed from `dumpsys activity exit-info`.
+@derive(Eq, Show)
+pub struct AppExitInfoEntry {
+    pub timestamp: str = ""
+    pub pid: Option<u32> = .None
+    pub uid: Option<u32> = .None
+    pub process: str = ""
+    pub package: str = ""
+    pub reason: str = ""
+    pub subreason: str = ""
+    pub status: Option<i32> = .None
+    pub importance: str = ""
+    pub pss_kb: Option<u64> = .None
+    pub rss_kb: Option<u64> = .None
+    pub description: str = ""
+}
+
+/// Structured crash / ANR record parsed from `dumpsys dropbox --print`.
+@derive(Eq, Show)
+pub struct DropboxCrashEntry {
+    pub timestamp: str = ""
+    pub tag: str = ""
+    pub kind: str = ""
+    pub process: str = ""
+    pub package: str = ""
+    pub pid: Option<u32> = .None
+    pub subject: str = ""
+    pub summary_lines: Vec<str> = []
+}
+
+/// Activity history entry linking an `ActivityRecord` hex id to its hosting process PID.
+@derive(Eq, Show)
+pub struct ActivityRecordPid {
+    pub activity: str = ""
+    pub record_id: str = ""
+    pub pid: u32 = 0u32
+    pub process: str = ""
+    pub user_id: Option<u32> = .None
+}
+
+/// Normalize an Android View/Widget class name to a cross-platform role string.
+pub fn normalize_role(class_name: str) -> str {
+    let cleaned = class_name.trim()
+    if cleaned.is_empty() { return "unknown" }
+    let short = last_segment(cleaned, '.')
+    let inner = last_segment(short, '$')
+
+    if inner == "Button"
+        || inner == "ImageButton"
+        || inner == "AppCompatButton"
+        || inner == "AppCompatImageButton"
+        || inner == "MaterialButton"
+        || inner == "FloatingActionButton"
+        || inner == "ExtendedFloatingActionButton"
+    {
+        return "button"
+    }
+    if inner == "EditText"
+        || inner == "AppCompatEditText"
+        || inner == "TextInputEditText"
+        || inner == "AutoCompleteTextView"
+        || inner == "MultiAutoCompleteTextView"
+    {
+        return "input"
+    }
+    if inner == "CheckBox"
+        || inner == "AppCompatCheckBox"
+        || inner == "MaterialCheckBox"
+        || inner == "CheckedTextView"
+    {
+        return "checkbox"
+    }
+    if inner == "RadioButton"
+        || inner == "AppCompatRadioButton"
+        || inner == "MaterialRadioButton"
+    {
+        return "radio"
+    }
+    if inner == "Switch"
+        || inner == "SwitchCompat"
+        || inner == "MaterialSwitch"
+        || inner == "ToggleButton"
+    {
+        return "toggle"
+    }
+    if inner == "TextView"
+        || inner == "AppCompatTextView"
+        || inner == "MaterialTextView"
+    {
+        return "text"
+    }
+    if inner == "ImageView" || inner == "AppCompatImageView" {
+        return "image"
+    }
+    if inner == "WebView" {
+        return "webview"
+    }
+    if inner == "RecyclerView"
+        || inner == "ListView"
+        || inner == "ScrollView"
+        || inner == "HorizontalScrollView"
+        || inner == "NestedScrollView"
+        || inner == "GridView"
+        || inner == "ViewPager"
+        || inner == "ViewPager2"
+    {
+        return "list"
+    }
+    if inner == "SeekBar"
+        || inner == "AppCompatSeekBar"
+        || inner == "Slider"
+        || inner == "RangeSlider"
+    {
+        return "slider"
+    }
+    if inner == "Spinner" || inner == "AppCompatSpinner" {
+        return "spinner"
+    }
+    if inner == "TabWidget" || inner == "TabLayout" || inner == "TabView" {
+        return "tab"
+    }
+    if inner == "ProgressBar" {
+        return "progress"
+    }
+    if inner == "FrameLayout"
+        || inner == "LinearLayout"
+        || inner == "RelativeLayout"
+        || inner == "ConstraintLayout"
+        || inner == "CoordinatorLayout"
+        || inner == "ViewGroup"
+        || inner == "View"
+    {
+        return "container"
+    }
+
+    if inner.ends_with("EditText") || inner.ends_with("AutoCompleteTextView") { return "input" }
+    if inner.ends_with("CheckBox") { return "checkbox" }
+    if inner.ends_with("RadioButton") { return "radio" }
+    if inner.ends_with("Switch") || inner.ends_with("SwitchCompat") || inner.ends_with("ToggleButton") {
+        return "toggle"
+    }
+    if inner.ends_with("ImageButton") || inner.ends_with("Button") { return "button" }
+    if inner.ends_with("WebView") { return "webview" }
+    if inner.ends_with("RecyclerView")
+        || inner.ends_with("ListView")
+        || inner.ends_with("ScrollView")
+        || inner.ends_with("GridView")
+    {
+        return "list"
+    }
+    if inner.ends_with("SeekBar") || inner.ends_with("Slider") { return "slider" }
+    if inner.ends_with("Spinner") { return "spinner" }
+    if inner.ends_with("ProgressBar") { return "progress" }
+    if inner.ends_with("TextView") { return "text" }
+    if inner.ends_with("ImageView") { return "image" }
+    if inner.ends_with("Layout") || inner.ends_with("ViewGroup") { return "container" }
+    ascii_lower(inner)
+}
+
+/// Transport classification for an Android ADB serial.
+pub fn classify_transport(serial: str) -> str {
+    let trimmed = serial.trim()
+    if trimmed.starts_with("emulator-") { return "emulator" }
+    if trimmed.starts_with("usb:") { return "usb" }
+    if trimmed.starts_with("transport_id:") { return "transport_id" }
+    if trimmed.contains("_adb-tls-")
+        || trimmed.contains("adb-tls-connect")
+        || trimmed.contains("._tcp")
+    {
+        return "mdns_wifi"
+    }
+    if trimmed.contains(":") { return "wifi" }
+    "usb"
+}
+
+// ---------------------------------------------------------------------------
+// Package-internal pure string & parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn parse_hex_u64_slice(bs: [u8]) -> Option<u64> {
+    if bs.len == 0 { return .None }
+    let acc: u64 = 0
+    for b in bs {
+        let .Some(d) = hex_val(b) else { return .None }
+        if acc > (std.u64.MAX >> 4) { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn slice_str(bs: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= bs.len { return "" }
+    let end = if to <= bs.len { to } else { bs.len }
+    std.text.from_utf8_lossy(bs[from..end])
+}
+
+priv fn last_segment(s: str, sep: u8) -> str {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0 {
+        i -= 1
+        if bs[i] == sep {
+            return slice_str(bs, i + 1, bs.len)
+        }
+    }
+    s.clone()
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = bs.len
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(bs[i]) { i += 1 }
+        if i > start {
+            out.push(slice_str(bs, start, i))
+        }
+    }
+    out
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if bs[i] == sep {
+            return .Some((slice_str(bs, 0, i), slice_str(bs, i + 1, bs.len)))
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0 {
+        i -= 1
+        if bs[i] == sep {
+            return .Some((slice_str(bs, 0, i), slice_str(bs, i + 1, bs.len)))
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let .Some(v) = parse_u64_opt(s) else { return .None }
+    if v > 0xFFFF_FFFFu64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_leading_u64(bs: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    let n = bs.len
+    while i < n && is_ascii_digit(bs[i]) { i += 1 }
+    if i == start { return .None }
+    let s = slice_str(bs, start, i)
+    let .Some(v) = parse_u64_opt(s) else { return .None }
+    .Some((v, i))
+}
+
+priv fn leading_indent(line: str) -> u64 {
+    let bs: [u8] = line
+    let i: u64 = 0
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    std.bytes.eq(a, b)
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !val.is_empty() && !vec_contains_str(xs, val) {
+        xs.push(val.clone())
+    }
+}
+
+

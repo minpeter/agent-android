@@ -1,0 +1,406 @@
+/// Accessibility selector DSL parser, fuzzy Levenshtein matching, and `aa_vision.UiElement` matcher.
+/// Supports `label=`, `label~=`, `label%=`, `role=`, `id=`, `id~=`, `hint=`, `package=`,
+/// `clickable=`, `enabled=`, `focused=`, `checked=`, `scrollable=`, `index=`, `/regex/`, and bare terms.
+namespace aa_core;
+
+priv const DEFAULT_FUZZY_THRESHOLD: f64 = 0.72
+
+priv fn is_unicode_space_cp(cp: u32) -> bool {
+    cp == 0x20u32
+        || cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Bu32
+        || cp == 0x0Cu32
+        || cp == 0x0Du32
+        || cp == 0x00A0u32
+        || cp == 0x202Fu32
+        || cp == 0x2007u32
+        || cp == 0x3000u32
+        || (cp >= 0x2002u32 && cp <= 0x200Au32)
+}
+
+/// Normalize Unicode spaces (`\u{00A0}`, `\u{202F}`, `\u{2009}`, `\u{2007}`, `\u{3000}`) and
+/// line breaks (`\r`, `\n`, `\t`) into collapsed single ASCII spaces.
+pub fn normalize_selector_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = true
+    for cp in raw.chars() {
+        if is_unicode_space_cp(cp) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            push_utf8_char(mut out, cp)
+            prev_space = false
+        }
+    }
+    let s = out.into_str_lossy()
+    s.trim()
+}
+
+priv fn to_lower_cps(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for cp in s.chars() {
+        let v: u32 = cp
+        if v >= 0x41u32 && v <= 0x5Au32 {
+            out.push(v + 32u32)
+        } else {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Normalized Levenshtein similarity in `[0.0, 1.0]` (case-insensitive, space-normalized).
+pub fn fuzzy_text_similarity(a: str, b: str) -> f64 {
+    let na = normalize_selector_text(a)
+    let nb = normalize_selector_text(b)
+    if na.is_empty() && nb.is_empty() { return 1.0 }
+    if na.is_empty() || nb.is_empty() { return 0.0 }
+    let ca = to_lower_cps(na)
+    let cb = to_lower_cps(nb)
+    let la = ca.len()
+    let lb = cb.len()
+    if la == lb {
+        let same = true
+        for i in 0u64..la {
+            if ca[i] != cb[i] { same = false; break }
+        }
+        if same { return 1.0 }
+    }
+
+    let max_len = if la >= lb { la } else { lb }
+    let prev: Vec<u64> = Vec.with_capacity(lb + 1)
+    for j in 0u64..=lb { prev.push(j) }
+    let curr: Vec<u64> = Vec.filled(lb + 1, 0u64)
+
+    for i in 0u64..la {
+        curr[0] = i + 1
+        let ac = ca[i]
+        for j in 0u64..lb {
+            let cost: u64 = if ac == cb[j] { 0u64 } else { 1u64 }
+            let del = prev[j + 1] + 1
+            let ins = curr[j] + 1
+            let sub = prev[j] + cost
+            let best = if del < ins { del } else { ins }
+            curr[j + 1] = if sub < best { sub } else { best }
+        }
+        for j in 0u64..=lb {
+            prev[j] = curr[j]
+        }
+    }
+    let dist = prev[lb]
+    1.0 - (dist.to_f64() / max_len.to_f64())
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextMatchKind {
+    Exact
+    Contains
+    Fuzzy
+    Regex
+}
+
+@derive(Eq, Show)
+pub struct TextPredicate {
+    pub kind: TextMatchKind
+    pub pattern: str
+    pub threshold: f64 = DEFAULT_FUZZY_THRESHOLD
+}
+
+priv fn TextPredicate.matches(p: TextPredicate, candidate: str) -> bool {
+    let norm_cand = normalize_selector_text(candidate)
+    match p.kind {
+        .Exact => ascii_lower(norm_cand) == ascii_lower(normalize_selector_text(p.pattern)),
+        .Contains => {
+            let needle = ascii_lower(normalize_selector_text(p.pattern))
+            if needle.is_empty() { return true }
+            ascii_lower(norm_cand).contains(needle)
+        }
+        .Fuzzy => {
+            let needle = normalize_selector_text(p.pattern)
+            if needle.is_empty() { return true }
+            if ascii_lower(norm_cand).contains(ascii_lower(needle)) {
+                return true
+            }
+            fuzzy_text_similarity(norm_cand, needle) >= p.threshold
+        }
+        .Regex => {
+            let opts = regex.CompileOptions {}
+            let pat = "(?i)${p.pattern}"
+            try {
+                let m = regex.Matcher.compile(pat, opts)?
+                m.find_bytes_at(candidate, 0u64).is_some()
+                    || m.find_bytes_at(norm_cand, 0u64).is_some()
+            } catch {
+                _ => false,
+            }
+        }
+    }
+}
+
+priv fn TextPredicate.matches_resource_id(p: TextPredicate, rid: str) -> bool {
+    if p.matches(rid) { return true }
+    // Short resource-id match: `id=wifi_switch` matches `com.android.settings:id/wifi_switch`
+    let bs: [u8] = rid
+    let i = bs.len
+    while i > 0 {
+        i -= 1
+        if bs[i] == '/' {
+            let short = slice_str(bs, i + 1, bs.len)
+            return p.matches(short)
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct SelectorQuery {
+    pub label: Option<TextPredicate> = .None
+    pub role: Option<str> = .None
+    pub id: Option<TextPredicate> = .None
+    pub hint: Option<TextPredicate> = .None
+    pub package: Option<TextPredicate> = .None
+    pub clickable: Option<bool> = .None
+    pub enabled: Option<bool> = .None
+    pub focused: Option<bool> = .None
+    pub checked: Option<bool> = .None
+    pub scrollable: Option<bool> = .None
+    pub index: Option<u64> = .None
+}
+
+priv enum DslTok {
+    Attr { key: str, op: TextMatchKind, value: str }
+    Bare { value: str }
+}
+
+priv fn read_dsl_value_bytes(bs: [u8], start: u64) -> (str, u64) {
+    let n = bs.len
+    let i = start
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let in_slash = false
+
+    while i < n {
+        let b = bs[i]
+        if quote != 0u8 {
+            if b == '\\' && i + 1 < n {
+                out.push_byte(bs[i + 1])
+                i += 2
+            } else if b == quote {
+                quote = 0u8
+                i += 1
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+            continue
+        }
+        if in_slash {
+            if b == '\\' && i + 1 < n {
+                out.push_byte(b)
+                out.push_byte(bs[i + 1])
+                i += 2
+            } else {
+                out.push_byte(b)
+                i += 1
+                if b == '/' { in_slash = false }
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1
+        } else if b == '/' && out.is_empty() {
+            in_slash = true
+            out.push_byte(b)
+            i += 1
+        } else if is_ascii_ws(b) {
+            break
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    (out.into_str_lossy(), i)
+}
+
+priv fn try_parse_attr_header(bs: [u8], start: u64) -> Option<(str, TextMatchKind, u64)> {
+    let n = bs.len
+    if start >= n || !is_ascii_alpha(bs[start]) { return .None }
+    let i = start + 1
+    while i < n && (is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '-') {
+        i += 1
+    }
+    let key = ascii_lower(slice_str(bs, start, i))
+    if i + 1 < n && bs[i] == '~' && bs[i + 1] == '=' {
+        return .Some((key, .Contains, i + 2))
+    }
+    if i + 1 < n && bs[i] == '%' && bs[i + 1] == '=' {
+        return .Some((key, .Fuzzy, i + 2))
+    }
+    if i < n && bs[i] == '=' {
+        return .Some((key, .Exact, i + 1))
+    }
+    .None
+}
+
+priv fn tokenize_selector(raw: str) -> Vec<DslTok> {
+    let bs: [u8] = raw
+    let n = bs.len
+    let i: u64 = 0
+    let out: Vec<DslTok> = []
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1 }
+        if i >= n { break }
+        if try_parse_attr_header(bs, i) is .Some((key, op, val_start)) {
+            let (val, next_i) = read_dsl_value_bytes(bs, val_start)
+            i = next_i
+            out.push(.Attr { key, op, value: val })
+        } else {
+            let (val, next_i) = read_dsl_value_bytes(bs, i)
+            i = next_i
+            if !val.is_empty() {
+                out.push(.Bare { value: val })
+            }
+        }
+    }
+    out
+}
+
+priv fn build_predicate(raw_val: str, op: TextMatchKind) -> TextPredicate fails { CoreError } {
+    let t = raw_val.trim()
+    if t.len() >= 2 && t.starts_with("/") && t.ends_with("/") {
+        let bs: [u8] = t
+        let inner = slice_str(bs, 1, bs.len - 1)
+        // Validate regex syntax eagerly
+        let opts = regex.CompileOptions {}
+        try {
+            let _ = regex.Matcher.compile("(?i)${inner}", opts)?
+        } catch {
+            _ => fail CoreError.coded("INVALID_SELECTOR", "Invalid regex /${inner}/ in selector"),
+        }
+        return TextPredicate { kind: .Regex, pattern: inner, threshold: DEFAULT_FUZZY_THRESHOLD }
+    }
+    TextPredicate { kind: op, pattern: t, threshold: DEFAULT_FUZZY_THRESHOLD }
+}
+
+priv fn parse_selector_bool(raw: str) -> bool fails { CoreError } {
+    let low = ascii_lower(raw.trim())
+    if low == "true" || low == "1" || low == "yes" { return true }
+    if low == "false" || low == "0" || low == "no" { return false }
+    fail CoreError.coded("INVALID_SELECTOR", "Expected boolean value in selector, got '${raw}'")
+}
+
+/// Parse a selector DSL string (e.g. `label~="Wi-Fi" role=toggle clickable=true index=0`).
+pub fn SelectorQuery.parse_str(raw: str) -> SelectorQuery fails { CoreError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail CoreError.coded("INVALID_SELECTOR", "Selector query must not be empty.")
+    }
+    let toks = tokenize_selector(trimmed)
+    if toks.is_empty() {
+        fail CoreError.coded("INVALID_SELECTOR", "Selector query produced no tokens.")
+    }
+    let q = SelectorQuery {}
+    let bare_parts: Vec<str> = []
+    for tok in toks {
+        match tok {
+            .Bare { value } => bare_parts.push(value.clone()),
+            .Attr { key, op, value } => {
+                if key == "label" || key == "text" {
+                    q.label = .Some(build_predicate(value, op)?)
+                } else if key == "role" {
+                    q.role = .Some(ascii_lower(value.trim()))
+                } else if key == "id" || key == "resource_id" || key == "resource-id" {
+                    q.id = .Some(build_predicate(value, op)?)
+                } else if key == "hint" {
+                    q.hint = .Some(build_predicate(value, op)?)
+                } else if key == "package" || key == "pkg" {
+                    q.package = .Some(build_predicate(value, op)?)
+                } else if key == "clickable" {
+                    q.clickable = .Some(parse_selector_bool(value)?)
+                } else if key == "enabled" {
+                    q.enabled = .Some(parse_selector_bool(value)?)
+                } else if key == "focused" {
+                    q.focused = .Some(parse_selector_bool(value)?)
+                } else if key == "checked" {
+                    q.checked = .Some(parse_selector_bool(value)?)
+                } else if key == "scrollable" {
+                    q.scrollable = .Some(parse_selector_bool(value)?)
+                } else if key == "index" {
+                    let .Some(idx) = parse_u64_opt(value) else {
+                        fail CoreError.coded("INVALID_SELECTOR", "Invalid index='${value}' in selector")
+                    }
+                    q.index = .Some(idx)
+                } else {
+                    fail CoreError.coded("INVALID_SELECTOR", "Unknown selector attribute '${key}'")
+                }
+            }
+        }
+    }
+    if !bare_parts.is_empty() && q.label.is_none() {
+        let joined = std.text.join(bare_parts, " ")
+        q.label = .Some(build_predicate(joined, .Contains)?)
+    }
+    q
+}
+
+/// Evaluate whether `el` matches all predicates in `q` (excluding `index`, which applies across a list).
+pub fn SelectorQuery.matches(q: SelectorQuery, el: aa_vision.UiElement) -> bool {
+    if q.label is .Some(pred) {
+        let matched = pred.matches(el.label)
+            || pred.matches(el.text)
+            || pred.matches(el.content_desc)
+            || pred.matches(aa_vision.effective_label(el))
+        if !matched { return false }
+    }
+    if q.role is .Some(r) {
+        if ascii_lower(el.role.trim()) != r { return false }
+    }
+    if q.id is .Some(pred) {
+        if !pred.matches_resource_id(el.resource_id) { return false }
+    }
+    if q.hint is .Some(pred) {
+        let matched = pred.matches(el.content_desc) || pred.matches(el.label) || pred.matches(el.text)
+        if !matched { return false }
+    }
+    if q.package is .Some(pred) {
+        if !pred.matches(el.package_name) { return false }
+    }
+    if q.clickable is .Some(want) {
+        if el.clickable != want { return false }
+    }
+    if q.enabled is .Some(want) {
+        if el.enabled != want { return false }
+    }
+    if q.focused is .Some(want) {
+        if el.focused != want { return false }
+    }
+    if q.checked is .Some(want) {
+        if el.checked != want { return false }
+    }
+    if q.scrollable is .Some(want) {
+        let is_scroll = ascii_lower(el.role.trim()) == "list"
+        if is_scroll != want { return false }
+    }
+    true
+}
+
+/// Return all matching elements from `elements`, applying `q.index` if specified.
+pub fn SelectorQuery.find_matches(q: SelectorQuery, elements: [aa_vision.UiElement]) -> Vec<aa_vision.UiElement> {
+    let matched: Vec<aa_vision.UiElement> = []
+    for el in elements {
+        if q.matches(el) {
+            matched.push(el.clone())
+        }
+    }
+    if q.index is .Some(idx) {
+        if idx < matched.len() {
+            return [matched[idx].clone()]
+        }
+        return []
+    }
+    matched
+}

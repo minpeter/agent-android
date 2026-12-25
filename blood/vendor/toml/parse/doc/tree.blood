@@ -1,0 +1,913 @@
+/// TOML document arena pools, field-hash indexing, path stepping, materialization, and JSON tree emission.
+namespace toml;
+
+@inline(always)
+priv fn node_field_count(node: Node) -> u64 { if node.pool_len > 0u64 { node.pool_len } else { node.fields.len() } }
+
+@inline(always) @overflow(wrap)
+priv fn node_field(node: Node, pool: [Field], i: u64) -> Field { if node.pool_len > 0u64 { pool[node.pool_start + i] } else { node.fields[i] } }
+
+@cold @overflow(wrap)
+priv fn unpack_node_fields(mut d: Doc, raw: u64, extra: u64) {
+    let (pstart, plen): (u64, u64) = (d.nodes[raw].pool_start, d.nodes[raw].pool_len)
+    if plen == 0u64 { return }
+    let fs: Vec<Field> = Vec.with_capacity(plen + extra)
+    for i in 0u64..plen { fs.push(d.field_pool[pstart + i]) }
+    d.nodes[raw].fields = move fs
+    d.nodes[raw].fields_private = true
+    d.nodes[raw].pool_len = 0u64
+    d.nodes[raw].pool_start = 0u64
+    if pstart + plen == d.field_pool.len() { d.field_pool.truncate(pstart) }
+}
+
+fn doc_with_hint(src_len: u64, focus: Focus, hit_focus: Focus) -> Doc {
+    let cap: u64 = if src_len == 0 { 1 } else if focus is .Keep { (src_len >> 7) + 1 } else { 16 }
+    let nodes: Vec<Node> = Vec.with_capacity(cap)
+    nodes.push(Node { focus })
+    let keep_pool: bool = focus is .Keep && src_len > 0u64
+    let field_pool: Vec<Field> = if keep_pool { Vec.with_capacity((src_len >> 5) + 16u64) } else { [] }
+    Doc { nodes, field_pool, field_pool_reserved: keep_pool, hit_focus, src_len }
+}
+
+/// True only when the document root parses in JSON projection mode, which is the sole mode
+/// that shares the JSON-only `Doc.body_pool` and JSON `Doc.field_pool` paths. Root `.Keep`
+/// still shares `Doc.field_pool` through `doc_with_hint` and `flush_keep_buf` without matching
+/// this predicate, and `Skip` and `Seek` leave both pools unused.
+@inline(always)
+fn doc_json_pools_on(d: Doc) -> bool { d.nodes[ROOT.raw].focus is .Json }
+
+@inline(always)
+fn node_body_len(d: Doc, raw: u64) -> u64 {
+    if d.nodes[raw].body_len > 0u64 { d.nodes[raw].body_len } else { d.nodes[raw].body.len() }
+}
+
+@inline
+fn node_body_view(d: Doc, raw: u64) -> [u8] {
+    if d.nodes[raw].body_len > 0u64 {
+        let start: u64 = d.nodes[raw].body_start
+        let blen: u64 = d.nodes[raw].body_len
+        d.body_pool.view_of()[start..start + blen]
+    } else {
+        d.nodes[raw].body.view_of()
+    }
+}
+
+fn ensure_body_pool(mut d: Doc) {
+    if !doc_json_pools_on(d) { return }
+    if d.body_pool.cap() == 0u64 { d.body_pool.reserve(64u64) }
+}
+
+fn ensure_body_pool_full(mut d: Doc) {
+    if !doc_json_pools_on(d) || d.src_len == 0u64 {
+        ensure_body_pool(mut d)
+        return
+    }
+    let want: u64 = d.src_len * (if d.tagged { 3u64 } else { 1u64 }) + 64u64
+    if d.body_pool.cap() < want {
+        let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+        fresh.push_bytes(d.body_pool.view_of())
+        let _ = std.mem.replace<std.bytes.Bytes>(mut d.body_pool, move fresh)
+    }
+}
+
+/// Grows the detached `Doc.body_pool`. `allow_full` is false while a root body is still a
+/// small local prefix (a clean top-level `[[package]]` stream never pays `src_len` on the root);
+/// private promoted buffers never call this at all.
+fn ensure_body_cap(mut body: std.bytes.Bytes, d: Doc, allow_full: bool, extra: u64) {
+    if !doc_json_pools_on(d) { return }
+    if !allow_full {
+        if body.cap() == 0u64 { body.reserve(if extra > 256u64 { extra } else { 256u64 }) }
+        return
+    }
+    let base: u64 = if d.src_len > 0u64 {
+        d.src_len * (if d.tagged { 3u64 } else { 1u64 }) + 64u64
+    } else { 256u64 }
+    let want: u64 = if base > extra { base } else { extra }
+    if base <= 4096u64 {
+        if body.cap() == 0u64 { body.reserve(want) }
+        return
+    }
+    if body.cap() < want {
+        let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+        fresh.push_bytes(body.view_of())
+        body = fresh
+    }
+}
+
+/// Reserves the shared field pool once. `want` is the JSON src-sized target or a 32-field
+/// baseline; `need` still acts as a lower bound when larger. In practice every caller arrives
+/// through `can_pool_field` (`count < SMALL_TABLE_LIMIT`), so `want` is normally the binding target.
+fn reserve_field_pool(mut d: Doc, need: u64) {
+    if d.field_pool_reserved { return }
+    let want: u64 = if doc_json_pools_on(d) && d.src_len > 0u64 {
+        (d.src_len >> 5) + 16u64
+    } else {
+        32u64
+    }
+    d.field_pool.reserve(if want > need { want } else { need })
+    d.field_pool_reserved = true
+}
+
+@inline
+fn can_pool_field(d: Doc, raw: u64, count: u64) -> bool {
+    if raw == ROOT.raw || !(d.nodes[raw].focus is .Json) || count >= SMALL_TABLE_LIMIT || !doc_json_pools_on(d) { return false }
+    let plen: u64 = d.nodes[raw].pool_len
+    if plen > 0u64 {
+        return d.nodes[raw].slots.len() == 0u64
+            && d.nodes[raw].pool_start + plen == d.field_pool.len()
+    }
+    d.nodes[raw].fields.len() == 0u64
+        && !d.nodes[raw].fields_private
+        && d.nodes[raw].slots.len() == 0u64
+}
+
+fn pool_field_push(mut d: Doc, raw: u64, f: Field, count: u64) {
+    if d.nodes[raw].pool_len == 0u64 {
+        reserve_field_pool(mut d, count)
+        d.nodes[raw].pool_start = d.field_pool.len()
+    }
+    d.field_pool.push(f)
+    d.nodes[raw].pool_len += 1u64
+}
+
+/// Batch-pools the active-leaf stack fields into a fresh (`pool_len == 0`) JSON node.
+/// Returns false when the node cannot use the pool; the caller then builds a private vector.
+@inline
+fn pool_fields_batch(
+    mut d: Doc,
+    raw: u64,
+    count: u64,
+    starts: [u64; 32],
+    lens: [u64; 32],
+    shapes: [u8; 32],
+    end_off: u64,
+) -> bool {
+    if d.nodes[raw].pool_len != 0u64 || !can_pool_field(d, raw, count) { return false }
+    for j in 0..count {
+        let tag: u64 = if shapes[j] == 0u8 { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+        pool_field_push(mut d, raw, Field { from: starts[j], to: (starts[j] + lens[j]) | KEY_JSON_SAFE, payload: 0u64, end_tag: end_off | tag }, count)
+    }
+    true
+}
+
+/// Makes a node's body ready for append. Returns true when the body lives in
+/// `Doc.body_pool` at its tail (updates use `node_body_commit`), false when it lives in
+/// `node.body`. A pooled non-tail body is promoted once into `node.body` (strictly O(n)).
+fn node_body_begin(mut d: Doc, raw: u64) -> bool {
+    if !doc_json_pools_on(d) { return false }
+    let blen: u64 = d.nodes[raw].body_len
+    if blen > 0u64 {
+        let start: u64 = d.nodes[raw].body_start
+        if start + blen == d.body_pool.len() { return true }
+        let src: [u8] = d.body_pool.view_of()[start..start + blen]
+        d.nodes[raw].body.clear()
+        d.nodes[raw].body.push_bytes(src)
+        d.nodes[raw].body_len = 0u64
+        d.nodes[raw].body_start = 0u64
+        return false
+    }
+    if d.nodes[raw].body.len() > 0u64 { return false }
+    ensure_body_pool(mut d)
+    d.nodes[raw].body_start = d.body_pool.len()
+    d.nodes[raw].body_len = 0u64
+    true
+}
+
+@inline(always)
+fn node_body_commit(mut d: Doc, raw: u64, in_pool: bool) {
+    if in_pool {
+        let blen: u64 = d.body_pool.len() - d.nodes[raw].body_start
+        if blen > 0u64 {
+            d.nodes[raw].body_len = blen
+        } else {
+            d.nodes[raw].body_len = 0u64
+            d.nodes[raw].body_start = 0u64
+        }
+    }
+}
+
+fn node_append_bytes(mut d: Doc, raw: u64, xs: [u8]) {
+    if xs.len == 0u64 { return }
+    if node_body_begin(mut d, raw) {
+        d.body_pool.push_bytes(xs)
+        node_body_commit(mut d, raw, true)
+    } else {
+        d.nodes[raw].body.push_bytes(xs)
+    }
+}
+
+/// Transfers a node's body into `body` for `AMODE_JSON_NODE` buffering. Returns
+/// `(in_pool, start)`: when `in_pool`, `body` holds the detached `Doc.body_pool` and the
+/// node owns `body[start..]`; otherwise `body` holds the node's own `body`.
+fn active_body_begin(mut d: Doc, raw: u64, mut body: std.bytes.Bytes) -> (bool, u64) {
+    if !doc_json_pools_on(d) {
+        body = std.mem.replace<std.bytes.Bytes>(mut d.nodes[raw].body, std.bytes.Bytes.new())
+        return (false, 0u64)
+    }
+    let blen: u64 = d.nodes[raw].body_len
+    if blen > 0u64 {
+        let start: u64 = d.nodes[raw].body_start
+        if start + blen == d.body_pool.len() {
+            d.nodes[raw].body_len = 0u64
+            d.nodes[raw].body_start = 0u64
+            body = std.mem.replace<std.bytes.Bytes>(mut d.body_pool, std.bytes.Bytes.new())
+            return (true, start)
+        }
+        let src: [u8] = d.body_pool.view_of()[start..start + blen]
+        body.clear()
+        body.push_bytes(src)
+        d.nodes[raw].body_len = 0u64
+        d.nodes[raw].body_start = 0u64
+        return (false, 0u64)
+    }
+    if d.nodes[raw].body.len() > 0u64 {
+        body = std.mem.replace<std.bytes.Bytes>(mut d.nodes[raw].body, std.bytes.Bytes.new())
+        return (false, 0u64)
+    }
+    let start: u64 = d.body_pool.len()
+    body = std.mem.replace<std.bytes.Bytes>(mut d.body_pool, std.bytes.Bytes.new())
+    (true, start)
+}
+
+fn active_body_commit(mut d: Doc, raw: u64, in_pool: bool, start: u64, mut body: std.bytes.Bytes) {
+    if in_pool {
+        let alen: u64 = body.len() - start
+        if alen > 0u64 {
+            d.nodes[raw].body_start = start
+            d.nodes[raw].body_len = alen
+        } else {
+            d.nodes[raw].body_start = 0u64
+            d.nodes[raw].body_len = 0u64
+        }
+        let pool_now: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut body, std.bytes.Bytes.new())
+        let _ = std.mem.replace<std.bytes.Bytes>(mut d.body_pool, move pool_now)
+    } else {
+        d.nodes[raw].body = std.mem.replace<std.bytes.Bytes>(mut body, std.bytes.Bytes.new())
+        d.nodes[raw].body_start = 0u64
+        d.nodes[raw].body_len = 0u64
+    }
+}
+
+@cold
+priv fn doc_reuse_value(mut d: Doc, move val: Value) -> u64 {
+    let idx: u64 = d.free_values.pop() ?? 0u64
+    let _ = std.mem.replace<Value>(mut d.values[idx], move val)
+    idx
+}
+
+@inline
+fn doc_push_value(mut d: Doc, move val: Value) -> u64 {
+    if d.free_values.len() > 0u64 { return doc_reuse_value(mut d, move val) }
+    let idx: u64 = d.values.len()
+    d.values.push(move val)
+    idx
+}
+
+fn doc_free_value(mut d: Doc, idx: u64) {
+    let _ = std.mem.replace<Value>(mut d.values[idx], Value.Bool { v: false })
+    d.free_values.push(idx)
+}
+
+fn decoded_push(mut decoded: Vec<str>, mut free: Vec<u64>, move text: str) -> u64 {
+    if free.len() > 0u64 {
+        let idx: u64 = free.pop() ?? 0u64
+        let _ = std.mem.replace<str>(mut decoded[idx], move text)
+        return idx
+    }
+    let idx: u64 = decoded.len()
+    decoded.push(move text)
+    idx
+}
+
+@inline
+fn doc_free_decoded(mut d: Doc, idx: u64) {
+    let _ = std.mem.replace<str>(mut d.decoded[idx], "")
+    d.free_decoded.push(idx)
+}
+
+@inline
+fn doc_release_key(mut d: Doc, key: KeyRef) {
+    if key_is_decoded(key) { doc_free_decoded(mut d, key.from) }
+}
+
+fn new_table(mut d: Doc, definition: Definition, focus: Focus) -> NodeId {
+    if d.free_nodes.len() > 0u64 {
+        let raw: u64 = d.free_nodes.pop() ?? 0u64
+        d.nodes[raw].definition = definition
+        d.nodes[raw].focus = focus
+        d.nodes[raw].pool_start = 0u64
+        d.nodes[raw].pool_len = 0u64
+        d.nodes[raw].body_start = 0u64
+        d.nodes[raw].body_len = 0u64
+        return NodeId { raw }
+    }
+    let id = NodeId { raw: d.nodes.len() }
+    d.nodes.push(Node { definition, focus })
+    id
+}
+
+fn new_array(mut d: Doc, focus: Focus, first: NodeId) -> ArrayId {
+    if d.free_arrays.len() > 0u64 {
+        let raw: u64 = d.free_arrays.pop() ?? 0u64
+        d.arrays[raw].focus = focus
+        d.arrays[raw].items.push(first)
+        d.arrays[raw].count = 1u64
+        return ArrayId { raw }
+    }
+    let id = ArrayId { raw: d.arrays.len() }
+    let items: Vec<NodeId> = Vec.with_capacity(2u64)
+    items.push(first)
+    d.arrays.push(TableArray { focus, items: move items })
+    id
+}
+
+fn release_node_storage(mut d: Doc, nid: NodeId, clear_body: bool) {
+    let has_open: bool = d.nodes[nid.raw].has_open
+    let flen: u64 = node_field_count(d.nodes[nid.raw])
+    let i: u64 = flen
+    while i > 0u64 {
+        i -= 1u64
+        let f: Field = node_field(d.nodes[nid.raw], d.field_pool.view_of(), i)
+        if key_is_decoded(field_key(f)) { doc_free_decoded(mut d, f.from) }
+        let tag: u64 = field_tag(f)
+        if tag == TAG_CLOSED_SCALAR || tag == TAG_CLOSED_COMPOSITE {
+            doc_free_value(mut d, f.payload)
+        } else if has_open && tag == TAG_TABLE {
+            let child = NodeId { raw: f.payload }
+            release_node_storage(mut d, child, true)
+            d.free_nodes.push(child.raw)
+        } else if has_open && tag == TAG_ARRAY {
+            let aid: u64 = f.payload
+            let alen: u64 = d.arrays[aid].items.len()
+            let j: u64 = alen
+            while j > 0u64 {
+                j -= 1u64
+                let item: NodeId = d.arrays[aid].items[j]
+                release_node_storage(mut d, item, true)
+                d.free_nodes.push(item.raw)
+            }
+            d.arrays[aid].items.clear()
+            d.free_arrays.push(aid)
+        }
+    }
+    if d.nodes[nid.raw].fields.len() > 0u64 {
+        d.nodes[nid.raw].fields.clear()
+        d.nodes[nid.raw].fields_private = true
+    }
+    let plen: u64 = d.nodes[nid.raw].pool_len
+    if plen > 0u64 {
+        let pstart: u64 = d.nodes[nid.raw].pool_start
+        d.nodes[nid.raw].pool_len = 0u64
+        d.nodes[nid.raw].pool_start = 0u64
+        if pstart + plen == d.field_pool.len() { d.field_pool.truncate(pstart) }
+    }
+    if d.nodes[nid.raw].hashes.len() > 0u64 { d.nodes[nid.raw].hashes.clear() }
+    if d.nodes[nid.raw].slots.len() > 0u64 {
+        d.nodes[nid.raw].slots = std.buf.new<u64>()
+    }
+    if clear_body {
+        if d.nodes[nid.raw].body.len() > 0u64 { d.nodes[nid.raw].body.clear() }
+        let blen: u64 = d.nodes[nid.raw].body_len
+        if blen > 0u64 {
+            let bstart: u64 = d.nodes[nid.raw].body_start
+            d.nodes[nid.raw].body_len = 0u64
+            d.nodes[nid.raw].body_start = 0u64
+            if bstart + blen == d.body_pool.len() { d.body_pool.truncate(bstart) }
+        }
+    }
+    d.nodes[nid.raw].has_open = false
+    d.nodes[nid.raw].open_count = 0u64
+    d.dot_len = 0u64
+    d.hdr_len = 0u64
+    d.hdr_plen = 0u64
+}
+
+@inline
+fn next_segment(i: u64, segs: [SeekSeg], hit: Focus) -> Focus {
+    if i + 1 == segs.len { hit } else { .Seek(i + 1) }
+}
+
+@inline(always)
+fn key_focus(parent: Focus, segs: [SeekSeg], key: KeyRef, s: [u8], decoded: [str], hit: Focus) -> Focus {
+    let .Seek(i) = parent else { return parent }
+    let .Key { name, .. } = segs[i] else { return .Skip }
+    if key_bytes_eq(key, s, decoded, name) { next_segment(i, segs, hit) } else { .Skip }
+}
+
+@inline
+fn item_focus(parent: Focus, segs: [SeekSeg], index: u64, hit: Focus) -> Focus {
+    let .Seek(i) = parent else { return parent }
+    let target: i64 = match segs[i] {
+        .Key { index: idx, .. } => idx,
+        .Index { index: idx } => {
+            if idx == -1i64 { return next_segment(i, segs, hit) }
+            idx
+        },
+    }
+    if target >= 0i64 && target.to_u64() == index { next_segment(i, segs, hit) } else { .Skip }
+}
+
+@inline(always)
+fn array_seek_target(parent: Focus, segs: [SeekSeg]) -> i64 {
+    let .Seek(i) = parent else { return -2i64 }
+    match segs[i] {
+        .Key { index: idx, .. } => if idx >= 0i64 { idx } else { -2i64 },
+        .Index { index: idx } => if idx >= -1i64 { idx } else { -2i64 },
+    }
+}
+
+@inline(always)
+fn is_tail_one(parent: Focus, segs: [SeekSeg]) -> bool {
+    parent is .Seek(i) && segs[i] is .Index { index } && index == -1i64
+}
+
+@inline
+fn select_child(mut d: Doc, parent: Focus, focus: Focus, child: Child) {
+    if parent is .Seek { .. } && focus is .Keep | .Json { d.selected = .Some(.Open(child)) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn field_lookup_slice(fs: [Field], s: [u8], decoded: [str], key: KeyRef) -> u64 {
+    let flen: u64 = fs.len
+    if (key.to & KEY_DECODED) == 0u64 {
+        let kb: [u8] = s[key.from..key.to & KEY_END_MASK]
+        let klen: u64 = kb.len
+        for i in 0..flen {
+            let fto: u64 = fs[i].to; let ffrom: u64 = fs[i].from
+            if (fto & KEY_DECODED) == 0u64 {
+                let fend: u64 = fto & KEY_END_MASK
+                if fend - ffrom == klen && (klen == 0u64 || (s[fend - 1u64] == kb[klen - 1u64] && (klen == 1u64 || bytes_eq_short(s[ffrom..fend], kb)))) { return i + 1u64 }
+            } else if bytes_eq_short(decoded[ffrom], kb) { return i + 1u64 }
+        }
+    } else {
+        for i in 0..flen { if key_same(field_key(fs[i]), key, s, decoded) { return i + 1u64 } }
+    }
+    0u64
+}
+
+@inline @overflow(wrap)
+priv fn field_lookup_doc(node: Node, pool: [Field], s: [u8], decoded: [str], key: KeyRef, mut out_hash: u64, mut out_slot: u64) -> u64 {
+    if node.pool_len > 0u64 { return field_lookup_slice(pool[node.pool_start..node.pool_start + node.pool_len], s, decoded, key) }
+    field_lookup_hashed(node, s, decoded, key, mut out_hash, mut out_slot)
+}
+
+/// Large tables use a private open-addressed index (`0` = empty, `idx + 1` = slot).
+@inline @overflow(wrap)
+fn field_lookup_hashed(node: Node, s: [u8], decoded: [str], key: KeyRef, mut out_hash: u64, mut out_slot: u64) -> u64 {
+    let slen: u64 = node.slots.len()
+    if slen == 0u64 {
+        return field_lookup_slice(node.fields.view_of(), s, decoded, key)
+    } else {
+        let h: u64 = key_hash(key, s, decoded)
+        out_hash = h
+        let mask: u64 = slen - 1u64
+        let slot: u64 = h & mask
+        loop {
+            let entry: u64 = node.slots.get(slot)
+            if entry == 0u64 { out_slot = slot; break }
+            if node.hashes[entry - 1u64] == h && key_same(field_key(node.fields[entry - 1u64]), key, s, decoded) { return entry }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    0u64
+}
+
+@inline @overflow(wrap)
+fn index_field_hash(mut slots: buf<u64>, idx: u64, hash: u64) {
+    let mask: u64 = slots.len() - 1u64
+    let slot: u64 = hash & mask
+    while slots.get(slot) != 0u64 { slot = (slot + 1u64) & mask }
+    slots.set(slot, idx + 1u64)
+}
+
+@inline(always) @overflow(wrap)
+fn push_slice_fast(mut out: std.bytes.Bytes, s: [u8], from: u64, len: u64) {
+    if len == 0u64 { return }
+    out.push_bytes(s[from..from + len])
+}
+
+@inline(always)
+fn emit_safe_key(mut out: std.bytes.Bytes, comma: bool, s: [u8], kf: u64, kt: u64) {
+    let _: u64 = out.write_spare((kt - kf) + 4u64, { mut w: std.bytes.SpareWriter =>
+        if comma { w.push(',') }; w.push('"'); w.push_bytes(s[kf..kt]); w.push('"'); w.push(':')
+    })
+}
+
+@inline(always)
+fn emit_kv_safe_raw(mut out: std.bytes.Bytes, comma: bool, s: [u8], kf: u64, kt: u64, vf: u64, vt: u64) {
+    let _: u64 = out.write_spare((kt - kf) + (vt - vf) + 4u64, { mut w: std.bytes.SpareWriter =>
+        if comma { w.push(',') }; w.push('"'); w.push_bytes(s[kf..kt]); w.push('"'); w.push(':'); w.push_bytes(s[vf..vt])
+    })
+}
+
+@inline(always) @overflow(wrap)
+fn emit_obj_sep(mut out: std.bytes.Bytes) {
+    out.push_bytes(b"},{")
+}
+
+@inline
+fn write_key_into(mut out: std.bytes.Bytes, comma: bool, s: [u8], decoded: [str], key: KeyRef) {
+    if key_is_safe(key) {
+        emit_safe_key(mut out, comma, s, key.from, key_end(key))
+        return
+    }
+    if comma { out.push_byte(',') }
+    if !key_is_decoded(key) {
+        std.json.push_str_bytes(mut out, s[key.from..key_end(key)])
+    } else {
+        write_json_str(mut out, decoded[key.from])
+    }
+    out.push_byte(':')
+}
+
+@cold @overflow(wrap)
+priv fn index_or_grow_slow(mut node: Node, s: [u8], decoded: [str], count: u64, has_h: bool, known_h: u64) {
+    if node.hashes.len() == 0u64 {
+        node.hashes.reserve(count)
+        for i in 0..count { node.hashes.push(key_hash(field_key(node.fields[i]), s, decoded)) }
+    } else {
+        node.hashes.push(if has_h { known_h } else { key_hash(field_key(node.fields[count - 1u64]), s, decoded) })
+    }
+    if 2u64 * count > node.slots.len() {
+        let cap: u64 = if node.slots.len() == 0u64 { 64u64 } else { node.slots.len() * 2u64 }
+        node.slots = std.buf.filled<u64>(cap, 0u64)
+        for i in 0..count { index_field_hash(mut node.slots, i, node.hashes[i]) }
+    } else {
+        let last: u64 = count - 1u64
+        index_field_hash(mut node.slots, last, node.hashes[last])
+    }
+}
+
+@inline @overflow(wrap)
+fn index_or_grow_field_h(mut node: Node, s: [u8], decoded: [str], count: u64, has_h: bool, known_h: u64, known_slot: u64) {
+    if has_h && 2u64 * count <= node.slots.len() {
+        node.hashes.push(known_h)
+        node.slots.set(known_slot, count)
+        return
+    }
+    index_or_grow_slow(mut node, s, decoded, count, has_h, known_h)
+}
+
+@inline
+fn index_or_grow_field(mut node: Node, s: [u8], decoded: [str], count: u64) {
+    index_or_grow_field_h(mut node, s, decoded, count, false, 0u64, 0u64)
+}
+
+@inline @overflow(wrap)
+fn append_field_h(mut d: Doc, raw: u64, s: [u8], key: KeyRef, tag: u64, payload: u64, known_h: u64, known_slot: u64) {
+    let prev_len: u64 = node_field_count(d.nodes[raw])
+    let count: u64 = prev_len + 1u64
+    let end: u64 = node_body_len(d, raw)
+    let f: Field = Field { from: key.from, to: key.to, payload, end_tag: (end << 3) | tag }
+    if can_pool_field(d, raw, count) {
+        pool_field_push(mut d, raw, f, count)
+        return
+    }
+    if d.nodes[raw].pool_len > 0u64 { unpack_node_fields(mut d, raw, 4u64) }
+    d.nodes[raw].fields.push(f)
+    if count >= SMALL_TABLE_LIMIT { index_or_grow_field_h(mut d.nodes[raw], s, d.decoded.view_of(), count, d.nodes[raw].slots.len() != 0u64, known_h, known_slot) }
+}
+
+@inline @overflow(wrap)
+priv fn append_field_open_h(mut d: Doc, raw: u64, s: [u8], key: KeyRef, tag: u64, payload: u64, has_h: bool, known_h: u64, known_slot: u64) {
+    let prev_len: u64 = node_field_count(d.nodes[raw])
+    let count: u64 = prev_len + 1u64
+    d.nodes[raw].has_open = true
+    d.nodes[raw].open_count += 1u64
+    if d.nodes[raw].focus is .Json {
+        if node_body_begin(mut d, raw) {
+            write_key_into(mut d.body_pool, prev_len > 0u64, s, d.decoded.view_of(), key)
+            node_body_commit(mut d, raw, true)
+        } else {
+            write_key_into(mut d.nodes[raw].body, prev_len > 0u64, s, d.decoded.view_of(), key)
+        }
+    }
+    let end: u64 = node_body_len(d, raw)
+    let f: Field = Field { from: key.from, to: key.to, payload, end_tag: (end << 3) | tag }
+    if can_pool_field(d, raw, count) {
+        pool_field_push(mut d, raw, f, count)
+        return
+    }
+    if d.nodes[raw].pool_len > 0u64 { unpack_node_fields(mut d, raw, 4u64) }
+    d.nodes[raw].fields.push(f)
+    if count >= SMALL_TABLE_LIMIT { index_or_grow_field_h(mut d.nodes[raw], s, d.decoded.view_of(), count, has_h, known_h, known_slot) }
+}
+
+/// Appends a closed/sealed field to a fresh scratch `ROOT` node (`pool_len == 0`,
+/// `body_len == 0`); open table/array fields go through `append_field_open_h`.
+@inline @overflow(wrap)
+fn append_field(mut node: Node, s: [u8], decoded: [str], key: KeyRef, tag: u64, payload: u64) {
+    let count: u64 = node.fields.len() + 1u64
+    let end: u64 = node.body.len()
+    node.fields.push(Field { from: key.from, to: key.to, payload, end_tag: (end << 3) | tag })
+    if count >= SMALL_TABLE_LIMIT { index_or_grow_field(mut node, s, decoded, count) }
+}
+
+/// Appends a non-open field with a pre-packed `end_tag` (used for `TAG_SPAN_STR` / `TAG_INLINE_SCALAR`).
+@inline @overflow(wrap)
+fn append_field_raw_h(mut d: Doc, raw: u64, s: [u8], key: KeyRef, payload: u64, end_tag: u64, known_h: u64, known_slot: u64) {
+    let count: u64 = node_field_count(d.nodes[raw]) + 1u64
+    let f: Field = Field { from: key.from, to: key.to, payload, end_tag }
+    if can_pool_field(d, raw, count) {
+        pool_field_push(mut d, raw, f, count)
+        return
+    }
+    if d.nodes[raw].pool_len > 0u64 { unpack_node_fields(mut d, raw, 4u64) }
+    d.nodes[raw].fields.push(f)
+    if count >= SMALL_TABLE_LIMIT { index_or_grow_field_h(mut d.nodes[raw], s, d.decoded.view_of(), count, d.nodes[raw].slots.len() != 0u64, known_h, known_slot) }
+}
+
+fn open_child_field(f: Field, s: [u8], at: u64) -> Child fails { Error } {
+    let tag: u64 = field_tag(f)
+    if tag == TAG_TABLE { return .Table(NodeId { raw: f.payload }) }
+    if tag == TAG_ARRAY { return .Array(ArrayId { raw: f.payload }) }
+    if tag == TAG_SEALED_COMPOSITE || tag == TAG_CLOSED_COMPOSITE {
+        fail err_at(s, at, "cannot extend an inline table or array")
+    }
+    fail err_at(s, at, "cannot open a table under a plain value")
+}
+
+@inline
+priv fn add_table_h(mut d: Doc, s: [u8], segs: [SeekSeg], cur: NodeId, key: KeyRef, definition: Definition, known_h: u64, known_slot: u64) -> NodeId {
+    let parent: Focus = d.nodes[cur.raw].focus
+    let has_h: bool = d.nodes[cur.raw].slots.len() != 0u64
+    let focus: Focus = key_focus(parent, segs, key, s, d.decoded.view_of(), d.hit_focus)
+    let child: NodeId = new_table(mut d, definition, focus)
+    select_child(mut d, parent, focus, .Table(child))
+    append_field_open_h(mut d, cur.raw, s, key, TAG_TABLE, child.raw, has_h, known_h, known_slot)
+    child
+}
+
+fn doc_step_parent(mut d: Doc, s: [u8], segs: [SeekSeg], at: u64, cur: NodeId, key: KeyRef, mut depth: u64) -> NodeId fails { Error } {
+    depth += 1u64
+    if depth > MAX_DEPTH { fail err_at(s, at, "document nests deeper than 64 levels") }
+    let kh: u64 = 0u64
+    let kslot: u64 = 0u64
+    let hit: u64 = field_lookup_doc(d.nodes[cur.raw], d.field_pool.view_of(), s, d.decoded.view_of(), key, mut kh, mut kslot)
+    if hit != 0u64 {
+        doc_release_key(mut d, key)
+        let f: Field = node_field(d.nodes[cur.raw], d.field_pool.view_of(), hit - 1u64)
+        return match open_child_field(f, s, at)? {
+            .Table(id) => id,
+            .Array(id) => {
+                depth += 1u64
+                let n: u64 = d.arrays[id.raw].items.len()
+                d.arrays[id.raw].items[n - 1u64]
+            },
+        }
+    }
+    add_table_h(mut d, s, segs, cur, key, .Implicit, kh, kslot)
+}
+
+fn doc_step_dotted(mut d: Doc, s: [u8], segs: [SeekSeg], at: u64, cur: NodeId, key: KeyRef) -> NodeId fails { Error } {
+    let section: NodeId = d.header_node
+    let kh: u64 = 0u64
+    let kslot: u64 = 0u64
+    let hit: u64 = field_lookup_doc(d.nodes[cur.raw], d.field_pool.view_of(), s, d.decoded.view_of(), key, mut kh, mut kslot)
+    if hit != 0u64 {
+        doc_release_key(mut d, key)
+        let f: Field = node_field(d.nodes[cur.raw], d.field_pool.view_of(), hit - 1u64)
+        let id: NodeId = match open_child_field(f, s, at)? {
+            .Table(id) => id,
+            .Array { .. } => fail err_at(s, at, "cannot extend an array of tables with a dotted key"),
+        }
+        let allowed: bool = match d.nodes[id.raw].definition {
+            .Implicit => true,
+            .Dotted(origin) => origin == section,
+            .Explicit => false,
+        }
+        if !allowed { fail err_at(s, at, "cannot extend an already-defined table with a dotted key") }
+        d.nodes[id.raw].definition = .Dotted(section)
+        return id
+    }
+    add_table_h(mut d, s, segs, cur, key, .Dotted(section), kh, kslot)
+}
+
+/// Superseded array elements cannot be reopened. A discarded item's storage
+/// is reusable even across unrelated intervening headers. The logical index
+/// counts every header, including the ones whose storage we recycled.
+fn append_item(mut d: Doc, id: ArrayId, segs: [SeekSeg]) -> NodeId {
+    let count: u64 = d.arrays[id.raw].count
+    let parent: Focus = d.arrays[id.raw].focus
+    let focus: Focus = item_focus(parent, segs, count, d.hit_focus)
+    d.arrays[id.raw].count += 1u64
+    let n: u64 = d.arrays[id.raw].items.len()
+    let prev: NodeId = d.arrays[id.raw].items[n - 1u64]
+    let tail: bool = is_tail_one(parent, segs)
+    let pack: bool = !tail && parent is .Json && !d.nodes[prev.raw].has_open
+    if pack || tail || d.nodes[prev.raw].focus is .Skip {
+        if tail { d.selected = .None }
+        release_node_storage(mut d, prev, !pack)
+        if pack { node_append_bytes(mut d, prev.raw, b"},{") }
+        d.nodes[prev.raw].focus = focus
+        select_child(mut d, parent, focus, .Table(prev))
+        return prev
+    }
+    let item: NodeId = new_table(mut d, .Explicit, focus)
+    d.arrays[id.raw].items.push(item)
+    select_child(mut d, parent, focus, .Table(item))
+    item
+}
+
+fn doc_finish_header(mut d: Doc, s: [u8], segs: [SeekSeg], at: u64, owner: NodeId, depth: u64, key: KeyRef, array: bool, mut out_arr_id: u64) fails { Error } {
+    let level: u64 = depth + if array { 2u64 } else { 1u64 }
+    if level > MAX_DEPTH { fail err_at(s, at, "document nests deeper than 64 levels") }
+    let kh: u64 = 0u64
+    let kslot: u64 = 0u64
+    let hit: u64 = field_lookup_doc(d.nodes[owner.raw], d.field_pool.view_of(), s, d.decoded.view_of(), key, mut kh, mut kslot)
+    let child: NodeId = if hit != 0u64 {
+        doc_release_key(mut d, key)
+        let f: Field = node_field(d.nodes[owner.raw], d.field_pool.view_of(), hit - 1u64)
+        match open_child_field(f, s, at)? {
+            .Array(id) => {
+                if !array { fail err_at(s, at, "cannot redefine an array of tables as a table") }
+                out_arr_id = id.raw
+                append_item(mut d, id, segs)
+            },
+            .Table(id) => {
+                if array || !(d.nodes[id.raw].definition is .Implicit) {
+                    fail err_at(s, at, "table is defined more than once")
+                }
+                d.nodes[id.raw].definition = .Explicit
+                id
+            },
+        }
+    } else if array {
+        let parent: Focus = d.nodes[owner.raw].focus
+        let has_h: bool = d.nodes[owner.raw].slots.len() != 0u64
+        let focus: Focus = key_focus(parent, segs, key, s, d.decoded.view_of(), d.hit_focus)
+        let first: Focus = item_focus(focus, segs, 0u64, d.hit_focus)
+        let item: NodeId = new_table(mut d, .Explicit, first)
+        let id: ArrayId = new_array(mut d, focus, item)
+        select_child(mut d, parent, focus, .Array(id))
+        select_child(mut d, focus, first, .Table(item))
+        append_field_open_h(mut d, owner.raw, s, key, TAG_ARRAY, id.raw, has_h, kh, kslot)
+        out_arr_id = id.raw
+        item
+    } else {
+        add_table_h(mut d, s, segs, owner, key, .Explicit, kh, kslot)
+    }
+    d.header_node = child
+    d.header_depth = level
+    d.dot_len = 0u64
+}
+
+@inline(always)
+priv fn inline_scalar_value(payload: u64, sub: u64) -> Value {
+    if sub == INLINE_FALSE { .Bool(false) }
+    else if sub == INLINE_TRUE { .Bool(true) }
+    else if sub == INLINE_INT { .Int(payload.to_i64()) }
+    else { .Float(std.f64.from_bits(payload)) }
+}
+
+priv fn materialize_field_value_str(mut d: Doc, src: str, f: Field) -> Value {
+    let tag: u64 = field_tag(f)
+    if tag == TAG_CLOSED_SCALAR || tag == TAG_CLOSED_COMPOSITE {
+        return std.mem.replace<Value>(mut d.values[f.payload], Value.Bool { v: false })
+    }
+    if tag == TAG_TABLE {
+        return materialize_node_str(mut d, src, NodeId { raw: f.payload })
+    }
+    if tag == TAG_ARRAY {
+        let count: u64 = d.arrays[f.payload].items.len()
+        let items: Vec<Value> = Vec.with_capacity(count)
+        let i: u64 = 0u64
+        while i < count {
+            let id: NodeId = d.arrays[f.payload].items[i]
+            items.push(materialize_node_str(mut d, src, id))
+            i += 1u64
+        }
+        return .Array(move items)
+    }
+    .Bool(false)
+}
+
+@inline(always) @overflow(wrap)
+priv fn mat_leaf_val(mut d: Doc, src: str, payload: u64, end_tag: u64) -> Value {
+    let tag: u64 = end_tag & TAG_MASK
+    if tag == TAG_SPAN_STR { .Str(src[payload..end_tag >> 3].clone()) }
+    else if tag == TAG_INLINE_SCALAR { inline_scalar_value(payload, end_tag >> 3) }
+    else { std.mem.replace<Value>(mut d.values[payload], Value.Bool { v: false }) }
+}
+
+/// Infallible materialization backed by a pre-validated `src` (`src.len == s.len`), avoiding
+/// per-key/per-string UTF-8 re-validation and `Res<Value, Error>` SRET overhead.
+@overflow(wrap)
+fn materialize_node_str(mut d: Doc, src: str, id: NodeId) -> Value {
+    let plen: u64 = d.nodes[id.raw].pool_len
+    if plen > 0u64 {
+        let pstart: u64 = d.nodes[id.raw].pool_start
+        let entries: Vec<Entry> = Vec.with_capacity(plen)
+        // Pooled nodes come solely from `flush_keep_buf` under root `.Keep` (non-decoded keys, tags `>= TAG_CLOSED_SCALAR`).
+        for i in pstart..pstart + plen {
+            let (ff, ft, pay, et): (u64, u64, u64, u64) = (d.field_pool[i].from, d.field_pool[i].to, d.field_pool[i].payload, d.field_pool[i].end_tag)
+            entries.push(Entry { key: src[ff..ft & KEY_END_MASK].clone(), value: mat_leaf_val(mut d, src, pay, et) })
+        }
+        return .Table(move entries)
+    }
+    let fields: Vec<Field> = std.mem.replace<Vec<Field>>(mut d.nodes[id.raw].fields, [])
+    let entries: Vec<Entry> = Vec.with_capacity(fields.len())
+    for i in 0u64..fields.len() {
+        let (ff, ft, pay, et): (u64, u64, u64, u64) = (fields[i].from, fields[i].to, fields[i].payload, fields[i].end_tag)
+        let key: str = if (ft & KEY_DECODED) == 0u64 { src[ff..ft & KEY_END_MASK].clone() } else { std.mem.replace<str>(mut d.decoded[ff], "") }
+        let val: Value = if (et & TAG_MASK) >= TAG_CLOSED_SCALAR { mat_leaf_val(mut d, src, pay, et) } else { materialize_field_value_str(mut d, src, Field { from: ff, to: ft, payload: pay, end_tag: et }) }
+        entries.push(Entry { key: move key, value: move val })
+    }
+    .Table(move entries)
+}
+
+@cold
+fn materialize_field_value(mut d: Doc, s: [u8], f: Field) -> Value fails { Error } {
+    let tag: u64 = field_tag(f)
+    if tag == TAG_SPAN_STR {
+        return .Str(decode_utf8(s[f.payload..field_end(f)])?)
+    }
+    if tag == TAG_INLINE_SCALAR {
+        return inline_scalar_value(f.payload, field_end(f))
+    }
+    if tag == TAG_CLOSED_SCALAR || tag == TAG_CLOSED_COMPOSITE {
+        return std.mem.replace<Value>(mut d.values[f.payload], Value.Bool { v: false })
+    }
+    if tag == TAG_TABLE {
+        return materialize_node(mut d, s, NodeId { raw: f.payload })?
+    }
+    if tag == TAG_ARRAY {
+        return materialize_child(mut d, s, .Array(ArrayId { raw: f.payload }))?
+    }
+    fail err_at(s, 0u64, "cannot materialize a discarded field")
+}
+
+@cold
+fn materialize_child(mut d: Doc, s: [u8], child: Child) -> Value fails { Error } {
+    match child {
+        .Table(id) => materialize_node(mut d, s, id)?,
+        .Array(arr) => {
+            let count: u64 = d.arrays[arr.raw].items.len()
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for i in 0..count { items.push(materialize_node(mut d, s, d.arrays[arr.raw].items[i])?) }
+            .Array(move items)
+        },
+    }
+}
+
+@cold
+fn materialize_node(mut d: Doc, s: [u8], id: NodeId) -> Value fails { Error } {
+    if id.raw >= d.nodes.len() { fail err_at(s, 0u64, "missing table node") }
+    let count: u64 = node_field_count(d.nodes[id.raw])
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    for i in 0..count {
+        let f: Field = node_field(d.nodes[id.raw], d.field_pool.view_of(), i)
+        let key: str = if (f.to & KEY_DECODED) != 0u64 {
+            std.mem.replace<str>(mut d.decoded[f.from], "")
+        } else {
+            decode_utf8(s[f.from..f.to & KEY_END_MASK])?
+        }
+        let value: Value = materialize_field_value(mut d, s, f)?
+        entries.push(Entry { key, value })
+    }
+    .Table(move entries)
+}
+
+fn array_json(d: Doc, array: ArrayId, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for j in 0..d.arrays[array.raw].items.len() {
+        if j > 0u64 { out.push_byte(',') }
+        node_json(d, d.arrays[array.raw].items[j], mut out)
+    }
+    out.push_byte(']')
+}
+
+fn node_json_body(d: Doc, id: NodeId, mut out: std.bytes.Bytes) {
+    let body: [u8] = node_body_view(d, id.raw)
+    if !d.nodes[id.raw].has_open {
+        out.push_bytes(body)
+        return
+    }
+    let start: u64 = 0u64
+    let flen: u64 = node_field_count(d.nodes[id.raw])
+    for i in 0..flen {
+        let f: Field = node_field(d.nodes[id.raw], d.field_pool.view_of(), i)
+        let tag: u64 = field_tag(f)
+        if tag == TAG_TABLE || tag == TAG_ARRAY {
+            let fend: u64 = field_end(f)
+            out.push_bytes(body[start..fend])
+            start = fend
+            if tag == TAG_TABLE {
+                node_json(d, NodeId { raw: f.payload }, mut out)
+            } else {
+                array_json(d, ArrayId { raw: f.payload }, mut out)
+            }
+        }
+    }
+    out.push_bytes(body[start..body.len])
+}
+
+/// Compact JSON is accumulated a table at a time. Each open member reserves
+/// a gap after its key. Splice its (possibly reopened) child into that gap
+/// only after parsing the last header.
+@inline(always)
+fn node_json(d: Doc, id: NodeId, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    node_json_body(d, id, mut out)
+    out.push_byte('}')
+}

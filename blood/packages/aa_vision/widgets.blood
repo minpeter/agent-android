@@ -1,0 +1,1345 @@
+/// Fast pure-Blood visual & geometric UI widget detectors for `aa_vision`:
+/// 1. `snap_point_to_element` & `spatial_kernel_consensus` (DVB-Fovea target refinement)
+/// 2. `detect_soft_keyboard_image` (IME bounds + AX key grid + visual bottom-band fusion)
+/// 3. `detect_spinner_motion_images` / `detect_spinner_motion_pngs` (2-frame spinner/shimmer)
+/// 4. Widget classification & state extraction (`WidgetKind`, `WidgetInspection`,
+///    `inspect_widget_png`, `classify_elements_widgets`, `detect_widget_states_image`)
+namespace aa_vision;
+
+pub const DEFAULT_MAX_SNAP_RADIUS_PX: f64 = 24.0
+pub const DEFAULT_SPATIAL_CONSENSUS_RADIUS_PX: f64 = 20.0
+
+// ---------------------------------------------------------------------------
+// Private helpers (uniquely prefixed `widget_`)
+// ---------------------------------------------------------------------------
+
+priv fn widget_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m >= 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g = 0.5 * (m + 1.0)
+    for _ in 0u32..10u32 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+priv fn widget_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn widget_abs_i64(x: i64) -> i64 {
+    if x < 0i64 { -x } else { x }
+}
+
+priv fn widget_pow24(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let g: f64 = 0.7
+    for _ in 0u32..16u32 {
+        let g2 = g * g
+        let g4 = g2 * g2
+        g = (4.0 * g + x / g4) / 5.0
+    }
+    x * x * g * g
+}
+
+priv fn widget_srgb_to_linear(c: u8) -> f64 {
+    let s = c.to_f64() / 255.0
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        widget_pow24((s + 0.055) / 1.055)
+    }
+}
+
+priv fn widget_rel_luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * widget_srgb_to_linear(r)
+        + 0.7152 * widget_srgb_to_linear(g)
+        + 0.0722 * widget_srgb_to_linear(b)
+}
+
+priv fn widget_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn widget_px_chroma(r: u8, g: u8, b: u8) -> u8 {
+    let mx = std.num.max<u8>(r, std.num.max<u8>(g, b))
+    let mn = std.num.min<u8>(r, std.num.min<u8>(g, b))
+    mx - mn
+}
+
+priv fn widget_px_luma_f64(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64()
+}
+
+priv fn widget_distance_to_bbox(px: i64, py: i64, b: BBox) -> f64 {
+    let dx = if px < b.x {
+        b.x - px
+    } else if px > b.x2() {
+        px - b.x2()
+    } else {
+        0i64
+    }
+    let dy = if py < b.y {
+        b.y - py
+    } else if py > b.y2() {
+        py - b.y2()
+    } else {
+        0i64
+    }
+    widget_sqrt(dx.to_f64() * dx.to_f64() + dy.to_f64() * dy.to_f64())
+}
+
+// ---------------------------------------------------------------------------
+// 1. Point Snap & Spatial Kernel Consensus
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct PointSnapResult {
+    pub original_x: i64,
+    pub original_y: i64,
+    pub snapped_x: i64,
+    pub snapped_y: i64,
+    pub snapped: bool,
+    pub inside_bounds: bool,
+    pub distance_px: f64,
+    pub ref_id: Option<str>,
+    pub label: Option<str>,
+    pub role: Option<str>,
+}
+
+/// Returns `true` when `el` is an interactive control suitable for tap snapping or
+/// `InteractiveOnly` SoM marking.
+pub fn is_interactive_element(el: UiElement) -> bool {
+    if el.clickable {
+        return true
+    }
+    let role = widget_ascii_lower(el.role.trim())
+    role == "button"
+        || role == "imagebutton"
+        || role == "icon"
+        || role == "icon_button"
+        || role == "switch"
+        || role == "toggle"
+        || role == "checkbox"
+        || role == "radio"
+        || role == "radiobutton"
+        || role == "slider"
+        || role == "seekbar"
+        || role == "textfield"
+        || role == "edittext"
+        || role == "text_input"
+        || role == "search_field"
+        || role == "tab"
+        || role == "link"
+        || role == "menuitem"
+        || role == "fab"
+        || role == "chip"
+        || role == "keyboard_key"
+}
+
+/// Refine a raw `(x, y)` tap coordinate to the nearest interactive element within
+/// `max_snap_radius_px`, preferring the smallest-area containing box when inside.
+pub fn snap_point_to_element(
+    x: i64,
+    y: i64,
+    elements: [UiElement],
+    max_snap_radius_px: f64,
+) -> PointSnapResult {
+    let radius = std.f64.max(0.0, max_snap_radius_px)
+    let has_inside = false
+    let inside_idx: u64 = 0u64
+    let inside_area: i64 = 0i64
+
+    let has_near = false
+    let near_idx: u64 = 0u64
+    let near_dist = 0.0
+    let near_area: i64 = 0i64
+
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        if !el.enabled || el.bounds.width <= 0 || el.bounds.height <= 0 {
+            continue
+        }
+        if !is_interactive_element(el) {
+            continue
+        }
+        let b = el.bounds
+        let area = b.area()
+        let dist = widget_distance_to_bbox(x, y, b)
+        if dist == 0.0 {
+            if !has_inside || area < inside_area {
+                has_inside = true
+                inside_idx = i
+                inside_area = area
+            }
+        } else if dist <= radius {
+            let better = if !has_near {
+                true
+            } else {
+                dist < near_dist - 0.5 || (widget_abs_f64(dist - near_dist) <= 0.5 && area < near_area)
+            }
+            if better {
+                has_near = true
+                near_idx = i
+                near_dist = dist
+                near_area = area
+            }
+        }
+    }
+
+    if has_inside {
+        let el = elements[inside_idx]
+        let cx = el.bounds.center_x()
+        let cy = el.bounds.center_y()
+        let dx = (cx - x).to_f64()
+        let dy = (cy - y).to_f64()
+        let move_dist = widget_sqrt(dx * dx + dy * dy)
+        return PointSnapResult {
+            original_x: x,
+            original_y: y,
+            snapped_x: cx,
+            snapped_y: cy,
+            snapped: true,
+            inside_bounds: true,
+            distance_px: (move_dist * 100.0).round() / 100.0,
+            ref_id: .Some(el.ref_id.clone()),
+            label: .Some(el.label.clone()),
+            role: .Some(el.role.clone()),
+        }
+    }
+
+    if has_near {
+        let el = elements[near_idx]
+        return PointSnapResult {
+            original_x: x,
+            original_y: y,
+            snapped_x: el.bounds.center_x(),
+            snapped_y: el.bounds.center_y(),
+            snapped: true,
+            inside_bounds: false,
+            distance_px: (near_dist * 100.0).round() / 100.0,
+            ref_id: .Some(el.ref_id.clone()),
+            label: .Some(el.label.clone()),
+            role: .Some(el.role.clone()),
+        }
+    }
+
+    PointSnapResult {
+        original_x: x,
+        original_y: y,
+        snapped_x: x,
+        snapped_y: y,
+        snapped: false,
+        inside_bounds: false,
+        distance_px: 0.0,
+        ref_id: .None,
+        label: .None,
+        role: .None,
+    }
+}
+
+/// DVB-Fovea Spatial Kernel Consensus (Epanechnikov kernel) returning
+/// `Some((consensus_x, consensus_y, confidence))`.
+pub fn spatial_kernel_consensus(
+    proposals: [(f64, f64)],
+    radius_px: f64,
+) -> Option<(f64, f64, f64)> {
+    if proposals.len() == 0 {
+        return .None
+    }
+    let r = std.f64.max(1.0, radius_px)
+    let r2 = r * r
+    let n = proposals.len().to_f64()
+    let best_weight = -1.0
+    let best_x = proposals[0].0
+    let best_y = proposals[0].1
+
+    for i in 0u64..proposals.len() {
+        let px = proposals[i].0
+        let py = proposals[i].1
+        if !px.is_finite() || !py.is_finite() {
+            continue
+        }
+        let w_sum = 0.0
+        let wx = 0.0
+        let wy = 0.0
+        for j in 0u64..proposals.len() {
+            let qx = proposals[j].0
+            let qy = proposals[j].1
+            if !qx.is_finite() || !qy.is_finite() {
+                continue
+            }
+            let d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+            if d2 <= r2 {
+                let w = 1.0 - (d2 / r2)
+                w_sum += w
+                wx += w * qx
+                wy += w * qy
+            }
+        }
+        if w_sum > best_weight {
+            best_weight = w_sum
+            if w_sum > 0.0 {
+                best_x = wx / w_sum
+                best_y = wy / w_sum
+            }
+        }
+    }
+
+    if best_weight <= 0.0 {
+        return .None
+    }
+    let conf = std.f64.clamp(best_weight / n, 0.0, 1.0)
+    .Some((
+        (best_x * 100.0).round() / 100.0,
+        (best_y * 100.0).round() / 100.0,
+        (conf * 1000.0).round() / 1000.0,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 2. Soft-Keyboard-Up Detector (IME + AX Key Grid + Visual Bottom-Band Fusion)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct SoftKeyboardDetection {
+    pub visible: bool,
+    pub bounds: Option<BBox>,
+    pub safe_bottom_y: i64,
+    pub confidence: f64,
+    pub source: str,
+    pub key_count: u64,
+}
+
+priv fn widget_is_kb_key(el: UiElement, screen_w: i64, screen_h: i64) -> bool {
+    let b = el.bounds
+    if b.width <= 0 || b.height <= 0 || b.y < (screen_h * 52) / 100 {
+        return false
+    }
+    if widget_ascii_lower(el.role.trim()) == "keyboard_key" {
+        return true
+    }
+    let pkg = widget_ascii_lower(el.package_name)
+    if pkg.contains("inputmethod")
+        || pkg.contains("gboard")
+        || pkg.contains("honeyboard")
+        || pkg.contains("keyboard")
+        || pkg.contains("swiftkey")
+    {
+        return true
+    }
+    let max_key_w = std.num.max<i64>(40i64, screen_w / 3)
+    let max_key_h = std.num.max<i64>(30i64, screen_h / 9)
+    if b.width > max_key_w || b.height > max_key_h {
+        return false
+    }
+    let trimmed = effective_label(el)
+    if trimmed.is_empty() {
+        return false
+    }
+    if trimmed.len() == 1 {
+        let ch = trimmed.byte(0)
+        return (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 64u8 || ch == 46u8 || ch == 44u8 || ch == 63u8
+            || ch == 33u8 || ch == 45u8 || ch == 95u8
+    }
+    let low = widget_ascii_lower(trimmed)
+    low == "space" || low == "enter" || low == "return" || low == "done"
+        || low == "search" || low == "shift" || low == "delete" || low == "backspace"
+        || low == "123" || low == "?123" || low == "abc"
+        || trimmed == "한/영" || trimmed == "이동" || trimmed == "검색"
+        || trimmed == "완료" || trimmed == "다음"
+}
+
+priv fn widget_kb_from_elements(elements: [UiElement], screen_w: i64, screen_h: i64) -> Option<(BBox, u64, f64)> {
+    let keys: Vec<BBox> = []
+    for i in 0u64..elements.len() {
+        if widget_is_kb_key(elements[i], screen_w, screen_h) {
+            keys.push(elements[i].bounds)
+        }
+    }
+    if keys.len() < 9 {
+        return .None
+    }
+    let row_ys: Vec<i64> = []
+    let min_x = screen_w
+    let min_y = screen_h
+    let max_x: i64 = 0
+    let row_tol = std.num.clamp<i64>(screen_h / 55, 12i64, 36i64)
+    for b in keys {
+        let cy = b.center_y()
+        let seen = false
+        for ry in row_ys {
+            if widget_abs_i64(ry - cy) <= row_tol {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            row_ys.push(cy)
+        }
+        if b.x < min_x { min_x = b.x }
+        if b.y < min_y { min_y = b.y }
+        if b.x2() > max_x { max_x = b.x2() }
+    }
+    let width_span = max_x - min_x
+    if row_ys.len() < 3 || width_span < (screen_w * 55) / 100 {
+        return .None
+    }
+    let y0 = std.num.clamp<i64>(min_y, 0i64, screen_h)
+    let bounds = BBox.new(0i64, y0, screen_w, std.num.max<i64>(1i64, screen_h - y0))
+    let kc_capped = std.num.min<u64>(30u64, keys.len())
+    let conf = std.f64.min(0.95, 0.72 + (kc_capped.to_f64() / 30.0) * 0.23)
+    .Some((bounds, keys.len(), (conf * 1000.0).round() / 1000.0))
+}
+
+priv fn widget_kb_visual_band(img: image.Image) -> Option<(BBox, f64)> {
+    let w = img.w.to_i64()
+    let h = img.h.to_i64()
+    if w < 120 || h < 200 {
+        return .None
+    }
+    let wu = img.w.to_u64()
+    let start_y = (h * 58) / 100
+    let strip_h = std.num.clamp<i64>(h / 45, 8i64, 24i64)
+    let x_step = std.num.clamp<i64>(w / 140, 2i64, 8i64)
+    let margin = std.num.max<i64>(2i64, w / 20)
+    let x_end = w - margin
+
+    let hits: Vec<i64> = []
+    let y = start_y
+    while y + strip_h <= h {
+        let mid_y = (y + strip_h / 2).to_u64()
+        let transitions: u64 = 0
+        let samples: u64 = 0
+        let chroma_sum: u64 = 0
+        let has_prev = false
+        let prev_luma: i64 = 0
+
+        let x = margin
+        while x < x_end {
+            let off = (mid_y * wu + x.to_u64()) * 4
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1]
+            let b = img.pixels[off + 2]
+            let luma = (299 * r.to_i64() + 587 * g.to_i64() + 114 * b.to_i64()) / 1000
+            chroma_sum += widget_px_chroma(r, g, b).to_u64()
+            if has_prev && widget_abs_i64(luma - prev_luma) >= 16 {
+                transitions += 1
+            }
+            prev_luma = luma
+            has_prev = true
+            samples += 1
+            x += x_step
+        }
+        if samples > 16 {
+            let mean_chroma = chroma_sum.to_f64() / samples.to_f64()
+            if mean_chroma < 28.0 && transitions >= 10 && transitions <= 60 {
+                hits.push(y)
+            }
+        }
+        y += strip_h
+    }
+
+    if hits.len() < 4 {
+        return .None
+    }
+    let top_y = hits[0]
+    let bot_y = hits[hits.len() - 1] + strip_h
+    if bot_y - top_y < (h * 18) / 100 {
+        return .None
+    }
+    let bounds = BBox.new(0i64, top_y, w, std.num.max<i64>(1i64, h - top_y))
+    let cnt_cap = std.num.min<u64>(12u64, hits.len())
+    let conf = std.f64.min(0.80, 0.58 + (cnt_cap.to_f64() / 12.0) * 0.22)
+    .Some((bounds, (conf * 1000.0).round() / 1000.0))
+}
+
+/// Detect whether the Android soft keyboard is currently open by fusing authoritative
+/// `ime_bounds`, bottom-band AX key grids, and optional visual bottom-band periodicity.
+pub fn detect_soft_keyboard_image(
+    img_opt: Option<image.Image>,
+    elements: [UiElement],
+    ime_bounds: Option<BBox>,
+    screen_w: u32,
+    screen_h: u32,
+) -> SoftKeyboardDetection {
+    let sw = screen_w.to_i64()
+    let sh = screen_h.to_i64()
+
+    let ime_box: Option<BBox> = match ime_bounds {
+        .Some(b) => {
+            if b.width > 0 && b.height > 40 && b.y < sh {
+                .Some(BBox.new(std.num.max<i64>(0i64, b.x), std.num.max<i64>(0i64, b.y), b.width, b.height))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+
+    let elem_hit = widget_kb_from_elements(elements, sw, sh)
+    let vis_hit: Option<(BBox, f64)> = match img_opt {
+        .Some(img) => widget_kb_visual_band(img),
+        .None => .None,
+    }
+
+    if ime_box is .Some(ime) {
+        let (src, kc, conf): (str, u64, f64) = match elem_hit {
+            .Some(eh) => ("fused", eh.1, 0.99f64),
+            .None => (
+                if vis_hit.is_some() { "fused" } else { "ime_bounds" },
+                0u64,
+                0.96f64,
+            ),
+        }
+        return SoftKeyboardDetection {
+            visible: true,
+            bounds: .Some(ime),
+            safe_bottom_y: std.num.clamp<i64>(ime.y, 0i64, sh),
+            confidence: conf,
+            source: src,
+            key_count: kc,
+        }
+    }
+
+    if elem_hit is .Some(eh) {
+        let (final_conf, src) = if vis_hit.is_some() {
+            (std.f64.min(0.98, eh.2 + 0.04), "fused")
+        } else {
+            (eh.2, "ax_keyboard_keys")
+        }
+        return SoftKeyboardDetection {
+            visible: true,
+            bounds: .Some(eh.0),
+            safe_bottom_y: std.num.clamp<i64>(eh.0.y, 0i64, sh),
+            confidence: final_conf,
+            source: src,
+            key_count: eh.1,
+        }
+    }
+
+    if vis_hit is .Some(vh) {
+        return SoftKeyboardDetection {
+            visible: true,
+            bounds: .Some(vh.0),
+            safe_bottom_y: std.num.clamp<i64>(vh.0.y, 0i64, sh),
+            confidence: vh.1,
+            source: "visual_bottom_band",
+            key_count: 0u64,
+        }
+    }
+
+    SoftKeyboardDetection {
+        visible: false,
+        bounds: .None,
+        safe_bottom_y: sh,
+        confidence: 0.0,
+        source: "none",
+        key_count: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2-Frame Localized Spinner / Shimmer Loading Detector
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct SpinnerMotionRegion {
+    pub bounds: BBox,
+    pub churn_ratio: f64,
+    pub area_ratio: f64,
+    pub kind: str,
+}
+
+@derive(Show)
+pub struct SpinnerMotionReport {
+    pub loading_detected: bool,
+    pub regions: Vec<SpinnerMotionRegion>,
+    pub global_diff_ratio: f64,
+}
+
+/// Detect localized animated spinners or shimmer skeletons between two consecutive RGBA images.
+/// Full-screen scrolls/transitions (`global_diff_ratio > 0.35`) are intentionally ignored.
+pub fn detect_spinner_motion_images(prev: image.Image, curr: image.Image) -> SpinnerMotionReport {
+    let w = prev.w
+    let h = prev.h
+    if w == 0u32 || h == 0u32 || curr.w != w || curr.h != h {
+        return SpinnerMotionReport {
+            loading_detected: false,
+            regions: [],
+            global_diff_ratio: 0.0,
+        }
+    }
+    let block: u64 = 16
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let cols = (wu + block - 1) / block
+    let rows = (hu + block - 1) / block
+    let total_blocks = std.num.max<u64>(1u64, cols * rows)
+    let active: Vec<u8> = Vec.filled(total_blocks, 0u8)
+    let block_churn: Vec<f64> = Vec.filled(total_blocks, 0.0)
+    let active_blocks: u64 = 0
+    let sample_step: u64 = if std.num.max<u32>(w, h) >= 900u32 { 4u64 } else { 2u64 }
+
+    for br in 0u64..rows {
+        let y0 = br * block
+        let y1 = std.num.min<u64>(y0 + block, hu)
+        for bc in 0u64..cols {
+            let x0 = bc * block
+            let x1 = std.num.min<u64>(x0 + block, wu)
+            let changed: u64 = 0
+            let count: u64 = 0
+            let y = y0
+            while y < y1 {
+                let row_off = y * wu * 4
+                let x = x0
+                while x < x1 {
+                    let off = row_off + x * 4
+                    let d = widget_abs_i64(prev.pixels[off].to_i64() - curr.pixels[off].to_i64())
+                        + widget_abs_i64(prev.pixels[off + 1].to_i64() - curr.pixels[off + 1].to_i64())
+                        + widget_abs_i64(prev.pixels[off + 2].to_i64() - curr.pixels[off + 2].to_i64())
+                    if d >= 36 {
+                        changed += 1
+                    }
+                    count += 1
+                    x += sample_step
+                }
+                y += sample_step
+            }
+            if count > 0 {
+                let ratio = changed.to_f64() / count.to_f64()
+                let idx = br * cols + bc
+                block_churn[idx] = ratio
+                if ratio >= 0.12 {
+                    active[idx] = 1u8
+                    active_blocks += 1
+                }
+            }
+        }
+    }
+
+    let global_diff_ratio = active_blocks.to_f64() / total_blocks.to_f64()
+    if active_blocks == 0 || global_diff_ratio > 0.35 {
+        return SpinnerMotionReport {
+            loading_detected: false,
+            regions: [],
+            global_diff_ratio: (global_diff_ratio * 10000.0).round() / 10000.0,
+        }
+    }
+
+    let visited: Vec<u8> = Vec.filled(total_blocks, 0u8)
+    let regions: Vec<SpinnerMotionRegion> = []
+    let screen_area = wu.to_f64() * hu.to_f64()
+    let stack: Vec<u64> = []
+
+    for idx in 0u64..total_blocks {
+        if active[idx] == 0u8 || visited[idx] != 0u8 {
+            continue
+        }
+        visited[idx] = 1u8
+        stack.push(idx)
+        let min_c = cols
+        let max_c: u64 = 0
+        let min_r = rows
+        let max_r: u64 = 0
+        let churn_sum = 0.0
+        let comp_cnt: u64 = 0
+
+        while stack.len() > 0 {
+            let cur = try { stack.pop()? } catch { std.NotFound { .. } => break }
+            let r = cur / cols
+            let c = cur % cols
+            if c < min_c { min_c = c }
+            if c > max_c { max_c = c }
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            churn_sum += block_churn[cur]
+            comp_cnt += 1
+
+            if r > 0 {
+                let ni = (r - 1) * cols + c
+                if active[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+            }
+            if r + 1 < rows {
+                let ni = (r + 1) * cols + c
+                if active[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+            }
+            if c > 0 {
+                let ni = r * cols + (c - 1)
+                if active[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+            }
+            if c + 1 < cols {
+                let ni = r * cols + (c + 1)
+                if active[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+            }
+        }
+
+        let x0 = (min_c * block).to_i64()
+        let y0 = (min_r * block).to_i64()
+        let x1 = std.num.min<u64>((max_c + 1) * block, wu).to_i64()
+        let y1 = std.num.min<u64>((max_r + 1) * block, hu).to_i64()
+        let bw = std.num.max<i64>(1i64, x1 - x0)
+        let bh = std.num.max<i64>(1i64, y1 - y0)
+        let area_ratio = (bw.to_f64() * bh.to_f64()) / screen_area
+        let aspect = bw.to_f64() / bh.to_f64()
+        let mean_churn = churn_sum / std.num.max<u64>(1u64, comp_cnt).to_f64()
+
+        if area_ratio >= 0.0002 && area_ratio <= 0.06 && aspect >= 0.45 && aspect <= 2.2 {
+            regions.push(SpinnerMotionRegion {
+                bounds: BBox.new(x0, y0, bw, bh),
+                churn_ratio: (mean_churn * 1000.0).round() / 1000.0,
+                area_ratio: (area_ratio * 10000.0).round() / 10000.0,
+                kind: "spinner",
+            })
+        } else if area_ratio <= 0.18 && aspect > 2.2 {
+            regions.push(SpinnerMotionRegion {
+                bounds: BBox.new(x0, y0, bw, bh),
+                churn_ratio: (mean_churn * 1000.0).round() / 1000.0,
+                area_ratio: (area_ratio * 10000.0).round() / 10000.0,
+                kind: "shimmer",
+            })
+        }
+    }
+
+    SpinnerMotionReport {
+        loading_detected: regions.len() > 0,
+        regions: move regions,
+        global_diff_ratio: (global_diff_ratio * 10000.0).round() / 10000.0,
+    }
+}
+
+/// PNG convenience wrapper around `detect_spinner_motion_images`.
+pub fn detect_spinner_motion_pngs(prev_png: [u8], curr_png: [u8]) -> SpinnerMotionReport fails { VisionError } {
+    if prev_png.len() == 0 || curr_png.len() == 0 {
+        fail VisionError.InvalidInput { msg: "Empty PNG bytes for spinner motion detection." }
+    }
+    let caps = image.Caps.default()
+    let prev = try { image.decode(prev_png, caps)? } catch {
+        err => fail map_image_error(err, "detect_spinner_motion_pngs decode prev")
+    }
+    let curr = try { image.decode(curr_png, caps)? } catch {
+        err => fail map_image_error(err, "detect_spinner_motion_pngs decode curr")
+    }
+    detect_spinner_motion_images(prev, curr)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Multi-Widget Visual Classification & State Extraction
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WidgetKind {
+    Checkbox
+    Radio
+    Switch
+    Slider
+    TextInput
+    Button
+    Icon
+    Tab
+    NavBar
+    Other
+}
+
+pub fn WidgetKind.as_str(k: WidgetKind) -> str {
+    match k {
+        .Checkbox => "checkbox",
+        .Radio => "radio",
+        .Switch => "switch",
+        .Slider => "slider",
+        .TextInput => "text_input",
+        .Button => "button",
+        .Icon => "icon",
+        .Tab => "tab",
+        .NavBar => "nav_bar",
+        .Other => "other",
+    }
+}
+
+@derive(Show)
+pub struct WidgetInspection {
+    pub ref_id: str,
+    pub kind: WidgetKind,
+    pub checked: Option<bool>,
+    pub slider_percent: Option<u8>,
+    pub fill_ratio: Option<f64>,
+    pub disabled_visual: bool,
+    pub wcag_contrast: Option<f64>,
+    pub has_unread_badge: bool,
+    pub badge_bounds: Option<BBox>,
+}
+
+/// Classify a Material/Android toggle switch pill inside `bounds` as ON (`Some(true)`),
+/// OFF (`Some(false)`), or indeterminate (`None`) from RGBA pixels.
+pub fn classify_switch_state_image(
+    img: image.Image,
+    bounds: BBox,
+    explicit_switch_role: bool,
+) -> Option<bool> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if bounds.width < 24 || bounds.height < 14 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let x0 = std.num.clamp<i64>(bounds.x + (bounds.width * 8) / 100, 0i64, iw - 1)
+    let x1 = std.num.clamp<i64>(bounds.x + (bounds.width * 92) / 100, x0 + 1, iw)
+    let y0 = std.num.clamp<i64>(bounds.y + (bounds.height * 16) / 100, 0i64, ih - 1)
+    let y1 = std.num.clamp<i64>(bounds.y + (bounds.height * 84) / 100, y0 + 1, ih)
+    let inner_w = x1 - x0
+    let inner_h = y1 - y0
+    if inner_w < 12 || inner_h < 6 {
+        return .None
+    }
+
+    let left_end = x0 + (inner_w * 42) / 100
+    let right_start = x0 + (inner_w * 58) / 100
+    let step = if inner_w > 120 { 2i64 } else { 1i64 }
+    let wu = img.w.to_u64()
+
+    let total: u64 = 0
+    let accent: u64 = 0
+    let left_cnt: u64 = 0
+    let right_cnt: u64 = 0
+    let left_bright: u64 = 0
+    let right_bright: u64 = 0
+    let left_luma_sum = 0.0
+    let right_luma_sum = 0.0
+
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * wu * 4
+        let x = x0
+        while x < x1 {
+            let off = row_off + x.to_u64() * 4
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1]
+            let b = img.pixels[off + 2]
+            let max_c = std.num.max<u8>(r, std.num.max<u8>(g, b))
+            let chroma = widget_px_chroma(r, g, b)
+            let luma = widget_px_luma_f64(r, g, b)
+
+            total += 1
+            if chroma >= 40u8 && max_c >= 85u8 {
+                accent += 1
+            }
+            let is_white_thumb = luma >= 180.0 && chroma <= 36u8
+            if x < left_end {
+                left_cnt += 1
+                left_luma_sum += luma
+                if is_white_thumb { left_bright += 1 }
+            } else if x >= right_start {
+                right_cnt += 1
+                right_luma_sum += luma
+                if is_white_thumb { right_bright += 1 }
+            }
+            x += step
+        }
+        y += step
+    }
+
+    if total < 20 || left_cnt == 0 || right_cnt == 0 {
+        return .None
+    }
+    let accent_ratio = accent.to_f64() / total.to_f64()
+    let left_bright_ratio = left_bright.to_f64() / left_cnt.to_f64()
+    let right_bright_ratio = right_bright.to_f64() / right_cnt.to_f64()
+    let left_luma = left_luma_sum / left_cnt.to_f64()
+    let right_luma = right_luma_sum / right_cnt.to_f64()
+
+    if accent_ratio >= 0.18 && !(left_bright_ratio > right_bright_ratio + 0.25 && accent_ratio < 0.30) {
+        if explicit_switch_role || (right_bright_ratio >= 0.12 && right_luma > left_luma + 14.0) {
+            return .Some(true)
+        }
+    }
+    if accent_ratio <= 0.06
+        && (left_bright_ratio > right_bright_ratio + 0.08
+            || (left_bright_ratio >= 0.10 && left_luma > right_luma + 10.0)
+            || left_luma > right_luma + 14.0)
+    {
+        return .Some(false)
+    }
+    if explicit_switch_role
+        && accent_ratio <= 0.06
+        && right_bright_ratio > left_bright_ratio + 0.12
+        && right_luma > left_luma + 14.0
+    {
+        return .Some(true)
+    }
+    .None
+}
+
+/// Inspect a square checkbox box: checked checkboxes have chromatic fill or interior stroke.
+pub fn classify_checkbox_image(img: image.Image, b: BBox) -> Option<bool> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if b.width < 12 || b.height < 12 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let x0 = std.num.clamp<i64>(b.x + b.width / 4, 0i64, iw - 1)
+    let x1 = std.num.clamp<i64>(b.x + (b.width * 3) / 4, x0 + 1, iw)
+    let y0 = std.num.clamp<i64>(b.y + b.height / 4, 0i64, ih - 1)
+    let y1 = std.num.clamp<i64>(b.y + (b.height * 3) / 4, y0 + 1, ih)
+    let wu = img.w.to_u64()
+
+    let bx = std.num.clamp<i64>(if b.x > 0 { b.x - 1 } else { b.x }, 0i64, iw - 1).to_u64()
+    let by = std.num.clamp<i64>(if b.y > 0 { b.y - 1 } else { b.y }, 0i64, ih - 1).to_u64()
+    let bg_off = (by * wu + bx) * 4
+    let bg_luma = (299 * img.pixels[bg_off].to_i64()
+        + 587 * img.pixels[bg_off + 1].to_i64()
+        + 114 * img.pixels[bg_off + 2].to_i64()) / 1000
+
+    let total: u64 = 0
+    let accent: u64 = 0
+    let diff_from_bg: u64 = 0
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * wu * 4
+        let x = x0
+        while x < x1 {
+            let off = row_off + x.to_u64() * 4
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1]
+            let bl = img.pixels[off + 2]
+            let chroma = widget_px_chroma(r, g, bl)
+            let luma = (299 * r.to_i64() + 587 * g.to_i64() + 114 * bl.to_i64()) / 1000
+            total += 1
+            if chroma >= 38u8 { accent += 1 }
+            if widget_abs_i64(luma - bg_luma) >= 35 { diff_from_bg += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    if total < 9 {
+        return .None
+    }
+    let accent_ratio = accent.to_f64() / total.to_f64()
+    let diff_ratio = diff_from_bg.to_f64() / total.to_f64()
+    if accent_ratio >= 0.25 || diff_ratio >= 0.22 {
+        .Some(true)
+    } else if accent_ratio <= 0.05 && diff_ratio <= 0.08 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Inspect a circular radio button: selected radios have a distinct inner core disc vs mid-ring.
+pub fn classify_radio_image(img: image.Image, b: BBox) -> Option<bool> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if b.width < 12 || b.height < 12 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let cx = b.x.to_f64() + b.width.to_f64() * 0.5
+    let cy = b.y.to_f64() + b.height.to_f64() * 0.5
+    let radius = std.num.min<i64>(b.width, b.height).to_f64() * 0.5
+    let inner_r2 = (radius * 0.36) * (radius * 0.36)
+    let mid_r0_2 = (radius * 0.45) * (radius * 0.45)
+    let mid_r1_2 = (radius * 0.72) * (radius * 0.72)
+
+    let x0 = std.num.clamp<i64>(b.x, 0i64, iw - 1)
+    let x1 = std.num.clamp<i64>(b.x2(), x0 + 1, iw)
+    let y0 = std.num.clamp<i64>(b.y, 0i64, ih - 1)
+    let y1 = std.num.clamp<i64>(b.y2(), y0 + 1, ih)
+    let wu = img.w.to_u64()
+
+    let inner_luma = 0.0
+    let inner_chroma = 0.0
+    let inner_n: u64 = 0
+    let ring_luma = 0.0
+    let ring_chroma = 0.0
+    let ring_n: u64 = 0
+
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * wu * 4
+        let dy = y.to_f64() - cy
+        let x = x0
+        while x < x1 {
+            let dx = x.to_f64() - cx
+            let d2 = dx * dx + dy * dy
+            let off = row_off + x.to_u64() * 4
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1]
+            let bl = img.pixels[off + 2]
+            let luma = widget_px_luma_f64(r, g, bl)
+            let chroma = widget_px_chroma(r, g, bl).to_f64()
+            if d2 <= inner_r2 {
+                inner_luma += luma
+                inner_chroma += chroma
+                inner_n += 1
+            } else if d2 >= mid_r0_2 && d2 <= mid_r1_2 {
+                ring_luma += luma
+                ring_chroma += chroma
+                ring_n += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if inner_n < 4 || ring_n < 8 {
+        return .None
+    }
+    let il = inner_luma / inner_n.to_f64()
+    let ic = inner_chroma / inner_n.to_f64()
+    let rl = ring_luma / ring_n.to_f64()
+    let rc = ring_chroma / ring_n.to_f64()
+
+    if widget_abs_f64(ic - rc) >= 25.0 || widget_abs_f64(il - rl) >= 38.0 {
+        .Some(true)
+    } else if widget_abs_f64(ic - rc) < 10.0 && widget_abs_f64(il - rl) < 14.0 {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Estimate slider/progress fill ratio (`0.0..=1.0`) along the horizontal midline by finding
+/// the rightmost active chromatic track pixel.
+pub fn estimate_slider_fill_image(img: image.Image, b: BBox) -> Option<f64> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if b.width < 40 || b.height < 8 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let x0 = std.num.clamp<i64>(b.x + (b.width * 4) / 100, 0i64, iw - 1)
+    let x1 = std.num.clamp<i64>(b.x + (b.width * 96) / 100, x0 + 1, iw)
+    let span = std.num.max<i64>(1i64, x1 - x0)
+    let cy = std.num.clamp<i64>(b.center_y(), 0i64, ih - 1)
+    let y_lo = std.num.max<i64>(0i64, cy - 2)
+    let y_hi = std.num.min<i64>(ih - 1, cy + 2)
+    let wu = img.w.to_u64()
+
+    let has_active = false
+    let last_active_x: i64 = x0
+    let active_count: i64 = 0
+
+    let x = x0
+    while x < x1 {
+        let max_chroma: u8 = 0u8
+        let y = y_lo
+        while y <= y_hi {
+            let off = (y.to_u64() * wu + x.to_u64()) * 4
+            let ch = widget_px_chroma(img.pixels[off], img.pixels[off + 1], img.pixels[off + 2])
+            if ch > max_chroma { max_chroma = ch }
+            y += 1
+        }
+        if max_chroma >= 36u8 {
+            active_count += 1
+            last_active_x = x
+            has_active = true
+        }
+        x += 1
+    }
+
+    if active_count >= 4 && has_active {
+        let ratio = std.f64.clamp((last_active_x - x0).to_f64() / span.to_f64(), 0.0, 1.0)
+        return .Some((ratio * 10000.0).round() / 10000.0)
+    }
+    .None
+}
+
+priv fn widget_wcag_contrast(img: image.Image, b: BBox) -> Option<(f64, u8)> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if b.width < 16 || b.height < 12 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let x0 = std.num.clamp<i64>(b.x + (b.width * 10) / 100, 0i64, iw - 1)
+    let x1 = std.num.clamp<i64>(b.x + (b.width * 90) / 100, x0 + 1, iw)
+    let y0 = std.num.clamp<i64>(b.y + (b.height * 15) / 100, 0i64, ih - 1)
+    let y1 = std.num.clamp<i64>(b.y + (b.height * 85) / 100, y0 + 1, ih)
+
+    let step_x = std.num.max<i64>(1i64, (x1 - x0) / 24)
+    let step_y = std.num.max<i64>(1i64, (y1 - y0) / 12)
+    let wu = img.w.to_u64()
+
+    let lumas: Vec<f64> = []
+    let max_chroma: u8 = 0u8
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * wu * 4
+        let x = x0
+        while x < x1 {
+            let off = row_off + x.to_u64() * 4
+            let r = img.pixels[off]
+            let g = img.pixels[off + 1]
+            let bl = img.pixels[off + 2]
+            let ch = widget_px_chroma(r, g, bl)
+            if ch > max_chroma { max_chroma = ch }
+            lumas.push(widget_rel_luma(r, g, bl))
+            x += step_x
+        }
+        y += step_y
+    }
+    if lumas.len() < 10 {
+        return .None
+    }
+    lumas.sort_by({ (a: f64, bb: f64) -> std.Ordering =>
+        if a < bb { .Less } else if a > bb { .Greater } else { .Equal }
+    })
+    let p10 = lumas[lumas.len() / 10]
+    let p90 = lumas[(lumas.len() * 9) / 10]
+    let contrast = (p90 + 0.05) / (p10 + 0.05)
+    .Some(((contrast * 100.0).round() / 100.0, max_chroma))
+}
+
+priv fn widget_unread_badge(img: image.Image, b: BBox) -> Option<BBox> {
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if b.width < 20 || b.height < 20 || iw <= 0 || ih <= 0 {
+        return .None
+    }
+    let qx0 = std.num.clamp<i64>(b.x + (b.width * 52) / 100, 0i64, iw - 1)
+    let qx1 = std.num.clamp<i64>(b.x2(), qx0 + 1, iw)
+    let qy0 = std.num.clamp<i64>(b.y, 0i64, ih - 1)
+    let qy1 = std.num.clamp<i64>(b.y + (b.height * 48) / 100, qy0 + 1, ih)
+    let q_area = (qx1 - qx0) * (qy1 - qy0)
+    if q_area < 25 {
+        return .None
+    }
+    let wu = img.w.to_u64()
+    let red_cnt: i64 = 0
+    let min_x = qx1
+    let min_y = qy1
+    let max_x = qx0
+    let max_y = qy0
+
+    let y = qy0
+    while y < qy1 {
+        let row_off = y.to_u64() * wu * 4
+        let x = qx0
+        while x < qx1 {
+            let off = row_off + x.to_u64() * 4
+            let r = img.pixels[off].to_i64()
+            let g = img.pixels[off + 1].to_i64()
+            let bl = img.pixels[off + 2].to_i64()
+            if r >= 180 && (r - g) >= 65 && (r - bl) >= 55 {
+                red_cnt += 1
+                if x < min_x { min_x = x }
+                if y < min_y { min_y = y }
+                if x > max_x { max_x = x }
+                if y > max_y { max_y = y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    let ratio = red_cnt.to_f64() / q_area.to_f64()
+    if red_cnt >= 6 && ratio >= 0.02 && ratio <= 0.50 {
+        .Some(BBox.new(min_x, min_y, std.num.max<i64>(1i64, max_x - min_x + 1), std.num.max<i64>(1i64, max_y - min_y + 1)))
+    } else {
+        .None
+    }
+}
+
+/// Classify a UI element into a semantic `WidgetKind` using role, resource_id, label,
+/// and optional screen geometry (`screen_w`, `screen_h`).
+pub fn classify_widget_kind_for_element(el: UiElement, screen_w: u32, screen_h: u32) -> WidgetKind {
+    let role = widget_ascii_lower(el.role.trim())
+    let rid = widget_ascii_lower(el.resource_id.trim())
+    if role.contains("checkbox") || role == "check" || rid.contains("checkbox") {
+        return .Checkbox
+    }
+    if role.contains("radio") || rid.contains("radio") {
+        return .Radio
+    }
+    if role.contains("switch") || role.contains("toggle") || rid.contains("switch") {
+        return .Switch
+    }
+    if role.contains("slider") || role.contains("seekbar") || role.contains("progress") || rid.contains("seekbar") {
+        return .Slider
+    }
+    if role.contains("edittext") || role.contains("textfield") || role.contains("text_input")
+        || role.contains("search_field") || role == "input" || el.password
+    {
+        return .TextInput
+    }
+    if role.contains("navbar") || role.contains("nav_bar") || role.contains("toolbar")
+        || role.contains("appbar") || role.contains("bottom_nav") || rid.contains("bottom_nav")
+        || rid.contains("navigation_bar") || rid.contains("toolbar")
+    {
+        return .NavBar
+    }
+    if role.contains("tab") || rid.contains("tab_") {
+        return .Tab
+    }
+    if screen_w > 0u32 && screen_h > 0u32 && el.bounds.width >= (screen_w.to_i64() * 80) / 100 {
+        let top_bar = el.bounds.y <= (screen_h.to_i64() * 6) / 100 && el.bounds.height <= (screen_h.to_i64() * 12) / 100
+        let bot_bar = el.bounds.y >= (screen_h.to_i64() * 86) / 100 && el.bounds.height <= (screen_h.to_i64() * 14) / 100
+        if (top_bar || bot_bar) && (role == "container" || role == "view" || role == "bar" || role == "header") {
+            return .NavBar
+        }
+    }
+    if role.contains("icon") || role.contains("image") {
+        return .Icon
+    }
+    if role.contains("button") || el.clickable {
+        return .Button
+    }
+    .Other
+}
+
+/// Inspect a single widget crop at `bounds` inside `img` according to `kind`.
+pub fn inspect_widget_image(img: image.Image, bounds: BBox, kind: WidgetKind) -> WidgetInspection {
+    let checked: Option<bool> = .None
+    let slider_percent: Option<u8> = .None
+    let fill_ratio: Option<f64> = .None
+    let disabled_visual = false
+    let wcag_contrast: Option<f64> = .None
+    let badge_bounds: Option<BBox> = .None
+
+    match kind {
+        .Switch => {
+            checked = classify_switch_state_image(img, bounds, true)
+        }
+        .Checkbox => {
+            checked = classify_checkbox_image(img, bounds)
+        }
+        .Radio => {
+            checked = classify_radio_image(img, bounds)
+        }
+        .Slider => {
+            if estimate_slider_fill_image(img, bounds) is .Some(r) {
+                fill_ratio = .Some(r)
+                let pct = std.f64.clamp((r * 100.0).round(), 0.0, 100.0).to_u8()
+                slider_percent = .Some(pct)
+            }
+        }
+        .Button | .TextInput => {
+            if widget_wcag_contrast(img, bounds) is .Some(pair) {
+                wcag_contrast = .Some(pair.0)
+                if pair.0 < 2.4 && pair.1 < 18u8 {
+                    disabled_visual = true
+                }
+            }
+            if kind == .Button {
+                badge_bounds = widget_unread_badge(img, bounds)
+            }
+        }
+        .Icon | .Tab => {
+            badge_bounds = widget_unread_badge(img, bounds)
+        }
+        _ => {}
+    }
+
+    WidgetInspection {
+        ref_id: "",
+        kind,
+        checked,
+        slider_percent,
+        fill_ratio,
+        disabled_visual,
+        wcag_contrast,
+        has_unread_badge: badge_bounds.is_some(),
+        badge_bounds,
+    }
+}
+
+/// Decode PNG/JPEG screenshot bytes and inspect the widget at `bounds`.
+pub fn inspect_widget_png(
+    png_bytes: [u8],
+    bounds: BBox,
+    kind: WidgetKind,
+) -> WidgetInspection fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "Empty PNG bytes for inspect_widget_png." }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "inspect_widget_png decode")
+    }
+    inspect_widget_image(img, bounds, kind)
+}
+
+/// Classify and inspect all UI `elements` against `png_bytes`, returning one `WidgetInspection`
+/// per element with non-empty bounds.
+pub fn classify_elements_widgets(
+    png_bytes: [u8],
+    elements: [UiElement],
+) -> Vec<WidgetInspection> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "Empty PNG bytes for classify_elements_widgets." }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "classify_elements_widgets decode")
+    }
+    let out: Vec<WidgetInspection> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        if el.bounds.width < 8 || el.bounds.height < 8 {
+            continue
+        }
+        let kind = classify_widget_kind_for_element(el, img.w, img.h)
+        let insp = inspect_widget_image(img, el.bounds, kind)
+        out.push(WidgetInspection {
+            ref_id: el.ref_id.clone(),
+            ..insp
+        })
+    }
+    out
+}
+
+/// Run visual widget state enrichment across `elements` in-place (updating `checked`/`enabled`
+/// for vision-only elements while preserving authoritative AX state) and return enriched entries.
+pub fn detect_widget_states_image(
+    img: image.Image,
+    mut elements: [UiElement],
+) -> Vec<WidgetInspection> {
+    let out: Vec<WidgetInspection> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i].clone()
+        if el.bounds.width < 12 || el.bounds.height < 8 {
+            continue
+        }
+        let kind = classify_widget_kind_for_element(el, img.w, img.h)
+        let src = el.source
+        let is_vision_only = src == "onnx" || src == "vision" || src == "heuristic" || src == "ocr"
+        let insp = inspect_widget_image(img, el.bounds, kind)
+
+        if is_vision_only {
+            if insp.checked is .Some(c) {
+                elements[i].checked = c
+            }
+            if insp.disabled_visual {
+                elements[i].enabled = false
+            }
+        }
+
+        if insp.checked.is_some()
+            || insp.slider_percent.is_some()
+            || insp.disabled_visual
+            || insp.has_unread_badge
+        {
+            out.push(WidgetInspection {
+                ref_id: el.ref_id.clone(),
+                ..insp
+            })
+        }
+    }
+    out
+}

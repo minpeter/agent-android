@@ -1,6 +1,12 @@
 # Rust build artifacts
 /target/
 
+# Blood build artifacts & compiler cache
+/blood/bin/
+/blood/.blood/
+blood/**/*.o
+*.o
+
 # Python bytecode, caches & native extensions
 __pycache__/
 *.py[cod]

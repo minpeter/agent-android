@@ -1,0 +1,806 @@
+/// Pure-ADB Android WebView / Chromium DevTools Unix socket discovery (work-profile safe),
+/// CDP HTTP `/json/list` & RFC 6455 WebSocket upgrade/frame helpers, and CDP target/DOM/AX
+/// snapshot JSON parsers.
+namespace aa_protocol;
+
+/// Android per-user UID stride (`UserHandle.PER_USER_RANGE`).
+pub const ANDROID_PER_USER_RANGE: u32 = 100000u32
+
+/// Default tight per-socket deadline (ms) when probing `/json/list` over `localabstract:`.
+pub const DEFAULT_CDP_SOCKET_PROBE_TIMEOUT_MS: u64 = 600u64
+
+/// Maximum HTTP response size accepted from a DevTools `/json/list` endpoint (512 KiB).
+pub const MAX_CDP_HTTP_RESPONSE_BYTES: u64 = 524288u64
+
+/// RFC 6455 WebSocket handshake GUID.
+pub const CDP_WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+pub const CDP_WS_OP_CONTINUATION: u8 = 0x0u8
+pub const CDP_WS_OP_TEXT: u8 = 0x1u8
+pub const CDP_WS_OP_BINARY: u8 = 0x2u8
+pub const CDP_WS_OP_CLOSE: u8 = 0x8u8
+pub const CDP_WS_OP_PING: u8 = 0x9u8
+pub const CDP_WS_OP_PONG: u8 = 0xAu8
+
+/// Classification of an Android DevTools abstract Unix socket.
+@derive(Copy, Eq, Show)
+pub enum DevToolsSocketKind {
+    WebView
+    Chrome
+    Chromium
+    Other
+}
+
+pub fn DevToolsSocketKind.as_str(k: DevToolsSocketKind) -> str {
+    match k {
+        .WebView => "web_view",
+        .Chrome => "chrome",
+        .Chromium => "chromium",
+        .Other => "other",
+    }
+}
+
+/// Discovered Android WebView / Chromium DevTools abstract Unix domain socket.
+@derive(Eq, Show)
+pub struct DevToolsUnixSocket {
+    pub socket_name: str
+    pub kind: DevToolsSocketKind
+    pub pid: Option<u32> = .None
+}
+
+/// Process identity resolved from `/proc/<pid>/status` and `/proc/<pid>/cmdline`.
+@derive(Eq, Show)
+pub struct ProcessIdentity {
+    pub pid: u32 = 0u32
+    pub uid: Option<u32> = .None
+    pub cmdline: Option<str> = .None
+}
+
+/// Parsed CDP `/json/list` target descriptor.
+@derive(Eq, Show)
+pub struct CdpTarget {
+    pub id: str = ""
+    pub target_type: str = ""
+    pub title: str = ""
+    pub url: str = ""
+    pub ws_debugger_url: str = ""
+    pub description: str = ""
+}
+
+/// Parsed CDP `Accessibility.getFullAXTree` node snapshot.
+@derive(Eq, Show)
+pub struct CdpAxNode {
+    pub node_id: str = ""
+    pub role: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub ignored: bool = false
+    pub backend_dom_node_id: Option<i64> = .None
+    pub child_ids: Vec<str> = []
+}
+
+/// Flattened CDP `DOM.getDocument` DOM node snapshot.
+@derive(Eq, Show)
+pub struct CdpDomNode {
+    pub node_id: i64 = 0
+    pub node_type: i64 = 0
+    pub node_name: str = ""
+    pub local_name: str = ""
+    pub node_value: str = ""
+    pub child_node_count: i64 = 0
+    pub depth: u64 = 0
+}
+
+/// Decoded RFC 6455 WebSocket frame.
+@derive(Eq, Show)
+pub struct CdpWsFrame {
+    pub fin: bool = true
+    pub opcode: u8 = 1u8
+    pub masked: bool = false
+    pub payload: Vec<u8> = []
+}
+
+// ---------------------------------------------------------------------------
+// Socket discovery & work-profile-safe UID filtering
+// ---------------------------------------------------------------------------
+
+/// Compute the work-profile-safe Android `appId` (`uid % 100_000`) from a full Linux UID.
+pub fn app_id_from_uid(uid: u32) -> u32 {
+    uid % ANDROID_PER_USER_RANGE
+}
+
+priv fn cdp_strip_leading_at(s: str) -> str {
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len && bs[i] == '@' { i += 1 }
+    slice_str(bs, i, bs.len)
+}
+
+priv fn cdp_is_clean_socket_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0 { return false }
+    for b in bs {
+        let ok = is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cdp_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    let bs: [u8] = s
+    .Some(slice_str(bs, prefix.len(), bs.len))
+}
+
+priv fn cdp_strip_suffix(s: str, suffix: str) -> Option<str> {
+    if !s.ends_with(suffix) { return .None }
+    let bs: [u8] = s
+    let slen = suffix.len()
+    if slen > bs.len { return .None }
+    .Some(slice_str(bs, 0, bs.len - slen))
+}
+
+/// Discover Android WebView / Chromium DevTools abstract sockets from `/proc/net/unix` output.
+pub fn parse_devtools_unix_sockets(proc_net_unix: str) -> Vec<DevToolsUnixSocket> {
+    let seen: Vec<str> = []
+    let out: Vec<DevToolsUnixSocket> = []
+    for line in proc_net_unix.lines() {
+        let toks = split_ws(line)
+        if toks.is_empty() { continue }
+        let raw_token = toks[toks.len() - 1]
+        let name = cdp_strip_leading_at(raw_token)
+        if name.is_empty() || !name.contains("devtools_remote") { continue }
+        if !cdp_is_clean_socket_name(name) { continue }
+        if vec_contains_str(seen, name) { continue }
+        seen.push(name.clone())
+
+        if cdp_strip_prefix(name, "webview_devtools_remote_") is .Some(rest) {
+            out.push(DevToolsUnixSocket {
+                socket_name: name,
+                kind: .WebView,
+                pid: parse_u32_opt(rest),
+            })
+        } else if name.starts_with("chrome_devtools_remote") {
+            let pid: Option<u32> = match cdp_strip_prefix(name, "chrome_devtools_remote_") {
+                .Some(rest) => parse_u32_opt(rest),
+                .None => .None,
+            }
+            out.push(DevToolsUnixSocket {
+                socket_name: name,
+                kind: .Chrome,
+                pid,
+            })
+        } else if name.starts_with("chromium_devtools_remote") {
+            let pid: Option<u32> = match cdp_strip_prefix(name, "chromium_devtools_remote_") {
+                .Some(rest) => parse_u32_opt(rest),
+                .None => .None,
+            }
+            out.push(DevToolsUnixSocket {
+                socket_name: name,
+                kind: .Chromium,
+                pid,
+            })
+        } else {
+            out.push(DevToolsUnixSocket {
+                socket_name: name,
+                kind: .Other,
+                pid: .None,
+            })
+        }
+    }
+    out
+}
+
+/// Parse `pm list packages -U` output into `(package_name, app_id)` pairs (`uid % 100_000`).
+/// Supports both single-UID (`uid:10234`) and multi-user (`uid:10234,1010234`) formats.
+pub fn parse_pm_list_packages_uid(pm_out: str) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for line in pm_out.lines() {
+        let trimmed = line.trim()
+        let .Some(rest) = cdp_strip_prefix(trimmed, "package:") else { continue }
+        let toks = split_ws(rest)
+        if toks.is_empty() { continue }
+        let pkg = toks[0]
+        if pkg.is_empty() { continue }
+        let found_uid: Option<u32> = .None
+        for i in 1u64..toks.len() {
+            if cdp_strip_prefix(toks[i], "uid:") is .Some(raw_uids) {
+                for item in raw_uids.split(",") {
+                    if parse_u32_opt(item.trim()) is .Some(u) {
+                        found_uid = .Some(u)
+                        break
+                    }
+                }
+                if found_uid.is_some() { break }
+            }
+        }
+        if found_uid is .Some(u) {
+            out.push((pkg.clone(), app_id_from_uid(u)))
+        }
+    }
+    out
+}
+
+/// Look up the work-profile-safe `appId` for `package` from `pm list packages -U` output.
+pub fn lookup_package_app_id(pm_out: str, package: str) -> Option<u32> {
+    let target = package.trim()
+    if target.is_empty() { return .None }
+    let pairs = parse_pm_list_packages_uid(pm_out)
+    for pair in pairs {
+        if pair.0 == target { return .Some(pair.1) }
+    }
+    .None
+}
+
+/// Parse the real Linux UID from `/proc/<pid>/status` (`Uid:\t10234\t...`).
+pub fn parse_proc_status_uid(status_out: str) -> Option<u32> {
+    for line in status_out.lines() {
+        let trimmed = line.trim()
+        if cdp_strip_prefix(trimmed, "Uid:") is .Some(rest) {
+            let toks = split_ws(rest)
+            if !toks.is_empty() {
+                return parse_u32_opt(toks[0])
+            }
+        }
+    }
+    .None
+}
+
+/// Parse the primary process name from `/proc/<pid>/cmdline` (NUL- or space-delimited).
+pub fn parse_proc_cmdline(cmdline_out: str) -> str {
+    let bs: [u8] = cmdline_out
+    let end: u64 = 0
+    while end < bs.len && bs[end] != 0u8 { end += 1 }
+    let first_seg = slice_str(bs, 0, end)
+    let toks = split_ws(first_seg)
+    if toks.is_empty() { "" } else { toks[0].trim() }
+}
+
+/// Build a single read-only ADB shell snippet inspecting `/proc/<pid>/status` and `/proc/<pid>/cmdline`.
+pub fn build_proc_identity_probe_script(pids: [u32]) -> str {
+    let unique: Vec<u32> = []
+    for p in pids {
+        if p == 0u32 { continue }
+        let dup = false
+        for u in unique {
+            if u == p { dup = true; break }
+        }
+        if !dup { unique.push(p) }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..unique.len() {
+        if i > 0u64 { out.push_str("; ") }
+        let pid = unique[i]
+        out.push_str("echo \"===PID ${pid}===\"; grep -m1 '^Uid:' /proc/${pid}/status 2>/dev/null; printf 'Cmdline:'; tr '\\0' ' ' </proc/${pid}/cmdline 2>/dev/null; echo")
+    }
+    out.into_str_lossy()
+}
+
+/// Parse output produced by `build_proc_identity_probe_script` into per-PID `ProcessIdentity` entries.
+pub fn parse_proc_pid_identities(batch_out: str) -> Vec<ProcessIdentity> {
+    let out: Vec<ProcessIdentity> = []
+    let cur_idx: Option<u64> = .None
+    for line in batch_out.lines() {
+        let trimmed = line.trim()
+        if cdp_strip_prefix(trimmed, "===PID ") is .Some(rest) {
+            if cdp_strip_suffix(rest, "===") is .Some(num) {
+                if parse_u32_opt(num.trim()) is .Some(pid) {
+                    let found: Option<u64> = .None
+                    for idx in 0u64..out.len() {
+                        if out[idx].pid == pid { found = .Some(idx); break }
+                    }
+                    if found is .Some(idx) {
+                        cur_idx = .Some(idx)
+                    } else {
+                        out.push(ProcessIdentity { pid, uid: .None, cmdline: .None })
+                        cur_idx = .Some(out.len() - 1)
+                    }
+                    continue
+                }
+            }
+        }
+        let .Some(idx) = cur_idx else { continue }
+        if parse_proc_status_uid(trimmed) is .Some(uid) {
+            out[idx].uid = .Some(uid)
+        } else if cdp_strip_prefix(trimmed, "Cmdline:") is .Some(rest) {
+            let cmd = parse_proc_cmdline(rest)
+            if !cmd.is_empty() {
+                out[idx].cmdline = .Some(cmd)
+            }
+        }
+    }
+    out
+}
+
+priv fn cdp_is_chromium_browser_package(package: str) -> bool {
+    let pkg = ascii_lower(package.trim())
+    pkg == "com.android.chrome"
+        || pkg.starts_with("com.chrome.")
+        || pkg.starts_with("org.chromium.")
+        || pkg == "com.brave.browser"
+        || pkg.starts_with("com.brave.browser_")
+        || pkg == "com.microsoft.emmx"
+        || pkg == "com.sec.android.app.sbrowser"
+        || pkg == "com.opera.browser"
+        || pkg == "com.vivaldi.browser"
+        || pkg == "com.kiwibrowser.browser"
+}
+
+priv fn cdp_cmdline_matches_package(cmdline: str, package: str) -> bool {
+    let c = cmdline.trim()
+    let p = package.trim()
+    if c.is_empty() || p.is_empty() { return false }
+    c == p || c.starts_with("${p}:")
+}
+
+priv fn cdp_find_identity(idents: [ProcessIdentity], pid: u32) -> Option<ProcessIdentity> {
+    for id in idents {
+        if id.pid == pid { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// Filter discovered DevTools sockets to only those belonging to `foreground_package`,
+/// using work-profile-safe `app_id_from_uid` matching, cmdline fallback, and `hidepid` fallback.
+pub fn filter_devtools_sockets_for_package(
+    sockets: [DevToolsUnixSocket],
+    foreground_package: str,
+    package_app_id: Option<u32>,
+    proc_identities: [ProcessIdentity],
+) -> Vec<DevToolsUnixSocket> {
+    let fg = foreground_package.trim()
+    let fg_is_browser = cdp_is_chromium_browser_package(fg)
+    let target_app_id: Option<u32> = match package_app_id {
+        .Some(u) => .Some(app_id_from_uid(u)),
+        .None => .None,
+    }
+
+    let any_proc_readable = false
+    for id in proc_identities {
+        if id.uid.is_some() || id.cmdline.is_some() {
+            any_proc_readable = true
+            break
+        }
+    }
+
+    let matched: Vec<DevToolsUnixSocket> = []
+    let fallback: Vec<DevToolsUnixSocket> = []
+
+    for sock in sockets {
+        if sock.pid is .Some(pid) {
+            if cdp_find_identity(proc_identities, pid) is .Some(ident) {
+                if target_app_id is .Some(expected) {
+                    if ident.uid is .Some(actual) {
+                        if app_id_from_uid(actual) == expected {
+                            matched.push(sock.clone())
+                        }
+                        continue
+                    }
+                }
+                if ident.cmdline is .Some(cmd) {
+                    if cdp_cmdline_matches_package(cmd, fg) {
+                        matched.push(sock.clone())
+                    }
+                    continue
+                }
+            }
+            if !any_proc_readable && (sock.kind is .WebView) {
+                fallback.push(sock.clone())
+            }
+        } else if fg_is_browser && (sock.kind is .Chrome || sock.kind is .Chromium) {
+            matched.push(sock.clone())
+        }
+    }
+
+    if !matched.is_empty() {
+        matched
+    } else if !any_proc_readable {
+        fallback
+    } else {
+        []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CDP HTTP `/json/list` & RFC 6455 WebSocket upgrade / framing helpers
+// ---------------------------------------------------------------------------
+
+/// Build a minimal HTTP/1.1 GET request for a CDP DevTools endpoint (defaults to `/json/list`).
+pub fn build_cdp_http_get_request(request_path: str) -> str {
+    let p = request_path.trim()
+    let path = if p.starts_with("/") { p } else { "/json/list" }
+    "GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+}
+
+priv fn cdp_find_header_end(raw: [u8]) -> Option<(u64, u64)> {
+    if raw.len >= 4 {
+        let limit = raw.len - 4
+        for i in 0u64..=limit {
+            if raw[i] == '\r' && raw[i + 1] == '\n' && raw[i + 2] == '\r' && raw[i + 3] == '\n' {
+                return .Some((i, i + 4))
+            }
+        }
+    }
+    if raw.len >= 2 {
+        let limit = raw.len - 2
+        for i in 0u64..=limit {
+            if raw[i] == '\n' && raw[i + 1] == '\n' {
+                return .Some((i, i + 2))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cdp_decode_chunked_body(data: [u8]) -> str fails { ProtocolError } {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let n = data.len
+    while pos < n {
+        let line_end = pos
+        while line_end + 1 < n && !(data[line_end] == '\r' && data[line_end + 1] == '\n') {
+            line_end += 1
+        }
+        if line_end + 1 >= n {
+            fail ProtocolError.InvalidFrame
+        }
+        let size_line = slice_str(data, pos, line_end)
+        let size_tok = match split_once_byte(size_line, ';') {
+            .Some((lhs, _)) => lhs.trim(),
+            .None => size_line.trim(),
+        }
+        let sbs: [u8] = size_tok
+        let .Some(chunk_len) = parse_hex_u64_slice(sbs) else {
+            fail ProtocolError.InvalidFrame
+        }
+        pos = line_end + 2
+        if chunk_len == 0u64 { break }
+        if pos + chunk_len + 2 > n {
+            fail ProtocolError.InvalidFrame
+        }
+        out.push_bytes(data[pos..pos + chunk_len])
+        pos += chunk_len + 2
+    }
+    out.into_str_lossy()
+}
+
+/// Extract the HTTP response body from a raw CDP HTTP/1.1 response (verifies 2xx status and handles chunked bodies).
+pub fn extract_cdp_http_body(raw_http: str) -> str fails { ProtocolError } {
+    let raw: [u8] = raw_http
+    let .Some((hdr_end, body_start)) = cdp_find_header_end(raw) else {
+        fail ProtocolError.Parse { msg: "Malformed CDP HTTP response: missing header terminator" }
+    }
+    let head = slice_str(raw, 0, hdr_end)
+    let lines = head.lines()
+    if lines.is_empty() {
+        fail ProtocolError.Parse { msg: "Empty CDP HTTP status line" }
+    }
+    let status_toks = split_ws(lines[0])
+    if status_toks.len() < 2 {
+        fail ProtocolError.Parse { msg: "Invalid CDP HTTP status line" }
+    }
+    let .Some(code) = parse_u64_opt(status_toks[1]) else {
+        fail ProtocolError.Parse { msg: "Invalid CDP HTTP status code" }
+    }
+    if code < 200u64 || code >= 300u64 {
+        fail ProtocolError.Io { msg: "CDP HTTP endpoint returned status ${code}" }
+    }
+    let chunked = false
+    for i in 1u64..lines.len() {
+        if split_once_byte(lines[i], ':') is .Some((k, v)) {
+            if ascii_lower(k.trim()) == "transfer-encoding" && ascii_lower(v).contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    let body_slice = raw[body_start..raw.len]
+    if chunked {
+        cdp_decode_chunked_body(body_slice)?
+    } else {
+        std.text.from_utf8_lossy(body_slice)
+    }
+}
+
+/// Compute RFC 6455 `Sec-WebSocket-Accept` (`base64(SHA-1(client_key || GUID))`) via `aa_ffi.sha1`.
+pub fn compute_cdp_ws_accept_key(client_key_b64: str) -> str needs { aa_ffi.Native } fails { ProtocolError } {
+    let clean = client_key_b64.trim()
+    if clean.is_empty() {
+        fail ProtocolError.Parse { msg: "WebSocket client key must not be empty" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(clean.len() + CDP_WS_GUID.len())
+    buf.push_str(clean)
+    buf.push_str(CDP_WS_GUID)
+    let digest = try {
+        aa_ffi.sha1(buf.view_of())?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    base64_encode_std(digest.view_of())
+}
+
+/// Build an RFC 6455 HTTP/1.1 WebSocket Upgrade request for a CDP debugger path.
+pub fn build_cdp_ws_upgrade_request(ws_path: str, host: str, client_key_b64: str) -> str {
+    let p = ws_path.trim()
+    let path = if p.starts_with("/") { p } else { "/devtools/page/1" }
+    let h = host.trim()
+    let eff_host = if h.is_empty() { "localhost" } else { h }
+    "GET ${path} HTTP/1.1\r\nHost: ${eff_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${client_key_b64.trim()}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+/// Validate a server's `HTTP/1.1 101 Switching Protocols` response and `Sec-WebSocket-Accept` header.
+pub fn validate_cdp_ws_upgrade_response(
+    raw_http: str,
+    client_key_b64: str,
+) -> bool needs { aa_ffi.Native } fails { ProtocolError } {
+    let raw: [u8] = raw_http
+    let .Some((hdr_end, _)) = cdp_find_header_end(raw) else { return false }
+    let head = slice_str(raw, 0, hdr_end)
+    let lines = head.lines()
+    if lines.is_empty() { return false }
+    let st = split_ws(lines[0])
+    if st.len() < 2 || st[1] != "101" { return false }
+
+    let expected_accept = compute_cdp_ws_accept_key(client_key_b64)?
+    let got_upgrade = false
+    let got_conn = false
+    let got_accept = false
+    for i in 1u64..lines.len() {
+        if split_once_byte(lines[i], ':') is .Some((k, v)) {
+            let kl = ascii_lower(k.trim())
+            let vt = v.trim()
+            if kl == "upgrade" && ascii_lower(vt) == "websocket" {
+                got_upgrade = true
+            } else if kl == "connection" && ascii_lower(vt).contains("upgrade") {
+                got_conn = true
+            } else if kl == "sec-websocket-accept" && vt == expected_accept {
+                got_accept = true
+            }
+        }
+    }
+    got_upgrade && got_conn && got_accept
+}
+
+/// Encode a client-to-server masked RFC 6455 WebSocket frame (FIN=1, MASK=1, 4-byte `mask_key`).
+pub fn encode_cdp_ws_client_frame(
+    opcode: u8,
+    payload: [u8],
+    mask_key: [u8],
+) -> Vec<u8> fails { ProtocolError } {
+    if mask_key.len != 4u64 {
+        fail ProtocolError.InvalidFrame
+    }
+    let n = payload.len
+    let out = std.bytes.Bytes.with_capacity(14 + n)
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    if n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask_key)
+    for i in 0u64..n {
+        out.push_byte(payload[i] ^ mask_key[i % 4u64])
+    }
+    out.into_vec()
+}
+
+/// Decode one RFC 6455 WebSocket frame from `raw`, returning `(CdpWsFrame, bytes_consumed)`.
+pub fn decode_cdp_ws_frame(raw: [u8]) -> (CdpWsFrame, u64) fails { ProtocolError } {
+    if raw.len < 2u64 {
+        fail ProtocolError.InvalidFrame
+    }
+    let fin = (raw[0] & 0x80u8) != 0u8
+    let opcode = raw[0] & 0x0Fu8
+    let masked = (raw[1] & 0x80u8) != 0u8
+    let len7 = (raw[1] & 0x7Fu8).to_u64()
+    let pos: u64 = 2u64
+    let payload_len: u64 = 0u64
+
+    if len7 <= 125u64 {
+        payload_len = len7
+    } else if len7 == 126u64 {
+        if raw.len < pos + 2u64 { fail ProtocolError.InvalidFrame }
+        payload_len = std.bytes.load_u16_be(raw, pos).to_u64()
+        pos += 2u64
+    } else {
+        if raw.len < pos + 8u64 { fail ProtocolError.InvalidFrame }
+        payload_len = std.bytes.load_u64_be(raw, pos)
+        pos += 8u64
+    }
+
+    if payload_len > MAX_CDP_HTTP_RESPONSE_BYTES {
+        fail ProtocolError.InvalidFrame
+    }
+
+    let mask_offset = pos
+    if masked {
+        if raw.len < pos + 4u64 { fail ProtocolError.InvalidFrame }
+        pos += 4u64
+    }
+    if raw.len < pos + payload_len {
+        fail ProtocolError.InvalidFrame
+    }
+
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    if masked {
+        for i in 0u64..payload_len {
+            let mk = raw[mask_offset + (i % 4u64)]
+            payload.push_byte(raw[pos + i] ^ mk)
+        }
+    } else if payload_len > 0u64 {
+        payload.push_bytes(raw[pos..pos + payload_len])
+    }
+
+    let frame = CdpWsFrame {
+        fin,
+        opcode,
+        masked,
+        payload: payload.into_vec(),
+    }
+    (frame, pos + payload_len)
+}
+
+// ---------------------------------------------------------------------------
+// CDP target JSON & DOM / AX snapshot parsers
+// ---------------------------------------------------------------------------
+
+priv fn cdp_doc_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    ""
+}
+
+priv fn cdp_doc_bool(node: std.json.DocNode, key: str) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+priv fn cdp_doc_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    if node.get(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return .Some(n) }
+        if v.as_u64() is .Some(u) { return .Some(u.to_i64()) }
+    }
+    .None
+}
+
+priv fn cdp_ax_value_str(node: std.json.DocNode, key: str) -> str {
+    let .Some(field) = node.get(key) else { return "" }
+    if field.as_str() is .Some(s) { return s }
+    if field.get("value") is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+        if v.as_i64() is .Some(n) { return "${n}" }
+        if v.as_bool() is .Some(b) { return "${b}" }
+    }
+    ""
+}
+
+/// Parse a CDP `/json/list` JSON array into `Vec<CdpTarget>`.
+pub fn parse_cdp_targets_json(raw_json: str) -> Vec<CdpTarget> fails { ProtocolError } {
+    let doc = try {
+        std.json.Doc.parse(raw_json.trim())?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid CDP /json/list JSON" },
+    }
+    let root = doc.root()
+    let out: Vec<CdpTarget> = []
+    let n = root.len()
+    for i in 0u64..n {
+        if root.at(i) is .Some(item) {
+            out.push(CdpTarget {
+                id: cdp_doc_str(item, "id"),
+                target_type: cdp_doc_str(item, "type"),
+                title: cdp_doc_str(item, "title"),
+                url: cdp_doc_str(item, "url"),
+                ws_debugger_url: cdp_doc_str(item, "webSocketDebuggerUrl"),
+                description: cdp_doc_str(item, "description"),
+            })
+        }
+    }
+    out
+}
+
+/// Parse a CDP `Accessibility.getFullAXTree` JSON response (`{"nodes":[...]}` or `{"result":{"nodes":[...]}}`).
+pub fn parse_cdp_ax_snapshot_json(raw_json: str) -> Vec<CdpAxNode> fails { ProtocolError } {
+    let doc = try {
+        std.json.Doc.parse(raw_json.trim())?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid CDP AX snapshot JSON" },
+    }
+    let root = doc.root()
+    let nodes_opt: Option<std.json.DocNode> = match root.get("nodes") {
+        .Some(n) => .Some(n),
+        .None => match root.get("result") {
+            .Some(res) => res.get("nodes"),
+            .None => .None,
+        },
+    }
+    let .Some(nodes_arr) = nodes_opt else {
+        fail ProtocolError.Parse { msg: "CDP AX snapshot JSON missing 'nodes' array" }
+    }
+
+    let out: Vec<CdpAxNode> = []
+    let n = nodes_arr.len()
+    for i in 0u64..n {
+        if nodes_arr.at(i) is .Some(item) {
+            let child_ids: Vec<str> = []
+            if item.get("childIds") is .Some(carr) {
+                let cn = carr.len()
+                for ci in 0u64..cn {
+                    if carr.at(ci) is .Some(cv) {
+                        if cv.as_str() is .Some(cid) {
+                            child_ids.push(cid)
+                        }
+                    }
+                }
+            }
+            out.push(CdpAxNode {
+                node_id: cdp_doc_str(item, "nodeId"),
+                role: cdp_ax_value_str(item, "role"),
+                name: cdp_ax_value_str(item, "name"),
+                value: cdp_ax_value_str(item, "value"),
+                ignored: cdp_doc_bool(item, "ignored"),
+                backend_dom_node_id: cdp_doc_i64(item, "backendDOMNodeId"),
+                child_ids,
+            })
+        }
+    }
+    out
+}
+
+priv fn cdp_collect_dom_nodes(node: std.json.DocNode, mut out: Vec<CdpDomNode>, depth: u64) {
+    if depth > 64u64 { return }
+    let node_id = cdp_doc_i64(node, "nodeId") ?? 0
+    let node_type = cdp_doc_i64(node, "nodeType") ?? 0
+    let node_name = cdp_doc_str(node, "nodeName")
+    let local_name = cdp_doc_str(node, "localName")
+    let node_value = cdp_doc_str(node, "nodeValue")
+    let child_node_count = cdp_doc_i64(node, "childNodeCount") ?? 0
+    out.push(CdpDomNode {
+        node_id,
+        node_type,
+        node_name,
+        local_name,
+        node_value,
+        child_node_count,
+        depth,
+    })
+    if node.get("children") is .Some(children) {
+        let cn = children.len()
+        for ci in 0u64..cn {
+            if children.at(ci) is .Some(ch) {
+                cdp_collect_dom_nodes(ch, mut out, depth + 1u64)
+            }
+        }
+    }
+}
+
+/// Parse a CDP `DOM.getDocument` JSON response (`{"root":{...}}` or `{"result":{"root":{...}}}`)
+/// into a pre-order flattened `Vec<CdpDomNode>`.
+pub fn parse_cdp_dom_snapshot_json(raw_json: str) -> Vec<CdpDomNode> fails { ProtocolError } {
+    let doc = try {
+        std.json.Doc.parse(raw_json.trim())?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid CDP DOM snapshot JSON" },
+    }
+    let root = doc.root()
+    let dom_root_opt: Option<std.json.DocNode> = match root.get("root") {
+        .Some(r) => .Some(r),
+        .None => match root.get("result") {
+            .Some(res) => res.get("root"),
+            .None => .None,
+        },
+    }
+    let .Some(dom_root) = dom_root_opt else {
+        fail ProtocolError.Parse { msg: "CDP DOM snapshot JSON missing 'root' object" }
+    }
+    let out: Vec<CdpDomNode> = []
+    cdp_collect_dom_nodes(dom_root, mut out, 0u64)
+    out
+}

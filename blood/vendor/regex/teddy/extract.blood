@@ -1,0 +1,427 @@
+/// Regex AST multi-literal prefix extraction into `Teddy` for `pkg/regex/teddy.blood`.
+namespace regex
+
+// ---------------------------------------------------------------------------
+// Regex AST multi-literal prefix extractor -> Teddy prefilter
+// ---------------------------------------------------------------------------
+
+priv struct TeddyExtract {
+    priv teddy: Option<Teddy>,
+    priv full: bool,
+}
+
+priv struct TeddyLit {
+    priv bytes: buf<u8>,
+    priv stopped: bool,
+    priv extra: bool,
+    priv any_fold: bool,
+    priv any_exact_alpha: bool,
+}
+
+priv struct TeddyAcc {
+    priv lits: buf<TeddyLit>,
+    priv aborted: bool,
+    priv has_choice: bool,
+    priv used_twin: bool,
+}
+
+priv fn teddy_lit_clone(src: TeddyLit) -> TeddyLit {
+    let b: buf<u8> = std.buf.new<u8>()
+    for i in 0..src.bytes.len() { b.push(src.bytes.get(i)) }
+    TeddyLit {
+        bytes: move b,
+        stopped: src.stopped,
+        extra: src.extra,
+        any_fold: src.any_fold,
+        any_exact_alpha: src.any_exact_alpha,
+    }
+}
+
+priv fn teddy_mark_extra(mut acc: TeddyAcc, stop: bool) {
+    let n: u64 = acc.lits.len()
+    for i in 0..n {
+        let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+        lit.extra = true
+        if stop { lit.stopped = true }
+        acc.lits.set(i, move lit)
+    }
+}
+
+priv fn teddy_all_stopped(acc: TeddyAcc) -> bool {
+    for i in 0..acc.lits.len() {
+        if !acc.lits.get(i).stopped { return false }
+    }
+    true
+}
+
+priv fn teddy_walk(parts: buf<Part>, sets: buf<Set>, id: u64, mut acc: TeddyAcc, depth: u64) {
+    if acc.aborted { return }
+    if depth > PAT_DEPTH {
+        teddy_mark_extra(mut acc, true)
+        return
+    }
+    match parts.get(id) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => teddy_mark_extra(mut acc, true),
+        Part.Nothing => (),
+        Part.AtStart => teddy_mark_extra(mut acc, false),
+        Part.AtEnd => teddy_mark_extra(mut acc, false),
+        Part.LineStart => teddy_mark_extra(mut acc, false),
+        Part.LineEnd => teddy_mark_extra(mut acc, false),
+        Part.Not { set: _, unicode: _ } => teddy_mark_extra(mut acc, false),
+        Part.WordBound { set: _, kind: _ } => teddy_mark_extra(mut acc, false),
+        Part.Capture { body, .. } => teddy_walk(parts, sets, body, mut acc, depth + 1),
+        Part.Sym { set } => {
+            let s: Set = sets.get(set)
+            if s.ranges.len() == 0 {
+                acc.aborted = true
+                return
+            }
+            let atom = fixed_scalar(s)
+            if atom.width == 0 {
+                let tw: SkipKind = literal_twin(s)
+                if tw is SkipKind.Byte3 { b: low_b, .. } {
+                    let cur_n: u64 = acc.lits.len()
+                    let open_cnt: u64 = 0u64
+                    for i in 0..cur_n {
+                        let it: TeddyLit = acc.lits.get(i)
+                        if !it.stopped && it.bytes.len() + 3u64 <= TEDDY_MAX_AST_LIT_LEN
+                            && !(cur_n == 1u64 && !acc.has_choice && it.bytes.len() >= 4u64)
+                        {
+                            open_cnt = open_cnt + 1u64
+                        }
+                    }
+                    if open_cnt > 0u64 && (cur_n - open_cnt) + open_cnt * 2u64 <= TEDDY_MAX_LITERALS {
+                        let next_lits: buf<TeddyLit> = std.buf.new<TeddyLit>()
+                        let is_s: bool = low_b == 's'
+                        for i in 0..cur_n {
+                            let orig: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                            if orig.stopped || orig.bytes.len() + 3u64 > TEDDY_MAX_AST_LIT_LEN
+                                || (cur_n == 1u64 && !acc.has_choice && orig.bytes.len() >= 4u64)
+                            {
+                                let kept: TeddyLit = move orig
+                                kept.stopped = true
+                                kept.extra = true
+                                next_lits.push(move kept)
+                            } else {
+                                let la: TeddyLit = teddy_lit_clone(orig)
+                                la.bytes.push(low_b)
+                                la.any_fold = true
+                                next_lits.push(move la)
+                                let lw: TeddyLit = move orig
+                                if is_s {
+                                    lw.bytes.push(0xc5u8)
+                                    lw.bytes.push(0xbfu8)
+                                } else {
+                                    lw.bytes.push(0xe2u8)
+                                    lw.bytes.push(0x84u8)
+                                    lw.bytes.push(0xaau8)
+                                }
+                                lw.any_fold = true
+                                next_lits.push(move lw)
+                            }
+                        }
+                        acc.lits = move next_lits
+                        acc.used_twin = true
+                        return
+                    }
+                }
+                let sn: u64 = s.ranges.len()
+                if sn >= 2u64 && sn <= 3u64 {
+                    let u_ok: bool = for ri in 0..sn {
+                        let rg: Chars = s.ranges.get(ri)
+                        if rg.hi != rg.lo + 1u64 || rg.lo < 128u64 || rg.lo >= PAT_SCALARS || (rg.lo >= 55296u64 && rg.lo < 57344u64) {
+                            break false
+                        }
+                    } else { true }
+                    if u_ok {
+                        let cur_n: u64 = acc.lits.len()
+                        let open_cnt: u64 = 0u64
+                        for i in 0..cur_n {
+                            let it: TeddyLit = acc.lits.get(i)
+                            if !it.stopped && it.bytes.len() + 4u64 <= TEDDY_MAX_AST_LIT_LEN { open_cnt = open_cnt + 1u64 }
+                        }
+                        if open_cnt > 0u64 && (cur_n - open_cnt) + open_cnt * sn <= TEDDY_MAX_LITERALS {
+                            let next_lits: buf<TeddyLit> = std.buf.new<TeddyLit>()
+                            for i in 0..cur_n {
+                                let orig: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                                if orig.stopped || orig.bytes.len() + 4u64 > TEDDY_MAX_AST_LIT_LEN {
+                                    let kept: TeddyLit = move orig
+                                    kept.stopped = true; kept.extra = true
+                                    next_lits.push(move kept)
+                                } else {
+                                    for ri in 0..sn {
+                                        let enc: str = std.text.from_scalar(s.ranges.get(ri).lo.to_u32())
+                                        let eb: [u8] = enc
+                                        let lit: TeddyLit = teddy_lit_clone(orig)
+                                        for k in 0..eb.len { lit.bytes.push(eb[k]) }
+                                        next_lits.push(move lit)
+                                    }
+                                }
+                            }
+                            acc.lits = move next_lits
+                            return
+                        }
+                    }
+                }
+                let cls_bytes: [u8; 6] = [0u8; 6]
+                let cls_n: u64 = 0u64
+                let cls_ok: bool = true
+                for ri in 0..s.ranges.len() {
+                    let rg: Chars = s.ranges.get(ri)
+                    if rg.hi > 128u64 || rg.hi - rg.lo > 6u64 - cls_n {
+                        cls_ok = false
+                        break
+                    }
+                    let c: u64 = rg.lo
+                    while c < rg.hi {
+                        cls_bytes[cls_n] = c.to_u8()
+                        cls_n = cls_n + 1u64
+                        c = c + 1u64
+                    }
+                }
+                if cls_ok && cls_n >= 2u64 {
+                    let cur_n: u64 = acc.lits.len()
+                    let open_cnt: u64 = 0u64
+                    for i in 0..cur_n {
+                        let it: TeddyLit = acc.lits.get(i)
+                        if !it.stopped && it.bytes.len() + 1u64 <= TEDDY_MAX_AST_LIT_LEN { open_cnt = open_cnt + 1u64 }
+                    }
+                    if open_cnt > 0u64 && (cur_n - open_cnt) + open_cnt * cls_n <= 16u64 {
+                        let next_lits: buf<TeddyLit> = std.buf.new<TeddyLit>()
+                        for i in 0..cur_n {
+                            let orig: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                            if orig.stopped || orig.bytes.len() + 1u64 > TEDDY_MAX_AST_LIT_LEN {
+                                let kept: TeddyLit = move orig
+                                kept.stopped = true
+                                kept.extra = true
+                                next_lits.push(move kept)
+                            } else {
+                                for k in 0..cls_n {
+                                    let cb: u8 = cls_bytes[k]
+                                    let is_alpha: bool = (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z')
+                                    let lit: TeddyLit = teddy_lit_clone(orig)
+                                    lit.bytes.push(cb)
+                                    if is_alpha { lit.any_exact_alpha = true }
+                                    next_lits.push(move lit)
+                                }
+                            }
+                        }
+                        acc.lits = move next_lits
+                        return
+                    }
+                }
+                teddy_mark_extra(mut acc, true)
+                return
+            }
+            if !atom.fold {
+                let enc: str = std.text.from_scalar(atom.scalar.to_u32())
+                let eb: [u8] = enc
+                let is_alpha: bool = (atom.scalar >= 65 && atom.scalar <= 90) || (atom.scalar >= 97 && atom.scalar <= 122)
+                let n: u64 = acc.lits.len()
+                for i in 0..n {
+                    let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                    if !lit.stopped {
+                        if lit.bytes.len() + eb.len <= TEDDY_MAX_AST_LIT_LEN {
+                            for k in 0..eb.len { lit.bytes.push(eb[k]) }
+                            if is_alpha { lit.any_exact_alpha = true }
+                        } else {
+                            lit.stopped = true
+                            lit.extra = true
+                        }
+                    } else {
+                        lit.extra = true
+                    }
+                    acc.lits.set(i, move lit)
+                }
+            } else {
+                let b_low: u8 = atom.scalar.to_u8()
+                let n: u64 = acc.lits.len()
+                for i in 0..n {
+                    let lit: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                    if !lit.stopped {
+                        if lit.bytes.len() + 1 <= TEDDY_MAX_AST_LIT_LEN {
+                            lit.bytes.push(b_low)
+                            lit.any_fold = true
+                        } else {
+                            lit.stopped = true
+                            lit.extra = true
+                        }
+                    } else {
+                        lit.extra = true
+                    }
+                    acc.lits.set(i, move lit)
+                }
+            }
+        },
+        Part.Series { kids } => {
+            for k in 0..kids.len() {
+                if teddy_all_stopped(acc) {
+                    if pf_bounds(parts, sets, kids.get(k), depth + 1).dead {
+                        acc.aborted = true
+                        return
+                    }
+                    teddy_mark_extra(mut acc, true)
+                } else {
+                    teddy_walk(parts, sets, kids.get(k), mut acc, depth + 1)
+                    if acc.aborted { return }
+                }
+            }
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return }
+            if kids.len() == 1 {
+                teddy_walk(parts, sets, kids.get(0), mut acc, depth + 1)
+                return
+            }
+            if teddy_all_stopped(acc) {
+                if pf_bounds(parts, sets, id, depth).dead {
+                    acc.aborted = true
+                    return
+                }
+                teddy_mark_extra(mut acc, true)
+                return
+            }
+            acc.has_choice = true
+            let next_lits: buf<TeddyLit> = std.buf.new<TeddyLit>()
+            let cur_n: u64 = acc.lits.len()
+            for i in 0..cur_n {
+                let orig: TeddyLit = teddy_lit_clone(acc.lits.get(i))
+                if orig.stopped {
+                    let kept: TeddyLit = move orig
+                    kept.extra = true
+                    next_lits.push(move kept)
+                    if next_lits.len() > TEDDY_MAX_LITERALS {
+                        acc.aborted = true
+                        return
+                    }
+                } else {
+                    for k in 0..kids.len() {
+                        let sub: TeddyAcc = TeddyAcc {
+                            lits: std.buf.one<TeddyLit>(teddy_lit_clone(orig)),
+                            aborted: false,
+                            has_choice: true,
+                            used_twin: acc.used_twin,
+                        }
+                        teddy_walk(parts, sets, kids.get(k), mut sub, depth + 1)
+                        if sub.aborted {
+                            acc.aborted = true
+                            return
+                        }
+                        if sub.used_twin { acc.used_twin = true }
+                        for j in 0..sub.lits.len() {
+                            next_lits.push(teddy_lit_clone(sub.lits.get(j)))
+                            if next_lits.len() > TEDDY_MAX_LITERALS {
+                                acc.aborted = true
+                                return
+                            }
+                        }
+                    }
+                }
+            }
+            acc.lits = move next_lits
+        },
+        Part.Repeat { body, min, max, possessive: _, lazy: _ } => {
+            if pf_bounds(parts, sets, id, depth).dead {
+                acc.aborted = true
+                return
+            }
+            if max == 0 { return }
+            if min == 0 {
+                teddy_mark_extra(mut acc, true)
+                return
+            }
+            let take: u64 = if min <= TEDDY_MAX_REPEAT_UNROLL { min } else { TEDDY_MAX_REPEAT_UNROLL }
+            for _r in 0..take {
+                if teddy_all_stopped(acc) { break }
+                teddy_walk(parts, sets, body, mut acc, depth + 1)
+                if acc.aborted { return }
+            }
+            if max > min || min > take {
+                teddy_mark_extra(mut acc, true)
+            }
+        },
+    }
+}
+
+priv fn teddy_same_bytes(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        let ba: u8 = if fold { std.text.ascii_lower(a[i]) } else { a[i] }
+        let bb: u8 = if fold { std.text.ascii_lower(b[i]) } else { b[i] }
+        if ba != bb { return false }
+    }
+    true
+}
+
+/// Extract a sound `2..=64` non-empty multi-literal `Teddy` prefilter from `parsed`, setting
+/// `full = true` when those literals spell the exact entire pattern with no anchors or extra tail.
+priv fn extract_teddy(parsed: Parsed, wrap_word: bool, has_inner: bool) -> TeddyExtract {
+    if parsed.anchored { return TeddyExtract { teddy: Option.None, full: false } }
+    let seed: TeddyLit = TeddyLit {
+        bytes: std.buf.new<u8>(),
+        stopped: false,
+        extra: false,
+        any_fold: false,
+        any_exact_alpha: false,
+    }
+    let acc: TeddyAcc = TeddyAcc {
+        lits: std.buf.one<TeddyLit>(move seed),
+        aborted: false,
+        has_choice: false,
+        used_twin: false,
+    }
+    teddy_walk(parsed.parts, parsed.sets, parsed.root, mut acc, 0)
+    let raw_n: u64 = acc.lits.len()
+    if acc.aborted || raw_n < TEDDY_MIN_LITERALS || raw_n > TEDDY_MAX_LITERALS
+        || (acc.used_twin && !acc.has_choice && has_inner)
+    {
+        return TeddyExtract { teddy: Option.None, full: false }
+    }
+    let any_extra: bool = false
+    let any_fold: bool = false
+    let any_exact_alpha: bool = false
+    for i in 0..raw_n {
+        let lit: TeddyLit = acc.lits.get(i)
+        if lit.bytes.len() == 0 {
+            return TeddyExtract { teddy: Option.None, full: false }
+        }
+        if lit.extra { any_extra = true }
+        if lit.any_fold { any_fold = true }
+        if lit.any_exact_alpha { any_exact_alpha = true }
+    }
+    let fold: bool = any_fold
+    let fold_exact: bool = !any_fold || !any_exact_alpha
+    let blob: buf<u8> = std.buf.new<u8>()
+    let off: buf<u32> = std.buf.new<u32>()
+    let len: buf<u32> = std.buf.new<u32>()
+    let uniq: u64 = 0
+    let min_len: u64 = std.u64.MAX
+    for i in 0..raw_n {
+        let lb: buf<u8> = acc.lits.get(i).bytes
+        let ls: [u8] = lb.slice(0, lb.len())
+        let cur_blob: [u8] = blob.slice(0, blob.len())
+        let dup: bool = for j in 0..uniq {
+            let jo: u64 = off.get(j).to_u64()
+            let jl: u64 = len.get(j).to_u64()
+            if teddy_same_bytes(cur_blob[jo..jo + jl], ls, fold) {
+                break true
+            }
+        } else { false }
+        if dup { continue }
+        if ls.len < min_len { min_len = ls.len }
+        off.push(blob.len().to_u32())
+        len.push(ls.len.to_u32())
+        for k in 0..ls.len {
+            blob.push(if fold { std.text.ascii_lower(ls[k]) } else { ls[k] })
+        }
+        uniq = uniq + 1
+    }
+    if uniq < TEDDY_MIN_LITERALS || uniq > TEDDY_MAX_LITERALS {
+        return TeddyExtract { teddy: Option.None, full: false }
+    }
+    let can_full: bool = !any_extra && fold_exact && !wrap_word && !parsed.anchored && !parsed.mixed_anchor && !parsed.has_multiline
+    match teddy_build_flat(uniq, min_len, fold, move blob, move off, move len) {
+        .Some(td) => TeddyExtract { teddy: Option.Some(move td), full: can_full },
+        .None => TeddyExtract { teddy: Option.None, full: false },
+    }
+}

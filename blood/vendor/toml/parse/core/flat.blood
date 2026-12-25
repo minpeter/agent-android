@@ -1,0 +1,629 @@
+/// Flat and streaming skip, seek, keep, and JSON chunk scanners for LF-normalized TOML.
+namespace toml;
+
+/// Skip a comment starting at `hash_at` (`s[hash_at] == '#'`) in LF-normalized input.
+/// Returns the index after `'\n'` (or `s.len`), or `std.u64.MAX` on an illegal control byte.
+@inline(always) @overflow(wrap)
+priv fn skip_comment_lf_inline(s: [u8], hash_at: u64) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = hash_at + 1u64
+    while i < n {
+        i = scan_ctrl_stop(s, i)
+        if i >= n { return n }
+        let cb: u8 = s[i]
+        if cb == '\n' { return i + 1u64 }
+        if cb == '\t' { i += 1u64; continue }
+        return std.u64.MAX
+    }
+    n
+}
+
+@inline(always)
+priv fn is_stmt_end_byte(b: u8) -> bool {
+    b == '\n' || b == ' ' || b == '\t' || b == '#'
+}
+
+/// Cold statement-end parser (only called when the next byte is not `\n`).
+@cold @overflow(wrap)
+priv fn finish_eol_slow(i: u64, s: [u8]) -> u64 fails { Error } {
+    let p = Parser { at: i, mode: .Check, spec: .V1_1, eol: .Lf }
+    parser_line_end(mut p, s)?
+    p.at
+}
+
+@inline @overflow(wrap)
+priv fn check_or_exact(mut i: u64, s: [u8], depth: u64, spec: Spec) -> u8 fails { Error } {
+    let start: u64 = i
+    let r: u8 = check_value_fast(mut i, s, depth, spec)
+    if r != FAST_FAIL { return r }
+    i = start
+    check_value_exact(mut i, s, depth, spec)?.to_u8()
+}
+
+@inline @overflow(wrap)
+priv fn json_or_exact(mut i: u64, s: [u8], depth: u64, spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> u8 fails { Error } {
+    let start: u64 = i
+    let saved: u64 = out.len()
+    let r: u8 = scan_value_fast(mut i, s, depth, spec, mode, mut out)
+    if r != FAST_FAIL { return r }
+    i = start
+    out.truncate(saved)
+    value_exact(mut i, s, depth, spec, mode, mut out)?.to_u8()
+}
+
+@inline @overflow(wrap)
+priv fn emit_flat_json_kv(mut dst: std.bytes.Bytes, comma: bool, s: [u8], kf: u64, kt: u64, mut i: u64, depth: u64, spec: Spec, jmode: Mode) -> u8 fails { Error } {
+    if i < s.len && s[i] == '"' {
+        let ve: u64 = scan_plain_str_at(s, i)
+        if ve > 0u64 {
+            if jmode is .Tagged { emit_safe_key(mut dst, comma, s, kf, kt); emit_tagged_str_raw(mut dst, s[i..ve]) }
+            else { emit_kv_safe_raw(mut dst, comma, s, kf, kt, i, ve) }
+            i = ve
+            return FAST_SCALAR
+        }
+    }
+    emit_safe_key(mut dst, comma, s, kf, kt)
+    json_or_exact(mut i, s, depth, spec, jmode, mut dst)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_eol_inline(s: [u8], from: u64) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = from
+    while i < n && (s[i] == ' ' || s[i] == '\t') { i += 1u64 }
+    if i >= n { return n }
+    if s[i] == '\n' { return i + 1u64 }
+    if s[i] == '#' { return skip_comment_lf_inline(s, i) }
+    std.u64.MAX
+}
+
+@inline(always) @overflow(wrap)
+priv fn has_flat_key32(s: [u8], starts: [u64; 32], lens: [u64; 32], count: u64, key: [u8]) -> bool {
+    let klen: u64 = key.len()
+    for j in 0u64..count {
+        if lens[j] == klen {
+            let st: u64 = starts[j]
+            if klen == 0u64 || (s[st + klen - 1u64] == key[klen - 1u64] && s[st] == key[0u64] && (klen <= 2u64 || std.bytes.eq(s[st..st + klen], key))) { return true }
+        }
+    }
+    false
+}
+
+/// Skips a comment-free array of plain single-line basic strings starting at `i` (`s[i] == '['`).
+/// Returns index after `]`, or `0` to fall back to `scan_array_fast`.
+@inline(always) @overflow(wrap)
+priv fn skip_plain_str_array(s: [u8], i: u64) -> u64 {
+    let n: u64 = s.len
+    let j: u64 = i + 1u64
+    loop {
+        while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+        if j < n && s[j] == ']' { return j + 1u64 }
+        if j >= n || s[j] != '"' { return 0u64 }
+        let ve: u64 = scan_plain_str_at(s, j)
+        if ve == 0u64 { return 0u64 }
+        j = ve
+        while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+        if j < n && s[j] == ',' { j += 1u64; continue }
+        if j < n && s[j] == ']' { return j + 1u64 }
+        return 0u64
+    }
+}
+
+/// Shared flat-table loop for `run_skip_flat` (`seek = false`) and `run_seek_leaf_flat` (`seek = true`).
+/// Returns: 0 = paused at `at`, 1 = duplicate key at `at`, 2 = assignment recorded; finish EOL at `at`.
+@inline(always) @overflow(wrap)
+priv fn run_skip_or_seek_flat(
+    s: [u8],
+    mut at: u64,
+    depth: u64,
+    spec: Spec,
+    seek: bool,
+    target_key: [u8],
+    mut a_starts: [u64; 32],
+    mut a_lens: [u64; 32],
+    mut a_shapes: [u8; 32],
+    mut a_count: u64,
+    a_aot: bool,
+    a_aot_from: u64,
+    a_aot_len: u64,
+    mut a_aot_count: u64,
+    a_aot_stop: u64,
+    mut a_sel_from: u64,
+    mut a_sel_to: u64,
+    mut sel_cleared: bool,
+) -> u8 {
+    let n: u64 = s.len
+    let tlen: u64 = target_key.len
+    let unused_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let aot_span: [u8] = if a_aot { s[a_aot_from..a_aot_from + a_aot_len] } else { s[0u64..0u64] }
+    loop {
+        while at < n {
+            let ws: u8 = s[at]
+            if ws != 32u8 && ws != 9u8 && ws != 10u8 { break }
+            at += 1u64
+        }
+        if at >= n { return 0u8 }
+        let c: u8 = s[at]
+        if is_bare(c) && a_count < 32u64 {
+            let kf: u64 = at
+            let kt: u64 = scan_bare_end(s, kf)
+            let i: u64 = kt
+            if !scan_assign_ws(mut i, s) || i >= n { return 0u8 }
+            let klen: u64 = kt - kf
+            let kslice: [u8] = s[kf..kt]
+            let is_match: bool = seek && klen == tlen && bytes_eq_short(kslice, target_key)
+            let vc: u8 = s[i]
+            let sh: u8 = FAST_SCALAR
+            let vs: u64 = i
+            if is_match {
+                if vc != '"' { return 0u8 }
+                let ve: u64 = scan_plain_str_at(s, i)
+                if ve == 0u64 { return 0u8 }
+                i = ve
+            } else if vc == '"' {
+                let ve: u64 = scan_plain_str_at(s, i)
+                if ve > 0u64 {
+                    i = ve
+                } else {
+                    sh = scan_value_fast(mut i, s, depth, spec, .Check, mut unused_out)
+                    if sh == FAST_FAIL { return 0u8 }
+                }
+            } else if vc == '[' && depth < MAX_DEPTH {
+                let ae: u64 = skip_plain_str_array(s, i)
+                if ae > 0u64 { i = ae }
+                else if !scan_array_fast(mut i, s, depth, spec, .Check, mut unused_out) { return 0u8 }
+                sh = FAST_COMPOSITE
+            } else {
+                let dummy: u64 = 0u64
+                if scan_keep_scalar_at(s, mut i, true, mut dummy) == 0u64 {
+                    sh = scan_value_fast(mut i, s, depth, spec, .Check, mut unused_out)
+                    if sh == FAST_FAIL { return 0u8 }
+                }
+            }
+            if has_flat_key32(s, a_starts, a_lens, a_count, kslice) { at = kf; return 1u8 }
+            if is_match {
+                a_sel_from = vs
+                a_sel_to = i
+            }
+            a_starts[a_count] = kf
+            a_lens[a_count] = klen
+            a_shapes[a_count] = sh
+            a_count += 1u64
+            let eol: u64 = skip_eol_inline(s, i)
+            if eol != std.u64.MAX { at = eol; continue }
+            at = i
+            return 2u8
+        }
+        if c == '[' && a_aot && (seek || a_aot_count != a_aot_stop) && at + a_aot_len + 4u64 <= n && s[at + 1u64] == '[' {
+            let kf: u64 = at + 2u64
+            let kt: u64 = kf + a_aot_len
+            if s[kt] == ']' && s[kt + 1u64] == ']' && bytes_eq_short(aot_span, s[kf..kt]) {
+                let after: u64 = kt + 2u64
+                a_count = 0u64
+                a_aot_count += 1u64
+                if seek {
+                    a_sel_to = 0u64
+                    sel_cleared = true
+                }
+                if after < n && s[after] == '\n' { at = after + 1u64; continue }
+                at = after
+                return 2u8
+            }
+        }
+        if c == '#' {
+            let next: u64 = skip_comment_lf_inline(s, at)
+            if next == std.u64.MAX { return 0u8 }
+            at = next
+            continue
+        }
+        return 0u8
+    }
+}
+
+/// Tight leaf loop for `AMODE_SKIP`: validates consecutive flat bare-key assignments and
+/// repeated `[[key]]` headers without `Doc` indexing, `Error` SRET, or mode dispatch.
+/// Returns: 0 = paused at `at`, 1 = duplicate key at `at`, 2 = assignment recorded; finish EOL at `at`.
+@overflow(wrap)
+priv fn run_skip_flat(
+    s: [u8], mut at: u64, depth: u64, spec: Spec,
+    mut a_starts: [u64; 32], mut a_lens: [u64; 32], mut a_shapes: [u8; 32], mut a_count: u64,
+    a_aot: bool, a_aot_from: u64, a_aot_len: u64, mut a_aot_count: u64, a_aot_stop: u64,
+) -> u8 {
+    let sf: u64 = 0u64; let st: u64 = 0u64; let sc: bool = false
+    run_skip_or_seek_flat(s, mut at, depth, spec, false, s[0u64..0u64], mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, a_aot_stop, mut sf, mut st, mut sc)
+}
+
+/// Tight leaf loop for `AMODE_SEEK_LEAF` (`arr[-1].field` for both `.Json` and `.Keep`):
+/// skips unrelated values and records the last matching plain basic string span without
+/// `Doc` indexing, `Error` SRET, or multi-mode dispatch.
+/// Returns: 0 = paused at `at`, 1 = duplicate key at `at`, 2 = finish EOL at `at`.
+@overflow(wrap)
+priv fn run_seek_leaf_flat(
+    s: [u8], mut at: u64, depth: u64, spec: Spec, target_key: [u8],
+    mut a_starts: [u64; 32], mut a_lens: [u64; 32], mut a_shapes: [u8; 32], mut a_count: u64,
+    a_aot: bool, a_aot_from: u64, a_aot_len: u64, mut a_aot_count: u64,
+    mut a_sel_from: u64, mut a_sel_to: u64, mut sel_cleared: bool,
+) -> u8 {
+    run_skip_or_seek_flat(s, mut at, depth, spec, true, target_key, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, 0u64, mut a_sel_from, mut a_sel_to, mut sel_cleared)
+}
+@inline @overflow(wrap)
+priv fn flush_keep_buf(
+    mut d: Doc,
+    cur_raw: u64,
+    starts: [u64; 32],
+    lens: [u64; 32],
+    vals: [u64; 32],
+    tags: [u64; 32],
+    count: u64,
+    exact: bool,
+) {
+    if count == 0u64 { return }
+    if exact && count < SMALL_TABLE_LIMIT && d.nodes[ROOT.raw].focus is .Keep && d.nodes[cur_raw].fields.len() == 0u64 && d.nodes[cur_raw].pool_len == 0u64 {
+        let pstart: u64 = d.field_pool.len()
+        d.field_pool.reserve(count)
+        for j in 0u64..count {
+            d.field_pool.push(Field { from: starts[j], to: (starts[j] + lens[j]) | KEY_JSON_SAFE, payload: vals[j], end_tag: tags[j] })
+        }
+        d.nodes[cur_raw].pool_start = pstart
+        d.nodes[cur_raw].pool_len = count
+        return
+    }
+    let cap: u64 = if exact { count } else if count >= 8u64 { count + 4u64 } else { count + 1u64 }
+    let fields: Vec<Field> = Vec.with_capacity(cap)
+    for j in 0u64..count {
+        fields.push(Field { from: starts[j], to: (starts[j] + lens[j]) | KEY_JSON_SAFE, payload: vals[j], end_tag: tags[j] })
+    }
+    d.nodes[cur_raw].fields = move fields
+}
+
+/// Tight leaf loop for `AMODE_KEEP` on a fresh empty node (`node_field_count == 0`).
+/// Keeps up to 31 flat bare-key entries in local stack arrays (delegating non-scalar values to
+/// `parse_keep_value_slow` so repeated `[[aot]]` runs stay inside the loop) and flushes closed
+/// sections straight into `Doc.field_pool` when the root focus is `.Keep`.
+/// Returns: 0 = paused at `at`, 1 = duplicate key at `at`, 2 = recorded; finish EOL at `at`.
+@overflow(wrap)
+priv fn run_keep_flat(
+    s: [u8],
+    src: str,
+    spec: Spec,
+    mut at: u64,
+    mut d: Doc,
+    a_aot: bool,
+    a_aot_from: u64,
+    a_aot_len: u64,
+    a_aot_id: u64,
+) -> u8 {
+    let n: u64 = s.len
+    let aot_span: [u8] = if a_aot { s[a_aot_from..a_aot_from + a_aot_len] } else { s[0u64..0u64] }
+    let cur_raw: u64 = d.header_node.raw
+    let starts: [u64; 32] = [0u64; 32]
+    let lens: [u64; 32] = [0u64; 32]
+    let vals: [u64; 32] = [0u64; 32]
+    let tags: [u64; 32] = [0u64; 32]
+    let count: u64 = 0u64
+    loop {
+        while at < n {
+            let ws: u8 = s[at]
+            if ws != 32u8 && ws != 9u8 && ws != 10u8 { break }
+            at += 1u64
+        }
+        if at >= n {
+            flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, true)
+            return 0u8
+        }
+        let c: u8 = s[at]
+        if is_bare(c) && count < SMALL_TABLE_LIMIT - 1u64 {
+            let kf: u64 = at
+            let kt: u64 = scan_bare_end(s, kf)
+            let i: u64 = kt
+            if !scan_assign_ws(mut i, s) || i >= n {
+                flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, false)
+                return 0u8
+            }
+            let payload: u64 = 0u64
+            let end_tag: u64 = 0u64
+            if s[i] == '"' {
+                let ve: u64 = scan_plain_str_at(s, i)
+                if ve > 0u64 { payload = i + 1u64; end_tag = ((ve - 1u64) << 3u64) | TAG_SPAN_STR; i = ve }
+            }
+            if end_tag == 0u64 { end_tag = scan_keep_scalar_at(s, mut i, true, mut payload) }
+            if end_tag == 0u64 {
+                end_tag = parse_keep_value_slow(s, src, mut i, d.header_depth, spec, mut d, mut payload)
+                if end_tag == 0u64 {
+                    flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, false)
+                    return 0u8
+                }
+            }
+            let klen: u64 = kt - kf
+            if has_flat_key32(s, starts, lens, count, s[kf..kt]) { at = kf; return 1u8 }
+            starts[count] = kf
+            lens[count] = klen
+            vals[count] = payload
+            tags[count] = end_tag
+            count += 1u64
+            let eol: u64 = skip_eol_inline(s, i)
+            if eol != std.u64.MAX {
+                at = eol
+                continue
+            }
+            flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, false)
+            at = i
+            return 2u8
+        }
+        if c == '[' && a_aot && at + a_aot_len + 4u64 <= n && s[at + 1u64] == '[' {
+            let kf: u64 = at + 2u64
+            let kt: u64 = kf + a_aot_len
+            if s[kt] == ']' && s[kt + 1u64] == ']' && bytes_eq_short(aot_span, s[kf..kt]) {
+                flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, true)
+                count = 0u64
+                let after: u64 = kt + 2u64
+                let next_id: NodeId = new_table(mut d, .Explicit, .Keep)
+                d.arrays[a_aot_id].items.push(next_id)
+                d.arrays[a_aot_id].count += 1u64
+                d.header_node = next_id
+                cur_raw = next_id.raw
+                let eol: u64 = skip_eol_inline(s, after)
+                if eol != std.u64.MAX {
+                    at = eol
+                    continue
+                }
+                at = after
+                return 2u8
+            }
+        }
+        if c == '#' {
+            let next: u64 = skip_comment_lf_inline(s, at)
+            if next == std.u64.MAX {
+                flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, false)
+                return 0u8
+            }
+            at = next
+            continue
+        }
+        flush_keep_buf(mut d, cur_raw, starts, lens, vals, tags, count, c == '[')
+        return 0u8
+    }
+}
+
+/// Streams a `<= 16`-element plain-string array `key = ["a", ...]` into `w`.
+/// Kept out of `run_json_stream_chunk` so the main scalar loop stays small and inlines `SpareWriter.push`.
+/// Returns: 0 = not plain, 1 = dup, 2 = emitted (cursor at `end_at`), 3 = need larger spare chunk.
+@inline(always) @overflow(wrap)
+priv fn run_json_stream_array(
+    s: [u8],
+    kf: u64,
+    kt: u64,
+    i: u64,
+    mut end_at: u64,
+    mut a_starts: [u64; 32],
+    mut a_lens: [u64; 32],
+    mut a_shapes: [u8; 32],
+    mut a_count: u64,
+    tagged: bool,
+    mut w: std.bytes.SpareWriter,
+    mut next_chunk: u64,
+) -> u8 {
+    let n: u64 = s.len
+    let af: [u64; 16] = [0u64; 16]
+    let ae: [u64; 16] = [0u64; 16]
+    let j: u64 = i + 1u64
+    while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+    let acount: u64 = 0u64
+    let arr_bytes: u64 = 2u64
+    if j < n && s[j] == ']' {
+        j += 1u64
+    } else {
+        loop {
+            if acount >= 16u64 || j >= n || s[j] != '"' { return 0u8 }
+            let ve: u64 = scan_plain_str_at(s, j)
+            if ve == 0u64 { return 0u8 }
+            af[acount] = j
+            ae[acount] = ve
+            arr_bytes += (ve - j) + (if tagged { 26u64 } else { 0u64 }) + (if acount > 0u64 { 1u64 } else { 0u64 })
+            acount += 1u64
+            j = ve
+            while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+            if j < n && s[j] == ']' { j += 1u64; break }
+            if j >= n || s[j] != ',' { return 0u8 }
+            j += 1u64
+            while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+            if j < n && s[j] == ']' { j += 1u64; break }
+        }
+    }
+    let klen: u64 = kt - kf
+    let need: u64 = klen + arr_bytes + 4u64
+    if w.remaining() < need {
+        next_chunk = if need > 256u64 { need } else { 256u64 }
+        return 3u8
+    }
+    let kslice: [u8] = s[kf..kt]
+    if has_flat_key32(s, a_starts, a_lens, a_count, kslice) { return 1u8 }
+    if a_count > 0u64 { w.push_bytes(b",\"") } else { w.push_bytes(b"\"") }
+    w.push_bytes(kslice)
+    w.push_bytes(b"\":[")
+    for ai in 0u64..acount {
+        if ai > 0u64 { w.push(',') }
+        if tagged {
+            w.push_bytes(TAG_STR_PFX)
+            w.push_bytes(s[af[ai]..ae[ai]])
+            w.push('}')
+        } else {
+            w.push_bytes(s[af[ai]..ae[ai]])
+        }
+    }
+    w.push_bytes(b"]")
+    a_starts[a_count] = kf
+    a_lens[a_count] = klen
+    a_shapes[a_count] = FAST_COMPOSITE
+    a_count += 1u64
+    end_at = j
+    2u8
+}
+
+/// Tight leaf loop for `AMODE_JSON_STREAM` and `AMODE_JSON_NODE`: streams plain bare-key
+/// assignments (strings, nonzero unsigned ints, `0`, bools, and `<= 16`-element plain-string
+/// arrays) and repeated `[[key]]` separators straight into `w` via `write_spare`.
+/// Returns: 0 = paused at `at`, 1 = duplicate key at `at`, 2 = recorded; finish EOL at `at`,
+/// 3 = need larger spare chunk (`next_chunk`).
+@inline(always) @overflow(wrap)
+priv fn run_json_stream_chunk(
+    s: [u8],
+    mut at: u64,
+    depth: u64,
+    mut a_starts: [u64; 32],
+    mut a_lens: [u64; 32],
+    mut a_shapes: [u8; 32],
+    mut a_count: u64,
+    a_aot: bool,
+    a_aot_len: u64,
+    aot_span: [u8],
+    mut a_aot_count: u64,
+    tagged: bool,
+    mut w: std.bytes.SpareWriter,
+    mut next_chunk: u64,
+) -> u8 {
+    let n: u64 = s.len
+    loop {
+        while at < n {
+            let ws: u8 = s[at]
+            if ws != 32u8 && ws != 9u8 && ws != 10u8 { break }
+            at += 1u64
+        }
+        if at >= n { return 0u8 }
+        let c: u8 = s[at]
+        if is_bare(c) && a_count < 32u64 {
+            let kf: u64 = at
+            let kt: u64 = scan_bare_end(s, kf)
+            let i: u64 = kt
+            if !scan_assign_ws(mut i, s) || i >= n { return 0u8 }
+            let vc: u8 = s[i]
+            let ve: u64 = 0u64
+            let emit_end: u64 = 0u64
+            let vkind: u8 = 0u8
+            if vc == '"' {
+                ve = scan_plain_str_at(s, i)
+                if ve == 0u64 { return 0u8 }
+                emit_end = ve
+            } else if vc == '[' && depth < MAX_DEPTH {
+                let end_at: u64 = 0u64
+                let arc: u8 = run_json_stream_array(s, kf, kt, i, mut end_at, mut a_starts, mut a_lens, mut a_shapes, mut a_count, tagged, mut w, mut next_chunk)
+                if arc == 2u8 {
+                    if end_at < n && s[end_at] == '\n' { at = end_at + 1u64; continue }
+                    at = end_at
+                    return 2u8
+                }
+                if arc == 1u8 { at = kf }
+                return arc
+            } else if is_digit(vc) || vc == '-' {
+                ve = scan_plain_num_fast(s, i, mut emit_end, mut vkind)
+                if ve == 0u64 || (ve < n && !is_stmt_end_byte(s[ve])) { return 0u8 }
+            } else if vc == 't' && i + 4u64 <= n && s[i + 1u64] == 'r' && s[i + 2u64] == 'u' && s[i + 3u64] == 'e' && (i + 4u64 >= n || is_stmt_end_byte(s[i + 4u64])) {
+                ve = i + 4u64; emit_end = ve; vkind = 2u8
+            } else if vc == 'f' && i + 5u64 <= n && s[i + 1u64] == 'a' && s[i + 2u64] == 'l' && s[i + 3u64] == 's' && s[i + 4u64] == 'e' && (i + 5u64 >= n || is_stmt_end_byte(s[i + 5u64])) {
+                ve = i + 5u64; emit_end = ve; vkind = 3u8
+            } else {
+                return 0u8
+            }
+            let klen: u64 = kt - kf
+            let vlen: u64 = emit_end - i
+            let need: u64 = klen + vlen + (if tagged { 36u64 } else { 4u64 })
+            if w.remaining() < need {
+                let fl: u64 = if a_aot { 4096u64 } else { 256u64 }
+                next_chunk = if need > fl { need } else { fl }
+                return 3u8
+            }
+            let kslice: [u8] = s[kf..kt]
+            if has_flat_key32(s, a_starts, a_lens, a_count, kslice) { at = kf; return 1u8 }
+            if a_count > 0u64 { w.push_bytes(b",\"") } else { w.push_bytes(b"\"") }
+            w.push_bytes(kslice)
+            w.push_bytes(b"\":")
+            if tagged {
+                if vkind == 0u8 { w.push_bytes(TAG_STR_PFX); w.push_bytes(s[i..emit_end]); w.push('}') }
+                else if vkind == 1u8 { w.push_bytes(TAG_INT_PFX); w.push_bytes(s[i..emit_end]); w.push_bytes(b"\"}") }
+                else if vkind == 4u8 { w.push_bytes(TAG_FLT_PFX); w.push_bytes(s[i..emit_end]); w.push_bytes(b"\"}") }
+                else { w.push_bytes(if vkind == 2u8 { TAG_TRUE } else { TAG_FALSE }) }
+            } else { w.push_bytes(s[i..emit_end]) }
+            a_starts[a_count] = kf
+            a_lens[a_count] = klen
+            a_shapes[a_count] = FAST_SCALAR
+            a_count += 1u64
+            let eol: u64 = skip_eol_inline(s, ve)
+            if eol != std.u64.MAX { at = eol; continue }
+            at = ve; return 2u8
+        }
+        if c == '[' && a_aot && at + a_aot_len + 4u64 <= n && s[at + 1u64] == '[' {
+            let kf: u64 = at + 2u64
+            let kt: u64 = kf + a_aot_len
+            if s[kt] == ']' && s[kt + 1u64] == ']' && bytes_eq_short(aot_span, s[kf..kt]) {
+                if w.remaining() < 3u64 {
+                    next_chunk = 4096u64
+                    return 3u8
+                }
+                let after: u64 = kt + 2u64
+                w.push_bytes(b"},{")
+                a_count = 0u64
+                a_aot_count += 1u64
+                if after < n && s[after] == '\n' {
+                    at = after + 1u64
+                    continue
+                }
+                at = after
+                return 2u8
+            }
+        }
+        if c == '#' {
+            let next: u64 = skip_comment_lf_inline(s, at)
+            if next == std.u64.MAX { return 0u8 }
+            at = next
+            continue
+        }
+        return 0u8
+    }
+}
+
+@cold
+priv fn flush_seek_leaf(mut d: Doc, s: [u8], hit_focus: Focus, from: u64, to: u64) fails { Error } {
+    if hit_focus is .Json {
+        d.selected_json.clear()
+        if d.tagged { emit_tagged_str_raw(mut d.selected_json, s[from..to]) }
+        else { push_slice_fast(mut d.selected_json, s, from, to - from) }
+        d.selected = .Some(.RawJson)
+    } else {
+        let sv: str = decode_utf8(s[from + 1u64..to - 1u64])?
+        d.selected = .Some(.Closed(.Str(move sv)))
+    }
+}
+
+priv fn run_json_stream_flat(
+    s: [u8],
+    mut at: u64,
+    depth: u64,
+    init_chunk: u64,
+    mut a_starts: [u64; 32],
+    mut a_lens: [u64; 32],
+    mut a_shapes: [u8; 32],
+    mut a_count: u64,
+    a_aot: bool,
+    a_aot_from: u64,
+    a_aot_len: u64,
+    mut a_aot_count: u64,
+    tagged: bool,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    let aot_span: [u8] = if a_aot { s[a_aot_from..a_aot_from + a_aot_len] } else { s[0u64..0u64] }
+    let status: u8 = 0u8
+    let need_more: bool = true
+    let chunk: u64 = init_chunk
+    while need_more {
+        need_more = false
+        let _: u64 = out.write_spare(chunk, { mut w: std.bytes.SpareWriter =>
+            if tagged { status = run_json_stream_chunk(s, mut at, depth, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_len, aot_span, mut a_aot_count, true, mut w, mut chunk) }
+            else { status = run_json_stream_chunk(s, mut at, depth, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_len, aot_span, mut a_aot_count, false, mut w, mut chunk) }
+        })
+        if status == 3u8 {
+            status = 0u8
+            need_more = true
+        }
+    }
+    status
+}

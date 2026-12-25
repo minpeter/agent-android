@@ -1,0 +1,15 @@
+Package {
+    name: "aa_core"
+    src: "."
+    caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    test_caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "aa_ffi", allow_ffi: true }
+        Dep { name: "aa_protocol", caps: [.Net, .Fs, .Process, .Env, .Clock], allow_ffi: true }
+        Dep { name: "aa_vision", caps: [.Fs, .Process], allow_ffi: true }
+        Dep { name: "jsonrpc" }
+        Dep { name: "toml" }
+        Dep { name: "regex" }
+        Dep { name: "image" }
+    ]
+}

@@ -1,0 +1,314 @@
+/// One scanner handles strings, document keys and quoted paths. Plain text
+/// stays in the input until an owned value is requested. Escapes are decoded
+/// even in skipped keys: uniqueness compares decoded bytes, never spellings.
+namespace toml;
+
+enum Lexeme {
+    Source { from: u64, to: u64 },
+    Decoded { text: str },
+}
+
+fn Lexeme.own(move key: Lexeme, s: [u8]) -> str fails { Error } {
+    match move key {
+        .Source { from, to } => decode_utf8(s[from..to])?,
+        .Decoded(text) => move text,
+    }
+}
+
+/// The fast paths discard the byte offset and reason. Only the exact parser
+/// needs to locate a line and column or build an error message.
+@derive(Copy)
+enum StringFault {
+    HexDigit { at: u64 },
+    Scalar { at: u64 },
+    Continuation { at: u64 },
+    EscapeEnd { at: u64 },
+    Escape { at: u64 },
+    End { at: u64 },
+    Control { at: u64 },
+}
+
+@cold
+fn StringFault.diagnostic(e: StringFault, s: [u8]) -> Error {
+    match e {
+        .HexDigit(at) => err_at(s, at, "expected a hexadecimal digit in an escape"),
+        .Scalar(at) => err_at(s, at, "escape is not a Unicode scalar value"),
+        .Continuation(at) => err_at(s, at, "a line-ending backslash must end its line"),
+        .EscapeEnd(at) => err_at(s, at, "unterminated escape"),
+        .Escape(at) => err_at(s, at, "invalid escape in a string"),
+        .End(at) => err_at(s, at, "unterminated string"),
+        .Control(at) => err_at(s, at, "control character in a string"),
+    }
+}
+
+@inline @overflow(wrap)
+fn is_multiline(s: [u8], at: u64) -> bool {
+    at + 2 < s.len() && s[at + 1] == s[at] && s[at + 2] == s[at]
+}
+
+@inline @overflow(wrap)
+fn parser_hex_scalar(mut p: Parser, s: [u8], digits: u64) -> u32 fails { StringFault } {
+    let start = p.at
+    let v: u64 = 0
+    for _ in 0..digits {
+        if p.at >= s.len() { fail StringFault.HexDigit(p.at) }
+        let .Some(d) = std.enc.hex_nibble(s[p.at]) else {
+            fail StringFault.HexDigit(p.at)
+        }
+        v = (v << 4) | d.to_u64()
+        p.at += 1
+    }
+    if v > 0x10_FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+        fail StringFault.Scalar(start)
+    }
+    v.to_u32()
+}
+
+/// A line-ending backslash requires an actual newline after any horizontal space.
+/// It eats the indentation and blank lines up to the next non-whitespace byte.
+@inline
+fn continuation(mut p: Parser, s: [u8]) fails { StringFault } {
+    parser_skip_ws(mut p, s)
+    if !parser_at_eol(p, s) {
+        fail StringFault.Continuation(p.at)
+    }
+    while parser_eat_nl(mut p, s) {
+        parser_skip_ws(mut p, s)
+    }
+}
+
+@inline
+fn parser_escape_into(mut p: Parser, s: [u8], multiline: bool, mode: Mode, mut out: std.bytes.Bytes) fails { StringFault } {
+    p.at += 1
+    if p.at >= s.len() { fail StringFault.EscapeEnd(p.at) }
+    let c = s[p.at]
+    if multiline && (c == ' ' || c == '\t' || parser_at_eol(p, s)) {
+        continuation(mut p, s)?
+        return
+    }
+    p.at += 1
+    let scalar: u32 = match c {
+        'b' => 8,
+        't' => '\t',
+        'n' => '\n',
+        'f' => 12,
+        'r' => '\r',
+        'e' => if p.spec is .V1_1 { 27 } else { fail StringFault.Escape(p.at - 1) },
+        '"' | '\\' => c.to_u32(),
+        'x' => if p.spec is .V1_1 { parser_hex_scalar(mut p, s, 2)? } else { fail StringFault.Escape(p.at - 1) },
+        'u' => parser_hex_scalar(mut p, s, 4)?,
+        'U' => parser_hex_scalar(mut p, s, 8)?,
+        _ => fail StringFault.Escape(p.at - 1),
+    }
+    if mode is .Parse { let _ = out.push_scalar(scalar) }
+}
+
+/// Keys always use one opening delimiter. For multiline strings, up to two
+/// additional quotes belong to the text immediately before the delimiter.
+@overflow(wrap)
+fn scan_string_body(mut p: Parser, s: [u8], multiline: bool, mode: Mode, mut out: std.bytes.Bytes) -> Option<Span> fails { StringFault } {
+    let delimiter = s[p.at]
+    let other: u8 = if delimiter == '"' { '\\' } else { delimiter }
+    let width: u64 = if multiline { 3 } else { 1 }
+    p.at += width
+    if multiline { let _ = parser_eat_nl(mut p, s) }
+    let start = p.at
+    let run = start
+    let i = start
+    loop {
+        i = scan_stop(s, i, delimiter, other)
+        if i >= s.len() { fail StringFault.End(s.len()) }
+        let c = s[i]
+        if c == delimiter {
+            let end = i + 1
+            if multiline {
+                while end < s.len() && end < i + 5 && s[end] == delimiter { end += 1 }
+                if end - i < width {
+                    i = end
+                    continue
+                }
+            }
+            p.at = end
+            let stop = end - width
+            if mode is .Check { return .None }
+            if run == start { return .Some(Span { start, end: stop }) }
+            out.push_bytes(s[run..stop])
+            return .None
+        }
+        if c == '\\' {
+            if mode is .Parse {
+                if run == start { out.reserve((i - start) + 32u64) }
+                out.push_bytes(s[run..i])
+            }
+            p.at = i
+            parser_escape_into(mut p, s, multiline, mode, mut out)?
+            run = p.at
+            i = run
+            continue
+        }
+        if multiline && p.eol is .Raw && c == '\r' && i + 1 < s.len() && s[i + 1] == '\n' {
+            if mode is .Parse {
+                out.push_bytes(s[run..i])
+                out.push_byte('\n')
+            }
+            i += 2
+            run = i
+            continue
+        }
+        if c != '\t' && !(multiline && c == '\n') { fail StringFault.Control(i) }
+        i += 1
+    }
+}
+
+fn parser_string(mut p: Parser, s: [u8], multiline: bool, mode: Mode) -> Lexeme fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let source = scan_string_body(mut p, s, multiline, mode, mut out) catch { e => fail e.diagnostic(s) }
+    if source is .Some(span) { return .Source { from: span.start, to: span.end } }
+    if mode is .Check { return .Decoded("") }
+    .Decoded(decode_bytes_owned(move out)?)
+}
+
+/// Single-line basic string containing only JSON-identical short escapes (`\"`, `\\`,
+/// `\b`, `\f`, `\n`, `\r`, `\t`) and no raw control bytes; returns `end + 1` or `0`.
+@inline @overflow(wrap)
+fn scan_json_basic_str(s: [u8], at: u64) -> u64 {
+    if is_multiline(s, at) { return 0u64 }
+    let n: u64 = s.len
+    let i: u64 = at + 1u64
+    loop {
+        i = scan_stop(s, i, '"', '\\')
+        if i >= n { return 0u64 }
+        let c: u8 = s[i]
+        if c == '"' { return i + 1u64 }
+        if c != '\\' || i + 1u64 >= n { return 0u64 }
+        let e: u8 = s[i + 1u64]
+        if e != '"' && e != '\\' && e != 'n' && e != 't' && e != 'r' && e != 'b' && e != 'f' {
+            return 0u64
+        }
+        i += 2u64
+    }
+}
+
+/// First byte in `sb[from..]` that is `'`, `"`, `\`, `< 0x20`, or DEL (`0x7F`), or `sb.len`.
+@inline(always) @overflow(wrap)
+priv fn scan_lit_json_stop(sb: [u8], from: u64) -> u64 {
+    let (n, at): (u64, u64) = (sb.len, from)
+    if n >= 32u64 {
+        let lim: u64 = n - 32u64
+        while at <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(sb, at)
+            let hit: u32 = ((v < 32u8) | (v == 127u8) | (v == 39u8) | (v == 34u8) | (v == 92u8)).bitmask()
+            if hit != 0u32 { return at + hit.trailing_zeros().to_u64() }
+            at += 32u64
+        }
+    }
+    while at < n {
+        let c: u8 = sb[at]
+        if c < 32u8 || c == 127u8 || c == '\'' || c == '"' || c == '\\' { return at }
+        at += 1u64
+    }
+    n
+}
+
+@inline @overflow(wrap)
+priv fn spare_push_json_scalar(mut w: std.bytes.SpareWriter, sc: u32) {
+    if sc < 0x80u32 {
+        let b: u8 = sc.to_u8()
+        if b >= 0x20u8 && b != '"' && b != '\\' { w.push(b) }
+        else if b == '"' { w.push_bytes(b"\\\"") } else if b == '\\' { w.push_bytes(b"\\\\") }
+        else if b == 8u8 { w.push_bytes(b"\\b") } else if b == 9u8 { w.push_bytes(b"\\t") }
+        else if b == 10u8 { w.push_bytes(b"\\n") } else if b == 12u8 { w.push_bytes(b"\\f") }
+        else if b == 13u8 { w.push_bytes(b"\\r") }
+        else { w.push_bytes(b"\\u00"); w.push(std.enc.hex_digit_lower((b >> 4u8).to_u64())); w.push(std.enc.hex_digit_lower((b & 15u8).to_u64())) }
+    } else if sc < 0x800u32 {
+        w.push((0xC0u32 | (sc >> 6u32)).to_u8()); w.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    } else if sc < 0x10000u32 {
+        w.push((0xE0u32 | (sc >> 12u32)).to_u8()); w.push((0x80u32 | ((sc >> 6u32) & 0x3Fu32)).to_u8()); w.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    } else {
+        w.push((0xF0u32 | (sc >> 18u32)).to_u8()); w.push((0x80u32 | ((sc >> 12u32) & 0x3Fu32)).to_u8()); w.push((0x80u32 | ((sc >> 6u32) & 0x3Fu32)).to_u8()); w.push((0x80u32 | (sc & 0x3Fu32)).to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn stream_string_json_chunk(s: [u8], mut i: u64, delim: u8, basic: bool, multiline: bool, spec: Spec, tagged: bool, mut w: std.bytes.SpareWriter, mut need: u64) -> u8 {
+    let n: u64 = s.len
+    loop {
+        let j: u64 = if basic { scan_stop(s, i, '"', '\\') } else { scan_lit_json_stop(s, i) }
+        if j >= n { return 1u8 }
+        let run: u64 = j - i
+        if w.remaining() < run + 16u64 { need = if run + 512u64 > 4096u64 { run + 512u64 } else { 4096u64 }; return 2u8 }
+        if run > 0u64 { w.push_bytes(s[i..j]) }
+        let c: u8 = s[j]
+        if c == delim {
+            let end: u64 = j + 1u64
+            if multiline {
+                while end < n && end < j + 5u64 && s[end] == delim { end += 1u64 }
+                let emit_q: u64 = if end - j < 3u64 { end - j } else { end - j - 3u64 }
+                for _ in 0u64..emit_q { if basic { w.push_bytes(b"\\\"") } else { w.push_bytes(b"'") } }
+                if end - j < 3u64 { i = end; continue }
+            }
+            if tagged { w.push_bytes(b"\"}") } else { w.push_bytes(b"\"") }
+            i = end; return 3u8
+        }
+        if c == '\n' { if !multiline { return 1u8 }; w.push_bytes(b"\\n"); i = j + 1u64; continue }
+        if c == '\t' { w.push_bytes(b"\\t"); i = j + 1u64; continue }
+        if c == '"' { w.push_bytes(b"\\\""); i = j + 1u64; continue }
+        if c != '\\' { return 1u8 }
+        if !basic { w.push_bytes(b"\\\\"); i = j + 1u64; continue }
+        if j + 1u64 >= n { return 1u8 }
+        let e: u8 = s[j + 1u64]
+        if e == 'n' || e == 't' || e == 'r' || e == 'b' || e == 'f' || e == '"' || e == '\\' {
+            w.push('\\'); w.push(e); i = j + 2u64; continue
+        }
+        if multiline && (e == ' ' || e == '\t' || e == '\n') {
+            let k: u64 = j + 1u64
+            while k < n && (s[k] == ' ' || s[k] == '\t') { k += 1u64 }
+            if k >= n || s[k] != '\n' { return 1u8 }
+            while k < n && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n') { k += 1u64 }
+            i = k; continue
+        }
+        let qp = Parser { at: j + 2u64, mode: .Parse, spec, eol: .Lf }
+        let digits: u64 = if e == 'u' { 4u64 } else if e == 'U' { 8u64 } else if e == 'x' && spec is .V1_1 { 2u64 } else { 0u64 }
+        let sc: u32 = if digits > 0u64 { parser_hex_scalar(mut qp, s, digits) ?? return 1u8 } else if e == 'e' && spec is .V1_1 { 27u32 } else { return 1u8 }
+        spare_push_json_scalar(mut w, sc); i = qp.at
+    }
+}
+
+/// Single-pass direct JSON emission for LF-normalized TOML strings; caller truncates `out` on `false`.
+priv fn stream_string_json_lf(mut at: u64, s: [u8], spec: Spec, tagged: bool, mut out: std.bytes.Bytes) -> bool {
+    let delim: u8 = s[at]
+    let (basic, multiline): (bool, bool) = (delim == '"', is_multiline(s, at))
+    let i: u64 = at + (if multiline { 3u64 } else { 1u64 })
+    if multiline && i < s.len && s[i] == '\n' { i += 1u64 }
+    if tagged { out.push_bytes(TAG_STR_PFX) }
+    out.push_byte('"')
+    let chunk: u64 = if multiline { 2048u64 } else { 256u64 }
+    loop {
+        let status: u8 = 0u8
+        let _: u64 = out.write_spare(chunk, { mut w: std.bytes.SpareWriter =>
+            status = stream_string_json_chunk(s, mut i, delim, basic, multiline, spec, tagged, mut w, mut chunk)
+        })
+        if status == 3u8 { at = i; return true }
+        if status != 2u8 { return false }
+    }
+}
+
+fn scan_string_lf(mut at: u64, s: [u8], spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> bool {
+    if s[at] == '"' {
+        let end: u64 = scan_json_basic_str(s, at)
+        if end > 0u64 {
+            if mode is .Parse { push_slice_fast(mut out, s, at, end - at) }
+            else if mode is .Tagged { emit_tagged_str_raw(mut out, s[at..end]) }
+            at = end
+            return true
+        }
+    }
+    if !(mode is .Check) {
+        return stream_string_json_lf(mut at, s, spec, mode is .Tagged, mut out)
+    }
+    let p = Parser { at, mode: .Check, spec, eol: .Lf }
+    let scratch = std.bytes.Bytes.new()
+    let _ = scan_string_body(mut p, s, is_multiline(s, at), .Check, mut scratch) ?? return false
+    at = p.at
+    true
+}

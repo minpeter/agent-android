@@ -1,0 +1,484 @@
+namespace aa_cli;
+
+test "cli version and help return exit 0" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let code_v = run_cli(["--version"])
+            assert code_v == 0u8
+            let out_v = std.sys.Stdio.Capture.stdout_text()?
+            assert out_v.contains("agent-android ")
+            assert out_v.contains("(blood)")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let code_h = run_cli(["--help"])
+            assert code_h == 0u8
+            let out_h = std.sys.Stdio.Capture.stdout_text()?
+            assert out_h.contains("read-only by default")
+        }
+    }
+}
+
+test "cli mock status observe and read-only act policy exit 3" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-ro-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "status"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"mode\":\"mock\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "observe"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"elements\"")
+        }
+
+        // Without --allow-control, act must fail closed with EXIT_POLICY (3)
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "act", "tap", "--x", "10", "--y", "10"])
+            assert c3 == 3u8
+        }
+    }
+}
+
+test "mcp print-tools full 42 compact 5 code 2 repl 1 and compact+strict rejected" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_mcp_binary(["--print-tools", "--profile", "full"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"tool_count\":42")
+            assert !o1.contains("android_resume")
+        }
+
+        // PR #19: default lock_policy is strict, so --profile compact without --lock-policy auto/advisory is rejected (exit 3)
+        provide { std.sys.Stdio.Capture } {
+            let c2_strict = run_mcp_binary(["--print-tools", "--profile", "compact"])
+            assert c2_strict == 3u8
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_mcp_binary(["--print-tools", "--profile", "compact", "--lock-policy", "auto"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"tool_count\":5")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_mcp_binary(["--print-tools", "--profile", "compact", "--lock-policy", "strict"])
+            assert c3 == 3u8
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c4 = run_mcp_binary(["--print-tools", "--profile", "code", "--lock-policy", "auto"])
+            assert c4 == 0u8
+            let o4 = std.sys.Stdio.Capture.stdout_text()?
+            assert o4.contains("\"tool_count\":2")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c5 = run_mcp_binary(["--print-tools", "--profile", "repl", "--lock-policy", "auto"])
+            assert c5 == 0u8
+            let o5 = std.sys.Stdio.Capture.stdout_text()?
+            assert o5.contains("\"tool_count\":1")
+        }
+    }
+}
+
+test "cli stop and operator resume latch flow" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-halt-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--runtime-dir", dir.clone(), "stop", "--reason", "drill"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"halted\":true")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--runtime-dir", dir.clone(), "resume"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"resumed\":true")
+        }
+    }
+}
+
+test "cli script rejects async source with SCRIPT_ASYNC_UNSUPPORTED" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            let c = run_cli(["script", "--code", "async function f() {}"])
+            assert c == 1u8
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("SCRIPT_ASYNC_UNSUPPORTED")
+        }
+    }
+}
+
+test "cli live quickjs script execution, builtin list/run, and models status" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-w2-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--list"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"device-info\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--run", "device-info"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"ok\":true")
+            assert o2.contains("\"mode\":\"mock\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "script", "--code", "android.tap(10, 20)"])
+            assert c3 == 3u8
+            let e3 = std.sys.Stdio.Capture.stderr_text()?
+            assert e3.contains("CONTROL_DISABLED")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c4 = run_cli(["models", "status"])
+            assert c4 == 0u8
+            let o4 = std.sys.Stdio.Capture.stdout_text()?
+            assert o4.contains("\"onnx_runtime_available\":")
+            assert o4.contains("\"models\":[")
+        }
+    }
+}
+
+test "cli PR #17 #18 #19 v0.11.0 schema 78 subcommands trajectory and enrich_daemon_rpc_params" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-p19-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. Canonical CLI schema reports all 78 subcommands
+        assert all_cli_subcommands().len() == 78u64
+        provide { std.sys.Stdio.Capture } {
+            let cs = run_cli(["schema"])
+            assert cs == 0u8
+            let os = std.sys.Stdio.Capture.stdout_text()?
+            assert os.contains("\"cli_subcommands_count\":78")
+            assert os.contains("\"trajectory\"")
+            assert os.contains("\"serve-mirror\"")
+            assert os.contains("\"completions\"")
+            assert os.contains("\"upgrade\"")
+            assert os.contains("\"share\"")
+        }
+
+        // 2. PR #18: enrich_daemon_rpc_params attaches session/lock/epoch/approval metadata
+        let g = default_global_opts()
+        g.session_key = "cli-sess-42"
+        g.lock_policy = .Strict
+        g.owner_hint = "alice"
+        g.control_epoch = .Some(7u64)
+        g.approval_token = .Some("tok-example-1")
+        let enriched = enrich_daemon_rpc_params("{\"action\":\"tap\"}", g)
+        assert enriched.contains("\"session_key\":\"cli-sess-42\"")
+        assert enriched.contains("\"_lock_policy\":\"strict\"")
+        assert enriched.contains("\"_allow_auto_acquire\":false")
+        assert enriched.contains("\"_owner_hint\":\"alice\"")
+        assert enriched.contains("\"control_epoch\":7")
+        assert enriched.contains("\"approval_token\":\"tok-example-1\"")
+
+        // 3. PR #19: CLI control-lock acquire rejects missing --reason, succeeds with --reason
+        provide { std.sys.Stdio.Capture } {
+            let cb = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "control-lock", "acquire"])
+            assert cb == 1u8
+            let eb = std.sys.Stdio.Capture.stderr_text()?
+            assert eb.contains("INVALID_PARAMS")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cg = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "control-lock", "acquire", "--reason", "cli integration test"])
+            assert cg == 0u8
+            let og = std.sys.Stdio.Capture.stdout_text()?
+            assert og.contains("\"acquired\":true")
+        }
+
+        // 4. PR #17: trajectory status & list via CLI
+        let tdir = "${dir}/trajs"
+        provide { std.sys.Stdio.Capture } {
+            let ct = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "trajectory", "status"])
+            assert ct == 0u8
+            let ot = std.sys.Stdio.Capture.stdout_text()?
+            assert ot.contains("\"enabled\":true")
+        }
+    }
+}
+
+test "cli v0.11.0 completions, upgrade, share HTML, sticky repl --js, trajectory flywheel, and push-approval" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-v011-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. completions bash / zsh / fish
+        provide { std.sys.Stdio.Capture } {
+            let cb = run_cli(["completions", "bash"])
+            assert cb == 0u8
+            let ob = std.sys.Stdio.Capture.stdout_text()?
+            assert ob.contains("_agent_android_completions")
+            assert ob.contains("completions")
+            assert ob.contains("upgrade")
+            assert ob.contains("share")
+            assert ob.contains("--lock-policy")
+            assert ob.contains("--trajectory-dir")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cz = run_cli(["completions", "zsh"])
+            assert cz == 0u8
+            let oz = std.sys.Stdio.Capture.stdout_text()?
+            assert oz.contains("#compdef agent-android")
+            assert oz.contains("completions")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cf = run_cli(["completions", "fish"])
+            assert cf == 0u8
+            let of = std.sys.Stdio.Capture.stdout_text()?
+            assert of.contains("complete -c agent-android")
+            assert of.contains("share")
+        }
+
+        // 2. upgrade --check --mock (offline-safe, zero network/mutation)
+        provide { std.sys.Stdio.Capture } {
+            let cu = run_cli(["upgrade", "--check", "--mock"])
+            assert cu == 0u8
+            let ou = std.sys.Stdio.Capture.stdout_text()?
+            assert ou.contains("\"ok\":true")
+            assert ou.contains("\"current\":\"0.11.0\"")
+            assert ou.contains("\"platform_triple\":")
+            assert ou.contains("\"release_url\":")
+            assert ou.contains("\"upgraded\":false")
+        }
+
+        // 3. share --output <path> --title <t> (self-contained offline HTML report)
+        let html_path = "${dir}/share-report.html"
+        provide { std.sys.Stdio.Capture } {
+            let cs = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "share", "--output", html_path.clone(), "--title", "CLI Share <v0.11.0>"])
+            assert cs == 0u8
+            let os = std.sys.Stdio.Capture.stdout_text()?
+            assert os.contains("\"ok\":true")
+            assert os.contains("\"output_path\":")
+        }
+        let html = std.sys.Fs.read_text(html_path)?
+        assert html.contains("<!DOCTYPE html>")
+        assert html.contains("CLI Share &lt;v0.11.0&gt;")
+        assert !html.contains("https://")
+        assert !html.contains("http://")
+
+        // 4. repl --js sticky QuickJS session persistence + reset
+        provide { std.sys.Stdio.Capture } {
+            let cr1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--code", "__state.count = 40; __state.count + 2"])
+            assert cr1 == 0u8
+            let or1 = std.sys.Stdio.Capture.stdout_text()?
+            assert or1.contains("\"ok\":true")
+            assert or1.contains("42")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cr2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--code", "__state.count + 8"])
+            assert cr2 == 0u8
+            let or2 = std.sys.Stdio.Capture.stdout_text()?
+            assert or2.contains("\"ok\":true")
+            assert or2.contains("48")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cr3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--reset"])
+            assert cr3 == 0u8
+            let or3 = std.sys.Stdio.Capture.stdout_text()?
+            assert or3.contains("\"reset\":true")
+        }
+
+        // 5. trajectory flywheel curation via CLI
+        let tdir = "${dir}/trajs-fw"
+        let curated_path = "${dir}/curated.jsonl"
+        provide { std.sys.Stdio.Capture } {
+            let co = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "observe"])
+            assert co == 0u8
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cfw = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "trajectory", "flywheel", "--output", curated_path.clone(), "--min-steps", "1"])
+            assert cfw == 0u8
+            let ofw = std.sys.Stdio.Capture.stdout_text()?
+            assert ofw.contains("\"ok\":true")
+            assert ofw.contains("\"episodes_scanned\":")
+            assert ofw.contains("\"curated_path\":")
+        }
+
+        // 6. push-approval create & operator approve via CLI
+        provide { std.sys.Stdio.Capture } {
+            let cpa1 = run_cli(["--runtime-dir", dir.clone(), "push-approval", "create", "--id", "apr-cli-1", "--summary", "Approve test action"])
+            assert cpa1 == 0u8
+            let opa1 = std.sys.Stdio.Capture.stdout_text()?
+            assert opa1.contains("\"ok\":true")
+            assert opa1.contains("\"decision\":\"pending\"")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cpa2 = run_cli(["--runtime-dir", dir.clone(), "push-approval", "approve", "--id", "apr-cli-1"])
+            assert cpa2 == 0u8
+            let opa2 = std.sys.Stdio.Capture.stdout_text()?
+            assert opa2.contains("\"ok\":true")
+            assert opa2.contains("\"decision\":\"approved\"")
+        }
+    }
+}
+
+test "cli wave b4 upgrade helpers, isolated /tmp atomic install, per-serial isolation, and extended subcommands" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-b4-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. parse_sha256sums_entry: two-space, binary '*' mode, missing entry, invalid/short hex
+        let h_linux = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let h_arm = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+        let sums = "# SHA256SUMS\n${h_linux}  agent-android-v0.12.0-linux-x86_64.tar.gz\n${h_arm} *agent-android-v0.12.0-linux-arm64.tar.gz\ndeadbeef  agent-android-v0.12.0-short-hex.tar.gz\n"
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-linux-x86_64.tar.gz") == .Some(h_linux)
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-linux-arm64.tar.gz") == .Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-missing.tar.gz").is_none()
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-short-hex.tar.gz").is_none()
+
+        // 2. verify_archive_sha256: real OpenSSL SHA-256 match and tampered mismatch
+        let payload: [u8] = "agent-android-wave-b4-archive-payload"
+        let expected_digest = aa_ffi.sha256_hex(payload)?
+        assert verify_archive_sha256(payload, expected_digest)
+        let tampered: [u8] = "agent-android-wave-b4-archive-TAMPERED"
+        assert !verify_archive_sha256(tampered, expected_digest)
+        assert !verify_archive_sha256(payload, "not-a-valid-hex")
+
+        // 3. parse_github_release_tag
+        assert parse_github_release_tag("{\"id\":1,\"tag_name\":\"v0.12.0\",\"draft\":false}") == .Some("v0.12.0")
+        assert parse_github_release_tag("{\"id\":1,\"name\":\"no-tag\"}").is_none()
+        assert parse_github_release_tag("not-json").is_none()
+
+        // 4. atomic_install_binary against isolated /tmp/... temp dir (NEVER touches ~/.local/bin)
+        let src_bin = "${dir}/src-agent-android"
+        let install_dest = "${dir}/bin-install"
+        let bin_bytes: [u8] = "#!/bin/sh\necho v1\n"
+        let bin_vec = std.bytes.Bytes.with_capacity(bin_bytes.len)
+        bin_vec.push_bytes(bin_bytes)
+        std.sys.Fs.write(src_bin, bin_vec.into_vec())?
+
+        let installed_path = atomic_install_binary(src_bin, install_dest, "agent-android")?
+        assert installed_path == "${install_dest}/agent-android"
+        let read_back = std.sys.Fs.read_text(installed_path)?
+        assert read_back == "#!/bin/sh\necho v1\n"
+        let st = std.sys.Fs.stat(installed_path)?
+        assert (st.mode & 73u16) != 0u16
+        let staging_exists = try { std.sys.Fs.exists("${install_dest}/agent-android.new")? } catch { _ => false }
+        assert !staging_exists
+
+        // Overwrite existing binary atomically
+        let src_bin2 = "${dir}/src-agent-android-v2"
+        let bin_bytes2: [u8] = "#!/bin/sh\necho v2\n"
+        let bin_vec2 = std.bytes.Bytes.with_capacity(bin_bytes2.len)
+        bin_vec2.push_bytes(bin_bytes2)
+        std.sys.Fs.write(src_bin2, bin_vec2.into_vec())?
+        let installed_path2 = atomic_install_binary(src_bin2, install_dest, "agent-android")?
+        assert std.sys.Fs.read_text(installed_path2)? == "#!/bin/sh\necho v2\n"
+
+        // Reject path-traversal binary name
+        let bad_name_rejected = try {
+            let _ = atomic_install_binary(src_bin, install_dest, "../escape")?
+            false
+        } catch {
+            ce => ce.code == "INVALID_PARAMS",
+        }
+        assert bad_name_rejected
+
+        // 5. handle_upgrade_cmd(["--check", "--mock"]) directly (zero network)
+        let mock_up = handle_upgrade_cmd(["--check", "--mock"])?
+        assert mock_up.contains("\"ok\":true")
+        assert mock_up.contains("\"mock\":true")
+        assert mock_up.contains("\"check_only\":true")
+        assert mock_up.contains("\"upgraded\":false")
+        assert mock_up.contains("\"current\":\"0.11.0\"")
+
+        // 6. CLI dispatch for bench --corpus [--category], glimpse, webview, siglip, fleet, security-binding
+        provide { std.sys.Stdio.Capture } {
+            let c_corp = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "bench", "--corpus"])
+            assert c_corp == 0u8
+            let o_corp = std.sys.Stdio.Capture.stdout_text()?
+            assert o_corp.contains("\"total_tasks\":116")
+            assert o_corp.contains("\"all_verified\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_cat = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "bench", "--corpus", "--category", "settings"])
+            assert c_cat == 0u8
+            let o_cat = std.sys.Stdio.Capture.stdout_text()?
+            assert o_cat.contains("\"total_tasks\":10")
+            assert o_cat.contains("\"category\":\"settings\"")
+            assert o_cat.contains("\"all_verified\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_gl = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "glimpse", "--x", "540", "--y", "800", "--width", "200", "--height", "200"])
+            assert c_gl == 0u8
+            let o_gl = std.sys.Stdio.Capture.stdout_text()?
+            assert o_gl.contains("\"ok\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_wv = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "webview", "--action", "discover"])
+            assert c_wv == 0u8
+            let o_wv = std.sys.Stdio.Capture.stdout_text()?
+            assert o_wv.contains("\"ok\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_sg = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "siglip"])
+            assert c_sg == 0u8
+            let o_sg = std.sys.Stdio.Capture.stdout_text()?
+            assert o_sg.contains("\"ok\":true")
+            assert o_sg.contains("\"permissive_license\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_fl = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "fleet", "profiles"])
+            assert c_fl == 0u8
+            let o_fl = std.sys.Stdio.Capture.stdout_text()?
+            assert o_fl.contains("\"ok\":true")
+            assert o_fl.contains("\"profiles\":")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_sb = run_cli([
+                "--mock", "--no-daemon", "--runtime-dir", dir.clone(),
+                "security-binding", "sign",
+                "--session-key", "cli-b4-sec",
+                "--secret-key", "example-test-placeholder",
+                "--bound-package", "com.android.settings",
+            ])
+            assert c_sb == 0u8
+            let o_sb = std.sys.Stdio.Capture.stdout_text()?
+            assert o_sb.contains("\"ok\":true")
+            assert o_sb.contains("\"binding\":")
+            assert o_sb.contains("\"hmac_hex\":")
+        }
+
+        // 7. Per-serial runtime dir & lock isolation (serial A lock does not block serial B)
+        let iso_rt = "${dir}/per-serial-rt"
+        provide { std.sys.Stdio.Capture } {
+            let c_a = run_cli(["--mock", "--no-daemon", "--runtime-dir", iso_rt.clone(), "--serial", "emulator-5554", "lock", "acquire", "--reason", "serial A lock"])
+            assert c_a == 0u8
+            let o_a = std.sys.Stdio.Capture.stdout_text()?
+            assert o_a.contains("\"acquired\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_b = run_cli(["--mock", "--no-daemon", "--runtime-dir", iso_rt.clone(), "--serial", "emulator-5556", "lock", "status"])
+            assert c_b == 0u8
+            let o_b = std.sys.Stdio.Capture.stdout_text()?
+            assert o_b.contains("\"held\":false")
+        }
+    }
+}

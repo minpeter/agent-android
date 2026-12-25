@@ -1,0 +1,234 @@
+/// Replacement template parsing, expansion, and validation (`tpl_*`, `expand_template*`,
+/// `template_needs_captures`, and `validate_template`) for `pkg/regex/pike.blood`.
+namespace regex
+
+@inline
+priv fn tpl_is_ident(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+/// Braced references can contain Unicode and punctuation; bare `$name` ends at
+/// the first byte outside the ASCII identifier alphabet.
+priv fn tpl_braced_end(d: [u8], start: u64) -> u64 {
+    let end = start
+    while end < d.len() {
+        let b = d[end]
+        if b < 128 && !tpl_is_ident(b) && b != '.' && b != '[' && b != ']' { break }
+        end += 1
+    }
+    end
+}
+
+/// Parse an all-ASCII-digit non-empty token into a `u64`, or `None` if non-numeric / overflowing.
+priv fn tpl_parse_index(s: str) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let val: u64 = 0
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10 { return .None }
+        val = val * 10 + d
+    }
+    Option.Some(val)
+}
+
+priv fn tpl_push_ref(
+    mut out: std.bytes.Bytes,
+    key: str,
+    hay: [u8],
+    caps: Captures,
+    mut name_map: std.Map<str, u64>,
+    mut name_map_ready: bool,
+) {
+    let hit: Option<Span> = match tpl_parse_index(key) {
+        .Some(idx) => caps.get(idx),
+        .None => if caps.names.len() > 16u64 {
+            if !name_map_ready {
+                for i: u64 in 0..caps.names.len() {
+                    let nm: str = caps.names.get(i)
+                    if nm.len > 0u64 && name_map.lookup_str(nm) is .None {
+                        name_map.insert(nm.clone(), i + 1u64)
+                    }
+                }
+                name_map_ready = true
+            }
+            match name_map.lookup_str(key) {
+                .Some(idx) => caps.get(idx),
+                .None => Option.None,
+            }
+        } else {
+            caps.name(key)
+        },
+    }
+    if hit is .Some(sp) {
+        if sp.hi <= hay.len { out.push_bytes(hay[sp.lo..sp.hi]) }
+    }
+}
+
+/// Expand replacement template `tpl` into a fresh `Bytes` (`$$`, `$0`, `$1`, `$name`, `${...}`).
+/// Leaves unclosed `${` literal and expands unmatched or unknown groups to empty string.
+pub fn expand_template(tpl: str, hay: [u8], caps: Captures) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tpl.len)
+    expand_template_into(tpl, hay, caps, mut out)
+    out
+}
+
+/// Append expanded replacement template `tpl` to `out` (`$$`, `$0`, `$1`, `$name`, `${...}`).
+@overflow(wrap)
+pub fn expand_template_into(tpl: str, hay: [u8], caps: Captures, mut out: std.bytes.Bytes) {
+    let tb: [u8] = tpl
+    let name_map: std.Map<str, u64> = std.Map.new<str, u64>()
+    let name_map_ready: bool = false
+    let at: u64 = 0
+    while at < tb.len {
+        let dollar: u64 = if tb.len - at >= 64u64 {
+            std.bytes.find_byte(tb, at, tb.len, 36u8)
+        } else {
+            let p: u64 = at
+            while p < tb.len && tb[p] != 36u8 { p = p + 1 }
+            p
+        }
+        if dollar > at {
+            out.push_bytes(tb[at..dollar])
+            at = dollar
+            if at >= tb.len { break }
+        }
+        if at + 1 >= tb.len {
+            out.push_byte(36u8)
+            break
+        }
+        let nb: u8 = tb[at + 1]
+        if nb >= 48u8 && nb <= 57u8 && (at + 2 >= tb.len || !tpl_is_ident(tb[at + 2])) {
+            if caps.get((nb - 48u8).to_u64()) is .Some(sp) {
+                if sp.hi <= hay.len { out.push_bytes(hay[sp.lo..sp.hi]) }
+            }
+            at = at + 2
+        } else if nb == 36u8 {
+            out.push_byte(36u8)
+            at = at + 2
+        } else if nb == '{' {
+            let end = tpl_braced_end(tb, at + 2)
+            if end > at + 2 && end < tb.len && tb[end] == '}' {
+                tpl_push_ref(mut out, tpl[at + 2..end], hay, caps, mut name_map, mut name_map_ready)
+                at = end + 1
+            } else {
+                out.push_byte('$')
+                at += 1
+            }
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2
+            while end < tb.len && tpl_is_ident(tb[end]) { end = end + 1 }
+            tpl_push_ref(mut out, tpl[at + 1..end], hay, caps, mut name_map, mut name_map_ready)
+            at = end
+        } else {
+            out.push_byte(36u8)
+            at = at + 1
+        }
+    }
+}
+
+/// Whether `tpl` references any numbered or named capture group beyond group `0` (`$0`, `$00`, `${0}`, `${00}`).
+pub fn template_needs_captures(tpl: str) -> bool {
+    let tb: [u8] = tpl
+    let at: u64 = 0
+    while at < tb.len {
+        let dollar: u64 = std.bytes.find_byte(tb, at, tb.len, '$')
+        if dollar + 1 >= tb.len { break }
+        at = dollar
+        let nb: u8 = tb[at + 1]
+        if nb == '$' {
+            at += 2
+        } else if nb == '{' {
+            let end = tpl_braced_end(tb, at + 2)
+            if end > at + 2 && end < tb.len && tb[end] == '}' {
+                match tpl_parse_index(tpl[at + 2..end]) {
+                    .Some(idx) => if idx > 0 { return true },
+                    .None => return true,
+                }
+                at = end + 1
+            } else {
+                at += 1
+            }
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2
+            while end < tb.len && tpl_is_ident(tb[end]) { end += 1 }
+            match tpl_parse_index(tpl[at + 1..end]) {
+                .Some(idx) => if idx > 0 { return true },
+                .None => return true,
+            }
+            at = end
+        } else {
+            at += 1
+        }
+    }
+    false
+}
+
+/// Validate replacement template `tpl` against `names` (1-based slice) and explicit `captures`
+/// count, refusing unclosed `${`, empty `${}`, out-of-range group indices, and unknown names.
+pub fn validate_template(tpl: str, names: [str], captures: u64) fails { Refused } {
+    let name_set: std.Set<str> = std.Set.new<str>()
+    let name_set_ready: bool = false
+    let at: u64 = 0
+    while at < tpl.len {
+        if tpl.byte(at) != 36u8 || at + 1 >= tpl.len { at = at + 1; continue }
+        let nb: u8 = tpl.byte(at + 1)
+        if nb == 36u8 { at = at + 2; continue }
+        let key_lo: u64 = at + 1
+        let key_hi: u64 = at + 1
+        let next_at: u64 = at + 1
+        if nb == 123u8 {
+            // The key alphabet `expand_template_into` and `template_needs_captures` read, so a
+            // `${a-b}` is refused here exactly where expansion would leave it literal.
+            let tb: [u8] = tpl
+            let end: u64 = tpl_braced_end(tb, at + 2)
+            if end >= tpl.len || tpl.byte(end) != '}' {
+                fail Refused { from: at, to: tpl.len, why: "unclosed `$${` capture reference in replacement template" }
+            }
+            if end == at + 2 {
+                fail Refused { from: at, to: end + 1, why: "empty `$${}` capture reference in replacement template" }
+            }
+            key_lo = at + 2
+            key_hi = end
+            next_at = end + 1
+        } else if tpl_is_ident(nb) {
+            let end: u64 = at + 2
+            while end < tpl.len && tpl_is_ident(tpl.byte(end)) { end = end + 1 }
+            key_lo = at + 1
+            key_hi = end
+            next_at = end
+        } else {
+            at = at + 1
+            continue
+        }
+        let key: str = tpl[key_lo..key_hi]
+        match tpl_parse_index(key) {
+            .Some(idx) => {
+                if idx > captures {
+                    fail Refused { from: at, to: next_at, why: "capture group index out of range in replacement template" }
+                }
+            },
+            .None => {
+                let found: bool = if names.len > 16u64 {
+                    if !name_set_ready {
+                        for i: u64 in 0..names.len {
+                            if names[i].len > 0u64 { let _ = name_set.insert(names[i].clone()) }
+                        }
+                        name_set_ready = true
+                    }
+                    name_set.contains(key)
+                } else {
+                    let hit: bool = for i: u64 in 0..names.len {
+                        if names[i] == key { break true }
+                    } else { false }
+                    hit
+                }
+                if !found {
+                    fail Refused { from: at, to: next_at, why: "unknown capture group name in replacement template" }
+                }
+            },
+        }
+        at = next_at
+    }
+}

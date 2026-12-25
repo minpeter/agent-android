@@ -1,0 +1,540 @@
+/// Thompson bytecode lowering (`PikeBuild`, UTF-8 and raw-byte set lowering, capture-name
+/// helpers, `pike_compile_raw_prog`, and `pike_compile_prog_with_cap`) for `pkg/regex/pike.blood`.
+namespace regex
+
+/// Mutable builder accumulator for backwards Thompson lowering into `PikeOp`.
+priv struct PikeBuild {
+    priv ops: buf<PikeOp>,
+    priv byte_sets: buf<ByteMask256>,
+    priv raw_not_sets: buf<Set>,
+    priv max_ops: u64,
+    priv over: bool,
+    priv raw_ill: bool = false,
+    priv strict_not: bool = false,
+}
+
+priv fn pike_add(mut b: PikeBuild, move op: PikeOp) -> u32 {
+    let id: u64 = b.ops.len()
+    if id >= b.max_ops {
+        b.over = true
+        0u32
+    } else {
+        b.ops.push(op)
+        id.to_u32()
+    }
+}
+
+priv fn pike_intern_byte_set(mut b: PikeBuild, m: ByteMask256) -> u32 {
+    for i in 0..b.byte_sets.len() {
+        let e: ByteMask256 = b.byte_sets.get(i)
+        if e.w0 == m.w0 && e.w1 == m.w1 && e.w2 == m.w2 && e.w3 == m.w3 {
+            return i.to_u32()
+        }
+    }
+    let id: u64 = b.byte_sets.len()
+    b.byte_sets.push(m)
+    id.to_u32()
+}
+
+priv fn pike_emit_byte_range(mut b: PikeBuild, lo: u8, hi_incl: u8, to: u32) -> u32 {
+    let m: ByteMask256 = byte_mask256_empty()
+    byte_mask256_set_range(mut m, lo, hi_incl)
+    let sid: u32 = pike_intern_byte_set(mut b, m)
+    pike_add(mut b, PikeOp.ByteSym { set_id: sid, to })
+}
+
+priv fn pike_chain_alts(mut b: PikeBuild, arms: buf<u32>, to: u32) -> u32 {
+    let n: u64 = arms.len()
+    if n == 0 {
+        let sid: u32 = pike_intern_byte_set(mut b, byte_mask256_empty())
+        return pike_add(mut b, PikeOp.ByteSym { set_id: sid, to })
+    }
+    let p: u32 = arms.get(n - 1)
+    for k in 0..n - 1 {
+        p = pike_add(mut b, PikeOp.Fork { first: arms.get(n - 2 - k), second: p })
+    }
+    p
+}
+
+/// Lower fixed-width UTF-8 scalar range `lo..=hi` (`total_w` in `2..=4`, `rem` bytes remaining)
+/// back-to-front into a compact shared-suffix DAG of `PikeOp.ByteSym` instructions.
+priv fn pike_lower_utf8_fixed(
+    mut b: PikeBuild, rem: u64, total_w: u64, lo: u64, hi: u64, to: u32,
+) -> u32 {
+    if b.over { return to }
+    if rem == 1 {
+        let tag: u8 = if total_w == 2 { 0xC0u8 } else if total_w == 3 { 0xE0u8 } else { 0xF0u8 }
+        return pike_emit_byte_range(mut b, tag | lo.to_u8(), tag | hi.to_u8(), to)
+    }
+    let arms: buf<u32> = std.buf.new<u32>()
+    let cur_lo: u64 = lo
+    let cur_hi: u64 = hi
+    let tail_arm: Option<u32> = Option.None
+    if (cur_lo & 63) != 0 {
+        let hi1: u64 = if (cur_lo | 63) < cur_hi { cur_lo | 63 } else { cur_hi }
+        let sub_to: u32 = pike_emit_byte_range(mut b, 0x80u8 | (cur_lo & 63).to_u8(), 0x80u8 | (hi1 & 63).to_u8(), to)
+        arms.push(pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_lo >> 6, cur_lo >> 6, sub_to))
+        cur_lo = hi1 + 1
+    }
+    if cur_lo <= cur_hi && (cur_hi & 63) != 63 {
+        let base_hi: u64 = cur_hi & (~63u64)
+        let lo2: u64 = if base_hi > cur_lo { base_hi } else { cur_lo }
+        let sub_to: u32 = pike_emit_byte_range(mut b, 0x80u8 | (lo2 & 63).to_u8(), 0x80u8 | (cur_hi & 63).to_u8(), to)
+        tail_arm = .Some(pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_hi >> 6, cur_hi >> 6, sub_to))
+        if lo2 == 0 {
+            cur_lo = 1
+            cur_hi = 0
+        } else {
+            cur_hi = lo2 - 1
+        }
+    }
+    if cur_lo <= cur_hi {
+        let mid_to: u32 = pike_emit_byte_range(mut b, 0x80u8, 0xBFu8, to)
+        arms.push(pike_lower_utf8_fixed(mut b, rem - 1, total_w, cur_lo >> 6, cur_hi >> 6, mid_to))
+    }
+    if tail_arm is .Some(ta) {
+        arms.push(ta)
+    }
+    pike_chain_alts(mut b, arms, to)
+}
+
+priv fn pike_push_utf8_span(mut b: PikeBuild, mut arms: buf<u32>, lo: u64, hi_excl: u64, to: u32) {
+    if lo >= hi_excl { return }
+    if lo < 2048 {
+        let end2: u64 = if hi_excl < 2048 { hi_excl } else { 2048 }
+        arms.push(pike_lower_utf8_fixed(mut b, 2, 2, lo, end2 - 1, to))
+    }
+    let lo3: u64 = if lo > 2048 { lo } else { 2048 }
+    let hi3: u64 = if hi_excl < 65536 { hi_excl } else { 65536 }
+    if lo3 < hi3 {
+        if lo3 < 55296 {
+            let pre_hi: u64 = if hi3 < 55296 { hi3 } else { 55296 }
+            if lo3 < pre_hi {
+                arms.push(pike_lower_utf8_fixed(mut b, 3, 3, lo3, pre_hi - 1, to))
+            }
+        }
+        if hi3 > 57344 {
+            let post_lo: u64 = if lo3 > 57344 { lo3 } else { 57344 }
+            if post_lo < hi3 {
+                arms.push(pike_lower_utf8_fixed(mut b, 3, 3, post_lo, hi3 - 1, to))
+            }
+        }
+    }
+    if hi_excl > 65536 {
+        let lo4: u64 = if lo > 65536 { lo } else { 65536 }
+        let hi4: u64 = if hi_excl < PAT_SCALARS { hi_excl } else { PAT_SCALARS }
+        if lo4 < hi4 {
+            arms.push(pike_lower_utf8_fixed(mut b, 4, 4, lo4, hi4 - 1, to))
+        }
+    }
+}
+
+/// Split the one-byte members from the scalars that require UTF-8 lowering.
+priv fn pike_byte_mask(s: Set) -> (ByteMask256, bool) {
+    let one_b: ByteMask256 = byte_mask256_empty()
+    let wide = false
+    for i in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i)
+        if r.hi > 128 && r.lo < PAT_SCALARS { wide = true }
+        if r.lo < 128 {
+            let ahi: u64 = if r.hi < 128 { r.hi } else { 128 }
+            if r.lo < ahi {
+                byte_mask256_set_range(mut one_b, r.lo.to_u8(), (ahi - 1).to_u8())
+            }
+        }
+        if r.hi > PAT_RAW_BASE {
+            let rlo: u64 = if r.lo > PAT_RAW_BASE { r.lo } else { PAT_RAW_BASE }
+            let rhi: u64 = if r.hi < PAT_RAW_END { r.hi } else { PAT_RAW_END }
+            if rlo < rhi {
+                byte_mask256_set_range(
+                    mut one_b,
+                    (rlo - PAT_RAW_BASE + 128).to_u8(),
+                    (rhi - PAT_RAW_BASE + 127).to_u8(),
+                )
+            }
+        }
+    };
+    (one_b, wide)
+}
+
+/// Lower one `Set` (combining ASCII, multi-byte UTF-8 scalars, and raw high bytes) to `PikeOp.ByteSym`.
+priv fn pike_lower_raw_sym(mut b: PikeBuild, s: Set, to: u32) -> u32 {
+    let arms: buf<u32> = std.buf.new<u32>()
+    let (one_b, wide) = pike_byte_mask(s)
+    if (one_b.w0 | one_b.w1 | one_b.w2 | one_b.w3) != 0 {
+        let sid: u32 = pike_intern_byte_set(mut b, one_b)
+        arms.push(pike_add(mut b, PikeOp.ByteSym { set_id: sid, to }))
+    }
+    if !wide { return pike_chain_alts(mut b, arms, to) }
+    if b.raw_ill {
+        let ill_b: ByteMask256 = byte_mask256_empty()
+        for i in 0..s.ranges.len() {
+            let r: Chars = s.ranges.get(i)
+            if r.hi > 0xdc80 && r.lo <= 0xdcff {
+                let ilo: u64 = if r.lo > 0xdc80 { r.lo } else { 0xdc80 }
+                let ihi: u64 = if r.hi <= 0xdcff { r.hi } else { 0xdd00 }
+                if ilo < ihi {
+                    byte_mask256_set_range(mut ill_b, (ilo - 0xdc00).to_u8(), (ihi - 0xdc01).to_u8())
+                }
+            }
+        }
+        if (ill_b.w2 | ill_b.w3) != 0 {
+            let sid: u32 = pike_intern_byte_set(mut b, ill_b)
+            arms.push(pike_add(mut b, PikeOp.IllByteSym { set_id: sid, to }))
+        }
+    }
+    for i in 0..s.ranges.len() {
+        let r: Chars = s.ranges.get(i)
+        if r.hi > 128 && r.lo < PAT_SCALARS {
+            let u_lo: u64 = if r.lo > 128 { r.lo } else { 128 }
+            let u_hi: u64 = if r.hi < PAT_SCALARS { r.hi } else { PAT_SCALARS }
+            pike_push_utf8_span(mut b, mut arms, u_lo, u_hi, to)
+        }
+    }
+    pike_chain_alts(mut b, arms, to)
+}
+
+priv fn pike_lower_raw(
+    mut b: PikeBuild, parts: buf<Part>, sets: buf<Set>, id: u64, to: u32,
+) -> u32 {
+    if b.over { return to }
+    match parts.get(id) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => {
+            b.over = true
+            to
+        },
+        Part.Nothing => to,
+        Part.Sym { set } => pike_lower_raw_sym(mut b, sets.get(set), to),
+        Part.AtStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartText, to }),
+        Part.AtEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndText, to }),
+        Part.LineStart(crlf) => pike_add(mut b, PikeOp.Assert { kind: .StartLine(crlf), to }),
+        Part.LineEnd(crlf) => pike_add(mut b, PikeOp.Assert { kind: .EndLine(crlf), to }),
+        Part.Not { set, unicode } => {
+            let s: Set = sets.get(set)
+            let nid: u32 = b.raw_not_sets.len().to_u32()
+            b.raw_not_sets.push(Set { ranges: s.ranges.clone() })
+            let reject_ill: bool = b.strict_not && unicode && s.ranges.len() > 0
+            pike_add(mut b, PikeOp.RawNot { set_id: nid, reject_ill, to })
+        },
+        Part.WordBound { set, kind } => {
+            let s: Set = sets.get(set)
+            let uni: bool = s.ranges.len() > 0 && s.ranges.get(s.ranges.len() - 1).hi > 128
+            // `\b{start-half}` and `\b{end-half}` are the one-sided relations `PrevNotWord` and
+            // `NextNotWord` already model (start and end of input count as non-word).
+            if kind is WordBoundKind.StartHalf {
+                return pike_add(mut b, PikeOp.RawPrevNotWord { unicode: uni, to })
+            }
+            if kind is WordBoundKind.EndHalf {
+                return pike_add(mut b, PikeOp.RawNextNotWord { unicode: uni, to })
+            }
+            pike_add(mut b, PikeOp.RawWordBound { unicode: uni, kind, to })
+        },
+        Part.Capture { idx, name: _, body } => {
+            let close_slot: u16 = (idx * 2 + 1).to_u16()
+            let open_slot: u16 = (idx * 2).to_u16()
+            let after: u32 = pike_add(mut b, PikeOp.Save { slot: close_slot, to })
+            let inner: u32 = pike_lower_raw(mut b, parts, sets, body, after)
+            pike_add(mut b, PikeOp.Save { slot: open_slot, to: inner })
+        },
+        Part.Series { kids } => {
+            let p: u32 = to
+            for k in 0..kids.len() {
+                p = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 1 - k), p)
+            }
+            p
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return to }
+            let p: u32 = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 1), to)
+            for k in 0..kids.len() - 1 {
+                let first: u32 = pike_lower_raw(mut b, parts, sets, kids.get(kids.len() - 2 - k), to)
+                p = pike_add(mut b, PikeOp.Fork { first, second: p })
+            }
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_pos, lazy } => {
+            if max == 0 { return to }
+            let exit: u32 = to
+            if is_pos {
+                if parts.get(body) is Part.Sym { set } {
+                    let nid: u32 = b.raw_not_sets.len().to_u32()
+                    b.raw_not_sets.push(Set { ranges: sets.get(set).ranges.clone() })
+                    exit = pike_add(mut b, PikeOp.RawNot { set_id: nid, reject_ill: false, to })
+                }
+            }
+            if max == std.u64.MAX {
+                let head: u32 = pike_add(mut b, PikeOp.Loop { first: exit, second: exit, exit })
+                let inner: u32 = pike_lower_raw(mut b, parts, sets, body, head)
+                if !b.over && head.to_u64() < b.ops.len() {
+                    let op: PikeOp = if lazy {
+                        PikeOp.Loop { first: exit, second: inner, exit }
+                    } else {
+                        PikeOp.Loop { first: inner, second: exit, exit }
+                    }
+                    b.ops.set(head.to_u64(), op)
+                }
+                // Share the last required copy with the loop, as in pike_lower.
+                let q = if min == 0 { head } else { inner }
+                for _k in 1..min { q = pike_lower_raw(mut b, parts, sets, body, q) }
+                q
+            } else {
+                let p: u32 = to
+                for _k in 0..max - min {
+                    let step: u32 = pike_lower_raw(mut b, parts, sets, body, p)
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: step }
+                    } else {
+                        PikeOp.Fork { first: step, second: exit }
+                    }
+                    p = pike_add(mut b, op)
+                }
+                let q: u32 = p
+                for _k in 0..min { q = pike_lower_raw(mut b, parts, sets, body, q) }
+                q
+            }
+        },
+    }
+}
+
+/// Compile literal bytes or a large scalar alphabet into a byte-stepping `PikeProg`.
+priv fn pike_compile_raw_prog(
+    parsed: Parsed, wrap_word: bool, wrap_unicode: bool, raw_inner: InnerSkip,
+    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+) -> PikeProg fails { Refused } {
+    if parsed.raw_bytes && !wrap_word {
+        if counted_program(parsed, std.buf.new<u64>()) is .Some(prog) { return move prog }
+    }
+    let b: PikeBuild = PikeBuild {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        max_ops,
+        over: false,
+        raw_ill: parsed.raw_ill,
+        strict_not: pat_strict_not(parsed),
+    }
+    let fin: u32 = pike_add(mut b, PikeOp.Match {})
+    let after_end: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.RawNextNotWord { unicode: wrap_unicode, to: fin })
+    } else {
+        fin
+    }
+    let body: u32 = pike_lower_raw(mut b, parsed.parts, parsed.sets, parsed.root, after_end)
+    let start: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.RawPrevNotWord { unicode: wrap_unicode, to: body })
+    } else {
+        body
+    }
+    if b.over {
+        fail Refused { from: 0, to: parsed.text_len, why: "the pattern exceeds the $max_ops Pike instruction budget" }
+    }
+    let has_names = pike_has_names(parsed.capture_names)
+    let lex: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } }
+    let skip: SkipKind = if !parsed.anchored { extract_ast_skip(parsed) } else { SkipKind.None }
+    let inner: InnerSkip = if !parsed.anchored && prefer_inner(lex.lead, raw_inner) { raw_inner } else { InnerSkip.None }
+    let min_b: u64 = pf_bounds_mode(parsed.parts, parsed.sets, parsed.root, 0, parsed.raw_ill).min
+    PikeProg {
+        ops: move b.ops,
+        byte_sets: move b.byte_sets,
+        raw_not_sets: move b.raw_not_sets,
+        raw_bytes: true,
+        byte_mode: parsed.raw_bytes || parsed.byte_mode,
+        min_bytes: min_b,
+        start,
+        eof_cls: 0,
+        all_mask: 0,
+        anchored: parsed.anchored,
+        captures: parsed.captures,
+        names: pike_clone_names(parsed.capture_names),
+        has_names,
+        lead: lex.lead,
+        lead_lit: move lex.lit,
+        skip,
+        inner,
+        teddy: move teddy_opt,
+        teddy_full,
+        raw_ill: parsed.raw_ill,
+    }
+}
+
+priv fn pike_has_names(names: buf<str>) -> bool {
+    for i in 0..names.len() { if names.get(i).len() > 0 { return true } }
+    false
+}
+
+priv fn pike_clone_names(names: buf<str>) -> buf<str> {
+    let out: buf<str> = std.buf.new<str>()
+    std.buf.reserve<str>(mut out, names.len())
+    for i in 0..names.len() { out.push(names.get(i).clone()) }
+    out
+}
+
+/// 1-based capture group index matching `name`, or `None` if absent or empty.
+priv fn pike_name_index(names: buf<str>, name: str) -> Option<u64> {
+    if name.len == 0 { return .None }
+    for i in 0..names.len() {
+        if names.get(i) == name { return .Some(i + 1) }
+    }
+    Option.None
+}
+
+/// Lower `Part` node `id` back-to-front with continuation `to`. The parser bounds both
+/// group nesting and repeat nesting before recursive tree walks.
+priv fn pike_lower(
+    mut b: PikeBuild, parts: buf<Part>, sets: buf<Set>, id: u64, masks: buf<u64>, all: u64, to: u32,
+) -> u32 {
+    if b.over { return to }
+    match parts.get(id) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => {
+            b.over = true
+            to
+        },
+        Part.Nothing => to,
+        Part.Sym { set } => pike_add(mut b, PikeOp.Sym { mask: masks.get(set), to }),
+        Part.AtStart => pike_add(mut b, PikeOp.Assert { kind: AssertKind.StartText, to }),
+        Part.AtEnd => pike_add(mut b, PikeOp.Assert { kind: AssertKind.EndText, to }),
+        Part.LineStart(crlf) => pike_add(mut b, PikeOp.Assert { kind: .StartLine(crlf), to }),
+        Part.LineEnd(crlf) => pike_add(mut b, PikeOp.Assert { kind: .EndLine(crlf), to }),
+        // Intentional: Unicode-mode `(?!X)` rejects ill-formed UTF-8 (see `pat_strict_not`).
+        Part.Not { set, unicode } => { let m: u64 = masks.get(set) ^ all; pike_add(mut b, PikeOp.Ahead { mask: m, inv: !(b.strict_not && unicode) || m == all, to }) },
+        Part.WordBound { set, kind } => {
+            // `PrevNotWord` / `NextNotWord` are the Unicode halves: they refuse a stray ill-formed
+            // byte on that side. Under `(?-u)` a raw byte is simply a non-word byte, so the plain
+            // class relation `WordBound` is the right one there (`rg` matches `1..4` in
+            // `b"\xfffoo\xff"`).
+            let s: Set = sets.get(set)
+            let uni: bool = s.ranges.len() > 0 && s.ranges.get(s.ranges.len() - 1).hi > 128
+            if kind is WordBoundKind.StartHalf && uni {
+                pike_add(mut b, PikeOp.PrevNotWord { mask: masks.get(set), inv: false, to })
+            } else if kind is WordBoundKind.EndHalf && uni {
+                pike_add(mut b, PikeOp.NextNotWord { mask: masks.get(set), inv: false, to })
+            } else {
+                pike_add(mut b, PikeOp.WordBound { mask: masks.get(set), kind, unicode: uni, to })
+            }
+        },
+        Part.Capture { idx, name: _, body } => {
+            let close_slot: u16 = (idx * 2 + 1).to_u16()
+            let open_slot: u16 = (idx * 2).to_u16()
+            let after: u32 = pike_add(mut b, PikeOp.Save { slot: close_slot, to })
+            let inner: u32 = pike_lower(mut b, parts, sets, body, masks, all, after)
+            pike_add(mut b, PikeOp.Save { slot: open_slot, to: inner })
+        },
+        Part.Series { kids } => {
+            let p: u32 = to
+            for k in 0..kids.len() {
+                p = pike_lower(mut b, parts, sets, kids.get(kids.len() - 1 - k), masks, all, p)
+            }
+            p
+        },
+        Part.Choice { kids } => {
+            if kids.len() == 0 { return to }
+            let p: u32 = pike_lower(mut b, parts, sets, kids.get(kids.len() - 1), masks, all, to)
+            for k in 0..kids.len() - 1 {
+                let first: u32 = pike_lower(mut b, parts, sets, kids.get(kids.len() - 2 - k), masks, all, to)
+                p = pike_add(mut b, PikeOp.Fork { first, second: p })
+            }
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_pos, lazy } => {
+            if max == 0 { return to }
+            let pm: u64 = 0
+            if is_pos {
+                if parts.get(body) is Part.Sym { set } { pm = masks.get(set) }
+            }
+            let exit: u32 = if pm != 0 {
+                pike_add(mut b, PikeOp.Ahead { mask: pm ^ all, inv: true, to })
+            } else {
+                to
+            }
+            if max == std.u64.MAX {
+                let head: u32 = pike_add(mut b, PikeOp.Loop { first: exit, second: exit, exit })
+                let inner: u32 = pike_lower(mut b, parts, sets, body, masks, all, head)
+                if !b.over && head.to_u64() < b.ops.len() {
+                    let op: PikeOp = if lazy {
+                        PikeOp.Loop { first: exit, second: inner, exit }
+                    } else {
+                        PikeOp.Loop { first: inner, second: exit, exit }
+                    }
+                    b.ops.set(head.to_u64(), op)
+                }
+                // The last required copy IS the loop body. A separate copy would let a
+                // nullable body run fresh Save instructions at the same byte and overwrite
+                // the last consuming capture: (a*)+ on "aa" must capture "aa".
+                let q = if min == 0 { head } else { inner }
+                for _k in 1..min { q = pike_lower(mut b, parts, sets, body, masks, all, q) }
+                q
+            } else {
+                let p: u32 = to
+                for _k in 0..max - min {
+                    let step: u32 = pike_lower(mut b, parts, sets, body, masks, all, p)
+                    let op: PikeOp = if lazy {
+                        PikeOp.Fork { first: exit, second: step }
+                    } else {
+                        PikeOp.Fork { first: step, second: exit }
+                    }
+                    p = pike_add(mut b, op)
+                }
+                let q: u32 = p
+                for _k in 0..min { q = pike_lower(mut b, parts, sets, body, masks, all, q) }
+                q
+            }
+        },
+    }
+}
+
+/// Compile `parsed` into a `PikeProg` reusing an already-computed alphabet partition.
+priv fn pike_compile_prog_with_cap(
+    parsed: Parsed, masks: buf<u64>, count: u64, word_mask: u64, wrap_word: bool, wrap_uni: bool, raw_inner: InnerSkip,
+    move teddy_opt: Option<Teddy>, teddy_full: bool, max_ops: u64,
+) -> PikeProg fails { Refused } {
+    let all: u64 = if count + 1 >= 64 { std.u64.MAX } else { (1u64 << (count + 1)) - 1 }
+    let b: PikeBuild = PikeBuild {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        max_ops,
+        over: false,
+        strict_not: pat_strict_not(parsed),
+    }
+    let fin: u32 = pike_add(mut b, PikeOp.Match {})
+    let after_end: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.NextNotWord { mask: word_mask, inv: !wrap_uni, to: fin })
+    } else {
+        fin
+    }
+    let body: u32 = pike_lower(mut b, parsed.parts, parsed.sets, parsed.root, masks, all, after_end)
+    let start: u32 = if wrap_word {
+        pike_add(mut b, PikeOp.PrevNotWord { mask: word_mask, inv: !wrap_uni, to: body })
+    } else {
+        body
+    }
+    if b.over {
+        fail Refused { from: 0, to: parsed.text_len, why: "the pattern exceeds the $max_ops Pike instruction budget" }
+    }
+    let has_names = pike_has_names(parsed.capture_names)
+    let lex: LeadExtract = if !parsed.anchored { extract_lead(parsed, wrap_word) } else { LeadExtract { lead: LeadSkip.None, lit: "" } }
+    let skip: SkipKind = if !parsed.anchored { extract_ast_skip(parsed) } else { SkipKind.None }
+    let inner: InnerSkip = if !parsed.anchored && prefer_inner(lex.lead, raw_inner) { raw_inner } else { InnerSkip.None }
+    let min_b: u64 = pf_bounds_mode(parsed.parts, parsed.sets, parsed.root, 0, parsed.raw_ill).min
+    PikeProg {
+        ops: move b.ops,
+        byte_sets: move b.byte_sets,
+        raw_not_sets: move b.raw_not_sets,
+        raw_bytes: false,
+        byte_mode: parsed.byte_mode,
+        min_bytes: min_b,
+        start,
+        eof_cls: count,
+        all_mask: all,
+        anchored: parsed.anchored,
+        captures: parsed.captures,
+        names: pike_clone_names(parsed.capture_names),
+        has_names,
+        lead: lex.lead,
+        lead_lit: move lex.lit,
+        skip,
+        inner,
+        teddy: move teddy_opt,
+        teddy_full,
+    }
+}

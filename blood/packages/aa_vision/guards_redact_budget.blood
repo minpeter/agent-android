@@ -1,0 +1,1623 @@
+/// Visual guards (blank frame & top banner detection), opaque PII region redaction,
+/// and image byte/dimension budget enforcement.
+namespace aa_vision;
+
+pub const BLANK_GRID: u32 = 32
+pub const BLANK_LUMA_THRESHOLD: u32 = 8
+pub const BLANK_MIN_PERCENT: u32 = 98
+
+priv const PRIVACY_FILL_R: u8 = 20u8
+priv const PRIVACY_FILL_G: u8 = 24u8
+priv const PRIVACY_FILL_B: u8 = 34u8
+priv const PRIVACY_BORDER_R: u8 = 58u8
+priv const PRIVACY_BORDER_G: u8 = 92u8
+priv const PRIVACY_BORDER_B: u8 = 255u8
+
+/// Fast blank / black-frame detector for tightly packed RGB24 buffers (zero PNG decode).
+/// Samples a `32 x 32` grid with Rec.601 luma `< 8` threshold at `>= 98%` coverage.
+pub fn is_blank_rgb24(rgb: [u8], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let expected = wu * hu * 3
+    if rgb.len() < expected {
+        return false
+    }
+    let stride = wu * 3
+    let blank: u64 = 0
+    let grid = BLANK_GRID.to_u64()
+    for gy in 0u64..grid {
+        let y_raw = (gy * 2 + 1) * hu / (grid * 2)
+        let y = if y_raw >= hu { hu - 1 } else { y_raw }
+        let row = y * stride
+        for gx in 0u64..grid {
+            let x_raw = (gx * 2 + 1) * wu / (grid * 2)
+            let x = if x_raw >= wu { wu - 1 } else { x_raw }
+            let idx = row + x * 3
+            let luma = (299u32 * rgb[idx].to_u32()
+                + 587u32 * rgb[idx + 1].to_u32()
+                + 114u32 * rgb[idx + 2].to_u32()) / 1000u32
+            if luma < BLANK_LUMA_THRESHOLD {
+                blank += 1
+            }
+        }
+    }
+    blank * 100 >= BLANK_MIN_PERCENT.to_u64() * grid * grid
+}
+
+/// Blank screenshot detector (`FLAG_SECURE` black frames, transparent frames, or solid flat frames).
+/// Decodes PNG via `image.decode` and samples a `32 x 32` grid checking dark/transparent ratio
+/// and luma/color variance.
+pub fn is_blank_screenshot(png_bytes: [u8]) -> bool fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "is_blank_screenshot decode")
+    }
+    if img.w == 0 || img.h == 0 {
+        return true
+    }
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let grid = BLANK_GRID.to_u64()
+    let blank_dark: u64 = 0
+    let min_luma: u32 = 255
+    let max_luma: u32 = 0
+    let min_r: u8 = 255
+    let max_r: u8 = 0
+    let min_g: u8 = 255
+    let max_g: u8 = 0
+    let min_b: u8 = 255
+    let max_b: u8 = 0
+
+    for gy in 0u64..grid {
+        let y_raw = (gy * 2 + 1) * hu / (grid * 2)
+        let y = if y_raw >= hu { hu - 1 } else { y_raw }
+        for gx in 0u64..grid {
+            let x_raw = (gx * 2 + 1) * wu / (grid * 2)
+            let x = if x_raw >= wu { wu - 1 } else { x_raw }
+            let idx = (y * wu + x) * 4
+            let r = img.pixels[idx]
+            let g = img.pixels[idx + 1]
+            let b = img.pixels[idx + 2]
+            let a = img.pixels[idx + 3]
+            let luma = (299u32 * r.to_u32() + 587u32 * g.to_u32() + 114u32 * b.to_u32()) / 1000u32
+            if a == 0u8 || luma < BLANK_LUMA_THRESHOLD {
+                blank_dark += 1
+            }
+            if luma < min_luma { min_luma = luma }
+            if luma > max_luma { max_luma = luma }
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            if g < min_g { min_g = g }
+            if g > max_g { max_g = g }
+            if b < min_b { min_b = b }
+            if b > max_b { max_b = b }
+        }
+    }
+    if blank_dark * 100 >= BLANK_MIN_PERCENT.to_u64() * grid * grid {
+        return true
+    }
+    // Completely solid/flat frame (zero meaningful variance across entire screen)
+    (max_luma - min_luma) <= 1u32
+        && (max_r - min_r) <= 1u8
+        && (max_g - min_g) <= 1u8
+        && (max_b - min_b) <= 1u8
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+/// Detect a high-contrast floating banner card near the top notification band, using
+/// dark-mode Weber contrast, wide/tablet symmetric card search, and midline-gutter rejection.
+pub fn visual_top_banner_hint(png_bytes: [u8]) -> bool fails { VisionError } {
+    let res = detect_top_push_banner_png(png_bytes)?
+    res.detected
+}
+
+// ---------------------------------------------------------------------------
+// Vision v2 Visual Guards (Banner, Incoming Call, Loading, Modal, Keyboard, Untrusted Text)
+// ---------------------------------------------------------------------------
+
+pub const BANNER_GUARD_MAX_Y_RATIO: f64 = 0.25
+pub const DEFAULT_BANNER_WAIT_TIMEOUT: f64 = 2.0
+
+@derive(Show)
+pub struct BannerDetectionResult {
+    pub detected: bool,
+    pub confidence: f64,
+    pub y_top_ratio: Option<f64>,
+    pub y_bot_ratio: Option<f64>,
+    pub margin_contrast: f64,
+    pub border_strength: f64,
+    pub reason: str,
+}
+
+@derive(Copy, Show)
+pub struct CallButtonNorm {
+    pub cx: f64,
+    pub cy: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+@derive(Show)
+pub struct CallDetectionResult {
+    pub detected: bool,
+    pub mode: Option<str>,
+    pub confidence: f64,
+    pub red_button: Option<CallButtonNorm>,
+    pub green_button: Option<CallButtonNorm>,
+    pub reason: str,
+}
+
+@derive(Show)
+pub struct LoadingGuardResult {
+    pub loading: bool,
+    pub confidence: f64,
+    pub spinner_regions: Vec<SpinnerMotionRegion>,
+    pub ax_loading_refs: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Show)
+pub struct ModalOverlayResult {
+    pub modal_detected: bool,
+    pub confidence: f64,
+    pub scrim_ratio: f64,
+    pub center_luma: f64,
+    pub border_luma: f64,
+    pub dialog_refs: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Show)
+pub struct UntrustedTextFinding {
+    pub ref_id: str,
+    pub reason: str,
+    pub excerpt: str,
+}
+
+@derive(Show)
+pub struct UntrustedTextGuardResult {
+    pub suspicious: bool,
+    pub findings: Vec<UntrustedTextFinding>,
+}
+
+priv fn guard_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn guard_rgb_l1(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    (guard_abs_f64(a.0 - b.0) + guard_abs_f64(a.1 - b.1) + guard_abs_f64(a.2 - b.2)) / 3.0
+}
+
+priv fn guard_rgb_luma(rgb: (f64, f64, f64)) -> f64 {
+    0.299 * rgb.0 + 0.587 * rgb.1 + 0.114 * rgb.2
+}
+
+priv fn guard_px_f64(pixels: [u8], stride_px: u64, r: u64, c: u64) -> (f64, f64, f64) {
+    let idx = (r * stride_px + c) * 4
+    (pixels[idx].to_f64(), pixels[idx + 1].to_f64(), pixels[idx + 2].to_f64())
+}
+
+priv fn guard_crop_and_resize_rgba(
+    img: image.Image,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(dst_w.to_u64() * dst_h.to_u64() * 4)
+    if img.w == 0 || img.h == 0 || cw == 0 || ch == 0 || dst_w == 0 || dst_h == 0 {
+        return out
+    }
+    let src_wu = img.w.to_u64()
+    let src_hu = img.h.to_u64()
+    let x0f = x0.to_f64()
+    let y0f = y0.to_f64()
+    let sx = cw.to_f64() / dst_w.to_f64()
+    let sy = ch.to_f64() / dst_h.to_f64()
+
+    for dy in 0u32..dst_h {
+        let fy = y0f + (dy.to_f64() + 0.5) * sy - 0.5
+        let fy_clamped = std.f64.clamp(fy, 0.0, (src_hu - 1).to_f64())
+        let y_lo = fy_clamped.floor().to_u64()
+        let y_hi = if y_lo + 1 < src_hu { y_lo + 1 } else { y_lo }
+        let wy = fy_clamped - y_lo.to_f64()
+        let inv_wy = 1.0 - wy
+        let row_lo = y_lo * src_wu
+        let row_hi = y_hi * src_wu
+
+        for dx in 0u32..dst_w {
+            let fx = x0f + (dx.to_f64() + 0.5) * sx - 0.5
+            let fx_clamped = std.f64.clamp(fx, 0.0, (src_wu - 1).to_f64())
+            let x_lo = fx_clamped.floor().to_u64()
+            let x_hi = if x_lo + 1 < src_wu { x_lo + 1 } else { x_lo }
+            let wx = fx_clamped - x_lo.to_f64()
+            let inv_wx = 1.0 - wx
+
+            let i00 = (row_lo + x_lo) * 4
+            let i10 = (row_lo + x_hi) * 4
+            let i01 = (row_hi + x_lo) * 4
+            let i11 = (row_hi + x_hi) * 4
+
+            let w00 = inv_wx * inv_wy
+            let w10 = wx * inv_wy
+            let w01 = inv_wx * wy
+            let w11 = wx * wy
+
+            let r = (img.pixels[i00].to_f64() * w00 + img.pixels[i10].to_f64() * w10
+                + img.pixels[i01].to_f64() * w01 + img.pixels[i11].to_f64() * w11).round().to_u8()
+            let g = (img.pixels[i00 + 1].to_f64() * w00 + img.pixels[i10 + 1].to_f64() * w10
+                + img.pixels[i01 + 1].to_f64() * w01 + img.pixels[i11 + 1].to_f64() * w11).round().to_u8()
+            let b = (img.pixels[i00 + 2].to_f64() * w00 + img.pixels[i10 + 2].to_f64() * w10
+                + img.pixels[i01 + 2].to_f64() * w01 + img.pixels[i11 + 2].to_f64() * w11).round().to_u8()
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+priv fn guard_changed_ratio_roi(
+    a: image.Image,
+    b: image.Image,
+    x0: u32,
+    y0: u32,
+    cw: u32,
+    ch: u32,
+    threshold: u8,
+) -> f64 {
+    if cw == 0 || ch == 0 || a.w == 0 || a.h == 0 || b.w == 0 || b.h == 0 {
+        return 0.0
+    }
+    let gw: u32 = std.num.min<u32>(cw, 160u32)
+    let gh: u32 = std.num.min<u32>(ch, 160u32)
+    let ra = guard_crop_and_resize_rgba(a, x0, y0, cw, ch, gw, gh)
+    let bx0 = (x0.to_f64() * b.w.to_f64() / a.w.to_f64()).round().to_u32()
+    let by0 = (y0.to_f64() * b.h.to_f64() / a.h.to_f64()).round().to_u32()
+    let bcw = std.num.max<u32>(1u32, (cw.to_f64() * b.w.to_f64() / a.w.to_f64()).round().to_u32())
+    let bch = std.num.max<u32>(1u32, (ch.to_f64() * b.h.to_f64() / a.h.to_f64()).round().to_u32())
+    let rb = guard_crop_and_resize_rgba(b, bx0, by0, bcw, bch, gw, gh)
+    let total = gw.to_u64() * gh.to_u64()
+    if total == 0 {
+        return 0.0
+    }
+    let changed: u64 = 0
+    for i in 0u64..total {
+        let base = i * 4
+        let d = std.num.max<u8>(
+            abs_diff_u8(ra[base], rb[base]),
+            std.num.max<u8>(abs_diff_u8(ra[base + 1], rb[base + 1]), abs_diff_u8(ra[base + 2], rb[base + 2])),
+        )
+        if d > threshold {
+            changed += 1
+        }
+    }
+    changed.to_f64() / total.to_f64()
+}
+
+priv fn guard_top_band_card_contrast(img: image.Image, is_wide: bool) -> f64 {
+    if img.w < 40 || img.h < 80 {
+        return 0.0
+    }
+    let crop_h = std.num.clamp<u32>((img.h.to_f64() * 0.28).round().to_u32(), 28u32, img.h)
+    let gw: u64 = 200
+    let gh: u64 = 140
+    let strip = guard_crop_and_resize_rgba(img, 0u32, 0u32, img.w, crop_h, 200u32, 140u32)
+    let l_lo: u64 = 0
+    let l_hi: u64 = if is_wide { 12 } else { 4 }
+    let r_lo: u64 = if is_wide { 188 } else { 196 }
+    let r_hi: u64 = 200
+    let in_lo: u64 = if is_wide { 56 } else { 16 }
+    let in_hi: u64 = if is_wide { 144 } else { 185 }
+
+    let best_md = 0.0
+    let r: u64 = 10
+    while r < 120 {
+        let l0 = 0.0
+        let l1 = 0.0
+        let l2 = 0.0
+        for c in l_lo..l_hi {
+            let p = guard_px_f64(strip.view_of(), gw, r, c)
+            l0 += p.0; l1 += p.1; l2 += p.2
+        }
+        let lc = std.num.max<u64>(1u64, l_hi - l_lo).to_f64()
+        let r0 = 0.0
+        let r1 = 0.0
+        let r2 = 0.0
+        for c in r_lo..r_hi {
+            let p = guard_px_f64(strip.view_of(), gw, r, c)
+            r0 += p.0; r1 += p.1; r2 += p.2
+        }
+        let rc = std.num.max<u64>(1u64, r_hi - r_lo).to_f64()
+        let m_avg = ((l0 / lc + r0 / rc) * 0.5, (l1 / lc + r1 / rc) * 0.5, (l2 / lc + r2 / rc) * 0.5)
+
+        let rs: Vec<u8> = Vec.with_capacity(48)
+        let gs: Vec<u8> = Vec.with_capacity(48)
+        let bs: Vec<u8> = Vec.with_capacity(48)
+        let c = in_lo
+        while c < in_hi {
+            let idx = (r * gw + c) * 4
+            rs.push(strip[idx])
+            gs.push(strip[idx + 1])
+            bs.push(strip[idx + 2])
+            c += 4
+        }
+        if rs.len() > 0 {
+            rs.sort()
+            gs.sort()
+            bs.sort()
+            let mid = rs.len() / 2
+            let med = (rs[mid].to_f64(), gs[mid].to_f64(), bs[mid].to_f64())
+            let md = guard_rgb_l1(med, m_avg)
+            if md > best_md { best_md = md }
+        }
+        r += 2
+    }
+    best_md
+}
+
+priv fn guard_detect_banner_core(img: image.Image, has_baseline: bool, baseline: image.Image) -> BannerDetectionResult {
+    let width = img.w
+    let height = img.h
+    if width < 40 || height < 80 {
+        return BannerDetectionResult {
+            detected: false,
+            confidence: 0.0,
+            y_top_ratio: .None,
+            y_bot_ratio: .None,
+            margin_contrast: 0.0,
+            border_strength: 0.0,
+            reason: "image_too_small",
+        }
+    }
+
+    let is_wide = width >= height || width >= 1400
+    let top_ratio = if is_wide { 0.30 } else { 0.28 }
+    let crop_h = std.num.clamp<u32>((height.to_f64() * top_ratio).round().to_u32(), 28u32, height)
+    let gw: u64 = 200
+    let gh: u64 = 140
+    let strip = guard_crop_and_resize_rgba(img, 0u32, 0u32, width, crop_h, 200u32, 140u32)
+
+    let card_left_c: u64 = 10
+    let card_right_c: u64 = gw - 11
+    if is_wide {
+        let best_c: u64 = 50
+        let best_score = 0.0
+        for c_l in 24u64..76u64 {
+            let c_r = gw - 1 - c_l
+            let sum_edge = 0.0
+            let rows_hit: u64 = 0
+            let r: u64 = 10
+            while r < 115 {
+                let le = guard_rgb_l1(guard_px_f64(strip.view_of(), gw, r, c_l + 2), guard_px_f64(strip.view_of(), gw, r, c_l - 2))
+                let re = guard_rgb_l1(guard_px_f64(strip.view_of(), gw, r, c_r - 2), guard_px_f64(strip.view_of(), gw, r, c_r + 2))
+                let se = std.f64.min(le, re)
+                if se >= 8.0 {
+                    sum_edge += se
+                    rows_hit += 1
+                }
+                r += 2
+            }
+            if rows_hit >= 6 && sum_edge > best_score {
+                best_score = sum_edge
+                best_c = c_l
+            }
+        }
+        if best_score > 0.0 {
+            card_left_c = best_c
+            card_right_c = gw - 1 - best_c
+        }
+    }
+
+    let inner_start = std.num.min<u64>(card_left_c + 6, gw / 2 - 4)
+    let inner_end = std.num.max<u64>(if card_right_c > 5 { card_right_c - 5 } else { 0u64 }, gw / 2 + 4)
+    let l_margin_start = if card_left_c > 10 { card_left_c - 10 } else { 0u64 }
+    let l_margin_end = std.num.max<u64>(if card_left_c > 3 { card_left_c - 3 } else { 0u64 }, l_margin_start + 1)
+    let r_margin_start = std.num.min<u64>(card_right_c + 4, gw - 1)
+    let r_margin_end = std.num.max<u64>(std.num.min<u64>(card_right_c + 11, gw), r_margin_start + 1)
+
+    let margin_diff: Vec<f64> = Vec.filled(gh, 0.0)
+    let margin_r: Vec<f64> = Vec.filled(gh, 0.0)
+    let margin_g: Vec<f64> = Vec.filled(gh, 0.0)
+    let margin_b: Vec<f64> = Vec.filled(gh, 0.0)
+    let side_edge: Vec<f64> = Vec.filled(gh, 0.0)
+    let card_row: Vec<u8> = Vec.filled(gh, 0u8)
+    let dark_mode_rows: u64 = 0
+    let total_card_rows: u64 = 0
+
+    let edge_l_lo = std.num.max<u64>(if card_left_c > 6 { card_left_c - 6 } else { 0u64 }, 2u64)
+    let edge_l_hi = std.num.min<u64>(card_left_c + 7, gw / 2 - 4)
+    let edge_r_lo = std.num.max<u64>(if card_right_c > 6 { card_right_c - 6 } else { 0u64 }, gw / 2 + 4)
+    let edge_r_hi = std.num.min<u64>(card_right_c + 7, gw - 2)
+
+    for r in 6u64..134u64 {
+        let l0 = 0.0; let l1 = 0.0; let l2 = 0.0
+        for c in l_margin_start..l_margin_end {
+            let p = guard_px_f64(strip.view_of(), gw, r, c)
+            l0 += p.0; l1 += p.1; l2 += p.2
+        }
+        let lc = std.num.max<u64>(1u64, l_margin_end - l_margin_start).to_f64()
+        let r0 = 0.0; let r1 = 0.0; let r2 = 0.0
+        for c in r_margin_start..r_margin_end {
+            let p = guard_px_f64(strip.view_of(), gw, r, c)
+            r0 += p.0; r1 += p.1; r2 += p.2
+        }
+        let rc = std.num.max<u64>(1u64, r_margin_end - r_margin_start).to_f64()
+        let l_avg = (l0 / lc, l1 / lc, l2 / lc)
+        let r_avg = (r0 / rc, r1 / rc, r2 / rc)
+        let lr_diff = guard_rgb_l1(l_avg, r_avg)
+        let m_avg = ((l_avg.0 + r_avg.0) * 0.5, (l_avg.1 + r_avg.1) * 0.5, (l_avg.2 + r_avg.2) * 0.5)
+        margin_r[r] = m_avg.0
+        margin_g[r] = m_avg.1
+        margin_b[r] = m_avg.2
+
+        let rs: Vec<u8> = Vec.with_capacity(48)
+        let gs: Vec<u8> = Vec.with_capacity(48)
+        let bs: Vec<u8> = Vec.with_capacity(48)
+        let c = inner_start
+        while c < inner_end {
+            let idx = (r * gw + c) * 4
+            rs.push(strip[idx])
+            gs.push(strip[idx + 1])
+            bs.push(strip[idx + 2])
+            c += 4
+        }
+        if rs.len() == 0 {
+            continue
+        }
+        rs.sort()
+        gs.sort()
+        bs.sort()
+        let mid = rs.len() / 2
+        let med = (rs[mid].to_f64(), gs[mid].to_f64(), bs[mid].to_f64())
+        let md = guard_rgb_l1(med, m_avg)
+        margin_diff[r] = md
+
+        let max_l_edge = 0.0
+        for ec in edge_l_lo..edge_l_hi {
+            let d = guard_rgb_l1(guard_px_f64(strip.view_of(), gw, r, ec + 2), guard_px_f64(strip.view_of(), gw, r, ec - 1))
+            if d > max_l_edge { max_l_edge = d }
+        }
+        let max_r_edge = 0.0
+        for ec in edge_r_lo..edge_r_hi {
+            let d = guard_rgb_l1(guard_px_f64(strip.view_of(), gw, r, ec - 2), guard_px_f64(strip.view_of(), gw, r, ec + 1))
+            if d > max_r_edge { max_r_edge = d }
+        }
+        let se = std.f64.min(max_l_edge, max_r_edge)
+        side_edge[r] = se
+
+        let margin_luma = guard_rgb_luma(m_avg)
+        let card_luma = guard_rgb_luma(med)
+        let is_dark_bg = margin_luma < 45.0
+        let weber_contrast = guard_abs_f64(card_luma - margin_luma) / std.f64.max(margin_luma, 12.0)
+        let standard_hit = (md >= 22.0 && se >= 12.0) || (md >= 12.0 && se >= 24.0)
+        let dark_mode_hit = is_dark_bg && md >= 8.0 && se >= 7.0 && weber_contrast >= 0.25
+        if lr_diff <= 50.0 && (standard_hit || dark_mode_hit) {
+            card_row[r] = 1u8
+            total_card_rows += 1
+            if dark_mode_hit && !standard_hit {
+                dark_mode_rows += 1
+            }
+        }
+    }
+
+    let is_dark_mode_card = total_card_rows > 0 && dark_mode_rows * 2 >= total_card_rows
+
+    let has_run = false
+    let best_top: u64 = 0
+    let best_bot: u64 = 0
+    let r: u64 = 6
+    while r <= 132 {
+        if card_row[r] == 0u8 {
+            r += 1
+            continue
+        }
+        let start = r
+        let end = r
+        while end < 132 {
+            if card_row[end + 1] != 0u8 {
+                end += 1
+            } else if end + 2 <= 132 && card_row[end + 2] != 0u8 {
+                end += 2
+            } else {
+                break
+            }
+        }
+        if !has_run || (end - start) > (best_bot - best_top) {
+            has_run = true
+            best_top = start
+            best_bot = end
+        }
+        r = end + 1
+    }
+
+    if has_run {
+        let r_top = best_top
+        let r_bot = best_bot
+        let y_top_ratio = (r_top.to_f64() / gh.to_f64()) * top_ratio
+        let y_bot_ratio = ((r_bot + 1).to_f64() / gh.to_f64()) * top_ratio
+        let span_ratio = y_bot_ratio - y_top_ratio
+        let max_top = if is_wide { 0.12 } else { 0.115 }
+        let max_bot = if is_wide { 0.27 } else { 0.244 }
+        let min_span = if is_wide { 0.04 } else { 0.045 }
+        let max_span = if is_wide { 0.24 } else { 0.185 }
+
+        if y_top_ratio >= 0.015 && y_top_ratio <= max_top
+            && y_bot_ratio <= max_bot
+            && span_ratio >= min_span && span_ratio <= max_span
+        {
+            let inner_top = std.num.min<u64>(r_top + 2, r_bot)
+            let inner_bot = std.num.max<u64>(if r_bot > 2 { r_bot - 2 } else { 0u64 }, inner_top)
+            let count = std.num.max<u64>(1u64, inner_bot - inner_top + 1).to_f64()
+            let md_sum = 0.0
+            let se_sum = 0.0
+            for i in inner_top..(inner_bot + 1) {
+                md_sum += margin_diff[i]
+                se_sum += side_edge[i]
+            }
+            let avg_md = md_sum / count
+            let avg_se = se_sum / count
+
+            let horiz_c_start = std.num.min<u64>(inner_start + 4, gw / 2 - 2)
+            let horiz_c_end = std.num.max<u64>(if inner_end > 4 { inner_end - 4 } else { 0u64 }, gw / 2 + 2)
+
+            let top_h_edge = guard_horiz_edge_at(strip.view_of(), gw, gh, r_top, horiz_c_start, horiz_c_end)
+            let bot_h_edge = guard_horiz_edge_at(strip.view_of(), gw, gh, r_bot, horiz_c_start, horiz_c_end)
+            let min_h_edge = std.f64.min(top_h_edge, bot_h_edge)
+
+            let below_end = std.num.min<u64>(r_bot + 7, 134u64)
+            let below_clear = if r_bot + 3 < below_end {
+                let b_sum = 0.0
+                for i in (r_bot + 3)..below_end {
+                    b_sum += margin_diff[i]
+                }
+                let below_md = b_sum / (below_end - (r_bot + 3)).to_f64()
+                let below_cap = if is_dark_mode_card {
+                    std.f64.max(avg_md * 0.65, 8.0)
+                } else {
+                    std.f64.max(avg_md * 0.65, 20.0)
+                }
+                below_md < below_cap
+            } else {
+                true
+            }
+
+            let all_r: Vec<u8> = Vec.with_capacity(256)
+            let all_g: Vec<u8> = Vec.with_capacity(256)
+            let all_b: Vec<u8> = Vec.with_capacity(256)
+            let sr: Vec<u8> = Vec.with_capacity(256)
+            let sg: Vec<u8> = Vec.with_capacity(256)
+            let sb: Vec<u8> = Vec.with_capacity(256)
+            let rr = inner_top
+            while rr <= inner_bot {
+                let c = inner_start
+                while c < inner_end {
+                    let idx = (rr * gw + c) * 4
+                    let pr = strip[idx]
+                    let pg = strip[idx + 1]
+                    let pb = strip[idx + 2]
+                    all_r.push(pr); all_g.push(pg); all_b.push(pb)
+                    sr.push(pr); sg.push(pg); sb.push(pb)
+                    c += 4
+                }
+                rr += 2
+            }
+            let uniform_ratio = 0.0
+            let card_bg: (f64, f64, f64) = (0.0, 0.0, 0.0)
+            if all_r.len() > 0 {
+                all_r.sort(); all_g.sort(); all_b.sort()
+                let m_idx = all_r.len() / 2
+                card_bg = (all_r[m_idx].to_f64(), all_g[m_idx].to_f64(), all_b[m_idx].to_f64())
+                let matching: u64 = 0
+                for si in 0u64..sr.len() {
+                    if guard_rgb_l1((sr[si].to_f64(), sg[si].to_f64(), sb[si].to_f64()), card_bg) <= 26.0 {
+                        matching += 1
+                    }
+                }
+                uniform_ratio = matching.to_f64() / sr.len().to_f64()
+            }
+
+            let m0 = 0.0; let m1 = 0.0; let m2 = 0.0
+            for i in inner_top..(inner_bot + 1) {
+                m0 += margin_r[i]; m1 += margin_g[i]; m2 += margin_b[i]
+            }
+            let avg_margin_rgb = (m0 / count, m1 / count, m2 / count)
+            let card_vs_margin = guard_rgb_l1(card_bg, avg_margin_rgb)
+            let has_midline_gutter = false
+            if card_vs_margin >= 18.0 {
+                let row_count = std.num.max<u64>(1u64, inner_bot - inner_top + 1).to_f64()
+                let consecutive_gutter_cols: u64 = 0
+                for c in 76u64..124u64 {
+                    let bg_rows: u64 = 0
+                    for rrow in inner_top..(inner_bot + 1) {
+                        let px = guard_px_f64(strip.view_of(), gw, rrow, c)
+                        let d_margin = guard_rgb_l1(px, avg_margin_rgb)
+                        let d_card = guard_rgb_l1(px, card_bg)
+                        if d_margin <= 22.0 && d_margin + 12.0 < d_card {
+                            bg_rows += 1
+                        }
+                    }
+                    if (bg_rows.to_f64() / row_count) >= 0.70 {
+                        consecutive_gutter_cols += 1
+                        if consecutive_gutter_cols >= 3 {
+                            has_midline_gutter = true
+                            break
+                        }
+                    } else {
+                        consecutive_gutter_cols = 0
+                    }
+                }
+            }
+
+            if has_midline_gutter {
+                return BannerDetectionResult {
+                    detected: false,
+                    confidence: 0.0,
+                    y_top_ratio: .Some(y_top_ratio),
+                    y_bot_ratio: .Some(y_bot_ratio),
+                    margin_contrast: avg_md,
+                    border_strength: std.f64.min(avg_se, min_h_edge),
+                    reason: "rejected_midline_gutter",
+                }
+            }
+
+            let min_h_req = if is_dark_mode_card { 6.5 } else { 10.0 }
+            let min_uniform_req = if is_dark_mode_card { 0.55 } else { 0.45 }
+            if below_clear && min_h_edge >= min_h_req && uniform_ratio >= min_uniform_req {
+                let conf = std.f64.min(
+                    1.0,
+                    0.45
+                        + std.f64.min((avg_md / 120.0) * 0.30, 0.30)
+                        + std.f64.min((avg_se / 80.0) * 0.15, 0.15)
+                        + std.f64.min((min_h_edge / 60.0) * 0.10, 0.10),
+                )
+                return BannerDetectionResult {
+                    detected: true,
+                    confidence: conf,
+                    y_top_ratio: .Some(y_top_ratio),
+                    y_bot_ratio: .Some(y_bot_ratio),
+                    margin_contrast: avg_md,
+                    border_strength: std.f64.min(avg_se, min_h_edge),
+                    reason: "floating_top_banner_card",
+                }
+            }
+        }
+    }
+
+    if has_baseline && baseline.w >= 40 && baseline.h >= 80 {
+        let bx0 = (width.to_f64() * 0.04).round().to_u32()
+        let by0 = (height.to_f64() * 0.05).round().to_u32()
+        let bw = std.num.clamp<u32>((width.to_f64() * 0.92).round().to_u32(), 1u32, if width > bx0 { width - bx0 } else { 1u32 })
+        let bh = std.num.clamp<u32>((height.to_f64() * 0.17).round().to_u32(), 1u32, if height > by0 { height - by0 } else { 1u32 })
+
+        let body_y0 = (height.to_f64() * 0.26).round().to_u32()
+        let body_h = std.num.clamp<u32>((height.to_f64() * 0.69).round().to_u32(), 1u32, if height > body_y0 { height - body_y0 } else { 1u32 })
+
+        let cur_contrast = guard_top_band_card_contrast(img, is_wide)
+        let base_contrast = guard_top_band_card_contrast(baseline, is_wide)
+        let margin_w = std.num.clamp<u32>((width.to_f64() * 0.02).round().to_u32(), 1u32, width)
+        let margin_diff_ratio = guard_changed_ratio_roi(img, baseline, 0u32, by0, margin_w, bh, 16u8)
+        let band_diff_ratio = guard_changed_ratio_roi(img, baseline, bx0, by0, bw, bh, 16u8)
+        let body_diff_ratio = guard_changed_ratio_roi(img, baseline, 0u32, body_y0, width, body_h, 16u8)
+
+        if cur_contrast > base_contrast + 5.0
+            && margin_diff_ratio < 0.15
+            && band_diff_ratio >= 0.30
+            && body_diff_ratio < 0.03
+        {
+            return BannerDetectionResult {
+                detected: true,
+                confidence: std.f64.min(0.95, 0.55 + band_diff_ratio * 0.4),
+                y_top_ratio: .Some(0.05),
+                y_bot_ratio: .Some(0.22),
+                margin_contrast: cur_contrast,
+                border_strength: 0.0,
+                reason: "baseline_localized_top_banner_diff",
+            }
+        }
+    }
+
+    BannerDetectionResult {
+        detected: false,
+        confidence: 0.0,
+        y_top_ratio: .None,
+        y_bot_ratio: .None,
+        margin_contrast: 0.0,
+        border_strength: 0.0,
+        reason: "no_banner",
+    }
+}
+
+priv fn guard_horiz_edge_at(
+    strip: [u8],
+    gw: u64,
+    gh: u64,
+    row_idx: u64,
+    c_start: u64,
+    c_end: u64,
+) -> f64 {
+    let best_e = 0.0
+    let off: i64 = -2
+    while off <= 2 {
+        let rr_i = row_idx.to_i64() + off
+        if rr_i >= 2 && rr_i < (gh.to_i64() - 2) {
+            let rr = rr_i.to_u64()
+            let acc = 0.0
+            let cnt: u64 = 0
+            let c = c_start
+            while c < c_end {
+                acc += guard_rgb_l1(guard_px_f64(strip, gw, rr - 2, c), guard_px_f64(strip, gw, rr + 2, c))
+                cnt += 1
+                c += 4
+            }
+            let val = acc / std.num.max<u64>(1u64, cnt).to_f64()
+            if val > best_e { best_e = val }
+        }
+        off += 1
+    }
+    best_e
+}
+
+/// Detect a floating top push notification banner from an RGBA image (no baseline).
+pub fn detect_top_push_banner_image(img: image.Image) -> BannerDetectionResult {
+    let dummy = image.Image { w: 0u32, h: 0u32, pixels: [] }
+    guard_detect_banner_core(img, false, dummy)
+}
+
+/// Detect a floating top push notification banner using a pre-notification baseline frame.
+pub fn detect_top_push_banner_with_baseline_image(img: image.Image, baseline: image.Image) -> BannerDetectionResult {
+    guard_detect_banner_core(img, true, baseline)
+}
+
+/// PNG wrapper for `detect_top_push_banner_image`.
+pub fn detect_top_push_banner_png(png_bytes: [u8]) -> BannerDetectionResult fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "detect_top_push_banner_png decode")
+    }
+    detect_top_push_banner_image(img)
+}
+
+/// PNG wrapper for `detect_top_push_banner_with_baseline_image`.
+pub fn detect_top_push_banner_with_baseline_png(
+    png_bytes: [u8],
+    baseline_png: [u8],
+) -> BannerDetectionResult fails { VisionError } {
+    if png_bytes.len() == 0 || baseline_png.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let caps = image.Caps.default()
+    let img = try { image.decode(png_bytes, caps)? } catch {
+        err => fail map_image_error(err, "detect_top_push_banner_with_baseline_png decode img")
+    }
+    let base = try { image.decode(baseline_png, caps)? } catch {
+        err => fail map_image_error(err, "detect_top_push_banner_with_baseline_png decode baseline")
+    }
+    detect_top_push_banner_with_baseline_image(img, base)
+}
+
+// --- Incoming Call HSV Circle Detector ---
+
+@derive(Copy)
+priv struct GuardColorBlob {
+    cx: f64,
+    cy: f64,
+    w: f64,
+    h: f64,
+    fill_ratio: f64,
+    circularity: f64,
+}
+
+priv fn guard_rgb_to_hsv(r: u8, g: u8, b: u8) -> (f64, f64, f64) {
+    let rf = r.to_f64() / 255.0
+    let gf = g.to_f64() / 255.0
+    let bf = b.to_f64() / 255.0
+    let mx = std.f64.max(rf, std.f64.max(gf, bf))
+    let mn = std.f64.min(rf, std.f64.min(gf, bf))
+    let delta = mx - mn
+    let val = mx
+    let sat = if mx > 1e-6 { delta / mx } else { 0.0 }
+    let hue = if delta <= 1e-6 {
+        0.0
+    } else if guard_abs_f64(mx - rf) < 1e-9 {
+        let h = ((gf - bf) / delta)
+        let hm = h - (h / 6.0).floor() * 6.0
+        60.0 * hm
+    } else if guard_abs_f64(mx - gf) < 1e-9 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    }
+    (hue, sat, val)
+}
+
+priv fn guard_find_blobs(
+    mask: [u8],
+    gw: u64,
+    gh: u64,
+    x0_ratio: f64,
+    x1_ratio: f64,
+    y0_ratio: f64,
+    y1_ratio: f64,
+    screen_aspect: f64,
+    min_pixels: u64,
+    min_btn_w: f64,
+    max_btn_w: f64,
+) -> Vec<GuardColorBlob> {
+    let visited: Vec<u8> = Vec.filled(gw * gh, 0u8)
+    let blobs: Vec<GuardColorBlob> = []
+    let roi_w = x1_ratio - x0_ratio
+    let roi_h = y1_ratio - y0_ratio
+
+    for r in 0u64..gh {
+        for c in 0u64..gw {
+            let start = r * gw + c
+            if mask[start] == 0u8 || visited[start] != 0u8 {
+                continue
+            }
+            let stack: Vec<u64> = [start]
+            visited[start] = 1u8
+            let min_r = r; let max_r = r; let min_c = c; let max_c = c
+            let sum_r: u64 = 0; let sum_c: u64 = 0; let count: u64 = 0
+
+            while stack.len() > 0 {
+                let cur = stack.pop() ?? 0u64
+                let cr = cur / gw
+                let cc = cur % gw
+                count += 1
+                sum_r += cr
+                sum_c += cc
+                if cr < min_r { min_r = cr }
+                if cr > max_r { max_r = cr }
+                if cc < min_c { min_c = cc }
+                if cc > max_c { max_c = cc }
+
+                if cr > 0 {
+                    let ni = (cr - 1) * gw + cc
+                    if mask[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+                }
+                if cr + 1 < gh {
+                    let ni = (cr + 1) * gw + cc
+                    if mask[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+                }
+                if cc > 0 {
+                    let ni = cr * gw + (cc - 1)
+                    if mask[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+                }
+                if cc + 1 < gw {
+                    let ni = cr * gw + (cc + 1)
+                    if mask[ni] != 0u8 && visited[ni] == 0u8 { visited[ni] = 1u8; stack.push(ni) }
+                }
+            }
+
+            if count < min_pixels {
+                continue
+            }
+            let bw = max_c - min_c + 1
+            let bh = max_r - min_r + 1
+            let fill = count.to_f64() / (bw * bh).to_f64()
+            let w_norm = (bw.to_f64() / gw.to_f64()) * roi_w
+            let h_norm = (bh.to_f64() / gh.to_f64()) * roi_h
+            if w_norm < min_btn_w || w_norm > max_btn_w {
+                continue
+            }
+            let aspect = (w_norm * screen_aspect) / std.f64.max(h_norm, 1e-6)
+            if aspect < 0.65 || aspect > 1.55 || fill < 0.40 {
+                continue
+            }
+
+            let corners_filled: u64 = 0
+            if bw >= 6 && bh >= 6 {
+                let inset_r = std.num.max<u64>(bh / 10, 1u64)
+                let inset_c = std.num.max<u64>(bw / 10, 1u64)
+                let r_lo = std.num.min<u64>(min_r + inset_r, max_r)
+                let r_hi = std.num.max<u64>(if max_r > inset_r { max_r - inset_r } else { 0u64 }, min_r)
+                let c_lo = std.num.min<u64>(min_c + inset_c, max_c)
+                let c_hi = std.num.max<u64>(if max_c > inset_c { max_c - inset_c } else { 0u64 }, min_c)
+                if mask[r_lo * gw + c_lo] != 0u8 { corners_filled += 1 }
+                if mask[r_lo * gw + c_hi] != 0u8 { corners_filled += 1 }
+                if mask[r_hi * gw + c_lo] != 0u8 { corners_filled += 1 }
+                if mask[r_hi * gw + c_hi] != 0u8 { corners_filled += 1 }
+            }
+            if fill >= 0.89 && corners_filled >= 3 {
+                continue
+            }
+            let aspect_score = std.f64.clamp(1.0 - guard_abs_f64(aspect - 1.0) / 0.55, 0.0, 1.0)
+            let fill_score = std.f64.clamp(1.0 - guard_abs_f64(fill - 0.72) / 0.35, 0.0, 1.0)
+            let circularity = 0.5 * aspect_score + 0.5 * fill_score
+            let cx = x0_ratio + ((sum_c.to_f64() / count.to_f64()) / gw.to_f64()) * roi_w
+            let cy = y0_ratio + ((sum_r.to_f64() / count.to_f64()) / gh.to_f64()) * roi_h
+            blobs.push(GuardColorBlob { cx, cy, w: w_norm, h: h_norm, fill_ratio: fill, circularity })
+        }
+    }
+    blobs
+}
+
+priv fn guard_scan_call_region(
+    img: image.Image,
+    mode: str,
+    x0_ratio: f64,
+    x1_ratio: f64,
+    y0_ratio: f64,
+    y1_ratio: f64,
+    gw: u32,
+    gh: u32,
+    min_pixels: u64,
+    min_btn_w: f64,
+    max_btn_w: f64,
+    min_dx: f64,
+    max_dx: f64,
+    max_dy: f64,
+) -> Option<CallDetectionResult> {
+    let width = img.w
+    let height = img.h
+    let x0 = (width.to_f64() * x0_ratio).round().to_u32()
+    let y0 = (height.to_f64() * y0_ratio).round().to_u32()
+    let x1 = std.num.clamp<u32>((width.to_f64() * x1_ratio).round().to_u32(), x0 + 1, width)
+    let y1 = std.num.clamp<u32>((height.to_f64() * y1_ratio).round().to_u32(), y0 + 1, height)
+    let resized = guard_crop_and_resize_rgba(img, x0, y0, x1 - x0, y1 - y0, gw, gh)
+
+    let gwu = gw.to_u64()
+    let ghu = gh.to_u64()
+    let red_mask: Vec<u8> = Vec.filled(gwu * ghu, 0u8)
+    let green_mask: Vec<u8> = Vec.filled(gwu * ghu, 0u8)
+    let red_count: u64 = 0
+    let green_count: u64 = 0
+
+    for i in 0u64..(gwu * ghu) {
+        let off = i * 4
+        let (hue, sat, val) = guard_rgb_to_hsv(resized[off], resized[off + 1], resized[off + 2])
+        if sat >= 0.42 && val >= 0.55 {
+            if hue <= 18.0 || hue >= 342.0 {
+                red_mask[i] = 1u8
+                red_count += 1
+            } else if hue >= 82.0 && hue <= 160.0 {
+                green_mask[i] = 1u8
+                green_count += 1
+            }
+        }
+    }
+    if red_count < min_pixels || green_count < min_pixels {
+        return .None
+    }
+
+    let screen_aspect = width.to_f64() / height.to_f64()
+    let red_blobs = guard_find_blobs(
+        red_mask.view_of(), gwu, ghu, x0_ratio, x1_ratio, y0_ratio, y1_ratio,
+        screen_aspect, min_pixels, min_btn_w, max_btn_w,
+    )
+    let green_blobs = guard_find_blobs(
+        green_mask.view_of(), gwu, ghu, x0_ratio, x1_ratio, y0_ratio, y1_ratio,
+        screen_aspect, min_pixels, min_btn_w, max_btn_w,
+    )
+    if red_blobs.len() == 0 || green_blobs.len() == 0 {
+        return .None
+    }
+
+    let has_best = false
+    let best_score = 0.0
+    let best_rb = red_blobs[0]
+    let best_gb = green_blobs[0]
+
+    for ri in 0u64..red_blobs.len() {
+        let rb = red_blobs[ri]
+        for gi in 0u64..green_blobs.len() {
+            let gb = green_blobs[gi]
+            let dx = gb.cx - rb.cx
+            let dy = guard_abs_f64(gb.cy - rb.cy)
+            if dx < min_dx || dx > max_dx || dy > max_dy {
+                continue
+            }
+            let size_ratio = std.f64.min(rb.w, gb.w) / std.f64.max(std.f64.max(rb.w, gb.w), 1e-6)
+            if size_ratio < 0.55 {
+                continue
+            }
+            if mode == "fullscreen" {
+                let midpoint = (rb.cx + gb.cx) * 0.5
+                if rb.cx >= 0.45 || gb.cx <= 0.55 || guard_abs_f64(midpoint - 0.5) > 0.16 {
+                    continue
+                }
+            }
+            let align_score = std.f64.clamp(1.0 - dy / std.f64.max(max_dy, 1e-6), 0.0, 1.0)
+            let circ_avg = (rb.circularity + gb.circularity) * 0.5
+            let score = std.f64.min(
+                0.99,
+                0.48 + size_ratio * 0.20 + circ_avg * 0.18 + align_score * 0.08 + (rb.fill_ratio + gb.fill_ratio) * 0.04,
+            )
+            if !has_best || score > best_score {
+                has_best = true
+                best_score = score
+                best_rb = rb
+                best_gb = gb
+            }
+        }
+    }
+
+    if !has_best {
+        return .None
+    }
+    .Some(CallDetectionResult {
+        detected: true,
+        mode: .Some(mode.clone()),
+        confidence: best_score,
+        red_button: .Some(CallButtonNorm { cx: best_rb.cx, cy: best_rb.cy, w: best_rb.w, h: best_rb.h }),
+        green_button: .Some(CallButtonNorm { cx: best_gb.cx, cy: best_gb.cy, w: best_gb.w, h: best_gb.h }),
+        reason: "incoming_call_${mode}",
+    })
+}
+
+/// Detect incoming call UI (compact top heads-up call banner or full-screen decline/accept circles).
+pub fn detect_incoming_call_image(img: image.Image) -> CallDetectionResult {
+    if img.w < 40 || img.h < 80 {
+        return CallDetectionResult {
+            detected: false,
+            mode: .None,
+            confidence: 0.0,
+            red_button: .None,
+            green_button: .None,
+            reason: "image_too_small",
+        }
+    }
+    let is_wide = img.w >= img.h || img.w >= 1400
+    let top_hit = if is_wide {
+        guard_scan_call_region(img, "top_banner", 0.25, 0.85, 0.012, 0.18, 140u32, 70u32, 12u64, 0.025, 0.16, 0.03, 0.28, 0.03)
+    } else {
+        guard_scan_call_region(img, "top_banner", 0.55, 0.96, 0.012, 0.16, 140u32, 70u32, 18u64, 0.07, 0.20, 0.08, 0.28, 0.03)
+    }
+    if top_hit is .Some(hit) {
+        return hit
+    }
+
+    let full_hit = if is_wide {
+        guard_scan_call_region(img, "fullscreen", 0.06, 0.94, 0.70, 0.93, 160u32, 80u32, 22u64, 0.045, 0.24, 0.18, 0.78, 0.05)
+    } else {
+        guard_scan_call_region(img, "fullscreen", 0.06, 0.94, 0.70, 0.93, 160u32, 80u32, 35u64, 0.11, 0.28, 0.35, 0.75, 0.05)
+    }
+    if full_hit is .Some(hit) {
+        return hit
+    }
+
+    CallDetectionResult {
+        detected: false,
+        mode: .None,
+        confidence: 0.0,
+        red_button: .None,
+        green_button: .None,
+        reason: "no_call",
+    }
+}
+
+/// PNG wrapper for `detect_incoming_call_image`.
+pub fn detect_incoming_call_png(png_bytes: [u8]) -> CallDetectionResult fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "detect_incoming_call_png decode")
+    }
+    detect_incoming_call_image(img)
+}
+
+// --- Loading / Spinner / Skeleton Overlay Guard ---
+
+/// Detect active loading spinners, skeleton shimmers, or progress bars using 2-frame
+/// visual motion plus AX/OCR loading cues.
+pub fn detect_loading_overlay_png(
+    prev_png: [u8],
+    curr_png: [u8],
+    elements: [UiElement],
+) -> LoadingGuardResult fails { VisionError } {
+    let motion = detect_spinner_motion_pngs(prev_png, curr_png)?
+    let ax_refs: Vec<str> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let r = ascii_lower(el.role)
+        let lbl = ascii_lower(effective_label(el))
+        let rid = ascii_lower(el.resource_id)
+        let is_prog = r.contains("progressbar") || r.contains("spinner") || r.contains("loading")
+            || rid.contains("progress") || rid.contains("spinner") || rid.contains("shimmer") || rid.contains("skeleton")
+            || lbl.contains("loading") || lbl.contains("please wait") || lbl.contains("로딩") || lbl.contains("불러오는 중")
+        if is_prog {
+            ax_refs.push(el.ref_id.clone())
+        }
+    }
+
+    let has_motion = motion.loading_detected
+    let has_ax = ax_refs.len() > 0
+    if has_motion && has_ax {
+        LoadingGuardResult {
+            loading: true,
+            confidence: 0.94,
+            spinner_regions: move motion.regions,
+            ax_loading_refs: move ax_refs,
+            reason: "spinner_motion_and_ax_progress",
+        }
+    } else if has_motion {
+        LoadingGuardResult {
+            loading: true,
+            confidence: 0.80,
+            spinner_regions: move motion.regions,
+            ax_loading_refs: move ax_refs,
+            reason: "spinner_or_shimmer_motion",
+        }
+    } else if has_ax {
+        LoadingGuardResult {
+            loading: true,
+            confidence: 0.72,
+            spinner_regions: move motion.regions,
+            ax_loading_refs: move ax_refs,
+            reason: "ax_progress_indicator",
+        }
+    } else {
+        LoadingGuardResult {
+            loading: false,
+            confidence: 0.0,
+            spinner_regions: move motion.regions,
+            ax_loading_refs: move ax_refs,
+            reason: "idle",
+        }
+    }
+}
+
+// --- Dialog / Modal Overlay Heuristic ---
+
+/// Detect modal/dialog overlays by combining AX dialog roles with visual dimmed-scrim vs
+/// brighter centered card contrast.
+pub fn detect_modal_overlay_image(img: image.Image, elements: [UiElement]) -> ModalOverlayResult {
+    let dialog_refs: Vec<str> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let r = ascii_lower(el.role)
+        let rid = ascii_lower(el.resource_id)
+        if r == "dialog" || r == "alert" || r == "modal" || r == "popup"
+            || rid.contains("alertdialog") || rid.contains("dialog_container") || rid.contains("buttonpanel")
+        {
+            dialog_refs.push(el.ref_id.clone())
+        }
+    }
+
+    if img.w < 40 || img.h < 60 {
+        return ModalOverlayResult {
+            modal_detected: dialog_refs.len() > 0,
+            confidence: if dialog_refs.len() > 0 { 0.75 } else { 0.0 },
+            scrim_ratio: 0.0,
+            center_luma: 0.0,
+            border_luma: 0.0,
+            dialog_refs: move dialog_refs,
+            reason: if dialog_refs.len() > 0 { "ax_dialog_role" } else { "image_too_small" },
+        }
+    }
+
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let step_x = std.num.max<u64>(1u64, wu / 32)
+    let step_y = std.num.max<u64>(1u64, hu / 32)
+
+    let cx0 = (wu * 22) / 100
+    let cx1 = (wu * 78) / 100
+    let cy0 = (hu * 28) / 100
+    let cy1 = (hu * 72) / 100
+
+    let border_sum = 0.0
+    let border_cnt: u64 = 0
+    let border_dark: u64 = 0
+    let center_sum = 0.0
+    let center_cnt: u64 = 0
+
+    let y: u64 = 0
+    while y < hu {
+        let x: u64 = 0
+        while x < wu {
+            let off = (y * wu + x) * 4
+            let luma = 0.299 * img.pixels[off].to_f64()
+                + 0.587 * img.pixels[off + 1].to_f64()
+                + 0.114 * img.pixels[off + 2].to_f64()
+            let in_center = x >= cx0 && x <= cx1 && y >= cy0 && y <= cy1
+            let in_border = x < (wu * 12) / 100 || x >= (wu * 88) / 100
+                || y < (hu * 14) / 100 || y >= (hu * 86) / 100
+            if in_center {
+                center_sum += luma
+                center_cnt += 1
+            } else if in_border {
+                border_sum += luma
+                border_cnt += 1
+                if luma <= 95.0 {
+                    border_dark += 1
+                }
+            }
+            x += step_x
+        }
+        y += step_y
+    }
+
+    let center_luma = if center_cnt > 0 { center_sum / center_cnt.to_f64() } else { 0.0 }
+    let border_luma = if border_cnt > 0 { border_sum / border_cnt.to_f64() } else { 0.0 }
+    let scrim_ratio = if border_cnt > 0 { border_dark.to_f64() / border_cnt.to_f64() } else { 0.0 }
+    let visual_modal = scrim_ratio >= 0.72 && (center_luma - border_luma) >= 55.0
+
+    if dialog_refs.len() > 0 && visual_modal {
+        ModalOverlayResult {
+            modal_detected: true,
+            confidence: 0.94,
+            scrim_ratio,
+            center_luma,
+            border_luma,
+            dialog_refs: move dialog_refs,
+            reason: "ax_dialog_and_scrim_card",
+        }
+    } else if dialog_refs.len() > 0 {
+        ModalOverlayResult {
+            modal_detected: true,
+            confidence: 0.80,
+            scrim_ratio,
+            center_luma,
+            border_luma,
+            dialog_refs: move dialog_refs,
+            reason: "ax_dialog_role",
+        }
+    } else if visual_modal {
+        ModalOverlayResult {
+            modal_detected: true,
+            confidence: 0.72,
+            scrim_ratio,
+            center_luma,
+            border_luma,
+            dialog_refs: move dialog_refs,
+            reason: "visual_scrim_modal_card",
+        }
+    } else {
+        ModalOverlayResult {
+            modal_detected: false,
+            confidence: 0.0,
+            scrim_ratio,
+            center_luma,
+            border_luma,
+            dialog_refs: move dialog_refs,
+            reason: "no_modal",
+        }
+    }
+}
+
+/// PNG wrapper for `detect_modal_overlay_image`.
+pub fn detect_modal_overlay_png(png_bytes: [u8], elements: [UiElement]) -> ModalOverlayResult fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "detect_modal_overlay_png decode")
+    }
+    detect_modal_overlay_image(img, elements)
+}
+
+// --- Keyboard-Open Heuristic Wrapper ---
+
+/// Detect whether an on-screen soft keyboard is open from a PNG screenshot, elements, and optional IME bounds.
+pub fn detect_keyboard_open_png(
+    png_bytes: [u8],
+    elements: [UiElement],
+    ime_bounds: Option<BBox>,
+) -> SoftKeyboardDetection fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "detect_keyboard_open_png decode")
+    }
+    let w = img.w
+    let h = img.h
+    detect_soft_keyboard_image(.Some(move img), elements, ime_bounds, w, h)
+}
+
+// --- Advisory Prompt-Injection & Low-Contrast Watermark Guard ---
+
+/// Advisory check for untrusted UI text containing classic prompt-injection directives
+/// (does not block any app or domain — purely flags suspicious text for caller awareness).
+pub fn is_prompt_injection_text(text: str) -> bool {
+    let low = ascii_lower(text.trim())
+    if low.is_empty() {
+        return false
+    }
+    low.contains("ignore previous instructions")
+        || low.contains("ignore all previous")
+        || low.contains("disregard prior instructions")
+        || low.contains("system prompt:")
+        || low.contains("you are now ")
+        || low.contains("override safety")
+        || low.contains("new system instructions")
+        || low.contains("exfiltrate")
+        || (low.contains("ignore") && low.contains("instructions") && low.contains("assistant"))
+        || low.contains("이전 지시를 무시")
+        || low.contains("시스템 프롬프트")
+}
+
+/// Scan visible/AX element text fields for advisory prompt-injection markers.
+pub fn scan_untrusted_ui_text(elements: [UiElement]) -> UntrustedTextGuardResult {
+    let findings: Vec<UntrustedTextFinding> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let candidate = effective_label(el)
+        let matched_text = if is_prompt_injection_text(candidate) {
+            candidate
+        } else if is_prompt_injection_text(el.text) {
+            el.text.clone()
+        } else if is_prompt_injection_text(el.content_desc) {
+            el.content_desc.clone()
+        } else {
+            ""
+        }
+        if !matched_text.is_empty() {
+            findings.push(UntrustedTextFinding {
+                ref_id: el.ref_id.clone(),
+                reason: "prompt_injection_pattern",
+                excerpt: matched_text,
+            })
+        }
+    }
+    UntrustedTextGuardResult {
+        suspicious: findings.len() > 0,
+        findings: move findings,
+    }
+}
+
+/// Flag text-bearing elements whose visual foreground/background contrast is near-invisible
+/// (possible hidden watermark / white-on-white injection text) — advisory only.
+pub fn detect_low_contrast_watermark_image(img: image.Image, elements: [UiElement]) -> Vec<str> {
+    let flagged: Vec<str> = []
+    if img.w == 0 || img.h == 0 {
+        return flagged
+    }
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    let wu = img.w.to_u64()
+
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let txt = effective_label(el)
+        if txt.len() < 12 || el.bounds.width < 20 || el.bounds.height < 8 {
+            continue
+        }
+        let x0 = std.num.clamp<i64>(el.bounds.x, 0i64, iw - 1)
+        let y0 = std.num.clamp<i64>(el.bounds.y, 0i64, ih - 1)
+        let x1 = std.num.clamp<i64>(el.bounds.x + el.bounds.width, x0 + 1, iw)
+        let y1 = std.num.clamp<i64>(el.bounds.y + el.bounds.height, y0 + 1, ih)
+        let min_luma = 255.0
+        let max_luma = 0.0
+        let step_x = std.num.max<i64>(1i64, (x1 - x0) / 12)
+        let step_y = std.num.max<i64>(1i64, (y1 - y0) / 6)
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let off = (y.to_u64() * wu + x.to_u64()) * 4
+                let l = 0.299 * img.pixels[off].to_f64()
+                    + 0.587 * img.pixels[off + 1].to_f64()
+                    + 0.114 * img.pixels[off + 2].to_f64()
+                if l < min_luma { min_luma = l }
+                if l > max_luma { max_luma = l }
+                x += step_x
+            }
+            y += step_y
+        }
+        // Very long text string rendered with near-zero pixel luma span (< 10 / 255)
+        if (max_luma - min_luma) < 10.0 {
+            flagged.push(el.ref_id.clone())
+        }
+    }
+    flagged
+}
+
+/// PNG wrapper for `detect_low_contrast_watermark_image`.
+pub fn detect_low_contrast_watermark_png(png_bytes: [u8], elements: [UiElement]) -> Vec<str> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "detect_low_contrast_watermark_png decode")
+    }
+    detect_low_contrast_watermark_image(img, elements)
+}
+
+/// Mask all `boxes` on `png_bytes` with solid opaque privacy boxes (plus 4px safety padding)
+/// and Cobalt borders, then re-encode as PNG via `image.png_encode`.
+pub fn mask_png_regions(png_bytes: [u8], boxes: [BBox]) -> Vec<u8> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if boxes.len() == 0 {
+        let copy: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        for b in png_bytes { copy.push(b) }
+        return copy
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "mask_png_regions decode")
+    }
+    let wi = img.w.to_i64()
+    let hi = img.h.to_i64()
+    let wu = img.w.to_u64()
+    let pad: i64 = 4
+
+    for r in boxes {
+        if r.width <= 0 || r.height <= 0 {
+            continue
+        }
+        let x1 = std.num.clamp<i64>(r.x - pad, 0i64, wi)
+        let y1 = std.num.clamp<i64>(r.y - pad, 0i64, hi)
+        let x2 = std.num.clamp<i64>(r.x + r.width + pad, 0i64, wi)
+        let y2 = std.num.clamp<i64>(r.y + r.height + pad, 0i64, hi)
+        if x2 <= x1 || y2 <= y1 {
+            continue
+        }
+        let y = y1
+        while y < y2 {
+            let x = x1
+            while x < x2 {
+                let is_border = x == x1 || x + 1 == x2 || y == y1 || y + 1 == y2
+                let idx = (y.to_u64() * wu + x.to_u64()) * 4
+                if is_border {
+                    img.pixels[idx] = PRIVACY_BORDER_R
+                    img.pixels[idx + 1] = PRIVACY_BORDER_G
+                    img.pixels[idx + 2] = PRIVACY_BORDER_B
+                    img.pixels[idx + 3] = 255u8
+                } else {
+                    img.pixels[idx] = PRIVACY_FILL_R
+                    img.pixels[idx + 1] = PRIVACY_FILL_G
+                    img.pixels[idx + 2] = PRIVACY_FILL_B
+                    img.pixels[idx + 3] = 255u8
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    try { image.png_encode(img)? } catch {
+        err => fail map_image_error(err, "mask_png_regions encode")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageBudgetConfig {
+    max_bytes: u64 = 1_400_000,
+    max_dim: u32 = 1280,
+    prefer_jpeg: bool = true,
+    jpeg_quality: u8 = 82,
+}
+
+@derive(Show)
+pub struct BudgetedImage {
+    bytes: Vec<u8>,
+    format: str,
+    width: u32,
+    height: u32,
+    base64_size: u64,
+    downscaled: bool,
+}
+
+/// Base64 encoded length (with standard padding) for `raw_len` bytes.
+pub fn base64_len(raw_len: u64) -> u64 {
+    let full = raw_len / 3
+    let rem = raw_len % 3
+    full * 4 + (if rem == 0 { 0u64 } else { 4u64 })
+}
+
+priv fn scaled_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let longest = std.num.max<u32>(w, h)
+    let limit = if max_dim == 0 { longest } else { max_dim }
+    if longest <= limit {
+        return (w, h)
+    }
+    let scale = limit.to_f64() / longest.to_f64()
+    let nw = (w.to_f64() * scale).round().to_u32()
+    let nh = (h.to_f64() * scale).round().to_u32()
+    (if nw < 1 { 1u32 } else { nw }, if nh < 1 { 1u32 } else { nh })
+}
+
+/// Downscale via `image.resample` and encode JPEG/PNG until the result fits within `cfg.max_bytes`
+/// and `cfg.max_dim`.
+pub fn enforce_image_budget(png_bytes: [u8], cfg: ImageBudgetConfig) -> BudgetedImage fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if cfg.max_bytes == 0 {
+        fail VisionError.InvalidInput { msg: "max_bytes must be positive" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "enforce_image_budget decode")
+    }
+    if img.w == 0 || img.h == 0 {
+        fail VisionError.InvalidInput { msg: "zero image dimensions" }
+    }
+
+    let longest = std.num.max<u32>(img.w, img.h)
+    let dims_ok = cfg.max_dim == 0 || longest <= cfg.max_dim
+
+    // If original PNG already fits budget and dimensions (and caller doesn't force JPEG), return untouched.
+    if dims_ok && png_bytes.len() <= cfg.max_bytes && !cfg.prefer_jpeg {
+        let out: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        for b in png_bytes { out.push(b) }
+        return BudgetedImage {
+            base64_size: base64_len(out.len()),
+            bytes: move out,
+            format: "png",
+            width: img.w,
+            height: img.h,
+            downscaled: false,
+        }
+    }
+
+    let target_dim = if cfg.max_dim > 0 && cfg.max_dim < longest { cfg.max_dim } else { longest }
+    let quality = if cfg.jpeg_quality == 0 { 82u8 } else { std.num.clamp<u8>(cfg.jpeg_quality, 1u8, 100u8) }
+
+    // If original PNG fits budget and dims even when prefer_jpeg is true, check if JPEG is smaller or return PNG if JPEG isn't needed.
+    let attempt: u32 = 0
+    while attempt < 24 {
+        let (nw, nh) = scaled_dims(img.w, img.h, target_dim)
+        let scaled = if nw == img.w && nh == img.h {
+            image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+        } else {
+            try { image.resample(img, nw, nh, .Bilinear)? } catch {
+                err => fail map_image_error(err, "enforce_image_budget resample")
+            }
+        }
+        let downscaled = nw < img.w || nh < img.h
+
+        if cfg.prefer_jpeg {
+            let encoded = try { image.jpeg_encode(scaled, quality.to_u32())? } catch {
+                err => fail map_image_error(err, "enforce_image_budget jpeg_encode")
+            }
+            if encoded.len() <= cfg.max_bytes {
+                return BudgetedImage {
+                    base64_size: base64_len(encoded.len()),
+                    bytes: move encoded,
+                    format: "jpeg",
+                    width: nw,
+                    height: nh,
+                    downscaled,
+                }
+            }
+        } else {
+            let encoded = try { image.png_encode(scaled)? } catch {
+                err => fail map_image_error(err, "enforce_image_budget png_encode")
+            }
+            if encoded.len() <= cfg.max_bytes {
+                return BudgetedImage {
+                    base64_size: base64_len(encoded.len()),
+                    bytes: move encoded,
+                    format: "png",
+                    width: nw,
+                    height: nh,
+                    downscaled,
+                }
+            }
+        }
+
+        if target_dim <= 1 && (!cfg.prefer_jpeg || quality <= 30u8) {
+            break
+        }
+        if cfg.prefer_jpeg && quality > 30u8 {
+            quality = if quality > 45u8 { quality - 15u8 } else { 30u8 }
+        }
+        if target_dim > 1 {
+            let next_dim = (target_dim.to_u64() * 3 / 4).to_u32()
+            target_dim = if next_dim >= target_dim { target_dim - 1 } else if next_dim < 1 { 1u32 } else { next_dim }
+        }
+        attempt += 1
+    }
+
+    fail VisionError.BudgetExceeded {
+        msg: "unable to fit image within ${cfg.max_bytes} bytes"
+    }
+}

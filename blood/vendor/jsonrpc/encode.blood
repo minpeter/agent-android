@@ -1,0 +1,588 @@
+/// Direct, single-pass JSON-RPC 2.0 encoders writing straight into `std.bytes.Bytes` or `str`.
+///
+/// Reusing a caller-owned `std.bytes.Bytes` buffer across `*_into` calls eliminates heap
+/// allocations on steady-state encode paths.
+namespace jsonrpc
+
+/// Appends decimal `v` directly into `out`'s spare tail (zero heap allocations, zero stack scratch).
+@inline(always)
+priv fn write_i64_into(v: i64, mut out: std.bytes.Bytes) {
+    out.push_i64(v)
+}
+
+/// Appends decimal `v` (`i32`) directly into `out`'s spare tail.
+@inline(always)
+priv fn write_i32_into(v: i32, mut out: std.bytes.Bytes) {
+    out.push_i64(v.to_i64())
+}
+
+/// Appends `value: T` encoded via `std.Json` directly into `out` without allocating an
+/// intermediate `str`.
+///
+/// Uses a tiny 64-byte stack scratch for small scalar types (`size_of::<T>() <= 16`), a single-pass
+/// direct write into `out`'s existing spare capacity for larger types when `out` has room, and
+/// falls back to exact-size two-pass encoding when `out` must grow.
+pub fn write_json_value_into<T: std.Json>(value: T, mut out: std.bytes.Bytes) {
+    if std.mem.size_of<T>() <= 16u64 {
+        let scratch64: [u8; 64] = [0u8; 64]
+        let need: u64 = 0u64
+        std.Json.to_json(value, mut scratch64, mut need)
+        if need <= 64u64 {
+            if need > 0u64 {
+                out.push_bytes(scratch64[0u64..need])
+            }
+            return
+        }
+        write_json_value_exact<T>(value, need, mut out)
+        return
+    }
+    let base: u64 = out.len()
+    let cap: u64 = out.cap()
+    let spare: u64 = if cap > base { cap - base } else { 0u64 }
+    if spare >= 512u64 {
+        let try_cap: u64 = std.num.min<u64>(spare, 8_192u64)
+        out.resize(base + try_cap, 0u8)
+        let at: u64 = 0u64
+        {
+            let dst: [u8] = out.slice_mut(base, base + try_cap)
+            std.Json.to_json(value, mut dst, mut at)
+        }
+        if at <= try_cap {
+            out.truncate(base + at)
+            return
+        }
+        out.truncate(base)
+        write_json_value_exact<T>(value, at, mut out)
+        return
+    }
+    let scratch: [u8; 512] = [0u8; 512]
+    let need: u64 = 0u64
+    std.Json.to_json(value, mut scratch, mut need)
+    if need <= 512u64 {
+        if need > 0u64 {
+            out.push_bytes(scratch[0u64..need])
+        }
+        return
+    }
+    write_json_value_exact<T>(value, need, mut out)
+}
+
+@cold
+priv fn write_json_value_exact<T: std.Json>(value: T, need: u64, mut out: std.bytes.Bytes) {
+    let base: u64 = out.len()
+    out.resize(base + need, 0u8)
+    let at: u64 = 0u64
+    {
+        let dst: [u8] = out.slice_mut(base, base + need)
+        std.Json.to_json(value, mut dst, mut at)
+    }
+    let wrote: u64 = if at < need { at } else { need }
+    out.truncate(base + wrote)
+}
+
+/// Appends `,"id":<id>}` directly into `out` with zero stack scratch.
+@inline(always)
+priv fn encode_id_suffix_into(id: Id, mut out: std.bytes.Bytes) {
+    match id {
+        Id.Int { value } => {
+            out.push_str(",\"id\":")
+            out.push_i64(value)
+            out.push_byte('}')
+        },
+        Id.Null => out.push_str(",\"id\":null}"),
+        Id.Str { value } => {
+            out.push_str(",\"id\":")
+            std.json.push_str(mut out, value)
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Appends `,"id":<id_view>}` directly into `out` with zero stack scratch or escape scanning.
+@inline(always)
+priv fn encode_id_view_suffix_into(id: IdView, mut out: std.bytes.Bytes) {
+    match id {
+        IdView.Int { value } => {
+            out.push_str(",\"id\":")
+            out.push_i64(value)
+            out.push_byte('}')
+        },
+        IdView.Null => out.push_str(",\"id\":null}"),
+        IdView.RawStr { raw } => {
+            out.push_str(",\"id\":\"")
+            out.push_bytes(raw)
+            out.push_str("\"}")
+        },
+    }
+}
+
+@inline
+priv fn id_encoded_len(id: Id) -> u64 {
+    match id {
+        Id.Int { value } => std.text.i64_len(value),
+        Id.Str { value } => std.json.str_encoded_len(value),
+        Id.Null => 4u64,
+    }
+}
+
+@inline
+priv fn request_encoded_cap(req: Request) -> u64 {
+    // {"jsonrpc":"2.0","method":<m>[,"params":<p>],"id":<id>}
+    let base: u64 = 34u64 + std.json.str_encoded_len(req.method) + id_encoded_len(req.id)
+    match req.params {
+        .Some(p) => base + 10u64 + p.len(),
+        .None => base,
+    }
+}
+
+@inline
+priv fn notification_encoded_cap(note: Notification) -> u64 {
+    // {"jsonrpc":"2.0","method":<m>[,"params":<p>]}
+    let base: u64 = 28u64 + std.json.str_encoded_len(note.method)
+    match note.params {
+        .Some(p) => base + 10u64 + p.len(),
+        .None => base,
+    }
+}
+
+@inline
+priv fn response_encoded_cap(resp: Response) -> u64 {
+    let id_len: u64 = id_encoded_len(resp.id)
+    match resp.outcome {
+        Outcome.Result { raw } => 34u64 + raw.len() + id_len,
+        Outcome.Error { error } => {
+            let data_len: u64 = match error.data {
+                .Some(d) => 8u64 + d.len(),
+                .None => 0u64,
+            }
+            54u64 + std.text.i64_len(error.code.to_i64()) + std.json.str_encoded_len(error.message) + data_len + id_len
+        },
+    }
+}
+
+/// Appends a JSON-RPC 2.0 `Id` as JSON into `out`.
+@inline
+pub fn encode_id_into(id: Id, mut out: std.bytes.Bytes) {
+    match id {
+        Id.Int { value } => write_i64_into(value, mut out),
+        Id.Str { value } => std.json.push_str(mut out, value),
+        Id.Null => out.push_str("null"),
+    }
+}
+
+/// Appends a borrowed `IdView` as JSON into `out` with zero escape scanning or allocations.
+@inline
+pub fn encode_id_view_into(id: IdView, mut out: std.bytes.Bytes) {
+    match id {
+        IdView.Int { value } => write_i64_into(value, mut out),
+        IdView.RawStr { raw } => {
+            out.push_byte('"')
+            out.push_bytes(raw)
+            out.push_byte('"')
+        },
+        IdView.Null => out.push_str("null"),
+    }
+}
+
+/// Appends a JSON-RPC 2.0 `RpcError` object (`{"code":...,"message":...[,"data":...]}`) into `out`.
+pub fn encode_rpc_error_object_into(err: RpcError, mut out: std.bytes.Bytes) {
+    out.push_str("{\"code\":")
+    write_i32_into(err.code, mut out)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, err.message)
+    match err.data {
+        .Some(raw) => {
+            out.push_str(",\"data\":")
+            let ok: bool = try {
+                validate_json_value_bytes(raw)?
+                true
+            } catch {
+                Error { .. } => false,
+            }
+            if ok {
+                out.push_str(raw)
+            } else {
+                out.push_str("null")
+            }
+        },
+        .None => (),
+    }
+    out.push_byte('}')
+}
+
+/// Appends a JSON-RPC 2.0 Request with no `params` into `out`.
+@inline
+pub fn encode_request_no_params_into(id: Id, method: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends a JSON-RPC 2.0 Request with typed `params: P` into `out`.
+///
+/// Validates that `params` encodes as a JSON array or object (Section 4.2); rolls `out` back to
+/// its starting length on failure.
+pub fn encode_request_typed_into<P: std.Json>(
+    id: Id,
+    method: str,
+    params: P,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let start: u64 = out.len()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    let p_start: u64 = out.len()
+    write_json_value_into<P>(params, mut out)
+    let p_len: u64 = out.len() - p_start
+    let valid_struct: bool = p_len >= 2u64
+        && ((out.byte(p_start) == '[' && out.byte(p_start + p_len - 1u64) == ']')
+            || (out.byte(p_start) == '{' && out.byte(p_start + p_len - 1u64) == '}'))
+    if !valid_struct {
+        out.truncate(start)
+        fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "params must encode as a JSON array or object", data: .None, at: 0u64 }
+    }
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends a JSON-RPC 2.0 Request with optional validated raw JSON `params` into `out`.
+pub fn encode_request_raw_into(
+    id: Id,
+    method: str,
+    params_json: Option<str>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match params_json {
+        .None => encode_request_no_params_into(id, method, mut out),
+        .Some(raw) => {
+            validate_params_bytes(raw)?
+            out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+            std.json.push_str(mut out, method)
+            out.push_str(",\"params\":")
+            out.push_str(raw)
+            encode_id_suffix_into(id, mut out)
+        },
+    }
+}
+
+/// Appends an owned `Request` as compact JSON into `out`.
+pub fn encode_request_into(req: Request, mut out: std.bytes.Bytes) fails { Error } {
+    encode_request_raw_into(req.id, req.method, req.params, mut out)?
+}
+
+/// Encodes an owned `Request` as a compact JSON string with exact pre-sized capacity.
+pub fn encode_request(req: Request) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(request_encoded_cap(req))
+    encode_request_into(req, mut out)?
+    bytes_into_valid_str(move out)
+}
+
+/// Appends a JSON-RPC 2.0 Notification with no `params` into `out`.
+@inline
+pub fn encode_notification_no_params_into(method: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_byte('}')
+}
+
+/// Appends a JSON-RPC 2.0 Notification with typed `params: P` into `out`.
+pub fn encode_notification_typed_into<P: std.Json>(
+    method: str,
+    params: P,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let start: u64 = out.len()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    let p_start: u64 = out.len()
+    write_json_value_into<P>(params, mut out)
+    let p_len: u64 = out.len() - p_start
+    let valid_struct: bool = p_len >= 2u64
+        && ((out.byte(p_start) == '[' && out.byte(p_start + p_len - 1u64) == ']')
+            || (out.byte(p_start) == '{' && out.byte(p_start + p_len - 1u64) == '}'))
+    if !valid_struct {
+        out.truncate(start)
+        fail Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "params must encode as a JSON array or object", data: .None, at: 0u64 }
+    }
+    out.push_byte('}')
+}
+
+/// Appends a JSON-RPC 2.0 Notification with optional validated raw JSON `params` into `out`.
+pub fn encode_notification_raw_into(
+    method: str,
+    params_json: Option<str>,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    match params_json {
+        .None => encode_notification_no_params_into(method, mut out),
+        .Some(raw) => {
+            validate_params_bytes(raw)?
+            out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+            std.json.push_str(mut out, method)
+            out.push_str(",\"params\":")
+            out.push_str(raw)
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Appends an owned `Notification` as compact JSON into `out`.
+pub fn encode_notification_into(note: Notification, mut out: std.bytes.Bytes) fails { Error } {
+    encode_notification_raw_into(note.method, note.params, mut out)?
+}
+
+/// Encodes an owned `Notification` as a compact JSON string with exact pre-sized capacity.
+pub fn encode_notification(note: Notification) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(notification_encoded_cap(note))
+    encode_notification_into(note, mut out)?
+    bytes_into_valid_str(move out)
+}
+
+priv fn payload_limit_error() -> Error {
+    Error { kind: .PayloadTooLarge, code: ERR_INVALID_REQUEST, message: "batch exceeds maximum payload size", data: .None, at: 0u64 }
+}
+
+priv fn invalid_params_struct_error() -> Error {
+    Error { kind: .InvalidParams, code: ERR_INVALID_PARAMS, message: "params must encode as a JSON array or object", data: .None, at: 0u64 }
+}
+
+/// Writes the shared capped typed-params prefix for a JSON-RPC 2.0 Request or Notification into
+/// `out`. Budget, opening delimiter (`[`/`{`), and the trailing delimiter for `params` `<= 512`
+/// bytes are validated before appending; for a `> 512`-byte payload the trailing delimiter is
+/// checked after writing into `out`, which may grow capacity before truncating back to its prior
+/// length on `InvalidParams` (see `encode_request_typed_capped_into` and
+/// `encode_notification_typed_capped_into`).
+priv fn encode_typed_capped_prefix_into<P: std.Json>(
+    fixed_overhead: u64,
+    method: str,
+    params: P,
+    sep: bool,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let extra: u64 = if sep { 1u64 } else { 0u64 }
+    let overhead: u64 = std.u64.saturating_add(std.u64.saturating_add(fixed_overhead, std.json.str_encoded_len(method)), extra)
+    if overhead > max_bytes {
+        fail payload_limit_error()
+    }
+    if max_bytes - overhead < 2u64 {
+        fail payload_limit_error()
+    }
+    let max_params: u64 = max_bytes - overhead
+    let scratch: [u8; 512] = [0u8; 512]
+    let need: u64 = 0u64
+    std.Json.to_json(params, mut scratch, mut need)
+    let first: u8 = scratch[0]
+    if first != '[' && first != '{' {
+        fail invalid_params_struct_error()
+    }
+    if need > max_params {
+        fail payload_limit_error()
+    }
+    let small: bool = need <= 512u64
+    if small {
+        let last: u8 = scratch[need - 1u64]
+        if !((first == '[' && last == ']') || (first == '{' && last == '}')) {
+            fail invalid_params_struct_error()
+        }
+    }
+    let start: u64 = out.len()
+    if sep {
+        out.push_byte(',')
+    }
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    if small {
+        if need > 0u64 {
+            out.push_bytes(scratch[0u64..need])
+        }
+    } else {
+        write_json_value_exact<P>(params, need, mut out)
+        let last: u8 = out.byte(out.len() - 1u64)
+        if !((first == '[' && last == ']') || (first == '{' && last == '}')) {
+            out.truncate(start)
+            fail invalid_params_struct_error()
+        }
+    }
+}
+
+/// Appends a JSON-RPC 2.0 Request with typed `params: P` into `out` only if the separator, item,
+/// and batch bounds fit within `max_bytes` added bytes. On failure `out`'s bytes and length are
+/// unchanged; capacity is never grown on `PayloadTooLarge` (or on `InvalidParams` when `params` is
+/// `<= 512` bytes or does not start with `[`/`{`), while a `> 512`-byte payload failing the
+/// trailing-delimiter check may grow `out`'s capacity before truncating back to its prior length.
+priv fn encode_request_typed_capped_into<P: std.Json>(
+    id: Id,
+    method: str,
+    params: P,
+    sep: bool,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    encode_typed_capped_prefix_into<P>(std.u64.saturating_add(43u64, id_encoded_len(id)), method, params, sep, max_bytes, mut out)?
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends a parameterless JSON-RPC 2.0 Request into `out` only when the separator and item fit
+/// within `max_bytes` added bytes, without touching `out` on failure.
+priv fn encode_request_no_params_capped_into(
+    id: Id,
+    method: str,
+    sep: bool,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let extra: u64 = if sep { 1u64 } else { 0u64 }
+    let need: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(33u64, std.json.str_encoded_len(method)),
+        std.u64.saturating_add(id_encoded_len(id), extra),
+    )
+    if need > max_bytes {
+        fail payload_limit_error()
+    }
+    if sep {
+        out.push_byte(',')
+    }
+    encode_request_no_params_into(id, method, mut out)
+}
+
+/// Appends a JSON-RPC 2.0 Notification with typed `params: P` into `out` only if the separator,
+/// item, and batch bounds fit within `max_bytes` added bytes. On failure `out`'s bytes and length
+/// are unchanged; capacity is never grown on `PayloadTooLarge` (or on `InvalidParams` when
+/// `params` is `<= 512` bytes or does not start with `[`/`{`), while a `> 512`-byte payload failing
+/// the trailing-delimiter check may grow `out`'s capacity before truncating back to its prior
+/// length.
+priv fn encode_notification_typed_capped_into<P: std.Json>(
+    method: str,
+    params: P,
+    sep: bool,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    encode_typed_capped_prefix_into<P>(37u64, method, params, sep, max_bytes, mut out)?
+    out.push_byte('}')
+}
+
+/// Appends a parameterless JSON-RPC 2.0 Notification into `out` only when the separator and item
+/// fit within `max_bytes` added bytes, without touching `out` on failure.
+priv fn encode_notification_no_params_capped_into(
+    method: str,
+    sep: bool,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let extra: u64 = if sep { 1u64 } else { 0u64 }
+    let need: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(27u64, std.json.str_encoded_len(method)),
+        extra,
+    )
+    if need > max_bytes {
+        fail payload_limit_error()
+    }
+    if sep {
+        out.push_byte(',')
+    }
+    encode_notification_no_params_into(method, mut out)
+}
+
+/// Appends a successful JSON-RPC 2.0 Response carrying typed `result: R` directly into `out`.
+pub fn encode_result_into<R: std.Json>(id: Id, result: R, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":")
+    write_json_value_into<R>(result, mut out)
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends a successful JSON-RPC 2.0 Response carrying `result: null` into `out`.
+@inline
+pub fn encode_result_null_into(id: Id, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":null,\"id\":")
+    encode_id_into(id, mut out)
+    out.push_byte('}')
+}
+
+/// Appends a successful JSON-RPC 2.0 Response carrying validated raw JSON `result_json` into `out`.
+pub fn encode_result_raw_into(id: Id, result_json: str, mut out: std.bytes.Bytes) fails { Error } {
+    validate_json_value_bytes(result_json)?
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":")
+    out.push_str(result_json)
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends an error JSON-RPC 2.0 Response into `out`.
+pub fn encode_error_into(id: Id, err: RpcError, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
+    encode_rpc_error_object_into(err, mut out)
+    encode_id_suffix_into(id, mut out)
+}
+
+/// Appends an error JSON-RPC 2.0 Response using a borrowed `IdView` directly into `out`.
+pub fn encode_error_view_into(id: IdView, err: RpcError, mut out: std.bytes.Bytes) {
+    out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
+    encode_rpc_error_object_into(err, mut out)
+    encode_id_view_suffix_into(id, mut out)
+}
+
+/// Appends an owned `Response` as compact JSON into `out`.
+pub fn encode_response_into(resp: Response, mut out: std.bytes.Bytes) fails { Error } {
+    match resp.outcome {
+        Outcome.Result { raw } => encode_result_raw_into(resp.id, raw, mut out)?,
+        Outcome.Error { error } => encode_error_into(resp.id, error, mut out),
+    }
+}
+
+/// Encodes an owned `Response` as a compact JSON string with exact pre-sized capacity.
+pub fn encode_response(resp: Response) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(response_encoded_cap(resp))
+    encode_response_into(resp, mut out)?
+    bytes_into_valid_str(move out)
+}
+
+/// Appends a bidirectional `Message` as compact JSON into `out`.
+pub fn encode_message_into(msg: Message, mut out: std.bytes.Bytes) fails { Error } {
+    match msg {
+        Message.Request { request } => encode_request_into(request, mut out)?,
+        Message.Notification { notification } => encode_notification_into(notification, mut out)?,
+        Message.Response { response } => encode_response_into(response, mut out)?,
+    }
+}
+
+/// Encodes a bidirectional `Message` as a compact JSON string with exact pre-sized capacity.
+pub fn encode_message(msg: Message) -> str fails { Error } {
+    match msg {
+        Message.Request { request } => encode_request(request)?,
+        Message.Notification { notification } => encode_notification(notification)?,
+        Message.Response { response } => encode_response(response)?,
+    }
+}
+
+/// Appends a non-empty batch of owned `Response` values as a JSON array into `out`.
+pub fn encode_response_batch_into(responses: [Response], mut out: std.bytes.Bytes) fails { Error } {
+    if responses.len() == 0u64 {
+        fail Error { kind: .BatchEmpty, code: ERR_INVALID_REQUEST, message: "cannot encode empty response batch", data: .None, at: 0u64 }
+    }
+    let start: u64 = out.len()
+    out.push_byte('[')
+    for i in 0u64..responses.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let ok: bool = try {
+            encode_response_into(responses[i], mut out)?
+            true
+        } catch {
+            Error { kind, code, message, data, at } => {
+                out.truncate(start)
+                fail Error { kind, code, message, data, at }
+            },
+        }
+        let _ = ok
+    }
+    out.push_byte(']')
+}
+
+@inline
+priv fn bytes_into_valid_str(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}

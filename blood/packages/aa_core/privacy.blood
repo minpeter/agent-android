@@ -1,0 +1,871 @@
+/// Deterministic PII detection, validation (Luhn, ISO 7064 IBAN, Korean RRN),
+/// text redaction, and UI element/bounding-box collection for `aa_vision.mask_png_regions`.
+namespace aa_core;
+
+@derive(Copy, Eq, Show)
+pub enum PiiCategory {
+    Credentials
+    Card
+    Iban
+    KoreanRrn
+    Phone
+    Email
+    AuthCode
+    SecretToken
+    PersonName
+    Address
+    BankAccount
+    GovernmentId
+}
+
+pub fn PiiCategory.token(c: PiiCategory) -> str {
+    match c {
+        .Credentials => "CREDENTIAL",
+        .Card => "CARD",
+        .Iban => "IBAN",
+        .KoreanRrn => "KR_RRN",
+        .Phone => "PHONE",
+        .Email => "EMAIL",
+        .AuthCode => "OTP",
+        .SecretToken => "SECRET",
+        .PersonName => "NAME",
+        .Address => "ADDRESS",
+        .BankAccount => "BANK_ACCOUNT",
+        .GovernmentId => "GOV_ID",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RedactionMode {
+    Irreversible
+    Pseudonymized
+}
+
+@derive(Copy, Eq, Show)
+pub struct PiiSpan {
+    pub start: u64
+    pub end: u64
+    pub category: PiiCategory
+    pub priority: u8
+}
+
+priv fn is_zero_width_cp(cp: u32) -> bool {
+    cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0x00ADu32
+        || cp == 0x2060u32
+        || cp == 0xFEFFu32
+}
+
+priv fn normalize_compat_cp(cp: u32) -> u32 {
+    // Fullwidth ASCII variants U+FF01..U+FF5E -> ASCII 0x21..0x7E
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        return cp - 0xFEE0u32
+    }
+    // Ideographic space U+3000 -> ASCII space
+    if cp == 0x3000u32 {
+        return 0x20u32
+    }
+    cp
+}
+
+/// Strip zero-width & soft-hyphen obfuscation chars (`\u{200B}`, `\u{200C}`, `\u{200D}`,
+/// `\u{00AD}`, `\u{2060}`, `\u{FEFF}`) and normalize fullwidth ASCII characters before matching.
+pub fn normalize_for_matching(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    for cp in input.chars() {
+        if is_zero_width_cp(cp) { continue }
+        push_utf8_char(mut out, normalize_compat_cp(cp))
+    }
+    out.into_str_lossy()
+}
+
+priv struct NormWithMap {
+    norm: str
+    starts: Vec<u64>
+    ends: Vec<u64>
+}
+
+priv fn utf8_char_len(cp: u32) -> u64 {
+    if cp < 0x80u32 { 1u64 }
+    else if cp < 0x800u32 { 2u64 }
+    else if cp < 0x10000u32 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn normalize_with_orig_map(input: str) -> NormWithMap {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let starts: Vec<u64> = Vec.with_capacity(input.len())
+    let ends: Vec<u64> = Vec.with_capacity(input.len())
+    let pos: u64 = 0
+    for cp in input.chars() {
+        let orig_len = utf8_char_len(cp)
+        let orig_start = pos
+        let orig_end = pos + orig_len
+        pos = orig_end
+        if is_zero_width_cp(cp) { continue }
+        let ncp = normalize_compat_cp(cp)
+        let before = out.len()
+        push_utf8_char(mut out, ncp)
+        let added = out.len() - before
+        for _ in 0u64..added {
+            starts.push(orig_start)
+            ends.push(orig_end)
+        }
+    }
+    NormWithMap {
+        norm: out.into_str_lossy(),
+        starts: move starts,
+        ends: move ends,
+    }
+}
+
+/// Validate a 12-19 digit payment card number with Luhn mod-10.
+pub fn luhn_valid(digits: str) -> bool {
+    let bs: [u8] = digits
+    let ds: Vec<u32> = []
+    for b in bs {
+        if is_ascii_digit(b) {
+            ds.push((b - '0').to_u32())
+        }
+    }
+    let n = ds.len()
+    if n < 12 || n > 19 { return false }
+    let sum: u32 = 0
+    let dbl = false
+    let i = n
+    while i > 0 {
+        i -= 1
+        let v = ds[i]
+        if dbl {
+            v = v * 2u32
+            if v > 9u32 { v = v - 9u32 }
+        }
+        sum += v
+        dbl = !dbl
+    }
+    (sum % 10u32) == 0u32
+}
+
+/// Validate an IBAN via ISO 7064 mod-97-10 (`remainder == 1`).
+pub fn iban_valid(candidate: str) -> bool {
+    let bs: [u8] = candidate
+    let cleaned: Vec<u8> = []
+    for b in bs {
+        if is_ascii_digit(b) {
+            cleaned.push(b)
+        } else if b >= 'a' && b <= 'z' {
+            cleaned.push(b - 32u8)
+        } else if b >= 'A' && b <= 'Z' {
+            cleaned.push(b)
+        }
+    }
+    let n = cleaned.len()
+    if n < 15 || n > 34 { return false }
+    if !(cleaned[0] >= 'A' && cleaned[0] <= 'Z') { return false }
+    if !(cleaned[1] >= 'A' && cleaned[1] <= 'Z') { return false }
+    if !is_ascii_digit(cleaned[2]) || !is_ascii_digit(cleaned[3]) { return false }
+
+    let rem: u32 = 0
+    // Feed cleaned[4..n] then cleaned[0..4]
+    for step in 0u64..n {
+        let idx = if step + 4 < n { step + 4 } else { step + 4 - n }
+        let c = cleaned[idx]
+        if is_ascii_digit(c) {
+            rem = (rem * 10u32 + (c - '0').to_u32()) % 97u32
+        } else if c >= 'A' && c <= 'Z' {
+            let val = (c - 'A').to_u32() + 10u32
+            rem = (rem * 100u32 + val) % 97u32
+        } else {
+            return false
+        }
+    }
+    rem == 1u32
+}
+
+/// Validate a Korean Resident Registration Number (`YYMMDD-[1-8]XXXXXX`) date & gender fields.
+pub fn korean_rrn_valid(candidate: str) -> bool {
+    let bs: [u8] = candidate
+    let ds: Vec<u32> = []
+    for b in bs {
+        if is_ascii_digit(b) {
+            ds.push((b - '0').to_u32())
+        }
+    }
+    if ds.len() != 13 { return false }
+    let month = ds[2] * 10u32 + ds[3]
+    let day = ds[4] * 10u32 + ds[5]
+    let gender = ds[6]
+    month >= 1u32 && month <= 12u32 && day >= 1u32 && day <= 31u32 && gender >= 1u32 && gender <= 8u32
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_'
+}
+
+priv fn is_email_local_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+}
+
+priv fn is_email_domain_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '-'
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+priv fn is_bearer_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '~' || b == '+' || b == '/' || b == '='
+}
+
+priv fn scan_emails(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == '@' && i > 0 && i + 3 < n {
+            let l = i
+            while l > 0 && is_email_local_byte(bs[l - 1]) { l -= 1 }
+            // Trim leading dots
+            while l < i && bs[l] == '.' { l += 1 }
+            let r = i + 1
+            while r < n && is_email_domain_byte(bs[r]) { r += 1 }
+            // Trim trailing dots/hyphens
+            while r > i + 1 && (bs[r - 1] == '.' || bs[r - 1] == '-') { r -= 1 }
+            if l < i && r > i + 3 {
+                // Verify domain has a dot and TLD of 2..=24 ASCII letters
+                let last_dot: u64 = 0
+                let has_dot = false
+                for k in (i + 1)..r {
+                    if bs[k] == '.' {
+                        last_dot = k
+                        has_dot = true
+                    }
+                }
+                if has_dot && last_dot > i + 1 {
+                    let tld_len = r - (last_dot + 1)
+                    if tld_len >= 2 && tld_len <= 24 {
+                        let tld_ok = true
+                        for k in (last_dot + 1)..r {
+                            if !is_ascii_alpha(bs[k]) { tld_ok = false; break }
+                        }
+                        if tld_ok {
+                            spans.push(PiiSpan { start: l, end: r, category: .Email, priority: 2u8 })
+                            i = r
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn scan_korean_rrns(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    if n < 14 { return }
+    let i: u64 = 0
+    while i + 14 <= n {
+        let left_ok = i == 0 || !is_word_byte(bs[i - 1])
+        let right_ok = (i + 14 == n) || !is_word_byte(bs[i + 14])
+        if left_ok && right_ok && bs[i + 6] == '-' && bs[i + 7] >= '1' && bs[i + 7] <= '8' {
+            let ok = true
+            for k in 0u64..6u64 {
+                if !is_ascii_digit(bs[i + k]) { ok = false; break }
+            }
+            if ok {
+                for k in 7u64..14u64 {
+                    if !is_ascii_digit(bs[i + k]) { ok = false; break }
+                }
+            }
+            if ok {
+                let cand = slice_str(bs, i, i + 14)
+                if korean_rrn_valid(cand) {
+                    spans.push(PiiSpan { start: i, end: i + 14, category: .KoreanRrn, priority: 3u8 })
+                    i += 14
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn is_iban_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn scan_ibans(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0
+    while i + 15 <= n {
+        let left_ok = i == 0 || !is_word_byte(bs[i - 1])
+        if left_ok
+            && bs[i] >= 'A' && bs[i] <= 'Z'
+            && bs[i + 1] >= 'A' && bs[i + 1] <= 'Z'
+            && is_ascii_digit(bs[i + 2])
+            && is_ascii_digit(bs[i + 3])
+        {
+            let r = i + 4
+            let alnum_count: u64 = 4
+            let end_candidates: Vec<u64> = []
+            while r < n && alnum_count <= 34 {
+                if is_iban_byte(bs[r]) {
+                    alnum_count += 1
+                    r += 1
+                } else if bs[r] == ' ' && r + 1 < n && is_iban_byte(bs[r + 1]) {
+                    if alnum_count >= 15 && alnum_count <= 34 {
+                        end_candidates.push(r)
+                    }
+                    r += 1
+                } else {
+                    break
+                }
+            }
+            while r > i && bs[r - 1] == ' ' { r -= 1 }
+            let right_ok = r == n || !is_word_byte(bs[r])
+            if right_ok && alnum_count >= 15 && alnum_count <= 34 {
+                end_candidates.push(r)
+            }
+            let matched_end: u64 = 0
+            let k = end_candidates.len()
+            while k > 0 {
+                k -= 1
+                let cand_end = end_candidates[k]
+                let cand = slice_str(bs, i, cand_end)
+                if iban_valid(cand) {
+                    matched_end = cand_end
+                    break
+                }
+            }
+            if matched_end > i {
+                spans.push(PiiSpan { start: i, end: matched_end, category: .Iban, priority: 3u8 })
+                i = matched_end
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn match_prefix_at(bs: [u8], pos: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    if pos + lbs.len > bs.len { return false }
+    for k in 0u64..lbs.len {
+        if bs[pos + k] != lbs[k] { return false }
+    }
+    true
+}
+
+priv fn match_prefix_ci_at(bs: [u8], pos: u64, lit_lower: str) -> bool {
+    let lbs: [u8] = lit_lower
+    if pos + lbs.len > bs.len { return false }
+    for k in 0u64..lbs.len {
+        let c = bs[pos + k]
+        let cl = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if cl != lbs[k] { return false }
+    }
+    true
+}
+
+priv fn scan_secret_tokens(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        let left_ok = i == 0 || !is_word_byte(bs[i - 1])
+        if !left_ok { i += 1; continue }
+
+        // Prefix-based high-confidence secret tokens
+        if match_prefix_at(bs, i, "sk-")
+            || match_prefix_at(bs, i, "ghp_")
+            || match_prefix_at(bs, i, "gho_")
+            || match_prefix_at(bs, i, "ghu_")
+            || match_prefix_at(bs, i, "ghs_")
+            || match_prefix_at(bs, i, "ghr_")
+            || match_prefix_at(bs, i, "github_pat_")
+            || match_prefix_at(bs, i, "AKIA")
+            || match_prefix_at(bs, i, "ASIA")
+            || match_prefix_at(bs, i, "xoxb-")
+            || match_prefix_at(bs, i, "xoxp-")
+            || match_prefix_at(bs, i, "xoxa-")
+            || match_prefix_at(bs, i, "xoxr-")
+            || match_prefix_at(bs, i, "xoxs-")
+        {
+            let r = i
+            while r < n && is_token_byte(bs[r]) { r += 1 }
+            let len = r - i
+            let min_len: u64 = if match_prefix_at(bs, i, "AKIA") || match_prefix_at(bs, i, "ASIA") {
+                20u64
+            } else if match_prefix_at(bs, i, "xox") {
+                15u64
+            } else {
+                19u64
+            }
+            if len >= min_len {
+                spans.push(PiiSpan { start: i, end: r, category: .SecretToken, priority: 3u8 })
+                i = r
+                continue
+            }
+        }
+
+        // JWT: eyJ<b64>.eyJ<b64>.<b64>
+        if match_prefix_at(bs, i, "eyJ") {
+            let r = i
+            let dots: u64 = 0
+            while r < n && (is_token_byte(bs[r]) || bs[r] == '.') {
+                if bs[r] == '.' { dots += 1 }
+                r += 1
+            }
+            if dots == 2 && r - i >= 24 {
+                spans.push(PiiSpan { start: i, end: r, category: .SecretToken, priority: 3u8 })
+                i = r
+                continue
+            }
+        }
+
+        // Bearer <token>
+        if match_prefix_ci_at(bs, i, "bearer ") {
+            let p = i + 7
+            while p < n && bs[p] == ' ' { p += 1 }
+            let r = p
+            while r < n && is_bearer_byte(bs[r]) { r += 1 }
+            if r - p >= 12 {
+                spans.push(PiiSpan { start: i, end: r, category: .SecretToken, priority: 3u8 })
+                i = r
+                continue
+            }
+        }
+
+        // Key-value secrets: api_key=..., access_token:..., secret_key=..., auth_token=...
+        let kv_len: u64 = 0
+        if match_prefix_ci_at(bs, i, "access_token") { kv_len = 12 }
+        else if match_prefix_ci_at(bs, i, "access-token") { kv_len = 12 }
+        else if match_prefix_ci_at(bs, i, "auth_token") { kv_len = 10 }
+        else if match_prefix_ci_at(bs, i, "auth-token") { kv_len = 10 }
+        else if match_prefix_ci_at(bs, i, "secret_key") { kv_len = 10 }
+        else if match_prefix_ci_at(bs, i, "secret-key") { kv_len = 10 }
+        else if match_prefix_ci_at(bs, i, "api_key") { kv_len = 7 }
+        else if match_prefix_ci_at(bs, i, "api-key") { kv_len = 7 }
+        else if match_prefix_ci_at(bs, i, "apikey") { kv_len = 6 }
+
+        if kv_len > 0 {
+            let p = i + kv_len
+            while p < n && (bs[p] == ' ' || bs[p] == '\t') { p += 1 }
+            if p < n && (bs[p] == '=' || bs[p] == ':') {
+                p += 1
+                while p < n && (bs[p] == ' ' || bs[p] == '\t') { p += 1 }
+                if p < n && (bs[p] == '"' || bs[p] == '\'') { p += 1 }
+                let val_start = p
+                while p < n && is_bearer_byte(bs[p]) { p += 1 }
+                if p - val_start >= 12 {
+                    spans.push(PiiSpan { start: val_start, end: p, category: .SecretToken, priority: 2u8 })
+                    i = p
+                    continue
+                }
+            }
+        }
+
+        i += 1
+    }
+}
+
+priv fn scan_cards(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        let left_ok = i == 0 || !is_word_byte(bs[i - 1])
+        if left_ok && is_ascii_digit(bs[i]) {
+            let r = i
+            let digits: u64 = 0
+            while r < n && digits < 19 {
+                if is_ascii_digit(bs[r]) {
+                    digits += 1
+                    r += 1
+                } else if (bs[r] == ' ' || bs[r] == '-') && r + 1 < n && is_ascii_digit(bs[r + 1]) {
+                    r += 1
+                } else {
+                    break
+                }
+            }
+            while r > i && !is_ascii_digit(bs[r - 1]) { r -= 1 }
+            let right_ok = r == n || !is_word_byte(bs[r])
+            if right_ok && digits >= 13 && digits <= 19 {
+                let cand = slice_str(bs, i, r)
+                if luhn_valid(cand) {
+                    spans.push(PiiSpan { start: i, end: r, category: .Card, priority: 2u8 })
+                    i = r
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn scan_phones(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        let left_ok = i == 0 || !is_ascii_alnum(bs[i - 1])
+        if !left_ok { i += 1; continue }
+
+        // Korean mobile / landline: 010-XXXX-XXXX, 02-XXX-XXXX, 031-XXX-XXXX
+        if bs[i] == '0' && i + 9 <= n {
+            let prefix_len: u64 = 0
+            if match_prefix_at(bs, i, "010")
+                || match_prefix_at(bs, i, "011")
+                || match_prefix_at(bs, i, "016")
+                || match_prefix_at(bs, i, "017")
+                || match_prefix_at(bs, i, "018")
+                || match_prefix_at(bs, i, "019")
+            {
+                prefix_len = 3
+            } else if match_prefix_at(bs, i, "02") && (bs[i + 2] == '-' || bs[i + 2] == ' ') {
+                prefix_len = 2
+            } else if i + 3 < n && bs[i + 1] >= '3' && bs[i + 1] <= '6' && is_ascii_digit(bs[i + 2]) && (bs[i + 3] == '-' || bs[i + 3] == ' ') {
+                prefix_len = 3
+            }
+
+            if prefix_len > 0 {
+                let p = i + prefix_len
+                let has_sep = false
+                if p < n && (bs[p] == '-' || bs[p] == ' ') {
+                    has_sep = true
+                    p += 1
+                }
+                let mid_start = p
+                while p < n && is_ascii_digit(bs[p]) && (p - mid_start) < 4 { p += 1 }
+                let mid_len = p - mid_start
+                if mid_len == 3 || mid_len == 4 {
+                    if p < n && (bs[p] == '-' || bs[p] == ' ') {
+                        has_sep = true
+                        p += 1
+                    }
+                    let tail_start = p
+                    while p < n && is_ascii_digit(bs[p]) && (p - tail_start) < 4 { p += 1 }
+                    let tail_len = p - tail_start
+                    let right_ok = p == n || !is_ascii_digit(bs[p])
+                    if tail_len == 4 && right_ok && (has_sep || prefix_len == 3) {
+                        spans.push(PiiSpan { start: i, end: p, category: .Phone, priority: 2u8 })
+                        i = p
+                        continue
+                    }
+                }
+            }
+        }
+
+        // E.164 international: +<cc>[- ]<digits>[- ]<digits>... (10..=15 digits total with at least one sep or 11+ digits)
+        if bs[i] == '+' && i + 1 < n && bs[i + 1] >= '1' && bs[i + 1] <= '9' {
+            let p = i + 1
+            let digits: u64 = 0
+            let seps: u64 = 0
+            while p < n && digits < 15 {
+                if is_ascii_digit(bs[p]) {
+                    digits += 1
+                    p += 1
+                } else if (bs[p] == '-' || bs[p] == ' ' || bs[p] == '.' || bs[p] == '(' || bs[p] == ')') && p + 1 < n {
+                    seps += 1
+                    p += 1
+                } else {
+                    break
+                }
+            }
+            while p > i && !is_ascii_digit(bs[p - 1]) { p -= 1 }
+            let right_ok = p == n || !is_ascii_alnum(bs[p])
+            if right_ok && digits >= 10 && digits <= 15 && (seps > 0 || digits >= 11) {
+                spans.push(PiiSpan { start: i, end: p, category: .Phone, priority: 2u8 })
+                i = p
+                continue
+            }
+        }
+
+        i += 1
+    }
+}
+
+priv fn scan_otps(bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let keywords: [str; 6] = [
+        "인증번호",
+        "보안코드",
+        "verification code",
+        "passcode",
+        "otp",
+        "pin",
+    ]
+    let i: u64 = 0
+    while i < n {
+        let matched_len: u64 = 0
+        for kw in keywords {
+            let kw_bs: [u8] = kw
+            let is_ascii_kw = kw_bs.len > 0 && kw_bs[0] < 128u8
+            let left_ok = !is_ascii_kw || i == 0 || !is_word_byte(bs[i - 1])
+            if left_ok && match_prefix_ci_at(bs, i, kw) {
+                let after = i + kw_bs.len
+                let right_ok = !is_ascii_kw || after == n || !is_word_byte(bs[after])
+                if right_ok {
+                    matched_len = kw_bs.len
+                    break
+                }
+            }
+        }
+        if matched_len > 0 {
+            let p = i + matched_len
+            // Skip spaces, colons, hyphens, Korean particles/brackets up to 16 bytes
+            let limit = if p + 16 < n { p + 16 } else { n }
+            while p < limit && !is_ascii_digit(bs[p]) {
+                if bs[p] == '\n' || bs[p] == '\r' { break }
+                p += 1
+            }
+            if p < n && is_ascii_digit(bs[p]) {
+                let d_start = p
+                while p < n && is_ascii_digit(bs[p]) { p += 1 }
+                let d_len = p - d_start
+                let right_ok = p == n || !is_ascii_alnum(bs[p])
+                if d_len >= 4 && d_len <= 8 && right_ok {
+                    spans.push(PiiSpan { start: d_start, end: p, category: .AuthCode, priority: 2u8 })
+                    i = p
+                    continue
+                }
+            }
+            i += matched_len
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn resolve_overlapping_spans(move raw: Vec<PiiSpan>) -> Vec<PiiSpan> {
+    if raw.len() <= 1 { return move raw }
+    // Sort by priority desc, span length desc, start asc
+    raw.sort_by({ (a: PiiSpan, b: PiiSpan) -> std.Ordering =>
+        if a.priority > b.priority { .Less }
+        else if a.priority < b.priority { .Greater }
+        else {
+            let la = a.end - a.start
+            let lb = b.end - b.start
+            if la > lb { .Less }
+            else if la < lb { .Greater }
+            else if a.start < b.start { .Less }
+            else if a.start > b.start { .Greater }
+            else { .Equal }
+        }
+    })
+    let accepted: Vec<PiiSpan> = []
+    for sp in raw {
+        let overlaps = false
+        for ex in accepted {
+            if sp.start < ex.end && sp.end > ex.start {
+                overlaps = true
+                break
+            }
+        }
+        if !overlaps {
+            accepted.push(sp)
+        }
+    }
+    accepted.sort_by({ (a: PiiSpan, b: PiiSpan) -> std.Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else { .Equal }
+    })
+    accepted
+}
+
+priv fn collect_deterministic_norm_spans(nbs: [u8]) -> Vec<PiiSpan> {
+    let norm_spans: Vec<PiiSpan> = []
+    scan_emails(nbs, mut norm_spans)
+    scan_korean_rrns(nbs, mut norm_spans)
+    scan_ibans(nbs, mut norm_spans)
+    scan_secret_tokens(nbs, mut norm_spans)
+    scan_cards(nbs, mut norm_spans)
+    scan_phones(nbs, mut norm_spans)
+    scan_otps(nbs, mut norm_spans)
+    norm_spans
+}
+
+priv fn map_norm_spans_to_orig(
+    text_len: u64,
+    nm: NormWithMap,
+    norm_spans: [PiiSpan],
+) -> Vec<PiiSpan> {
+    let mapped: Vec<PiiSpan> = []
+    for i in 0u64..norm_spans.len {
+        let sp = norm_spans[i]
+        if sp.start < sp.end && sp.end <= nm.starts.len() {
+            let orig_start = nm.starts[sp.start]
+            let orig_end = nm.ends[sp.end - 1u64]
+            if orig_start < orig_end && orig_end <= text_len {
+                mapped.push(PiiSpan {
+                    start: orig_start,
+                    end: orig_end,
+                    category: sp.category,
+                    priority: sp.priority,
+                })
+            }
+        }
+    }
+    mapped
+}
+
+/// Detect all deterministic + multilingual contextual NER PII spans in `text`
+/// (returning byte offsets in `text`).
+pub fn detect_pii_spans(text: str) -> Vec<PiiSpan> {
+    if text.is_empty() { return [] }
+    let nm = normalize_with_orig_map(text)
+    if nm.norm.is_empty() { return [] }
+    let nbs: [u8] = nm.norm
+    let norm_spans = collect_deterministic_norm_spans(nbs)
+    let ner_spans = detect_ner_spans(nm.norm)
+    for i in 0u64..ner_spans.len() {
+        norm_spans.push(ner_spans[i])
+    }
+    let mapped = map_norm_spans_to_orig(text.len(), nm, norm_spans.view_of())
+    resolve_overlapping_spans(move mapped)
+}
+
+/// Detect deterministic regex/validated PII spans + multilingual contextual NER +
+/// optional ONNX Runtime NER (`ner_pii.onnx`) spans in `text` (returning byte offsets in `text`).
+pub fn detect_pii_spans_hybrid(
+    text: str,
+    model_dir_opt: Option<str>,
+) -> Vec<PiiSpan> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    if text.is_empty() { return [] }
+    let nm = normalize_with_orig_map(text)
+    if nm.norm.is_empty() { return [] }
+    let nbs: [u8] = nm.norm
+    let norm_spans = collect_deterministic_norm_spans(nbs)
+    let ner_spans = detect_ner_spans_hybrid(nm.norm, model_dir_opt)
+    for i in 0u64..ner_spans.len() {
+        norm_spans.push(ner_spans[i])
+    }
+    let mapped = map_norm_spans_to_orig(text.len(), nm, norm_spans.view_of())
+    resolve_overlapping_spans(move mapped)
+}
+
+/// Replace all detected PII spans in `text` with bracketed tokens (`[EMAIL]`, `[CARD]`,
+/// `[KR_RRN]`, `[IBAN]`, `[PHONE]`, `[OTP]`, `[SECRET]`, `[NAME]`, `[ADDRESS]`,
+/// `[BANK_ACCOUNT]`, `[GOV_ID]`).
+pub fn redact_text(text: str) -> str {
+    let spans = detect_pii_spans(text)
+    if spans.is_empty() { return text.clone() }
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let cursor: u64 = 0
+    for sp in spans {
+        if sp.start > cursor && sp.start <= bs.len {
+            out.push_bytes(bs[cursor..sp.start])
+        }
+        out.push_byte('[')
+        out.push_str(sp.category.token())
+        out.push_byte(']')
+        cursor = sp.end
+    }
+    if cursor < bs.len {
+        out.push_bytes(bs[cursor..bs.len])
+    }
+    out.into_str_lossy()
+}
+
+/// Redact PII in `text` using hybrid detection (deterministic + multilingual contextual NER +
+/// optional ONNX NER) with `.Irreversible` (`[TOKEN]`) or `.Pseudonymized` (`[TOKEN_<8hex>]`)
+/// replacement mode, returning `(redacted_text, span_count)`.
+pub fn redact_text_hybrid(
+    text: str,
+    mode: RedactionMode,
+    model_dir_opt: Option<str>,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    let spans = detect_pii_spans_hybrid(text, model_dir_opt)
+    if spans.is_empty() { return (text.clone(), 0u64) }
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len + spans.len() * 16u64)
+    let cursor: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.start > cursor && sp.start <= bs.len {
+            out.push_bytes(bs[cursor..sp.start])
+        }
+        out.push_byte('[')
+        out.push_str(sp.category.token())
+        if mode == .Pseudonymized && sp.start < sp.end && sp.end <= bs.len {
+            let tag_hex = try {
+                let full = aa_ffi.sha256_hex(bs[sp.start..sp.end])?
+                let fbs: [u8] = full
+                let take = if fbs.len < 8u64 { fbs.len } else { 8u64 }
+                slice_str(fbs, 0u64, take)
+            } catch {
+                _ => "00000000",
+            }
+            out.push_byte('_')
+            out.push_str(tag_hex)
+        }
+        out.push_byte(']')
+        cursor = sp.end
+        count += 1u64
+    }
+    if cursor < bs.len {
+        out.push_bytes(bs[cursor..bs.len])
+    }
+    (out.into_str_lossy(), count)
+}
+
+/// Redact PII in UI element text/label/content_desc and password fields, returning
+/// `(redacted_elements, mask_boxes)` where `mask_boxes` can be passed straight to
+/// `aa_vision.mask_png_regions`.
+pub fn redact_elements_and_collect_bounds(
+    elements: [aa_vision.UiElement],
+) -> (Vec<aa_vision.UiElement>, Vec<aa_vision.BBox>) {
+    let out_els: Vec<aa_vision.UiElement> = Vec.with_capacity(elements.len())
+    let boxes: Vec<aa_vision.BBox> = []
+    for el in elements {
+        let masked = false
+        let new_label = el.label.clone()
+        let new_text = el.text.clone()
+        let new_desc = el.content_desc.clone()
+        if el.password {
+            new_label = "[CREDENTIAL]"
+            new_text = "[CREDENTIAL]"
+            masked = true
+        } else {
+            let rl = redact_text(el.label)
+            if rl != el.label {
+                new_label = move rl
+                masked = true
+            }
+            let rt = redact_text(el.text)
+            if rt != el.text {
+                new_text = move rt
+                masked = true
+            }
+            let rd = redact_text(el.content_desc)
+            if rd != el.content_desc {
+                new_desc = move rd
+                masked = true
+            }
+        }
+        if masked && el.bounds.width > 0 && el.bounds.height > 0 {
+            boxes.push(el.bounds)
+        }
+        out_els.push(aa_vision.UiElement {
+            ref_id: el.ref_id.clone(),
+            label: move new_label,
+            role: el.role.clone(),
+            bounds: el.bounds,
+            source: el.source.clone(),
+            confidence: el.confidence,
+            clickable: el.clickable,
+            enabled: el.enabled,
+            focused: el.focused,
+            checked: el.checked,
+            password: el.password,
+            package_name: el.package_name.clone(),
+            resource_id: el.resource_id.clone(),
+            text: move new_text,
+            content_desc: move new_desc,
+        })
+    }
+    (move out_els, move boxes)
+}

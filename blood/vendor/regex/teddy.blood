@@ -1,0 +1,249 @@
+/// Multi-literal SIMD prefilter (`SlimTeddy` 2..8 buckets + `FatTeddy` 9..64 buckets) using
+/// portable `std.simd.u8x32` / `std.simd.u8x16` nybble-mask `swizzle` lookups (`vpshufb` on
+/// x86-64, `tbl` on ARM64, exact in the BIR VM) with zero `unsafe`.
+///
+/// Publicly reusable (`Teddy`) for standalone multi-literal search (e.g. `bgrep`)
+/// and wired automatically into `Matcher` and `Pike` whenever a regex has `2..=64` non-empty
+/// leading literals.
+namespace regex
+
+priv const TEDDY_MIN_LITERALS: u64 = 2;
+priv const TEDDY_MAX_LITERALS: u64 = 64;
+priv const TEDDY_MAX_AST_LIT_LEN: u64 = 64;
+priv const TEDDY_MAX_REPEAT_UNROLL: u64 = 8;
+
+/// Tie-breaking semantics when multiple literals match at the same earliest start offset.
+@derive(Copy)
+pub enum MatchKind {
+    /// Return the matching pattern with the smallest 0-based index (standard NFA / `bgrep` / `Pike`).
+    LeftmostFirst,
+    /// Return the longest matching pattern, breaking ties by smallest 0-based index (`Matcher`).
+    LeftmostLongest,
+}
+
+/// One multi-literal match: 0-based `pattern` index plus half-open byte span `[lo, hi)`.
+@derive(Copy)
+pub struct MultiMatch {
+    pub pattern: u64,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// Nybble-mask `std.simd.u8x32.swizzle` / `u8x16.swizzle` lookup tables stored directly inside
+/// `Teddy` (borrowed in place on every scan call with zero enum-payload copy):
+/// - 8-bucket Slim (`2..=8` literals): bank A (`lo0a..hi2a`, `c0..c2`, `two_byte`, `has_c2`).
+/// - 16-bucket dual-bank Fat (`9..=64` literals): bank A (`0..7`) + bank B (`8..15`) across
+///   columns `c0..c3` (`lo0a..hi3b`, `two_byte`, `has_c2`, `inline_c2`, `has_c3`).
+@derive(Copy)
+priv struct TeddyTables {
+    priv c0: u64,
+    priv c1: u64,
+    priv c2: u64,
+    priv c3: u64,
+    priv two_byte: bool,
+    priv has_c2: bool,
+    priv inline_c2: bool,
+    priv has_c3: bool,
+    priv lo0a: [u8; 32], priv hi0a: [u8; 32],
+    priv lo1a: [u8; 32], priv hi1a: [u8; 32],
+    priv lo2a: [u8; 32], priv hi2a: [u8; 32],
+    priv lo0b: [u8; 32], priv hi0b: [u8; 32],
+    priv lo1b: [u8; 32], priv hi1b: [u8; 32],
+    priv lo2b: [u8; 32], priv hi2b: [u8; 32],
+    priv lo3a: [u8; 32], priv hi3a: [u8; 32],
+    priv lo3b: [u8; 32], priv hi3b: [u8; 32],
+}
+
+/// Compiled portable SIMD multi-literal matcher (`2..=64` non-empty byte literals).
+/// Uses 8-bucket Slim tables for `2..=8` literals and 16-bucket dual-bank Fat tables for `9..=64`
+/// literals, backed by a flat byte slab and first-byte CSR verification table.
+pub struct Teddy {
+    priv tbl: TeddyTables,
+    priv fat: bool,
+    priv fold: bool,
+    priv count: u64,
+    priv min_len: u64,
+    priv blob: buf<u8>,
+    priv off: buf<u32>,
+    priv len: buf<u32>,
+    priv first_off: [u32; 257],
+    priv first_idx: buf<u32>,
+    priv first_mask: [u8; 256],
+}
+
+/// Whether appending `needle_len` bytes at `cur` stays non-empty and within `u32` bounds.
+priv fn teddy_fits_u32(cur: u64, needle_len: u64) -> bool {
+    let max_u32: u64 = std.u32.MAX.to_u64()
+    needle_len > 0 && needle_len <= max_u32 && cur <= max_u32 - needle_len
+}
+
+/// Validate one non-empty needle against the `u32` slab cap and append its bytes.
+priv fn teddy_push_needle(
+    s: [u8],
+    ascii_case_insensitive: bool,
+    mut blob: buf<u8>,
+    mut off: buf<u32>,
+    mut len: buf<u32>,
+    mut min_len: u64,
+) -> bool {
+    let cur: u64 = blob.len()
+    if !teddy_fits_u32(cur, s.len) { return false }
+    if s.len < min_len { min_len = s.len }
+    off.push(cur.to_u32())
+    len.push(s.len.to_u32())
+    for k in 0..s.len {
+        blob.push(if ascii_case_insensitive { std.text.ascii_lower(s[k]) } else { s[k] })
+    }
+    true
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty UTF-8 strings.
+/// Returns `None` if `needles.len` is outside `2..=64`, any needle is empty, or total bytes exceed `u32.MAX`.
+pub fn Teddy.from_strs(needles: [str], ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return .None }
+    let blob: buf<u8> = std.buf.new<u8>()
+    let off: buf<u32> = std.buf.new<u32>()
+    let len: buf<u32> = std.buf.new<u32>()
+    let min_len: u64 = std.u64.MAX
+    for i in 0..n {
+        if !teddy_push_needle(needles[i], ascii_case_insensitive, mut blob, mut off, mut len, mut min_len) {
+            return .None
+        }
+    }
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty raw byte buffers (`0x00..0xFF`).
+pub fn Teddy.from_bytes(needles: [std.bytes.Bytes], ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return .None }
+    let blob: buf<u8> = std.buf.new<u8>()
+    let off: buf<u32> = std.buf.new<u32>()
+    let len: buf<u32> = std.buf.new<u32>()
+    let min_len: u64 = std.u64.MAX
+    for i in 0..n {
+        if !teddy_push_needle(needles[i].view_of(), ascii_case_insensitive, mut blob, mut off, mut len, mut min_len) {
+            return .None
+        }
+    }
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Build a `Teddy` multi-literal matcher from `2..=64` non-empty byte vectors (matches `bgrep`).
+pub fn Teddy.from_vecs(needles: Vec<Vec<u8>>, ascii_case_insensitive: bool) -> Option<Teddy> {
+    let n: u64 = needles.len()
+    if n < TEDDY_MIN_LITERALS || n > TEDDY_MAX_LITERALS { return .None }
+    let blob: buf<u8> = std.buf.new<u8>()
+    let off: buf<u32> = std.buf.new<u32>()
+    let len: buf<u32> = std.buf.new<u32>()
+    let min_len: u64 = std.u64.MAX
+    for i in 0..n {
+        if !teddy_push_needle(needles[i].view_of(), ascii_case_insensitive, mut blob, mut off, mut len, mut min_len) {
+            return .None
+        }
+    }
+    teddy_build_flat(n, min_len, ascii_case_insensitive, move blob, move off, move len)
+}
+
+/// Number of literals stored in `t` (`2..=64`).
+pub fn Teddy.len(t: Teddy) -> u64 { t.count }
+
+/// Minimum literal byte length (`>= 1`).
+pub fn Teddy.min_len(t: Teddy) -> u64 { t.min_len }
+
+/// Whether `t` uses 16-bucket dual-bank `FatTeddy` (`true` for `9..=64` literals) vs `SlimTeddy`.
+pub fn Teddy.is_fat(t: Teddy) -> bool { t.fat }
+
+/// Whether `t` matches ASCII letters case-insensitively.
+pub fn Teddy.is_folded(t: Teddy) -> bool { t.fold }
+
+/// Whether any literal in `t` equals the entire `haystack`.
+@overflow(wrap)
+pub fn Teddy.matches_whole(t: Teddy, haystack: [u8]) -> bool {
+    if haystack.len < t.min_len { return false }
+    let b0: u64 = haystack[0].to_u64()
+    let lo_i: u64 = t.first_off[b0].to_u64()
+    let hi_i: u64 = t.first_off[b0 + 1].to_u64()
+    if lo_i >= hi_i { return false }
+    let blob: [u8] = t.blob.slice(0, t.blob.len())
+    let offs: [u32] = t.off.slice(0, t.off.len())
+    let lens: [u32] = t.len.slice(0, t.len.len())
+    let idxs: [u32] = t.first_idx.slice(0, t.first_idx.len())
+    let j: u64 = lo_i
+    while j < hi_i {
+        let pat: u64 = idxs[j].to_u64()
+        let nlen: u64 = lens[pat].to_u64()
+        if nlen == haystack.len && teddy_eq_at(haystack, 0, blob, offs[pat].to_u64(), nlen, t.fold) {
+            return true
+        }
+        j = j + 1
+    }
+    false
+}
+
+/// Whether any literal in `t` appears anywhere in `haystack`.
+pub fn Teddy.is_match(t: Teddy, haystack: [u8]) -> bool {
+    teddy_scan(t, haystack, 0, false) is Option.Some
+}
+
+/// Earliest leftmost-first match in `haystack`.
+pub fn Teddy.find(t: Teddy, haystack: [u8]) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, 0, false)
+}
+
+/// Earliest leftmost-first match in `haystack` starting at or after byte `from`.
+pub fn Teddy.find_at(t: Teddy, haystack: [u8], from: u64) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, from, false)
+}
+
+/// Earliest leftmost-longest match in `haystack` starting at or after byte `from`.
+pub fn Teddy.find_longest_at(t: Teddy, haystack: [u8], from: u64) -> Option<MultiMatch> {
+    teddy_scan(t, haystack, from, true)
+}
+
+/// Earliest match in `haystack` starting at or after byte `from` using `kind` tie-breaking.
+pub fn Teddy.find_with_kind(t: Teddy, haystack: [u8], from: u64, kind: MatchKind) -> Option<MultiMatch> {
+    let longest: bool = kind is MatchKind.LeftmostLongest
+    teddy_scan(t, haystack, from, longest)
+}
+
+/// Earliest byte offset `>= from` in `haystack` where any literal in `t` starts, or `haystack.len`.
+pub fn Teddy.find_candidate_at(t: Teddy, haystack: [u8], from: u64) -> u64 {
+    match teddy_scan(t, haystack, from, false) {
+        .Some(mm) => mm.lo,
+        .None => haystack.len,
+    }
+}
+
+/// Every non-overlapping leftmost-first match of `t` in `haystack`, in order.
+pub fn Teddy.find_all(t: Teddy, haystack: [u8]) -> Vec<MultiMatch> {
+    let out: Vec<MultiMatch> = Vec.new()
+    let at: u64 = 0
+    while at < haystack.len {
+        match teddy_scan(t, haystack, at, false) {
+            .Some(mm) => {
+                out.push(mm)
+                at = mm.hi
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Every non-overlapping leftmost-longest match of `t` in `haystack`, in order.
+pub fn Teddy.find_all_longest(t: Teddy, haystack: [u8]) -> Vec<MultiMatch> {
+    let out: Vec<MultiMatch> = Vec.new()
+    let at: u64 = 0
+    while at < haystack.len {
+        match teddy_scan(t, haystack, at, true) {
+            .Some(mm) => {
+                out.push(mm)
+                at = mm.hi
+            },
+            .None => break,
+        }
+    }
+    out
+}

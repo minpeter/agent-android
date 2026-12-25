@@ -1,0 +1,723 @@
+/// Bounded-backtracking PCRE-compatible (`-P`) regular expression engine in pure Blood.
+///
+/// Zero `unsafe`, zero C FFI, and zero overhead on the default linear-time DFA/PikeVM path.
+/// Handles lookahead (`(?=...)`, `(?!...)`), fixed-width and bounded variable-width lookbehind
+/// (`(?<=...)`, `(?<!...)`), and backreferences (`\1`..`\99`, `\g{..}`, `\k<name>`) with `-i` Unicode/ASCII
+/// case-insensitivity, inline flags, captures, anchors, word boundaries, lazy/possessive
+/// quantifiers, and UTF-8 scalar semantics — or, under `(?-u)`, raw-byte semantics where `\xNN`,
+/// octal escapes, `.`, ranges and negated classes each match one byte of `0x00..=0xFF` — under a
+/// hard step budget (`10_000_000` backtracking steps), instruction budget (`33_554_432` executed
+/// instructions) and trail budget (`2_097_152` undo records) per start offset, under one
+/// search-wide ceiling (`PCRE_SEARCH_STEP_BUDGET` plus `64` steps per input byte, and
+/// `PCRE_SEARCH_INSN_BUDGET` plus `64` instructions per byte, each two more per program
+/// instruction) so a super-linear pattern that fails cheaply at thousands of start offsets still
+/// stops.
+namespace regex
+
+/// Raised when one start offset of a backtracking `-P` match exceeds its step, instruction or
+/// trail budget (`PCRE_STEP_BUDGET`, `PCRE_INSN_BUDGET`, `PCRE_MAX_TRAIL`).
+@derive(Copy)
+pub struct MatchLimitExceeded {}
+
+/// Maximum backtracking choice steps permitted per start-offset attempt (matching PCRE2's 10,000,000 `match_limit`).
+priv const PCRE_STEP_BUDGET: u64 = 10_000_000;
+
+/// Maximum instructions one attempt may execute (three times the work of a legitimate 2.2 MB
+/// atomic loop, which runs about 11 million). `PCRE_STEP_BUDGET` counts PCRE2's
+/// backtracking steps, so a program of `Byte`, `Save`, `Jump` and `LoopCheck` instructions could
+/// otherwise run unbounded while charging no step at all; this bounds that work directly.
+priv const PCRE_INSN_BUDGET: u64 = 33_554_432;
+
+/// Maximum undo records one attempt may trail (16 bytes each, so 32 MiB). A matching loop over
+/// a megabyte trails one record per iteration, which a legitimate 2.2 MB atomic loop needs; a
+/// pattern of repeated zero-width captures trails a few thousand records per iteration, so this
+/// refuses that attempt cleanly instead of growing the trail for every byte of input.
+priv const PCRE_MAX_TRAIL: u64 = 2_097_152;
+
+/// Backtracking steps one whole search may spend across every candidate start offset: four times
+/// `PCRE_STEP_BUDGET`, the ratio the instruction ceilings share. The per-attempt
+/// `PCRE_STEP_BUDGET` cannot see a pattern like `(?:a+)+b` that fails inside its budget at each of
+/// thousands of starts while the sum is astronomically larger, so the search also carries a
+/// cumulative ceiling. A legitimate scan costs a few steps per input byte, so the ceiling grows
+/// with the haystack (`pcre_clear_budget`), which keeps a multi-megabyte search of a wide
+/// alternation legal.
+priv const PCRE_SEARCH_STEP_BUDGET: u64 = PCRE_STEP_BUDGET * 4;
+
+/// Steps the search-wide ceiling grants per input byte. A linear-time scan of a wide alternation
+/// costs a handful of steps per byte, so `64` keeps a multi-megabyte `bgrep` search from ever
+/// false-refusing; `pcre_search_per_byte` adds two more for every program instruction.
+priv const PCRE_SEARCH_STEP_PER_BYTE: u64 = 64;
+
+/// Instructions one whole search may execute: four times `PCRE_INSN_BUDGET`, the same ratio
+/// `PCRE_SEARCH_STEP_BUDGET` holds to `PCRE_STEP_BUDGET`. The ceiling also grows with the
+/// haystack, because a straight-line match over a whole buffer costs an instruction per byte.
+priv const PCRE_SEARCH_INSN_BUDGET: u64 = PCRE_INSN_BUDGET * 4;
+
+/// Instructions the search-wide ceiling grants per input byte (a `\X` or backreference scan
+/// charges an instruction per scalar it reads, not per byte of the pattern).
+priv const PCRE_SEARCH_INSN_PER_BYTE: u64 = 64;
+
+/// Shift that turns scanned repetition units into steps (`units >> PCRE_UNIT_SHIFT`).
+priv const PCRE_UNIT_SHIFT: u64 = 4;
+
+/// Units one backtracking step pays for inside a repetition scan (`1 << PCRE_UNIT_SHIFT`).
+priv const PCRE_UNIT_STEP: u64 = 1u64 << PCRE_UNIT_SHIFT;
+
+/// Mask of the unit count inside one step, so a scan charges a step every `PCRE_UNIT_STEP` units.
+priv const PCRE_UNIT_MASK: u64 = PCRE_UNIT_STEP - 1;
+
+/// `PcreChoice.back_step` bit naming a lazy `RepSet` (the set id sits in the low bits).
+priv const PCRE_BACK_LAZY: u32 = 0x8000_0000;
+
+/// The bits of `PcreChoice.back_step` below `PCRE_BACK_LAZY` that hold a set id, or the fixed
+/// byte step a greedy repetition retreats by (one raw byte for a byte-mode `RepSet`, one unit for
+/// `RepBytes`).
+priv const PCRE_BACK_ID: u32 = 0x7fff_ffff;
+
+/// Maximum explicit `{m,n}` quantifier bound in PCRE2 (`65535`).
+priv const PCRE_MAX_REPEAT: u64 = 65_535;
+
+/// Maximum group / lookaround nesting depth (PCRE2's default `parens_nest_limit`: 249 opens, 250 refused).
+priv const PCRE_MAX_DEPTH: u64 = 250;
+
+/// Maximum AST-walker recursion depth (4x `PCRE_MAX_DEPTH` so 249 nested parens containing
+/// alternations, sequences, and quantifiers compile without hitting an internal AST depth cap).
+priv const PCRE_MAX_AST_DEPTH: u64 = 1024;
+
+/// Maximum AST nodes permitted per compiled pattern.
+priv const PCRE_MAX_NODES: u64 = 16_384;
+
+/// Maximum bytecode instructions permitted per compiled pattern.
+priv const PCRE_MAX_OPS: u64 = 32_768;
+
+/// Maximum scalar width permitted for a lookbehind assertion (`(?<=...)` / `(?<!...)`).
+priv const PCRE_MAX_LOOKBEHIND: u64 = 256;
+
+/// Zero-width anchor kind.
+@derive(Copy)
+priv enum PcreAnchor {
+    StartText,
+    StartSearch,
+    EndText,
+    /// `$` / `\Z`: the text ends here, optionally before one final newline.
+    EndTextOptNl { crlf: bool },
+    StartLine,
+    EndLine,
+    StartLineCrlf,
+    EndLineCrlf,
+}
+
+/// Fast scalar-set representation: 128-bit ASCII mask plus sorted disjoint wide ranges (`>= 128`).
+priv struct PcreSet {
+    priv ascii_lo: u64,
+    priv ascii_hi: u64,
+    priv wide: Vec<Chars>,
+}
+
+/// One top-level alternative branch of a variable-width lookbehind assertion.
+@derive(Copy)
+priv struct PcreLookArm {
+    priv entry: u32,
+    priv min_width: u16,
+    priv max_width: u16,
+}
+
+/// Compiled lookaround sub-program entry inside `PcreMatcher.ops`.
+@derive(Copy)
+priv struct PcreSub {
+    priv kind: PcreLookKind,
+    priv entry: u32,
+    /// Width bounds of the assertion: UTF-8 scalars, or bytes when `byte_units` is set.
+    priv min_width: u64,
+    priv max_width: u64,
+    priv arms_off: u32,
+    priv arms_len: u16,
+    /// The sub-program's atoms include a raw `(?-u)` byte, so `min_width`/`max_width` count bytes
+    /// and a lookbehind steps its candidate starts back one byte at a time.
+    priv byte_units: bool,
+}
+
+/// One instruction of the bounded-backtracking PCRE VM.
+@derive(Copy)
+priv enum PcreOp {
+    Byte { b: u8 },
+    Bytes { off: u32, len: u16 },
+    Char { ch: u32 },
+    Set { id: u32 },
+    RepSet { set_id: u32, min: u32, max: u32, possessive: bool },
+    RepSetLazy { set_id: u32, min: u32, max: u32 },
+    RepBytes { off: u32, len: u16, min: u32, max: u32, possessive: bool },
+    Anchor { kind: PcreAnchor },
+    WordBound { set_id: u32, negate: bool },
+    Jump { to: u32 },
+    Split { first: u32, second: u32 },
+    Save { slot: u16 },
+    CapOpen { group: u16 },
+    CapClose { group: u16 },
+    LoopEnter { slot: u16 },
+    /// End of a repetition body: a non-empty iteration loops again; an iteration that consumed
+    /// nothing leaves through `exit` (Perl/PCRE2 zero-width repeat semantics) while the body's
+    /// own alternatives stay available for later backtracking.
+    LoopCheck { slot: u16, exit: u32 },
+    AtomSave { slot: u16 },
+    AtomCut { slot: u16 },
+    Backref { group: u16, icase: bool, unicode: bool },
+    Look { sub_idx: u16 },
+    LookAheadLit { off: u32, len: u16, positive: bool },
+    LookBehindLit { off: u32, len: u16, positive: bool },
+    LookAheadSet { set_id: u32, positive: bool },
+    LookBehindSet { set_id: u32, positive: bool },
+    /// `\X`: one UAX #29 extended grapheme cluster. `unicode` is false under `(?-u)`, where the
+    /// cluster is one raw byte except a CR LF pair.
+    Grapheme { unicode: bool },
+    MatchAtTarget,
+    Match,
+}
+
+/// Named capture alias mapping `name` to its 1-based group index (supporting `(?|(?<a>x)|(?<b>y))`).
+priv struct PcreCapAlias {
+    priv name: str,
+    priv idx: u32,
+}
+
+/// Compiled bounded-backtracking PCRE matcher supporting lookarounds and backreferences.
+pub struct PcreMatcher {
+    priv ops: Vec<PcreOp>,
+    priv lit_pool: Vec<u8>,
+    priv sets: Vec<PcreSet>,
+    priv subs: Vec<PcreSub>,
+    priv look_arms: Vec<PcreLookArm>,
+    priv folds: Vec<regex.ucd.Fold>,
+    priv capture_names: buf<str>,
+    priv cap_aliases: Vec<PcreCapAlias>,
+    priv captures: u64,
+    priv active_captures: u64,
+    priv loop_slots: u64,
+    priv atom_slots: u64,
+    priv lit_skip_pc: u32,
+    priv lit_skip_bytes: u64,
+    priv anchored: bool,
+    priv anchored_search: bool,
+    priv has_start_search: bool,
+    priv has_reset_start: bool,
+    priv is_linear: bool,
+    /// Candidate starts step one UTF-8 scalar; `false` once any atom names a raw `(?-u)` byte, so
+    /// `pcre_first_pos`/`pcre_step` test every byte offset instead.
+    priv unicode: bool,
+    priv lit_covers_masks: bool,
+    priv plan: PcrePlan,
+}
+
+/// Reusable VM scratch buffers for zero-allocation repeated `PcreMatcher` searches.
+pub struct PcreScratch {
+    priv caps: Vec<Option<u64>>,
+    priv open_caps: Vec<Option<u64>>,
+    priv loops: Vec<Option<u64>>,
+    priv trail: Vec<PcreTrail>,
+    priv choices: Vec<PcreChoice>,
+    priv atoms: Vec<u32>,
+    priv look_starts: Vec<u64>,
+    priv alt_first: u64 = 0,
+    priv search_start: u64 = 0,
+    /// Backtracking choice steps this start offset has taken, against `PCRE_STEP_BUDGET`.
+    priv steps: u64 = 0,
+    /// Instructions this start offset has executed, against `PCRE_INSN_BUDGET`.
+    priv insns: u64 = 0,
+    /// Steps every finished start offset of this search has spent, against `step_ceiling`.
+    priv total_steps: u64 = 0,
+    /// Instructions every finished start offset of this search has executed, against `insn_ceiling`.
+    priv total_insns: u64 = 0,
+    /// Cumulative step ceiling of this search: `PCRE_SEARCH_STEP_BUDGET` plus the per-byte
+    /// grant of `pcre_search_per_byte` for every input byte.
+    priv step_ceiling: u64 = PCRE_SEARCH_STEP_BUDGET,
+    /// Cumulative instruction ceiling of this search: `PCRE_SEARCH_INSN_BUDGET` plus the
+    /// per-byte grant of `pcre_search_per_byte` for every input byte.
+    priv insn_ceiling: u64 = PCRE_SEARCH_INSN_BUDGET,
+    priv budget_hit: bool = false,
+}
+
+/// Whether the most recent search using `sc` hit a work budget (`MatchLimitExceeded`): one start
+/// offset's step, instruction or trail budget, or the search-wide ceiling across all of them.
+pub fn PcreScratch.budget_exceeded(sc: PcreScratch) -> bool {
+    sc.budget_hit
+}
+
+/// Whether `parsed` contains no anchors (`^`/`$`/`\A`/`\z`), word boundaries (`\b`/`\B`),
+/// or single-symbol negative lookahead (`Part.Not`, `(?!X)`), so scanning across raw newlines
+/// in a whole buffer yields the exact same matching lines as line-by-line matching.
+pub fn Parsed.allows_whole_buf(parsed: Parsed) -> bool {
+    for i in 0..parsed.parts.len() {
+        match parsed.parts.get(i) {
+            .AtEnd | .AtStart | .LineStart | .LineEnd | .Not { .. } | .WordBound { .. } => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Whether `parsed` contains no line/text anchors (`^`/`$`/`\A`/`\z`), negative lookahead
+/// (`Part.Not`), or `\n` (and `\r` when `crlf` is set), so `-U` matches line-by-line search.
+pub fn Parsed.allows_line_mode(parsed: Parsed, crlf: bool) -> bool {
+    for i in 0..parsed.parts.len() {
+        match parsed.parts.get(i) {
+            .AtEnd | .AtStart | .LineStart | .LineEnd | .Not { .. } => return false,
+            .Sym { set } => {
+                let s: Set = parsed.sets.get(set)
+                if pcre_raw_set_holds(s, 10) || (crlf && pcre_raw_set_holds(s, 13)) {
+                    return false
+                }
+            },
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Compile-time flags for `compile_pcre_with`.
+@derive(Copy)
+pub struct PcreOptions {
+    pub case_insensitive: bool = false,
+    pub multi_line: bool = false,
+    pub dot_all: bool = false,
+    pub crlf: bool = false,
+    pub need_captures: bool = true,
+}
+
+/// Compile `pattern` with default flags (`case_insensitive = false`, `multi_line = false`, `dot_all = false`).
+/// Runs the separate byte-oriented PCRE engine (e.g. `a(?!b)` accepts an ill-formed byte like
+/// `b"a\xff"`, intentionally differing from strict Unicode-mode `Matcher` and `Pike`).
+pub fn compile_pcre(pattern: str) -> PcreMatcher fails { Refused } {
+    compile_pcre_with(pattern, PcreOptions {})?
+}
+
+/// Compile `pattern` with explicit case-insensitivity, multiline `^`/`$`, dot-matches-newline, and CRLF flags.
+pub fn compile_pcre_with(pattern: str, opts: PcreOptions) -> PcreMatcher fails { Refused } {
+    pat_check_bytes(pattern, BudgetMode.Runtime)?
+    let p: Parser = pat_parser(pattern, true)
+    p.budget = BudgetMode.Runtime
+    p.pcre_mode = true
+    p.flags.icase = opts.case_insensitive
+    p.flags.multiline = opts.multi_line
+    p.flags.dotall = opts.dot_all
+    let u: Unicode = empty_unicode()
+    p.flags.crlf = opts.crlf
+    let ast = pcre_ast_new()
+    let root = pat_tree(mut p, u, mut ast)?
+    ast.nodes = move p.parts
+    p.parts = std.buf.new<Part>()
+    pcre_validate_refs(p, mut ast)?
+    if pcre_node_cost(ast, root, 0) > PCRE_MAX_OPS {
+        fail Refused { from: 0, to: p.text.len, why: "pattern exceeds the 32768 instruction budget" }
+    }
+    pcre_compile_ast(mut p, u, ast, root, opts.need_captures)?
+}
+
+/// Whether `m` contains a `\K` (`ResetStart`) match-start reset operator.
+pub fn PcreMatcher.has_reset_start(m: PcreMatcher) -> bool {
+    m.has_reset_start
+}
+
+/// Whether `m` uses no line/text anchors, lookarounds, or backreferences and cannot match `\n`
+/// (nor `\r` when `crlf` is set), so `-U` matches standard line-by-line search.
+pub fn PcreMatcher.allows_line_mode(m: PcreMatcher, crlf: bool) -> bool {
+    let lits: [u8] = m.lit_pool.view_of()
+    for i in 0..m.ops.len() {
+        match m.ops[i] {
+            .Byte { b } => if b == '\n' || (crlf && b == '\r') { return false },
+            .Bytes { off, len } | .RepBytes { off, len, .. } => {
+                let o: u64 = off.to_u64()
+                let hi: u64 = o + len.to_u64()
+                for k in o..hi {
+                    let b: u8 = lits[k]
+                    if b == '\n' || (crlf && b == '\r') { return false }
+                }
+            },
+            .Char { ch } => if ch == 10u32 || (crlf && ch == 13u32) { return false },
+            .Set { id } => {
+                let s: PcreSet = m.sets[id.to_u64()]
+                if pcre_set_holds_ascii(s, 10u8) || (crlf && pcre_set_holds_ascii(s, 13u8)) { return false }
+            },
+            .RepSet { set_id, .. } | .RepSetLazy { set_id, .. } => {
+                let s: PcreSet = m.sets[set_id.to_u64()]
+                if pcre_set_holds_ascii(s, 10u8) || (crlf && pcre_set_holds_ascii(s, 13u8)) { return false }
+            },
+            .Anchor { .. } | .Look { .. } | .LookAheadLit { .. } | .LookBehindLit { .. }
+            | .LookAheadSet { .. } | .LookBehindSet { .. } | .Backref { .. } | .Grapheme { .. } => return false,
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Grow only the indexed slots; the trail, choice and look stacks grow by pushing.
+priv fn pcre_ensure_slots(m: PcreMatcher, mut sc: PcreScratch) {
+    let groups = m.active_captures + 1
+    if sc.caps.len() < groups * 2 { sc.caps = Vec.filled(groups * 2, Option.None) }
+    if m.active_captures > 0 && sc.open_caps.len() < groups { sc.open_caps = Vec.filled(groups, Option.None) }
+    if sc.loops.len() < m.loop_slots { sc.loops = Vec.filled(m.loop_slots, Option.None) }
+    if sc.atoms.len() < m.atom_slots { sc.atoms = Vec.filled(m.atom_slots, 0u32) }
+}
+
+/// Read the recorded span for capture `group`, or `.None` when either endpoint is unset.
+@inline
+priv fn pcre_cap_span(sc: PcreScratch, group: u64) -> Option<Span> {
+    let .Some(lo) = sc.caps[group * 2] else { return .None }
+    let .Some(hi) = sc.caps[group * 2 + 1] else { return .None }
+    .Some(Span { lo, hi })
+}
+
+priv fn pcre_scratch_new() -> PcreScratch {
+    PcreScratch {
+        caps: [], open_caps: [], loops: [], trail: [], choices: [], atoms: [], look_starts: [],
+    }
+}
+
+/// Allocate reusable VM scratch buffers sized for `m`. A later matcher can grow them.
+pub fn PcreMatcher.scratch(m: PcreMatcher) -> PcreScratch {
+    let sc = pcre_scratch_new()
+    if !m.is_linear { pcre_ensure_slots(m, mut sc) }
+    sc
+}
+
+/// Fold the attempt that just finished into the search-wide totals and zero its per-attempt
+/// counters, so the next start offset starts with a whole fresh budget.
+@inline
+priv fn pcre_fold_attempt(mut sc: PcreScratch) {
+    sc.total_steps += sc.steps
+    sc.total_insns += sc.insns
+    sc.steps = 0
+    sc.insns = 0
+}
+
+/// Work the search-wide ceiling grants per input byte for a program of `ops_len` instructions:
+/// `base` plus two per instruction. A wide alternation pays for entering the VM at every byte of
+/// the haystack (`(?:a00|a01|...|a63)z` spends about 130 instructions per start), so a fixed grant
+/// refuse a legitimate multi-megabyte search, while a small DoS program keeps the plain `base`.
+@inline
+priv fn pcre_search_per_byte(base: u64, ops_len: u64) -> u64 {
+    pat_saturating_add(base, pat_saturating_mul(ops_len, 2))
+}
+
+/// The search-wide instruction ceiling for a haystack of `hay_len` bytes and a program of
+/// `ops_len` instructions: `PCRE_SEARCH_INSN_BUDGET` plus the per-byte grant per byte. Every
+/// product saturates, so a huge buffer can never wrap the ceiling down into a false refusal; the
+/// scratch-free straight-line search measures its own executed work against the same number in
+/// registers.
+@inline
+priv fn pcre_search_insn_ceiling(hay_len: u64, ops_len: u64) -> u64 {
+    pat_saturating_add(
+        PCRE_SEARCH_INSN_BUDGET,
+        pat_saturating_mul(hay_len, pcre_search_per_byte(PCRE_SEARCH_INSN_PER_BYTE, ops_len)),
+    )
+}
+
+/// Report that this search spent its ceiling. `budget_hit` is a `priv` field and the decisions
+/// that raise `MatchLimitExceeded` are free functions here, so this is the single writer that lets
+/// the scratch-free linear search leave the flag on the caller's scratch.
+@inline
+priv fn pcre_mark_budget_hit(mut sc: PcreScratch) { sc.budget_hit = true }
+
+/// Start a fresh search over a haystack of `hay_len` bytes and a program of `ops_len`
+/// instructions: clear the budget flag, both per-attempt work counters and the search-wide totals,
+/// then set the cumulative ceilings from the haystack length and the program width (a scan costs a
+/// few steps and instructions per input byte, and a wider program spends more of both at every
+/// candidate start).
+@inline
+priv fn pcre_clear_budget(mut sc: PcreScratch, hay_len: u64, ops_len: u64) {
+    sc.budget_hit = false
+    sc.steps = 0
+    sc.insns = 0
+    sc.total_steps = 0
+    sc.total_insns = 0
+    sc.step_ceiling = pat_saturating_add(
+        PCRE_SEARCH_STEP_BUDGET,
+        pat_saturating_mul(hay_len, pcre_search_per_byte(PCRE_SEARCH_STEP_PER_BYTE, ops_len)),
+    )
+    sc.insn_ceiling = pcre_search_insn_ceiling(hay_len, ops_len)
+}
+
+/// Fold the attempt that just finished and report whether the search may go on. When the
+/// cumulative ceiling is spent the whole search refuses with `MatchLimitExceeded`, because the
+/// remaining start offsets would only repeat the same super-linear work.
+@inline
+priv fn pcre_next_attempt(mut sc: PcreScratch) -> bool {
+    pcre_fold_attempt(mut sc)
+    if sc.total_steps >= sc.step_ceiling || sc.total_insns >= sc.insn_ceiling {
+        sc.budget_hit = true
+        return false
+    }
+    true
+}
+
+/// Capture group names in 1-based open-paren order (`""` if unnamed; index `i` is group `i + 1`).
+pub fn PcreMatcher.capture_names(m: PcreMatcher) -> [str] {
+    m.capture_names.slice(0, m.capture_names.len())
+}
+
+/// 1-based capture group index for `name`, or `None` if no capture group has that name.
+pub fn PcreMatcher.capture_index(m: PcreMatcher, name: str) -> Option<u32> {
+    if name.len == 0 { return .None }
+    for i in 0..m.cap_aliases.len() {
+        if m.cap_aliases[i].name == name {
+            return .Some(m.cap_aliases[i].idx)
+        }
+    }
+    .None
+}
+
+/// Whether `hay` contains a match of `m`.
+pub fn PcreMatcher.is_match(m: PcreMatcher, hay: [u8]) -> bool {
+    if m.is_linear {
+        // An infallible probe stops on the work ceiling like a miss instead of hanging.
+        return pcre_search_linear(m, hay, 0) is .Hit { .. }
+    }
+    m.find_at(hay, 0) is .Some(_)
+}
+
+/// Leftmost-first match of `m` in `hay`.
+pub fn PcreMatcher.find(m: PcreMatcher, hay: [u8]) -> Option<Span> {
+    m.find_at(hay, 0)
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, reusing `sc`.
+pub fn PcreMatcher.find_at_scratch(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> Option<Span> {
+    // Fast returns and the linear VM also replace the previous search result.
+    pcre_clear_budget(mut sc, hay.len, m.ops.len())
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        // Keep `try_*` honest: the ceiling stopped a linear search, so `sc` reports it.
+        if out is .OverBudget {
+            pcre_mark_budget_hit(mut sc)
+            return .None
+        }
+        if out is .Hit { span } { return .Some(span) }
+        return .None
+    }
+    if pcre_search_into_scratch(m, hay, at, mut sc) { pcre_cap_span(sc, 0) } else { .None }
+}
+
+/// Leftmost-first match at or after byte `at`. An empty match can land at the
+/// requested byte even inside a scalar. \G always tests the original `at`.
+pub fn PcreMatcher.find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> {
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if hay.len < m.plan.min_line_bytes { return .None }
+    if m.is_linear {
+        if pcre_search_linear(m, hay, at) is .Hit { span } { return .Some(span) }
+        return .None
+    }
+    let sc: PcreScratch = m.scratch()
+    if pcre_search_into_scratch(m, hay, at, mut sc) { pcre_cap_span(sc, 0) } else { .None }
+}
+
+/// Whether `hay` contains at least one valid multiline match of `m` (ignoring a zero-width match
+/// at `hay.len` when `drop_eof_after_nl` is set).
+pub fn PcreMatcher.has_multiline_match(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool) -> bool {
+    if hay.len < m.plan.min_line_bytes { return false }
+    if m.is_linear {
+        if pcre_search_linear(m, hay, 0) is .Hit { span } {
+            let end_hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }
+            return !(span.lo == end_hi && span.lo == hay.len && drop_eof_after_nl)
+        }
+        return false
+    }
+    let sc: PcreScratch = m.scratch()
+    if !pcre_search_into_scratch(m, hay, 0, mut sc) { return false }
+    let .Some(span) = pcre_cap_span(sc, 0) else { return false }
+    let hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }
+    !(span.lo == hi && span.lo == hay.len && drop_eof_after_nl)
+}
+
+/// Count non-overlapping matches. An empty match touching the last nonempty match
+/// is suppressed; empty matches step by one byte to match `rg -P --count-matches`.
+pub fn PcreMatcher.count_all(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool) -> u64 {
+    if hay.len < m.plan.min_line_bytes { return 0 }
+    let sc = m.scratch()
+    pcre_count(m, hay, drop_eof_after_nl, mut sc)
+}
+
+priv fn pcre_find_continue(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> Option<Span> {
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        if out is .OverBudget {
+            pcre_mark_budget_hit(mut sc)
+            return .None
+        }
+        if out is .Hit { span } { return .Some(span) }
+        return .None
+    }
+    if !pcre_next_attempt(mut sc) { return .None }
+    if pcre_search_with_budget(m, hay, at, mut sc) { pcre_cap_span(sc, 0) } else { .None }
+}
+
+priv fn pcre_count(m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool, mut sc: PcreScratch) -> u64 {
+    pcre_clear_budget(mut sc, hay.len, m.ops.len())
+    let count: u64 = 0
+    let pos: u64 = 0
+    let last_end: Option<u64> = .None
+    while pcre_find_continue(m, hay, pos, mut sc) is .Some(sp) {
+        if sp.lo < sp.hi {
+            count += 1
+            last_end = .Some(sp.hi)
+            pos = sp.hi
+        } else {
+            if sp.lo == hay.len && drop_eof_after_nl { break }
+            if last_end != .Some(sp.lo) { count += 1 }
+            if sp.lo == hay.len { break }
+            pos = sp.lo + 1
+        }
+    }
+    count
+}
+
+/// Build the capture vector for a linear match where only group `0` is recorded.
+priv fn pcre_linear_caps(groups: u64, span: Span) -> Vec<Option<Span>> {
+    let out: Vec<Option<Span>> = Vec.with_capacity(groups)
+    out.push(Option.Some(span))
+    for _g in 1..groups { out.push(Option.None); }
+    out
+}
+
+/// Leftmost-first match of `m` in `hay` at or after byte `at`, reusing `sc` and returning
+/// capture group spans (`0` = full match, `1..=captures` = explicit groups).
+pub fn PcreMatcher.captures_at_scratch(
+    m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch,
+) -> Option<Vec<Option<Span>>> {
+    pcre_clear_budget(mut sc, hay.len, m.ops.len())
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if hay.len < m.plan.min_line_bytes { return .None }
+    let groups: u64 = m.captures + 1
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        if out is .OverBudget {
+            pcre_mark_budget_hit(mut sc)
+            return .None
+        }
+        if out is .Hit { span } { return .Some(pcre_linear_caps(groups, span)) }
+        return .None
+    }
+    if !pcre_search_into_scratch(m, hay, at, mut sc) {
+        return .None
+    }
+    let out: Vec<Option<Span>> = Vec.with_capacity(groups)
+    for g in 0..groups {
+        if g <= m.active_captures {
+            out.push(pcre_cap_span(sc, g))
+        } else {
+            out.push(Option.None)
+        }
+    }
+    .Some(move out)
+}
+
+/// Leftmost-first match of `m` in `hay` at or after byte `at`, reusing `sc` and failing on
+/// `MatchLimitExceeded`.
+pub fn PcreMatcher.try_captures_at_scratch(
+    m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch,
+) -> Option<Vec<Option<Span>>> fails { MatchLimitExceeded } {
+    let hit = m.captures_at_scratch(hay, at, mut sc)
+    if sc.budget_exceeded() { fail MatchLimitExceeded {} }
+    hit
+}
+
+/// Leftmost-first match of `m` in `hay` at or after byte `at`, failing on `MatchLimitExceeded`.
+pub fn PcreMatcher.try_captures_at(
+    m: PcreMatcher, hay: [u8], at: u64,
+) -> Option<Vec<Option<Span>>> fails { MatchLimitExceeded } {
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if hay.len < m.plan.min_line_bytes { return .None }
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        if out is .OverBudget { fail MatchLimitExceeded {} }
+        if out is .Hit { span } { return .Some(pcre_linear_caps(m.captures + 1, span)) }
+        return .None
+    }
+    let sc: PcreScratch = m.scratch()
+    m.try_captures_at_scratch(hay, at, mut sc)?
+}
+
+/// Leftmost-first match of `m` in `hay` at or after byte `at`, returning capture group spans
+/// (`0` = full match, `1..=captures` = explicit groups).
+pub fn PcreMatcher.captures_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Vec<Option<Span>>> {
+    try { m.try_captures_at(hay, at)? } catch { MatchLimitExceeded {} => .None }
+}
+
+/// Whether `hay` contains a match of `m`, failing explicitly on `MatchLimitExceeded`.
+pub fn PcreMatcher.try_is_match(m: PcreMatcher, hay: [u8]) -> bool fails { MatchLimitExceeded } {
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, 0)
+        if out is .OverBudget { fail MatchLimitExceeded {} }
+        return out is .Hit { .. }
+    }
+    m.try_find_at(hay, 0)? is .Some(_)
+}
+
+/// Leftmost-first match of `m` in `hay`, failing explicitly on `MatchLimitExceeded`.
+pub fn PcreMatcher.try_find(m: PcreMatcher, hay: [u8]) -> Option<Span> fails { MatchLimitExceeded } {
+    m.try_find_at(hay, 0)?
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, reusing `sc` and failing on `MatchLimitExceeded`.
+pub fn PcreMatcher.try_find_at_scratch(
+    m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch,
+) -> Option<Span> fails { MatchLimitExceeded } {
+    let hit = m.find_at_scratch(hay, at, mut sc)
+    if sc.budget_exceeded() { fail MatchLimitExceeded {} }
+    hit
+}
+
+/// Leftmost-first match of `m` in `hay` starting at or after byte `at`, failing on `MatchLimitExceeded`.
+pub fn PcreMatcher.try_find_at(m: PcreMatcher, hay: [u8], at: u64) -> Option<Span> fails { MatchLimitExceeded } {
+    if at > hay.len { return .None }
+    if m.anchored && at > 0 { return .None }
+    if hay.len < m.plan.min_line_bytes { return .None }
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, at)
+        if out is .OverBudget { fail MatchLimitExceeded {} }
+        if out is .Hit { span } { return .Some(span) }
+        return .None
+    }
+    let sc: PcreScratch = m.scratch()
+    m.try_find_at_scratch(hay, at, mut sc)?
+}
+
+/// Fallible `has_multiline_match` propagating `MatchLimitExceeded`.
+pub fn PcreMatcher.try_has_multiline_match(
+    m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool,
+) -> bool fails { MatchLimitExceeded } {
+    if hay.len < m.plan.min_line_bytes { return false }
+    if m.is_linear {
+        let out: LinearSearch = pcre_search_linear(m, hay, 0)
+        if out is .OverBudget { fail MatchLimitExceeded {} }
+        if out is .Hit { span } {
+            let end_hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }
+            return !(span.lo == end_hi && span.lo == hay.len && drop_eof_after_nl)
+        }
+        return false
+    }
+    let sc: PcreScratch = m.scratch()
+    if !pcre_search_into_scratch(m, hay, 0, mut sc) {
+        if sc.budget_exceeded() { fail MatchLimitExceeded {} }
+        return false
+    }
+    let .Some(span) = pcre_cap_span(sc, 0) else { return false }
+    let hi: u64 = if span.hi < span.lo { span.lo } else { span.hi }
+    !(span.lo == hi && span.lo == hay.len && drop_eof_after_nl)
+}
+
+/// Fallible `count_all` propagating `MatchLimitExceeded`.
+pub fn PcreMatcher.try_count_all(
+    m: PcreMatcher, hay: [u8], drop_eof_after_nl: bool,
+) -> u64 fails { MatchLimitExceeded } {
+    if hay.len < m.plan.min_line_bytes { return 0 }
+    let sc = m.scratch()
+    let count = pcre_count(m, hay, drop_eof_after_nl, mut sc)
+    if sc.budget_exceeded() { fail MatchLimitExceeded {} }
+    count
+}

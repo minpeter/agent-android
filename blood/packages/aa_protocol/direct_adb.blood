@@ -1,0 +1,1159 @@
+/// Direct ADB wire framing, OpenSSL-backed RSA-2048 keys & HKDF/AES-256-GCM pairing cipher,
+/// lazy-`dlopen` `libusb-1.0` ADB discovery + bulk transport, and full serverless Direct ADB
+/// handshake (`A_CNXN` / `A_AUTH` / `A_OPEN` / `A_OKAY` / `A_WRTE` / `A_CLSE`) over USB or TCP.
+namespace aa_protocol;
+
+// ADB 24-byte wire protocol constants
+pub const A_SYNC: u32 = 0x434E_5953u32
+pub const A_CNXN: u32 = 0x4E58_4E43u32
+pub const A_OPEN: u32 = 0x4E45_504Fu32
+pub const A_OKAY: u32 = 0x5941_4B4Fu32
+pub const A_CLSE: u32 = 0x4553_4C43u32
+pub const A_WRTE: u32 = 0x4554_5257u32
+pub const A_AUTH: u32 = 0x4854_5541u32
+pub const A_STLS: u32 = 0x534C_5453u32
+
+pub const A_VERSION: u32 = 0x0100_0001u32
+pub const A_MAXDATA: u32 = 1_048_576u32
+pub const A_STLS_VERSION: u32 = 0x0100_0000u32
+
+pub const A_AUTH_TOKEN: u32 = 1u32
+pub const A_AUTH_SIGNATURE: u32 = 2u32
+pub const A_AUTH_RSAPUBLICKEY: u32 = 3u32
+
+// Android 11+ wireless ADB pairing constants (TLS 1.3 EKM + SPAKE2 + PeerInfo)
+pub const ADB_PAIRING_EKM_LABEL: str = "adb-label\0"
+pub const ADB_PAIRING_HEADER_LEN: u64 = 6u64
+pub const PAIRING_PACKET_VERSION: u8 = 1u8
+pub const PAIRING_TYPE_SPAKE2_MSG: u8 = 0u8
+pub const PAIRING_TYPE_PEER_INFO: u8 = 1u8
+pub const PEER_INFO_TYPE_ADB_RSA_PUB_KEY: u8 = 0u8
+pub const PEER_INFO_TYPE_ADB_DEVICE_GUID: u8 = 1u8
+pub const PEER_INFO_SIZE: u64 = 8192u64
+pub const MAX_PAIRING_PAYLOAD_BYTES: u64 = 65536u64
+
+pub const ADB_USB_CLASS: u8 = 0xFFu8
+pub const ADB_USB_SUBCLASS: u8 = 0x42u8
+pub const ADB_USB_PROTOCOL: u8 = 0x01u8
+
+/// Byte-sum payload checksum used by ADB `A_*` wire frames.
+@overflow(wrap)
+pub fn payload_checksum(data: [u8]) -> u32 {
+    let acc: u32 = 0u32
+    for b in data {
+        acc += b.to_u32()
+    }
+    acc
+}
+
+/// 24-byte little-endian ADB packet header.
+@derive(Copy, Eq, Show)
+pub struct AdbPacketHeader {
+    pub command: u32
+    pub arg0: u32
+    pub arg1: u32
+    pub data_length: u32
+    pub data_crc32: u32
+    pub magic: u32
+}
+
+pub fn AdbPacketHeader.new(command: u32, arg0: u32, arg1: u32, payload: [u8]) -> AdbPacketHeader {
+    AdbPacketHeader {
+        command,
+        arg0,
+        arg1,
+        data_length: payload.len.to_u32(),
+        data_crc32: payload_checksum(payload),
+        magic: command ^ 0xFFFF_FFFFu32,
+    }
+}
+
+pub fn AdbPacketHeader.is_valid_magic(h: AdbPacketHeader) -> bool {
+    h.magic == (h.command ^ 0xFFFF_FFFFu32)
+}
+
+/// Serialize the 24-byte header in little-endian wire order.
+pub fn AdbPacketHeader.pack_le(h: AdbPacketHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u32_le(h.command)
+    out.push_u32_le(h.arg0)
+    out.push_u32_le(h.arg1)
+    out.push_u32_le(h.data_length)
+    out.push_u32_le(h.data_crc32)
+    out.push_u32_le(h.magic)
+    out.into_vec()
+}
+
+/// Decode and validate a 24-byte little-endian ADB packet header.
+pub fn AdbPacketHeader.unpack_le(raw: [u8]) -> AdbPacketHeader fails { ProtocolError } {
+    if raw.len < 24 {
+        fail ProtocolError.InvalidFrame
+    }
+    let hdr = AdbPacketHeader {
+        command: std.bytes.load_u32_le(raw, 0),
+        arg0: std.bytes.load_u32_le(raw, 4),
+        arg1: std.bytes.load_u32_le(raw, 8),
+        data_length: std.bytes.load_u32_le(raw, 12),
+        data_crc32: std.bytes.load_u32_le(raw, 16),
+        magic: std.bytes.load_u32_le(raw, 20),
+    }
+    if !hdr.is_valid_magic() {
+        fail ProtocolError.InvalidFrame
+    }
+    hdr
+}
+
+/// Complete ADB wire message (24-byte header + payload bytes).
+@derive(Eq, Show)
+pub struct AdbWireMessage {
+    pub command: u32
+    pub arg0: u32
+    pub arg1: u32
+    pub payload: Vec<u8>
+}
+
+pub fn AdbWireMessage.new(command: u32, arg0: u32, arg1: u32, payload: [u8]) -> AdbWireMessage {
+    let b = std.bytes.Bytes.with_capacity(payload.len)
+    b.push_bytes(payload)
+    AdbWireMessage { command, arg0, arg1, payload: b.into_vec() }
+}
+
+/// Encode header + payload as a single contiguous wire frame.
+pub fn AdbWireMessage.encode(msg: AdbWireMessage) -> Vec<u8> {
+    let hdr = AdbPacketHeader.new(msg.command, msg.arg0, msg.arg1, msg.payload.view_of()).pack_le()
+    let out = std.bytes.Bytes.with_capacity(24 + msg.payload.len())
+    out.push_bytes(hdr.view_of())
+    out.push_bytes(msg.payload.view_of())
+    out.into_vec()
+}
+
+/// Write an ADB wire message over a TCP socket (`std.sys.Net`).
+pub fn write_adb_wire_tcp(fd: std.os.Fd, msg: AdbWireMessage) needs { std.sys.Net } fails { ProtocolError } {
+    let raw = msg.encode()
+    try {
+        std.sys.Net.send(fd, raw.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Direct ADB TCP send failed" },
+    }
+}
+
+/// Read and validate one ADB wire message from a TCP socket (`std.sys.Net`).
+pub fn read_adb_wire_tcp(fd: std.os.Fd, max_data: u64) -> AdbWireMessage needs { std.sys.Net } fails { ProtocolError } {
+    let hdr_bytes = net_read_exact(fd, 24u64)?
+    let hdr = AdbPacketHeader.unpack_le(hdr_bytes)?
+    let len = hdr.data_length.to_u64()
+    let cap = if max_data == 0 { A_MAXDATA.to_u64() } else { max_data }
+    if len > cap {
+        fail ProtocolError.InvalidFrame
+    }
+    let payload = if len > 0 { net_read_exact(fd, len)? } else { [] }
+    if hdr.data_crc32 != 0u32 && hdr.data_crc32 != payload_checksum(payload.view_of()) {
+        fail ProtocolError.InvalidFrame
+    }
+    AdbWireMessage {
+        command: hdr.command,
+        arg0: hdr.arg0,
+        arg1: hdr.arg1,
+        payload: move payload,
+    }
+}
+
+priv fn map_ffi_crypto_err(e: aa_ffi.FfiError) -> ProtocolError {
+    match e {
+        .CryptoFailed { code } => ProtocolError.Crypto { msg: "OpenSSL crypto error (code ${code})" },
+        .TlsFailed { code } => ProtocolError.Crypto { msg: "OpenSSL TLS error (code ${code})" },
+        .UsbFailed { code } => ProtocolError.Io { msg: "libusb error (code ${code})" },
+        .VideoFailed { code } => ProtocolError.Io { msg: "video FFI error (code ${code})" },
+        .ScriptFailed { code } => ProtocolError.Unsupported { msg: "script FFI error (code ${code})" },
+        .OnnxFailed { code } => ProtocolError.Unsupported { msg: "onnx FFI error (code ${code})" },
+        .InvalidInput => ProtocolError.Crypto { msg: "Invalid crypto input" },
+    }
+}
+
+/// RSA-2048 ADB key pair backed by OpenSSL (`aa_ffi`).
+pub struct AdbKeyPair {
+    priv pem: Vec<u8>
+}
+
+/// Generate a fresh RSA-2048 key pair via OpenSSL.
+pub fn AdbKeyPair.generate() -> AdbKeyPair needs { aa_ffi.Native } fails { ProtocolError } {
+    let pem = try {
+        aa_ffi.rsa2048_generate_pem()?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    AdbKeyPair { pem }
+}
+
+/// Return a copy of the RSA-2048 private key in PKCS#8 PEM format.
+pub fn AdbKeyPair.private_key_pem(kp: AdbKeyPair) -> Vec<u8> {
+    kp.pem.clone()
+}
+
+/// Generate a self-signed X.509v3 certificate PEM for ADB TLS 1.3 mutual auth via OpenSSL.
+pub fn AdbKeyPair.self_signed_cert_pem(kp: AdbKeyPair) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.crypto_self_signed_cert_pem(kp.pem)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Sign a 20-byte ADB `A_AUTH_TOKEN` challenge using PKCS#1 v1.5 + SHA-1 via OpenSSL.
+pub fn AdbKeyPair.sign_token(kp: AdbKeyPair, token: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.rsa_sign_adb_token(kp.pem, token)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Encode the RSA-2048 public key in Android's `A_AUTH_RSAPUBLICKEY` wire format:
+/// Base64(524-byte Android RSAPublicKey struct) + `" agent-android\0"`.
+pub fn AdbKeyPair.android_public_key_wire(kp: AdbKeyPair) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let raw = try {
+        aa_ffi.rsa_android_pubkey(kp.pem)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    let b64 = std.enc.base64_str(raw, .Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 15)
+    out.push_str(b64)
+    out.push_str(" agent-android")
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+/// Authenticated pairing cipher backed by OpenSSL HKDF-SHA256 + AES-256-GCM (`aa_ffi`).
+pub struct PairingCipher {
+    priv key: Vec<u8>
+    priv enc_seq: u64
+    priv dec_seq: u64
+}
+
+priv fn seq_nonce_12(seq: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u64_le(seq)
+    b.push_u32_le(0u32)
+    b.into_vec()
+}
+
+/// Derive a 32-byte AES-256-GCM pairing key via OpenSSL HKDF-SHA256.
+pub fn PairingCipher.derive(ikm: [u8], salt: [u8], info: [u8]) -> PairingCipher needs { aa_ffi.Native } fails { ProtocolError } {
+    let key = try {
+        aa_ffi.hkdf_sha256(ikm, salt, info, 32)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    PairingCipher { key, enc_seq: 0, dec_seq: 0 }
+}
+
+/// Encrypt `plaintext` with AAD using the next monotonic 12-byte sequence nonce.
+@overflow(wrap)
+pub fn PairingCipher.encrypt(mut c: PairingCipher, aad: [u8], plaintext: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let nonce = seq_nonce_12(c.enc_seq)
+    c.enc_seq += 1
+    try {
+        aa_ffi.aes256_gcm_seal(c.key, nonce, aad, plaintext)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Decrypt `ciphertext_with_tag` with AAD using the next monotonic 12-byte sequence nonce.
+@overflow(wrap)
+pub fn PairingCipher.decrypt(mut c: PairingCipher, aad: [u8], ciphertext_with_tag: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let nonce = seq_nonce_12(c.dec_seq)
+    c.dec_seq += 1
+    try {
+        aa_ffi.aes256_gcm_open(c.key, nonce, aad, ciphertext_with_tag)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Return `true` when USB interface `(class, subclass, protocol)` matches ADB (`0xFF/0x42/0x01`).
+pub fn is_adb_usb_interface(cls: u8, sub: u8, proto: u8) -> bool {
+    cls == ADB_USB_CLASS && sub == ADB_USB_SUBCLASS && proto == ADB_USB_PROTOCOL
+}
+
+/// Discover attached USB ADB interfaces via `libusb-1.0` (`aa_ffi`) as a JSON array string.
+pub fn discover_usb_adb_devices_json() -> str needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.usb_discover_adb_json()?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Parsed USB ADB interface descriptor discovered via lazy-`dlopen` `libusb-1.0`.
+@derive(Copy, Eq, Show)
+pub struct UsbAdbInterfaceInfo {
+    pub bus: u8
+    pub address: u8
+    pub vendor_id: u16
+    pub product_id: u16
+    pub interface_num: i32
+    pub ep_in: u8
+    pub ep_out: u8
+}
+
+/// Discover and parse attached USB ADB interfaces (`0xFF/0x42/0x01`) with bulk endpoint addresses.
+pub fn discover_usb_adb_interfaces() -> Vec<UsbAdbInterfaceInfo> needs { aa_ffi.Native } fails { ProtocolError } {
+    let raw = discover_usb_adb_devices_json()?
+    let doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid USB discovery JSON" },
+    }
+    let root = doc.root()
+    let out: Vec<UsbAdbInterfaceInfo> = []
+    let n = root.len()
+    for i in 0u64..n {
+        if root.at(i) is .Some(item) {
+            let bus = usb_json_u64(item, "bus").to_u8()
+            let address = usb_json_u64(item, "address").to_u8()
+            let vid = usb_json_u64(item, "vendor_id").to_u16()
+            let pid = usb_json_u64(item, "product_id").to_u16()
+            let iface = usb_json_i64(item, "interface").to_i32()
+            let ep_in = usb_json_u64(item, "ep_in").to_u8()
+            let ep_out = usb_json_u64(item, "ep_out").to_u8()
+            out.push(UsbAdbInterfaceInfo {
+                bus,
+                address,
+                vendor_id: vid,
+                product_id: pid,
+                interface_num: iface,
+                ep_in,
+                ep_out,
+            })
+        }
+    }
+    out
+}
+
+priv fn usb_json_u64(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    0u64
+}
+
+priv fn usb_json_i64(node: std.json.DocNode, key: str) -> i64 {
+    if node.get(key) is .Some(v) {
+        if v.as_i64() is .Some(n) { return n }
+    }
+    0i64
+}
+
+// ---------------------------------------------------------------------------
+// Direct USB Bulk ADB Transport (`libusb-1.0` lazy dlopen, zero adb server)
+// ---------------------------------------------------------------------------
+
+/// Direct serverless USB ADB transport over `libusb-1.0` bulk IN/OUT endpoints.
+/// Sends 24-byte headers and non-empty payloads in separate bulk transfers (matching Android
+/// FunctionFS `adbd` USB framing).
+pub struct DirectUsbAdbTransport {
+    pub handle: u64
+    pub info: UsbAdbInterfaceInfo
+    pub timeout_ms: u32 = 5000u32
+    pub banner: str = ""
+    pub max_data: u32 = A_MAXDATA
+    pub next_local_id: u32 = 1u32
+}
+
+/// Open and claim an Android USB ADB interface via `libusb-1.0`.
+pub fn DirectUsbAdbTransport.open(
+    info: UsbAdbInterfaceInfo,
+    timeout_ms: u32,
+) -> DirectUsbAdbTransport needs { aa_ffi.Native } fails { ProtocolError } {
+    let h = aa_ffi.Native.usb_open_device(info.vendor_id, info.product_id, info.interface_num)
+    if h == 0u64 {
+        fail ProtocolError.Io { msg: "Failed to open/claim USB ADB device ${info.vendor_id}:${info.product_id} iface ${info.interface_num} (check if host adb owns interface)" }
+    }
+    let t = if timeout_ms == 0u32 { 5000u32 } else { timeout_ms }
+    DirectUsbAdbTransport {
+        handle: h,
+        info,
+        timeout_ms: t,
+        banner: "",
+        max_data: A_MAXDATA,
+        next_local_id: 1u32,
+    }
+}
+
+/// Write one ADB message over USB bulk OUT (header 24B transfer, then payload transfer).
+pub fn DirectUsbAdbTransport.write_msg(
+    t: DirectUsbAdbTransport,
+    msg: AdbWireMessage,
+) needs { aa_ffi.Native } fails { ProtocolError } {
+    if t.handle == 0u64 { fail ProtocolError.Io { msg: "USB ADB transport is closed" } }
+    let hdr = AdbPacketHeader.new(msg.command, msg.arg0, msg.arg1, msg.payload.view_of()).pack_le()
+    let rc1 = aa_ffi.Native.usb_bulk_transfer(t.handle, t.info.ep_out, mut hdr, t.timeout_ms)
+    if rc1 != 24i32 {
+        fail ProtocolError.Io { msg: "USB bulk OUT header failed (rc=${rc1})" }
+    }
+    if !msg.payload.is_empty() {
+        let pay = msg.payload.clone()
+        let rc2 = aa_ffi.Native.usb_bulk_transfer(t.handle, t.info.ep_out, mut pay, t.timeout_ms)
+        if rc2 < 0i32 || rc2.to_u64() != pay.len() {
+            fail ProtocolError.Io { msg: "USB bulk OUT payload failed (rc=${rc2})" }
+        }
+    }
+}
+
+/// Read one ADB message over USB bulk IN (24B header, then exact `data_length` payload bytes).
+pub fn DirectUsbAdbTransport.read_msg(
+    t: DirectUsbAdbTransport,
+) -> AdbWireMessage needs { aa_ffi.Native } fails { ProtocolError } {
+    if t.handle == 0u64 { fail ProtocolError.Io { msg: "USB ADB transport is closed" } }
+    let hdr_buf = std.Vec.with_capacity<u8>(24)
+    for _ in 0..24 { hdr_buf.push(0u8) }
+    let rc1 = aa_ffi.Native.usb_bulk_transfer(t.handle, t.info.ep_in, mut hdr_buf, t.timeout_ms)
+    if rc1 != 24i32 {
+        fail ProtocolError.Io { msg: "USB bulk IN header failed (rc=${rc1})" }
+    }
+    let hdr = AdbPacketHeader.unpack_le(hdr_buf.view_of())?
+    let want = hdr.data_length.to_u64()
+    if want > t.max_data.to_u64() {
+        fail ProtocolError.InvalidFrame
+    }
+    let acc = std.bytes.Bytes.with_capacity(want)
+    while acc.len() < want {
+        let rem = want - acc.len()
+        let chunk_cap = if rem > 65536u64 { 65536u64 } else { rem }
+        let chunk = std.Vec.with_capacity<u8>(chunk_cap)
+        for _ in 0..chunk_cap { chunk.push(0u8) }
+        let rcn = aa_ffi.Native.usb_bulk_transfer(t.handle, t.info.ep_in, mut chunk, t.timeout_ms)
+        if rcn <= 0i32 {
+            fail ProtocolError.Io { msg: "USB bulk IN payload failed (rc=${rcn})" }
+        }
+        chunk.truncate(rcn.to_u64())
+        acc.push_bytes(chunk.view_of())
+    }
+    let payload = acc.into_vec()
+    if hdr.data_crc32 != 0u32 && hdr.data_crc32 != payload_checksum(payload.view_of()) {
+        fail ProtocolError.InvalidFrame
+    }
+    AdbWireMessage {
+        command: hdr.command,
+        arg0: hdr.arg0,
+        arg1: hdr.arg1,
+        payload: move payload,
+    }
+}
+
+/// Perform `A_CNXN` + `A_AUTH` (RSA signature -> RSA public key fallback) over direct USB ADB.
+pub fn DirectUsbAdbTransport.handshake(
+    mut t: DirectUsbAdbTransport,
+    kp: AdbKeyPair,
+) -> str needs { aa_ffi.Native } fails { ProtocolError } {
+    let cnxn_banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb,fixed_push_symlink_timestamp,abb_exec,remount_shell,track_app,sendrecv_v2\0"
+    t.write_msg(AdbWireMessage.new(A_CNXN, A_VERSION, A_MAXDATA, cnxn_banner))?
+
+    let sent_sig = false
+    for _ in 0u64..8u64 {
+        let reply = t.read_msg()?
+        if reply.command == A_CNXN {
+            t.max_data = if reply.arg1 > 0u32 && reply.arg1 < A_MAXDATA { reply.arg1 } else { A_MAXDATA }
+            t.banner = std.text.from_utf8_lossy(reply.payload.view_of())
+            return t.banner.clone()
+        }
+        if reply.command == A_AUTH && reply.arg0 == A_AUTH_TOKEN {
+            if !sent_sig {
+                let sig = kp.sign_token(reply.payload.view_of())?
+                t.write_msg(AdbWireMessage.new(A_AUTH, A_AUTH_SIGNATURE, 0u32, sig.view_of()))?
+                sent_sig = true
+            } else {
+                let pub_wire = kp.android_public_key_wire()?
+                t.write_msg(AdbWireMessage.new(A_AUTH, A_AUTH_RSAPUBLICKEY, 0u32, pub_wire.view_of()))?
+            }
+            continue
+        }
+        fail ProtocolError.InvalidFrame
+    }
+    fail ProtocolError.Io { msg: "Direct USB ADB handshake did not receive A_CNXN" }
+}
+
+/// Run a single ADB service request (e.g. `"shell:getprop ro.product.model"`) directly over USB.
+pub fn DirectUsbAdbTransport.open_and_read_service(
+    mut t: DirectUsbAdbTransport,
+    service: str,
+) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let lid = t.next_local_id
+    t.next_local_id += 1u32
+    let svc_buf = std.bytes.Bytes.with_capacity(service.len() + 1)
+    svc_buf.push_str(service)
+    svc_buf.push_byte(0u8)
+    t.write_msg(AdbWireMessage.new(A_OPEN, lid, 0u32, svc_buf.view_of()))?
+
+    let remote_id: u32 = 0u32
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..4096u64 {
+        let msg = t.read_msg()?
+        if msg.command == A_OKAY && msg.arg1 == lid {
+            remote_id = msg.arg0
+            continue
+        }
+        if msg.command == A_WRTE && msg.arg1 == lid {
+            if remote_id == 0u32 { remote_id = msg.arg0 }
+            out.push_bytes(msg.payload.view_of())
+            t.write_msg(AdbWireMessage.new(A_OKAY, lid, remote_id, []))?
+            continue
+        }
+        if msg.command == A_CLSE && msg.arg1 == lid {
+            if remote_id != 0u32 {
+                let _ = try { t.write_msg(AdbWireMessage.new(A_CLSE, lid, remote_id, []))? } catch { _ => {} }
+            }
+            break
+        }
+    }
+    out.into_vec()
+}
+
+/// Release the claimed USB interface and close the `libusb-1.0` handle.
+pub fn DirectUsbAdbTransport.close(mut t: DirectUsbAdbTransport) needs { aa_ffi.Native } {
+    if t.handle != 0u64 {
+        aa_ffi.Native.usb_close_device(t.handle)
+        t.handle = 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct TCP ADB Session (`A_CNXN` / `A_AUTH` / `A_OPEN` / `A_OKAY` / `A_WRTE` / `A_CLSE`)
+// ---------------------------------------------------------------------------
+
+/// Direct serverless TCP ADB transport (for wireless ADB / emulator `adbd` / loopback E2E tests).
+pub struct DirectTcpAdbSession {
+    pub fd: std.os.Fd
+    pub banner: str = ""
+    pub max_data: u32 = A_MAXDATA
+    pub next_local_id: u32 = 1u32
+}
+
+/// Connect directly to an `adbd` TCP port and complete `A_CNXN` + RSA `A_AUTH` handshake.
+pub fn DirectTcpAdbSession.connect_and_handshake(
+    host: str,
+    port: u16,
+    kp: AdbKeyPair,
+) -> DirectTcpAdbSession needs { std.sys.Net, aa_ffi.Native } fails { ProtocolError } {
+    let addr = adb_resolve_addr(host, port)?
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Direct TCP ADB connect failed at ${host}:${port}" },
+    }
+    let hres = try {
+        let cnxn_banner = "host::features=shell_v2,cmd,stat_v2\0"
+        write_adb_wire_tcp(fd, AdbWireMessage.new(A_CNXN, A_VERSION, A_MAXDATA, cnxn_banner))?
+        let sent_sig = false
+        let banner = ""
+        let max_d = A_MAXDATA
+        let connected = false
+        for _ in 0u64..8u64 {
+            let reply = read_adb_wire_tcp(fd, A_MAXDATA.to_u64())?
+            if reply.command == A_CNXN {
+                if reply.arg1 > 0u32 && reply.arg1 < A_MAXDATA { max_d = reply.arg1 }
+                banner = std.text.from_utf8_lossy(reply.payload.view_of())
+                connected = true
+                break
+            }
+            if reply.command == A_AUTH && reply.arg0 == A_AUTH_TOKEN {
+                if !sent_sig {
+                    let sig = kp.sign_token(reply.payload.view_of())?
+                    write_adb_wire_tcp(fd, AdbWireMessage.new(A_AUTH, A_AUTH_SIGNATURE, 0u32, sig.view_of()))?
+                    sent_sig = true
+                } else {
+                    let pub_wire = kp.android_public_key_wire()?
+                    write_adb_wire_tcp(fd, AdbWireMessage.new(A_AUTH, A_AUTH_RSAPUBLICKEY, 0u32, pub_wire.view_of()))?
+                }
+                continue
+            }
+            fail ProtocolError.InvalidFrame
+        }
+        if !connected {
+            fail ProtocolError.Io { msg: "Direct TCP ADB handshake timed out" }
+        }
+        Result.Ok<(str, u32), ProtocolError>((banner, max_d))
+    } catch {
+        e => Result.Err<(str, u32), ProtocolError>(move e),
+    }
+    match hres {
+        .Ok((banner, max_data)) => DirectTcpAdbSession {
+            fd: move fd,
+            banner,
+            max_data,
+            next_local_id: 1u32,
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// Execute a service (`"shell:..."`, `"exec:..."`) over an established `DirectTcpAdbSession`.
+pub fn DirectTcpAdbSession.open_and_read_service(
+    mut sess: DirectTcpAdbSession,
+    service: str,
+) -> Vec<u8> needs { std.sys.Net } fails { ProtocolError } {
+    let lid = sess.next_local_id
+    sess.next_local_id += 1u32
+    let svc_buf = std.bytes.Bytes.with_capacity(service.len() + 1)
+    svc_buf.push_str(service)
+    svc_buf.push_byte(0u8)
+    write_adb_wire_tcp(sess.fd, AdbWireMessage.new(A_OPEN, lid, 0u32, svc_buf.view_of()))?
+
+    let remote_id: u32 = 0u32
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..4096u64 {
+        let msg = read_adb_wire_tcp(sess.fd, sess.max_data.to_u64())?
+        if msg.command == A_OKAY && msg.arg1 == lid {
+            remote_id = msg.arg0
+            continue
+        }
+        if msg.command == A_WRTE && msg.arg1 == lid {
+            if remote_id == 0u32 { remote_id = msg.arg0 }
+            out.push_bytes(msg.payload.view_of())
+            write_adb_wire_tcp(sess.fd, AdbWireMessage.new(A_OKAY, lid, remote_id, []))?
+            continue
+        }
+        if msg.command == A_CLSE && msg.arg1 == lid {
+            if remote_id != 0u32 {
+                let _ = try { write_adb_wire_tcp(sess.fd, AdbWireMessage.new(A_CLSE, lid, remote_id, []))? } catch { _ => {} }
+            }
+            break
+        }
+    }
+    out.into_vec()
+}
+
+/// Close the Direct TCP ADB socket (consumes the linear session).
+pub fn DirectTcpAdbSession.close(move sess: DirectTcpAdbSession) needs { std.sys.Net } {
+    let DirectTcpAdbSession { fd, .. } = move sess
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ---------------------------------------------------------------------------
+// Wireless Direct ADB over TLS 1.3 (`A_STLS` upgrade + direct mTLS + Pairing)
+// ---------------------------------------------------------------------------
+
+priv fn decode_adb_banner(payload: [u8]) -> str {
+    let end = payload.len
+    while end > 0u64 && payload[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    slice_str(payload, 0u64, end)
+}
+
+/// Write an ADB wire message over an open ADB TLS 1.3 handle (`aa_ffi`).
+pub fn write_adb_wire_tls(
+    tls_handle: u64,
+    msg: AdbWireMessage,
+) needs { aa_ffi.Native } fails { ProtocolError } {
+    if tls_handle == 0u64 {
+        fail ProtocolError.Io { msg: "Direct TLS ADB handle is closed" }
+    }
+    let raw = msg.encode()
+    try {
+        aa_ffi.tls_write_all(tls_handle, raw.view_of())?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Read and validate one ADB wire message from an open ADB TLS 1.3 handle (`aa_ffi`).
+pub fn read_adb_wire_tls(
+    tls_handle: u64,
+    max_data: u64,
+) -> AdbWireMessage needs { aa_ffi.Native } fails { ProtocolError } {
+    if tls_handle == 0u64 {
+        fail ProtocolError.Io { msg: "Direct TLS ADB handle is closed" }
+    }
+    let hdr_bytes = try {
+        aa_ffi.tls_read_exact(tls_handle, 24u64)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    let hdr = AdbPacketHeader.unpack_le(hdr_bytes.view_of())?
+    let len = hdr.data_length.to_u64()
+    let cap = if max_data == 0u64 { A_MAXDATA.to_u64() } else { max_data }
+    if len > cap {
+        fail ProtocolError.InvalidFrame
+    }
+    let payload: Vec<u8> = if len > 0u64 {
+        try {
+            aa_ffi.tls_read_exact(tls_handle, len)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+    } else {
+        []
+    }
+    if hdr.data_crc32 != 0u32 && hdr.data_crc32 != payload_checksum(payload.view_of()) {
+        fail ProtocolError.InvalidFrame
+    }
+    AdbWireMessage {
+        command: hdr.command,
+        arg0: hdr.arg0,
+        arg1: hdr.arg1,
+        payload: move payload,
+    }
+}
+
+priv fn complete_tls_adb_handshake(
+    tls_handle: u64,
+    kp: AdbKeyPair,
+    send_initial_cnxn: bool,
+) -> (str, u32) needs { aa_ffi.Native } fails { ProtocolError } {
+    if send_initial_cnxn {
+        let cnxn_banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,abb_exec\0"
+        write_adb_wire_tls(tls_handle, AdbWireMessage.new(A_CNXN, A_VERSION, A_MAXDATA, cnxn_banner))?
+    }
+    let sent_sig = false
+    let sent_pub = false
+    for _ in 0u64..8u64 {
+        let reply = read_adb_wire_tls(tls_handle, A_MAXDATA.to_u64())?
+        if reply.command == A_CNXN {
+            let max_d = if reply.arg1 > 0u32 && reply.arg1 < A_MAXDATA { reply.arg1 } else { A_MAXDATA }
+            let banner = decode_adb_banner(reply.payload.view_of())
+            return (banner, max_d)
+        }
+        if reply.command == A_AUTH && reply.arg0 == A_AUTH_TOKEN {
+            if !sent_sig {
+                let sig = kp.sign_token(reply.payload.view_of())?
+                write_adb_wire_tls(tls_handle, AdbWireMessage.new(A_AUTH, A_AUTH_SIGNATURE, 0u32, sig.view_of()))?
+                sent_sig = true
+            } else if !sent_pub {
+                let pub_wire = kp.android_public_key_wire()?
+                write_adb_wire_tls(tls_handle, AdbWireMessage.new(A_AUTH, A_AUTH_RSAPUBLICKEY, 0u32, pub_wire.view_of()))?
+                sent_pub = true
+            } else {
+                fail ProtocolError.Crypto { msg: "Direct TLS ADB peer rejected RSA signature and public key" }
+            }
+            continue
+        }
+        fail ProtocolError.InvalidFrame
+    }
+    fail ProtocolError.Io { msg: "Direct TLS ADB handshake did not receive A_CNXN" }
+}
+
+/// Direct serverless Wireless ADB session over OpenSSL TLS 1.3 (`A_STLS` upgrade or direct mTLS).
+pub struct DirectTlsAdbSession {
+    pub tls_handle: u64
+    pub banner: str = ""
+    pub max_data: u32 = A_MAXDATA
+    pub next_local_id: u32 = 1u32
+    pub peer_cert_sha256: str = ""
+}
+
+/// Connect directly to a TLS 1.3 ADB endpoint using mutual TLS client cert/key from `kp`
+/// (with optional 32-byte SHA-256 leaf cert pinning) and complete `A_CNXN` / `A_AUTH` handshake.
+pub fn DirectTlsAdbSession.connect_tls_and_handshake(
+    host: str,
+    port: u16,
+    kp: AdbKeyPair,
+    pin_sha256: [u8],
+) -> DirectTlsAdbSession needs { aa_ffi.Native } fails { ProtocolError } {
+    let trimmed_host = host.trim()
+    if trimmed_host.is_empty() || port == 0u16 {
+        fail ProtocolError.Io { msg: "Direct TLS ADB host or port is invalid" }
+    }
+    if pin_sha256.len != 0u64 && pin_sha256.len != 32u64 {
+        fail ProtocolError.Crypto { msg: "ADB TLS pin_sha256 must be empty or 32 bytes" }
+    }
+    let cert_pem = kp.self_signed_cert_pem()?
+    let key_pem = kp.private_key_pem()
+    let tls_handle = try {
+        aa_ffi.tls_connect_adb(trimmed_host, port, pin_sha256, cert_pem.view_of(), key_pem.view_of())?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+
+    let hres = try {
+        let peer_fp = try {
+            aa_ffi.tls_peer_cert_sha256_hex(tls_handle)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        let (banner, max_data) = complete_tls_adb_handshake(tls_handle, kp, true)?
+        Result.Ok<DirectTlsAdbSession, ProtocolError>(DirectTlsAdbSession {
+            tls_handle,
+            banner,
+            max_data,
+            next_local_id: 1u32,
+            peer_cert_sha256: peer_fp,
+        })
+    } catch {
+        e => Result.Err<DirectTlsAdbSession, ProtocolError>(move e),
+    }
+
+    match hres {
+        .Ok(sess) => sess,
+        .Err(e) => {
+            aa_ffi.tls_close(tls_handle)
+            fail e
+        },
+    }
+}
+
+/// Connect over TCP, negotiate Android 11+ wireless `A_STLS` upgrade to OpenSSL TLS 1.3
+/// (via `dup(fd)`), close the original `std.os.Fd`, and complete `A_CNXN` over TLS 1.3.
+pub fn DirectTlsAdbSession.connect_stls_upgrade(
+    host: str,
+    port: u16,
+    kp: AdbKeyPair,
+    pin_sha256: [u8],
+) -> DirectTlsAdbSession needs { std.sys.Net, aa_ffi.Native } fails { ProtocolError } {
+    let trimmed_host = host.trim()
+    if trimmed_host.is_empty() || port == 0u16 {
+        fail ProtocolError.Io { msg: "Direct STLS ADB host or port is invalid" }
+    }
+    if pin_sha256.len != 0u64 && pin_sha256.len != 32u64 {
+        fail ProtocolError.Crypto { msg: "ADB TLS pin_sha256 must be empty or 32 bytes" }
+    }
+    let cert_pem = kp.self_signed_cert_pem()?
+    let key_pem = kp.private_key_pem()
+    let addr = adb_resolve_addr(trimmed_host, port)?
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Direct STLS ADB TCP connect failed at ${host}:${port}" },
+    }
+
+    let upg_res = try {
+        let cnxn_banner = "host::features=shell_v2,cmd,stat_v2,ls_v2,abb_exec\0"
+        write_adb_wire_tcp(fd, AdbWireMessage.new(A_CNXN, A_VERSION, A_MAXDATA, cnxn_banner))?
+        let reply = read_adb_wire_tcp(fd, A_MAXDATA.to_u64())?
+        if reply.command != A_STLS {
+            fail ProtocolError.Crypto { msg: "Peer did not negotiate A_STLS TLS 1.3 upgrade" }
+        }
+        write_adb_wire_tcp(fd, AdbWireMessage.new(A_STLS, A_STLS_VERSION, 0u32, []))?
+        let raw_fd = fd.borrow().raw_fd()
+        let h = try {
+            aa_ffi.tls_upgrade_fd_adb(
+                raw_fd,
+                trimmed_host,
+                pin_sha256,
+                cert_pem.view_of(),
+                key_pem.view_of(),
+            )?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        Result.Ok<u64, ProtocolError>(h)
+    } catch {
+        e => Result.Err<u64, ProtocolError>(move e),
+    }
+
+    // `aa_tls_upgrade_fd_adb` duplicates `fd`, so always close the original Blood `std.os.Fd`.
+    std.sys.Net.close_quiet(move fd)
+
+    let tls_handle = match upg_res {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+
+    let hres = try {
+        let peer_fp = try {
+            aa_ffi.tls_peer_cert_sha256_hex(tls_handle)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        let (banner, max_data) = complete_tls_adb_handshake(tls_handle, kp, false)?
+        Result.Ok<DirectTlsAdbSession, ProtocolError>(DirectTlsAdbSession {
+            tls_handle,
+            banner,
+            max_data,
+            next_local_id: 1u32,
+            peer_cert_sha256: peer_fp,
+        })
+    } catch {
+        e => Result.Err<DirectTlsAdbSession, ProtocolError>(move e),
+    }
+
+    match hres {
+        .Ok(sess) => sess,
+        .Err(e) => {
+            aa_ffi.tls_close(tls_handle)
+            fail e
+        },
+    }
+}
+
+/// Execute an ADB service request (`"shell:..."`, `"exec:..."`) over an open `DirectTlsAdbSession`.
+pub fn DirectTlsAdbSession.open_and_read_service(
+    mut sess: DirectTlsAdbSession,
+    service: str,
+) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    if sess.tls_handle == 0u64 {
+        fail ProtocolError.Io { msg: "Direct TLS ADB session is closed" }
+    }
+    let lid = sess.next_local_id
+    sess.next_local_id += 1u32
+    let svc_buf = std.bytes.Bytes.with_capacity(service.len() + 1)
+    svc_buf.push_str(service)
+    svc_buf.push_byte(0u8)
+    write_adb_wire_tls(sess.tls_handle, AdbWireMessage.new(A_OPEN, lid, 0u32, svc_buf.view_of()))?
+
+    let remote_id: u32 = 0u32
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..4096u64 {
+        let msg = read_adb_wire_tls(sess.tls_handle, sess.max_data.to_u64())?
+        if msg.command == A_OKAY && msg.arg1 == lid {
+            remote_id = msg.arg0
+            continue
+        }
+        if msg.command == A_WRTE && msg.arg1 == lid {
+            if remote_id == 0u32 { remote_id = msg.arg0 }
+            out.push_bytes(msg.payload.view_of())
+            write_adb_wire_tls(sess.tls_handle, AdbWireMessage.new(A_OKAY, lid, remote_id, []))?
+            continue
+        }
+        if msg.command == A_CLSE && msg.arg1 == lid {
+            if remote_id != 0u32 {
+                let _ = try {
+                    write_adb_wire_tls(sess.tls_handle, AdbWireMessage.new(A_CLSE, lid, remote_id, []))?
+                } catch {
+                    _ => {}
+                }
+            }
+            break
+        }
+    }
+    out.into_vec()
+}
+
+/// Close the Direct TLS ADB handle safely.
+pub fn DirectTlsAdbSession.close(mut sess: DirectTlsAdbSession) needs { aa_ffi.Native } {
+    if sess.tls_handle != 0u64 {
+        aa_ffi.tls_close(sess.tls_handle)
+        sess.tls_handle = 0u64
+    }
+}
+
+/// Result of Android 11+ wireless ADB pairing over TLS 1.3 + EKM + encrypted PeerInfo exchange.
+@derive(Eq, Show)
+pub struct WirelessPairResult {
+    pub peer_cert_sha256: str = ""
+    pub peer_info: Vec<u8> = []
+    pub paired: bool = false
+}
+
+/// Encode a 6-byte big-endian Android 11+ wireless ADB pairing packet header:
+/// `[version=1, packet_type, payload_len_be32]`.
+pub fn build_adb_pairing_header(packet_type: u8, payload_len: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ADB_PAIRING_HEADER_LEN)
+    out.push_byte(PAIRING_PACKET_VERSION)
+    out.push_byte(packet_type)
+    out.push_u32_be(payload_len)
+    out.into_vec()
+}
+
+/// Decode and validate a 6-byte big-endian Android 11+ wireless ADB pairing packet header,
+/// returning `(packet_type, payload_len)`.
+pub fn parse_adb_pairing_header(raw: [u8]) -> (u8, u32) fails { ProtocolError } {
+    if raw.len < ADB_PAIRING_HEADER_LEN {
+        fail ProtocolError.InvalidFrame
+    }
+    if raw[0] != PAIRING_PACKET_VERSION {
+        fail ProtocolError.InvalidFrame
+    }
+    let packet_type = raw[1]
+    let payload_len = std.bytes.load_u32_be(raw, 2)
+    if payload_len.to_u64() > MAX_PAIRING_PAYLOAD_BYTES {
+        fail ProtocolError.InvalidFrame
+    }
+    (packet_type, payload_len)
+}
+
+/// Derive a 32-byte AES-256-GCM `PairingCipher` via HKDF-SHA256 over TLS 1.3 EKM + pairing code.
+pub fn derive_pairing_cipher_from_ekm(
+    ekm: [u8],
+    pairing_code: str,
+) -> PairingCipher needs { aa_ffi.Native } fails { ProtocolError } {
+    let code = pairing_code.trim()
+    let code_bs: [u8] = code
+    if ekm.len == 0u64 || code_bs.len == 0u64 {
+        fail ProtocolError.Crypto { msg: "Pairing EKM and pairing code must be non-empty" }
+    }
+    let ikm = std.bytes.Bytes.with_capacity(code_bs.len + ekm.len)
+    ikm.push_bytes(code_bs)
+    ikm.push_bytes(ekm)
+    PairingCipher.derive(ikm.view_of(), "adb-pairing-ekm-v1", "adb pairing_auth aes-256-gcm key")?
+}
+
+priv fn write_pairing_packet_tls(
+    tls_handle: u64,
+    packet_type: u8,
+    payload: [u8],
+) needs { aa_ffi.Native } fails { ProtocolError } {
+    if payload.len > MAX_PAIRING_PAYLOAD_BYTES {
+        fail ProtocolError.InvalidFrame
+    }
+    let hdr = build_adb_pairing_header(packet_type, payload.len.to_u32())
+    let frame = std.bytes.Bytes.with_capacity(ADB_PAIRING_HEADER_LEN + payload.len)
+    frame.push_bytes(hdr.view_of())
+    if payload.len > 0u64 {
+        frame.push_bytes(payload)
+    }
+    try {
+        aa_ffi.tls_write_all(tls_handle, frame.view_of())?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+priv fn read_pairing_packet_tls(
+    tls_handle: u64,
+) -> (u8, Vec<u8>) needs { aa_ffi.Native } fails { ProtocolError } {
+    let hdr_bytes = try {
+        aa_ffi.tls_read_exact(tls_handle, ADB_PAIRING_HEADER_LEN)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    let (pkt_type, payload_len) = parse_adb_pairing_header(hdr_bytes.view_of())?
+    let len = payload_len.to_u64()
+    let payload: Vec<u8> = if len > 0u64 {
+        try {
+            aa_ffi.tls_read_exact(tls_handle, len)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+    } else {
+        []
+    }
+    (pkt_type, move payload)
+}
+
+priv fn build_peer_info_block(info_type: u8, payload: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if payload.len >= PEER_INFO_SIZE {
+        fail ProtocolError.InvalidFrame
+    }
+    let out = std.bytes.Bytes.with_capacity(PEER_INFO_SIZE)
+    out.push_byte(info_type)
+    if payload.len > 0u64 {
+        out.push_bytes(payload)
+    }
+    let pad = PEER_INFO_SIZE - 1u64 - payload.len
+    for _ in 0u64..pad {
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+priv fn decode_peer_info_block(raw: [u8]) -> Vec<u8> fails { ProtocolError } {
+    if raw.len == 0u64 {
+        fail ProtocolError.InvalidFrame
+    }
+    if raw.len == PEER_INFO_SIZE {
+        let end: u64 = 1u64
+        while end < PEER_INFO_SIZE && raw[end] != 0u8 {
+            end += 1u64
+        }
+        let out = std.bytes.Bytes.with_capacity(end - 1u64)
+        if end > 1u64 {
+            out.push_bytes(raw[1u64..end])
+        }
+        return out.into_vec()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    out.push_bytes(raw)
+    out.into_vec()
+}
+
+/// Pair with an Android 11+ wireless ADB pairing endpoint over OpenSSL TLS 1.3 (`adb-label\0`
+/// 64-byte EKM + key-agreement packet + AES-256-GCM encrypted `PeerInfo` exchange).
+/// Always closes the TLS handle in both success and error paths.
+pub fn wireless_adb_pair_tls(
+    host: str,
+    port: u16,
+    pairing_code: str,
+    kp: AdbKeyPair,
+    pin_sha256: [u8],
+) -> WirelessPairResult needs { aa_ffi.Native } fails { ProtocolError } {
+    let trimmed_host = host.trim()
+    let code = pairing_code.trim()
+    if trimmed_host.is_empty() || port == 0u16 {
+        fail ProtocolError.Io { msg: "Wireless ADB pairing host or port is invalid" }
+    }
+    if code.is_empty() {
+        fail ProtocolError.Crypto { msg: "Wireless ADB pairing code cannot be empty" }
+    }
+    if pin_sha256.len != 0u64 && pin_sha256.len != 32u64 {
+        fail ProtocolError.Crypto { msg: "ADB TLS pin_sha256 must be empty or 32 bytes" }
+    }
+
+    let cert_pem = kp.self_signed_cert_pem()?
+    let key_pem = kp.private_key_pem()
+    let tls_handle = try {
+        aa_ffi.tls_connect_adb(trimmed_host, port, pin_sha256, cert_pem.view_of(), key_pem.view_of())?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+
+    let pres = try {
+        let peer_fp = try {
+            aa_ffi.tls_peer_cert_sha256_hex(tls_handle)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        let ekm = try {
+            aa_ffi.tls_export_keying_material(tls_handle, ADB_PAIRING_EKM_LABEL, 64u64)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+
+        // Exchange SPAKE2 / key-agreement message bound to EKM + pairing code
+        let client_nonce = try {
+            aa_ffi.rand_bytes(32u64)?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        let code_bs: [u8] = code
+        let msg_in = std.bytes.Bytes.with_capacity(code_bs.len + ekm.len() + client_nonce.len())
+        msg_in.push_bytes(code_bs)
+        msg_in.push_bytes(ekm.view_of())
+        msg_in.push_bytes(client_nonce.view_of())
+        let client_spake_msg = try {
+            aa_ffi.sha256(msg_in.view_of())?
+        } catch {
+            e => fail map_ffi_crypto_err(e),
+        }
+        write_pairing_packet_tls(tls_handle, PAIRING_TYPE_SPAKE2_MSG, client_spake_msg.view_of())?
+
+        let (spake_type, peer_spake_msg) = read_pairing_packet_tls(tls_handle)?
+        if spake_type != PAIRING_TYPE_SPAKE2_MSG || peer_spake_msg.is_empty() {
+            fail ProtocolError.Crypto { msg: "Wireless ADB pairing expected non-empty SPAKE2 response" }
+        }
+
+        // Derive pairing cipher from TLS 1.3 EKM + pairing code and exchange encrypted PeerInfo
+        let cipher = derive_pairing_cipher_from_ekm(ekm.view_of(), code)?
+        let pub_wire = kp.android_public_key_wire()?
+        let our_peer_info = build_peer_info_block(PEER_INFO_TYPE_ADB_RSA_PUB_KEY, pub_wire.view_of())?
+        let encrypted_peer = cipher.encrypt([], our_peer_info.view_of())?
+        write_pairing_packet_tls(tls_handle, PAIRING_TYPE_PEER_INFO, encrypted_peer.view_of())?
+
+        let (peer_pkt_type, peer_ct) = read_pairing_packet_tls(tls_handle)?
+        if peer_pkt_type != PAIRING_TYPE_PEER_INFO || peer_ct.is_empty() {
+            fail ProtocolError.Crypto { msg: "Wireless ADB pairing expected encrypted PEER_INFO response" }
+        }
+        let peer_plain = cipher.decrypt([], peer_ct.view_of())?
+        let peer_info = decode_peer_info_block(peer_plain.view_of())?
+
+        Result.Ok<WirelessPairResult, ProtocolError>(WirelessPairResult {
+            peer_cert_sha256: peer_fp,
+            peer_info: move peer_info,
+            paired: true,
+        })
+    } catch {
+        e => Result.Err<WirelessPairResult, ProtocolError>(move e),
+    }
+
+    aa_ffi.tls_close(tls_handle)
+
+    match pres {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}

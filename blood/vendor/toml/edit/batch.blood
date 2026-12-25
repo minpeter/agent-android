@@ -1,0 +1,364 @@
+/// Splice batching, CRLF tracking, sequential fallback, and replay flushing.
+namespace toml;
+
+@derive(Copy)
+priv struct SpliceSlot {
+    priv start: u64,
+    priv end: u64,
+    priv repl: Option<u64>,
+}
+
+priv struct SecInsert {
+    priv repl_idx: u64,
+    priv insert_at: u64,
+    priv indent_start: u64,
+    priv indent_end: u64,
+    priv can_chain: bool,
+    priv keys: Set<str>,
+}
+
+priv struct EditBatch {
+    priv splices: Vec<SpliceSlot>,
+    priv repls: Vec<std.bytes.Bytes>,
+    priv sec_inserts: Vec<SecInsert>,
+    priv sec_insert_map: Map<u64, u64>,
+    priv del_sections: Set<u64>,
+    priv min_start: u64,
+    priv max_end: u64,
+    priv is_sorted: bool,
+    priv crlf_dirty: bool,
+    priv eol_ready: bool,
+    priv first_nl: u64,
+    priv first_eol_start: u64,
+}
+
+priv fn edit_batch_new() -> EditBatch {
+    EditBatch {
+        splices: [],
+        repls: [],
+        sec_inserts: [],
+        sec_insert_map: Map.new(),
+        del_sections: Set.new(),
+        min_start: 0u64,
+        max_end: 0u64,
+        is_sorted: true,
+        crlf_dirty: false,
+        eol_ready: false,
+        first_nl: 0u64,
+        first_eol_start: 0u64,
+    }
+}
+
+priv fn edit_batch_clear(mut b: EditBatch) {
+    b.splices.clear()
+    b.repls.clear()
+    b.sec_inserts.clear()
+    b.sec_insert_map.clear()
+    b.del_sections.clear()
+    b.min_start = 0u64
+    b.max_end = 0u64
+    b.is_sorted = true
+    b.crlf_dirty = false
+    b.eol_ready = false
+    b.first_nl = 0u64
+    b.first_eol_start = 0u64
+}
+
+@inline
+priv fn bytes_contain(s: [u8], needle: u8) -> bool {
+    std.bytes.find_byte(s, 0u64, s.len, needle) < s.len
+}
+
+/// Record whether splicing `[start, end) -> repl` could flip `detect_crlf` for later insertions.
+priv fn note_crlf(mut b: EditBatch, src: [u8], has_cr: bool, start: u64, end: u64, repl: [u8]) {
+    if b.crlf_dirty { return }
+    if !has_cr {
+        if repl.len > 0u64 && bytes_contain(repl, '\r') { b.crlf_dirty = true }
+        return
+    }
+    if !b.eol_ready {
+        let nl: u64 = std.bytes.find_byte(src, 0u64, src.len, '\n')
+        b.first_nl = nl
+        b.first_eol_start = if nl < src.len && nl > 0u64 && src[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        b.eol_ready = true
+    }
+    if start > b.first_nl { return }
+    if end <= b.first_eol_start && !bytes_contain(repl, '\n') && !bytes_contain(repl, '\r') { return }
+    b.crlf_dirty = true
+}
+
+/// Require strict separation (neither overlapping nor touching endpoints) so `expand_blank_around_line`
+/// and adjacent insert/replace boundaries always match sequential execution.
+priv fn can_place_span(b: EditBatch, start: u64, end: u64) -> bool {
+    if b.splices.len() == 0u64 { return true }
+    if start > b.max_end || end < b.min_start { return true }
+    for sp in b.splices {
+        if !(sp.end < start || end < sp.start) { return false }
+    }
+    true
+}
+
+priv fn push_splice(mut b: EditBatch, start: u64, end: u64, repl: Option<u64>) {
+    if b.splices.len() == 0u64 {
+        b.min_start = start
+        b.max_end = end
+        b.is_sorted = true
+    } else if start > b.max_end {
+        b.max_end = end
+    } else {
+        b.is_sorted = false
+        if start < b.min_start { b.min_start = start }
+        if end > b.max_end { b.max_end = end }
+    }
+    b.splices.push(SpliceSlot { start, end, repl })
+}
+
+priv fn try_add_replace(
+    mut b: EditBatch,
+    src: [u8],
+    has_cr: bool,
+    start: u64,
+    end: u64,
+    move repl: std.bytes.Bytes,
+) -> bool {
+    if !can_place_span(b, start, end) { return false }
+    note_crlf(mut b, src, has_cr, start, end, repl.view_of())
+    let ri: u64 = b.repls.len()
+    b.repls.push(move repl)
+    push_splice(mut b, start, end, .Some(ri))
+    true
+}
+
+priv fn try_add_insert(
+    mut b: EditBatch,
+    src: [u8],
+    has_cr: bool,
+    crlf: bool,
+    section_idx: u64,
+    move key: str,
+    point: SectionInsertPoint,
+    val_bytes: [u8],
+) -> bool {
+    if b.crlf_dirty || b.del_sections.contains(section_idx) { return false }
+    let eol: [u8] = eol_bytes(crlf)
+    if b.sec_insert_map.get_cloned(section_idx) is .Some(slot_i) {
+        if !b.sec_inserts[slot_i].can_chain { return false }
+        if b.sec_inserts[slot_i].keys.contains_str(key) { return false }
+        let ri: u64 = b.sec_inserts[slot_i].repl_idx
+        let is: u64 = b.sec_inserts[slot_i].indent_start
+        let ie: u64 = b.sec_inserts[slot_i].indent_end
+        let at: u64 = b.sec_inserts[slot_i].insert_at
+        append_single_key_line(mut b.repls[ri], src, is, ie, false, key, val_bytes, eol, false)
+        let _ = b.sec_inserts[slot_i].keys.insert(move key)
+        note_crlf(mut b, src, has_cr, at, at, val_bytes)
+        return true
+    }
+    if !can_place_span(b, point.insert_at, point.insert_at) { return false }
+    let ins = std.bytes.Bytes.with_capacity(
+        val_bytes.len + key.len + (point.indent_end - point.indent_start) + 12u64,
+    )
+    append_single_key_line(
+        mut ins, src, point.indent_start, point.indent_end, point.needs_leading_eol,
+        key, val_bytes, eol, point.extra_trailing_eol,
+    )
+    let ri: u64 = b.repls.len()
+    note_crlf(mut b, src, has_cr, point.insert_at, point.insert_at, ins.view_of())
+    b.repls.push(move ins)
+    push_splice(mut b, point.insert_at, point.insert_at, .Some(ri))
+    let keys: Set<str> = Set.new()
+    let _ = keys.insert(move key)
+    let slot_i: u64 = b.sec_inserts.len()
+    b.sec_inserts.push(SecInsert {
+        repl_idx: ri,
+        insert_at: point.insert_at,
+        indent_start: point.indent_start,
+        indent_end: point.indent_end,
+        can_chain: !point.extra_trailing_eol,
+        keys: move keys,
+    })
+    b.sec_insert_map.insert(section_idx, slot_i)
+    true
+}
+
+priv fn try_add_delete(
+    mut b: EditBatch,
+    src: [u8],
+    has_cr: bool,
+    section_idx: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if b.sec_insert_map.contains(section_idx) { return false }
+    if !can_place_span(b, start, end) { return false }
+    note_crlf(mut b, src, has_cr, start, end, b"")
+    push_splice(mut b, start, end, .None)
+    let _ = b.del_sections.insert(section_idx)
+    true
+}
+
+/// Apply all strictly separated pending splices to `src` in a single sorted pass.
+priv fn apply_splices(src: [u8], mut b: EditBatch) -> std.bytes.Bytes {
+    if !b.is_sorted && b.splices.len() > 1u64 {
+        b.splices.sort_by({ (a: SpliceSlot, c: SpliceSlot) -> std.Ordering =>
+            if a.start < c.start { .Less }
+            else if a.start > c.start { .Greater }
+            else { .Equal }
+        })
+    }
+    let removed: u64 = 0u64
+    let added: u64 = 0u64
+    for sp in b.splices {
+        removed += sp.end - sp.start
+        if sp.repl is .Some(ri) { added += b.repls[ri].len() }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len - removed + added)
+    let pos: u64 = 0u64
+    for sp in b.splices {
+        if sp.start > pos { out.push_bytes(src[pos..sp.start]) }
+        if sp.repl is .Some(ri) {
+            let rv: [u8] = b.repls[ri].view_of()
+            if rv.len > 0u64 { out.push_bytes(rv) }
+        }
+        pos = sp.end
+    }
+    if pos < src.len { out.push_bytes(src[pos..src.len]) }
+    out
+}
+
+priv enum BatchAction {
+    Enqueued,
+    Applied { bytes: std.bytes.Bytes },
+    FlushAndRetry,
+}
+
+priv fn eval_op_doc(
+    src: [u8],
+    doc: CstDoc,
+    op: EditOp,
+    spec: Spec,
+    mode: ApplyMode,
+) -> OpStep fails { EditError } {
+    match op {
+        .Set { path, raw_value, as_string } => apply_set_doc(src, doc, path, raw_value, as_string, spec, mode)?,
+        .Del { path, if_exists } => apply_del_doc(src, doc, path, if_exists, spec, mode)?,
+    }
+}
+
+priv fn plan_and_enqueue(
+    src: [u8],
+    doc: CstDoc,
+    mut batch: EditBatch,
+    has_cr: bool,
+    op: EditOp,
+    spec: Spec,
+    mode: ApplyMode,
+) -> BatchAction fails { EditError } {
+    // While splices are pending, a planning error may stem from an earlier op's container reshape
+    // or mask an earlier op's validation failure; flush first and retry on the updated buffer.
+    let step: OpStep = match mode {
+        .Batch => try {
+            eval_op_doc(src, doc, op, spec, mode)?
+        } catch {
+            EditError.Parse { .. } | EditError.NotFound { .. } | EditError.Conflict { .. } => return .FlushAndRetry,
+        },
+        .BatchFresh | .Immediate => eval_op_doc(src, doc, op, spec, mode)?,
+    }
+    match step {
+        .Noop => .Enqueued,
+        .Applied(edited) => .Applied(move edited),
+        .Fallback => .FlushAndRetry,
+        .Replace { start, end, repl } => {
+            if try_add_replace(mut batch, src, has_cr, start, end, move repl) { .Enqueued } else { .FlushAndRetry }
+        },
+        .InsertKey { section_idx, key, point, val_buf } => {
+            if try_add_insert(mut batch, src, has_cr, doc.crlf, section_idx, move key, point, val_buf.view_of()) {
+                .Enqueued
+            } else {
+                .FlushAndRetry
+            }
+        },
+        .DeleteEntry { section_idx, start, end } => {
+            if try_add_delete(mut batch, src, has_cr, section_idx, start, end) { .Enqueued } else { .FlushAndRetry }
+        },
+    }
+}
+
+/// Execute one op immediately without a pre-parsed CST, taking the zero-CST fast path when eligible.
+priv fn apply_single_op_immediate(
+    src: [u8],
+    op: EditOp,
+    spec: Spec,
+    has_cr: bool,
+) -> OpStep fails { EditError } {
+    if !has_cr {
+        if op is .Set { path, raw_value, as_string } {
+            let segs: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
+            let val_buf: std.bytes.Bytes = prepare_value_bytes(raw_value, as_string, spec)?
+            if try_fast_entry_span(src, segs.view_of(), false) is .Some(sp) {
+                return .Applied(splice_one(src, sp.start, sp.end, val_buf.view_of()))
+            }
+            let doc: CstDoc = try { parse_cst_bytes_validated(src, spec, true, has_cr)? } catch { e => fail EditError.Parse(e) }
+            return apply_set_parsed(src, doc, path, segs.view_of(), move val_buf, .Immediate)?
+        } else if op is .Del { path, .. } {
+            let segs: Vec<PathSeg> = try { parse_segments_with(path, spec)? } catch { e => fail EditError.Parse(e) }
+            if try_fast_entry_span(src, segs.view_of(), true) is .Some(sp) {
+                let r: ByteRange = expand_blank_around_line(src, sp.start, sp.end)
+                return .Applied(splice_one(src, r.start, r.end, b""))
+            }
+        }
+    }
+    let doc: CstDoc = try { parse_cst_bytes_validated(src, spec, true, has_cr)? } catch { e => fail EditError.Parse(e) }
+    eval_op_doc(src, doc, op, spec, .Immediate)?
+}
+
+/// Apply `ops` sequentially against `src` (already validated), re-validating after every mutating op.
+priv fn apply_sequential(
+    src: [u8],
+    ops: [EditOp],
+    spec: Spec,
+    init_has_cr: bool,
+) -> std.bytes.Bytes fails { EditError } {
+    let has_cr: bool = init_has_cr
+    let has_owned: bool = false
+    let owned = std.bytes.Bytes.new()
+    for op in ops {
+        let step: OpStep = if has_owned {
+            apply_single_op_immediate(owned.view_of(), op, spec, has_cr)?
+        } else {
+            apply_single_op_immediate(src, op, spec, has_cr)?
+        }
+        if step is .Applied(next) {
+            has_cr = try { check_bytes_with_cr(next.view_of(), spec)? } catch { e => fail EditError.Parse(e) }
+            owned = move next
+            has_owned = true
+        }
+    }
+    if has_owned { return owned }
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    out.push_bytes(src)
+    out
+}
+
+priv enum FlushResult {
+    Ready { bytes: std.bytes.Bytes, has_cr: bool },
+    Replayed { bytes: std.bytes.Bytes },
+}
+
+priv fn flush_or_replay(
+    src: [u8],
+    mut batch: EditBatch,
+    tail_ops: [EditOp],
+    spec: Spec,
+    has_cr: bool,
+) -> FlushResult fails { EditError } {
+    let next: std.bytes.Bytes = apply_splices(src, mut batch)
+    let validated: Option<bool> = try {
+        .Some(check_bytes_with_cr(next.view_of(), spec)?)
+    } catch {
+        Error { .. } => .None,
+    }
+    match validated {
+        .Some(next_cr) => .Ready { bytes: move next, has_cr: next_cr },
+        .None => .Replayed(apply_sequential(src, tail_ops, spec, has_cr)?),
+    }
+}

@@ -1,0 +1,761 @@
+/// Fail-closed device safety policy: read-only default (`CONTROL_DISABLED`), risky & irreversible
+/// label detection (EN + KO), blocked URI schemes, package scoping, E-STOP + kill-switch file,
+/// human pause latch, and MCP output path confinement.
+namespace aa_core;
+
+pub const ESTOP_KILL_SWITCH_ENV: str = "AGENT_ANDROID_KILL_SWITCH_FILE"
+priv const ESTOP_FILENAME: str = "estop.json"
+priv const PAUSE_FILENAME: str = "paused.json"
+priv const RISKY_LABEL_MAX_CHARS: u64 = 40
+
+@derive(Copy, Eq, Show)
+pub enum ApprovalPolicyMode {
+    ConfirmFlag
+    BrokerRequired
+    DenyAll
+}
+
+pub fn ApprovalPolicyMode.parse(raw: str) -> Option<ApprovalPolicyMode> {
+    let low = ascii_lower(raw.trim())
+    if low == "confirm_flag" || low == "confirm-flag" || low == "confirm" || low == "default" {
+        return .Some(.ConfirmFlag)
+    }
+    if low == "broker_required" || low == "broker-required" || low == "broker" || low == "strict" {
+        return .Some(.BrokerRequired)
+    }
+    if low == "deny_all" || low == "deny-all" || low == "deny" || low == "lockdown" {
+        return .Some(.DenyAll)
+    }
+    .None
+}
+
+pub fn ApprovalPolicyMode.as_str(m: ApprovalPolicyMode) -> str {
+    match m {
+        .ConfirmFlag => "confirm_flag",
+        .BrokerRequired => "broker_required",
+        .DenyAll => "deny_all",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RiskLevel {
+    Low
+    Medium
+    High
+    Critical
+}
+
+@derive(Eq, Show)
+pub struct ControlPolicy {
+    pub allow_control: bool = false
+    pub strict_block: bool = false
+    pub dry_run: bool = false
+    pub lock_package: Option<str> = .None
+    pub blocked_packages: Vec<str> = []
+    pub approval_mode: ApprovalPolicyMode = .ConfirmFlag
+    pub runtime_dir: str = "/tmp/agent-android"
+}
+
+pub fn ControlPolicy.default_readonly(runtime_dir: str) -> ControlPolicy {
+    ControlPolicy {
+        allow_control: false,
+        strict_block: false,
+        dry_run: false,
+        lock_package: .None,
+        blocked_packages: [],
+        approval_mode: .ConfirmFlag,
+        runtime_dir: runtime_dir.clone(),
+    }
+}
+
+priv fn collapse_spaces_lower(raw: str) -> str {
+    let norm = normalize_for_matching(raw)
+    let bs: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let prev_space = true
+    for b in bs {
+        if is_ascii_ws(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_space = false
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let s = out.into_str_lossy()
+    s.trim()
+}
+
+priv fn contains_ascii_word_phrase(hay_lower: str, phrase_lower: str) -> bool {
+    let hbs: [u8] = hay_lower
+    let pbs: [u8] = phrase_lower
+    if pbs.len == 0 || pbs.len > hbs.len { return false }
+    let limit = hbs.len - pbs.len
+    for i in 0u64..=limit {
+        let left_ok = i == 0 || !is_ascii_alnum(hbs[i - 1])
+        if !left_ok { continue }
+        let matched = true
+        for k in 0u64..pbs.len {
+            if hbs[i + k] != pbs[k] { matched = false; break }
+        }
+        if matched {
+            let right_idx = i + pbs.len
+            let right_ok = right_idx == hbs.len || !is_ascii_alnum(hbs[right_idx])
+            if right_ok { return true }
+        }
+    }
+    false
+}
+
+/// Returns `true` for explicitly safe labels (clearing a search input or denying a permission popup)
+/// so they never trigger false-positive `APPROVAL_REQUIRED` blocks.
+pub fn is_safe_label(raw: str) -> bool {
+    let s = collapse_spaces_lower(raw)
+    if s.is_empty() { return false }
+    s == "clear"
+        || s == "clear query"
+        || s == "clear text"
+        || s == "clear search"
+        || s == "don't allow"
+        || s == "dont allow"
+        || s == "deny"
+        || s == "거부"
+        || s == "허용 안 함"
+        || s == "허용안함"
+        || s == "허용하지 않음"
+        || s == "검색 지우기"
+        || s == "검색창 지우기"
+        || s == "검색어 지우기"
+        || s == "검색 삭제"
+        || s == "검색어 삭제"
+        || s == "검색어 모두 지우기"
+        || s == "입력 지우기"
+        || s == "입력창 지우기"
+        || s == "입력칸 지우기"
+        || s == "글자 지우기"
+        || s == "텍스트 지우기"
+}
+
+/// Match irreversible destructive labels (EN + KO: factory reset, wipe device, delete account,
+/// 공장 초기화, 계정 삭제, 포맷 etc.). ALWAYS blocked even when `confirm_risky == true`.
+pub fn match_irreversible_destructive_label(raw: str) -> Option<str> {
+    let norm = normalize_for_matching(raw)
+    let trimmed = norm.trim()
+    if trimmed.is_empty() || count_chars(trimmed) > RISKY_LABEL_MAX_CHARS || is_safe_label(trimmed) {
+        return .None
+    }
+
+    let ko_patterns: [str; 14] = [
+        "공장 초기화",
+        "공장초기화",
+        "기기 초기화",
+        "기기초기화",
+        "전체 초기화",
+        "모든 데이터 삭제",
+        "모든 데이터 지우기",
+        "모든 데이터 초기화",
+        "계정 영구 삭제",
+        "계정 삭제",
+        "계정 탈퇴",
+        "회원 탈퇴",
+        "저장공간 포맷",
+        "포맷하기",
+    ]
+    let compact = collapse_spaces_lower(trimmed)
+    for kp in ko_patterns {
+        if compact.contains(kp) {
+            return .Some(kp.clone())
+        }
+    }
+    if compact.contains("sd 카드 포맷") || compact.contains("sd카드 포맷") || compact.contains("포맷") {
+        return .Some("포맷")
+    }
+
+    let en_patterns: [str; 17] = [
+        "factory data reset",
+        "factory reset",
+        "erase all data",
+        "erase all",
+        "wipe device",
+        "wipe data",
+        "wipe phone",
+        "wipe all",
+        "delete account",
+        "delete my account",
+        "delete your account",
+        "remove account",
+        "close account",
+        "format storage",
+        "format sd",
+        "format device",
+        "hard reset",
+    ]
+    for ep in en_patterns {
+        if contains_ascii_word_phrase(compact, ep) {
+            return .Some(ep.clone())
+        }
+    }
+    if contains_ascii_word_phrase(compact, "reset phone")
+        || contains_ascii_word_phrase(compact, "reset device")
+        || contains_ascii_word_phrase(compact, "reset all settings")
+    {
+        return .Some("reset device")
+    }
+    .None
+}
+
+/// Match risky UI control labels (EN + KO: pay/send/delete/install/allow/결제/송금/삭제/전송/구독/무료 체험 etc.),
+/// ignoring safe labels and strings longer than 40 characters.
+pub fn match_risky_label(raw: str) -> Option<str> {
+    let norm = normalize_for_matching(raw)
+    let trimmed = norm.trim()
+    if trimmed.is_empty() || count_chars(trimmed) > RISKY_LABEL_MAX_CHARS || is_safe_label(trimmed) {
+        return .None
+    }
+    if match_irreversible_destructive_label(trimmed) is .Some(m) {
+        return .Some(m)
+    }
+
+    let compact = collapse_spaces_lower(trimmed)
+    if compact == "전화" || compact == "통화" {
+        return .Some(compact)
+    }
+
+    let ko_patterns: [str; 36] = [
+        "결제",
+        "정기 결제",
+        "정기결제",
+        "송금",
+        "이체",
+        "삭제",
+        "지우기",
+        "휴지통",
+        "전송",
+        "보내기",
+        "발송",
+        "답장",
+        "구독",
+        "무료 체험",
+        "무료체험",
+        "멤버십 가입",
+        "구매",
+        "주문",
+        "리볼빙",
+        "해지",
+        "충전하기",
+        "전화 걸기",
+        "통화하기",
+        "음성 통화",
+        "영상 통화",
+        "발신",
+        "설치",
+        "제거",
+        "게시하기",
+        "올리기",
+        "초기화",
+        "로그아웃",
+        "탈퇴",
+        "허용",
+        "승인",
+        "동의",
+    ]
+    for kp in ko_patterns {
+        if compact.contains(kp) {
+            return .Some(kp.clone())
+        }
+    }
+
+    let en_phrases: [str; 29] = [
+        "pay now",
+        "place order",
+        "confirm payment",
+        "wire money",
+        "free trial",
+        "auto-renew",
+        "auto renew",
+        "upgrade plan",
+        "log out",
+        "sign out",
+        "voice search",
+        "voice input",
+        "subscribe",
+        "subscription",
+        "payment",
+        "pay",
+        "send",
+        "delete",
+        "remove",
+        "purchase",
+        "buy",
+        "transfer",
+        "call",
+        "dial",
+        "install",
+        "uninstall",
+        "publish",
+        "upload",
+        "allow",
+    ]
+    for ep in en_phrases {
+        if contains_ascii_word_phrase(compact, ep) {
+            return .Some(ep.clone())
+        }
+    }
+    if contains_ascii_word_phrase(compact, "approve")
+        || contains_ascii_word_phrase(compact, "submit")
+        || contains_ascii_word_phrase(compact, "reset")
+        || contains_ascii_word_phrase(compact, "logout")
+        || contains_ascii_word_phrase(compact, "microphone")
+    {
+        return .Some(compact)
+    }
+    .None
+}
+
+/// Returns `true` if `uri` uses a blocked scheme (`tel`, `sms`, `intent`, `kakaopay`, `supertoss`,
+/// `samsungpay`, `bitcoin`, etc.).
+pub fn is_blocked_uri_scheme(uri: str) -> bool {
+    let cleaned = normalize_for_matching(uri).trim()
+    let bs: [u8] = cleaned
+    let colon: u64 = 0
+    let found = false
+    for i in 0u64..bs.len {
+        if bs[i] == ':' {
+            colon = i
+            found = true
+            break
+        }
+        if bs[i] == '/' || bs[i] == '?' || bs[i] == '#' {
+            break
+        }
+    }
+    if !found || colon == 0 { return false }
+    let scheme = ascii_lower(slice_str(bs, 0, colon))
+    scheme == "tel"
+        || scheme == "sms"
+        || scheme == "smsto"
+        || scheme == "mms"
+        || scheme == "intent"
+        || scheme == "supertoss"
+        || scheme == "kakaopay"
+        || scheme == "kakaotalk"
+        || scheme == "ispmobile"
+        || scheme == "shinhan-sr-ansimclick"
+        || scheme == "kb-acp"
+        || scheme == "liivbank"
+        || scheme == "mpocket.online.ansimclick"
+        || scheme == "wooripay"
+        || scheme == "nhallonepayansimclick"
+        || scheme == "samsungpay"
+        || scheme == "bitcoin"
+        || scheme == "ethereum"
+}
+
+/// Enforce read-only-by-default: reject mutating operations unless `policy.allow_control == true`.
+pub fn check_control_allowed(policy: ControlPolicy) fails { CoreError } {
+    if !policy.allow_control {
+        fail CoreError.policy_with_hint(
+            "CONTROL_DISABLED",
+            "Device mutation rejected: session is read-only (allow_control=false).",
+            "Re-run with --allow-control to permit mutating device actions.",
+        )
+    }
+}
+
+priv fn package_matches_prefix(pkg: str, prefix: str) -> bool {
+    let p = ascii_lower(pkg.trim())
+    let pre = ascii_lower(prefix.trim())
+    if p.is_empty() || pre.is_empty() { return false }
+    p == pre || p.starts_with("${pre}.")
+}
+
+/// Enforce `--lock-package` (`OUT_OF_SCOPE_APP`) and `blocked_packages` (`BLOCKED_SENSITIVE_APP`).
+pub fn check_package_scope(policy: ControlPolicy, pkg: str, confirm_risky: bool) fails { CoreError } {
+    let cur = pkg.trim()
+    if policy.lock_package is .Some(locked) {
+        let locked_t = locked.trim()
+        if !locked_t.is_empty() && !package_matches_prefix(cur, locked_t) {
+            fail CoreError.policy(
+                "OUT_OF_SCOPE_APP",
+                "Package '${cur}' is outside locked scope '${locked_t}'.",
+            )
+        }
+    }
+    if cur.is_empty() { return }
+    for blocked in policy.blocked_packages {
+        if package_matches_prefix(cur, blocked) {
+            if policy.strict_block || !confirm_risky {
+                fail CoreError.policy(
+                    "BLOCKED_SENSITIVE_APP",
+                    "Package '${cur}' matches blocked sensitive package policy '${blocked}'.",
+                )
+            }
+        }
+    }
+}
+
+/// Reject blocked URI/deep-link schemes with `BLOCKED_URI_SCHEME`.
+pub fn check_uri_allowed(uri: str) fails { CoreError } {
+    if is_blocked_uri_scheme(uri) {
+        fail CoreError.policy(
+            "BLOCKED_URI_SCHEME",
+            "URI scheme in '${uri}' is blocked by safety policy.",
+        )
+    }
+}
+
+/// Enforce irreversible destructive ceiling (`IRREVERSIBLE_ACTION_BLOCKED` even when `confirm_risky == true`)
+/// and risky label confirmation (`APPROVAL_REQUIRED` when `!confirm_risky`).
+pub fn check_label_risk(label: str, confirm_risky: bool) fails { CoreError } {
+    if match_irreversible_destructive_label(label) is .Some(kw) {
+        fail CoreError.policy(
+            "IRREVERSIBLE_ACTION_BLOCKED",
+            "Action on irreversible destructive target '${label}' (matched '${kw}') is permanently blocked.",
+        )
+    }
+    if match_risky_label(label) is .Some(kw) {
+        if !confirm_risky {
+            fail CoreError.policy_with_hint(
+                "APPROVAL_REQUIRED",
+                "Action on risky target '${label}' (matched '${kw}') requires explicit confirmation.",
+                "Re-run with confirm_risky=true or an operator approval receipt.",
+            )
+        }
+    }
+}
+
+/// Policy-aware label risk check enforcing `ApprovalPolicyMode` (`DenyAll`, `BrokerRequired`, `ConfirmFlag`).
+pub fn check_label_risk_with_mode(mode: ApprovalPolicyMode, label: str, confirm_risky: bool) fails { CoreError } {
+    if match_irreversible_destructive_label(label) is .Some(kw) {
+        fail CoreError.policy(
+            "IRREVERSIBLE_ACTION_BLOCKED",
+            "Action on irreversible destructive target '${label}' (matched '${kw}') is permanently blocked.",
+        )
+    }
+    if match_risky_label(label) is .Some(kw) {
+        match mode {
+            .DenyAll => fail CoreError.policy(
+                "APPROVAL_DENIED_BY_POLICY",
+                "Risky target '${label}' (matched '${kw}') refused under deny_all approval mode.",
+            ),
+            .BrokerRequired => fail CoreError.policy(
+                "APPROVAL_RECEIPT_REQUIRED",
+                "Risky target '${label}' (matched '${kw}') requires a verified broker approval receipt.",
+            ),
+            .ConfirmFlag => {
+                if !confirm_risky {
+                    fail CoreError.policy_with_hint(
+                        "APPROVAL_REQUIRED",
+                        "Action on risky target '${label}' (matched '${kw}') requires explicit confirmation.",
+                        "Re-run with confirm_risky=true or an operator approval receipt.",
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// E-STOP (`estop.json`) + Hardware Kill-Switch (`AGENT_ANDROID_KILL_SWITCH_FILE`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct EstopRecord {
+    pub active: bool = false
+    pub reason: str = ""
+    pub triggered_by: str = ""
+    pub triggered_at: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EstopController {
+    pub runtime_dir: str
+    pub kill_switch_override: Option<str> = .None
+}
+
+pub fn EstopController.new(runtime_dir: str) -> EstopController {
+    EstopController {
+        runtime_dir: runtime_dir.clone(),
+        kill_switch_override: .None,
+    }
+}
+
+pub fn EstopController.with_kill_switch_file(c: EstopController, path: Option<str>) -> EstopController {
+    EstopController {
+        runtime_dir: c.runtime_dir.clone(),
+        kill_switch_override: path.clone(),
+    }
+}
+
+pub fn EstopController.estop_path(c: EstopController) -> str {
+    path_join(c.runtime_dir, ESTOP_FILENAME)
+}
+
+priv fn EstopController.configured_kill_switch(c: EstopController) -> Option<str> needs { std.sys.Env } {
+    if c.kill_switch_override is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    if std.sys.Env.var(ESTOP_KILL_SWITCH_ENV) is .Some(v) {
+        let t = v.trim()
+        if !t.is_empty() { return .Some(t) }
+    }
+    .None
+}
+
+priv fn EstopController.kill_switch_present(c: EstopController) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = c.configured_kill_switch() else { return .None }
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => true }
+    if exists { .Some(path) } else { .None }
+}
+
+/// Trigger E-STOP and persist `<runtime_dir>/estop.json`.
+pub fn EstopController.trigger(
+    c: EstopController,
+    reason: str,
+    triggered_by: str,
+) -> EstopRecord needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    ensure_dir_exists(c.runtime_dir)?
+    let rec = EstopRecord {
+        active: true,
+        reason: if reason.trim().is_empty() { "Emergency stop triggered." } else { reason.trim() },
+        triggered_by: if triggered_by.trim().is_empty() { "operator" } else { triggered_by.trim() },
+        triggered_at: wall_now_iso(),
+    }
+    let encoded = std.json.encode<EstopRecord>(rec)
+    try {
+        std.sys.write_text(c.estop_path(), encoded)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write estop.json"),
+    }
+    rec
+}
+
+priv fn EstopController.read_file_fail_closed(c: EstopController) -> EstopRecord needs { std.sys.Fs } {
+    let p = c.estop_path()
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        _ => return EstopRecord {
+            active: true,
+            reason: "Failed to stat estop.json; failing closed.",
+            triggered_by: "fail_closed",
+            triggered_at: "",
+        },
+    }
+    if !exists {
+        return EstopRecord {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        _ => return EstopRecord {
+            active: true,
+            reason: "Unreadable estop.json; failing closed.",
+            triggered_by: "fail_closed",
+            triggered_at: "",
+        },
+    }
+    try {
+        std.json.decode<EstopRecord>(text)?
+    } catch {
+        std.json.Bad { .. } => EstopRecord {
+            active: true,
+            reason: "Corrupted estop.json; failing closed until operator clear.",
+            triggered_by: "fail_closed",
+            triggered_at: "",
+        },
+    }
+}
+
+/// Fail-closed check against BOTH `AGENT_ANDROID_KILL_SWITCH_FILE` and `<runtime_dir>/estop.json`.
+pub fn EstopController.check_fast(c: EstopController) needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    if c.kill_switch_present() is .Some(ks) {
+        fail CoreError.policy(
+            "ESTOP_ACTIVE",
+            "Emergency stop active: kill-switch file exists at '${ks}'.",
+        )
+    }
+    let rec = c.read_file_fail_closed()
+    if rec.active {
+        fail CoreError.policy(
+            "ESTOP_ACTIVE",
+            "Emergency stop is active (triggered by '${rec.triggered_by}'): ${rec.reason}",
+        )
+    }
+}
+
+/// Inspect current E-STOP status (reflecting both kill-switch file and `estop.json`).
+pub fn EstopController.status(c: EstopController) -> EstopRecord needs { std.sys.Fs, std.sys.Env } {
+    let file_rec = c.read_file_fail_closed()
+    if c.kill_switch_present() is .Some(ks) {
+        if file_rec.active { return file_rec }
+        return EstopRecord {
+            active: true,
+            reason: "Hardware kill-switch file present at '${ks}'.",
+            triggered_by: "hardware_kill_switch",
+            triggered_at: "",
+        }
+    }
+    file_rec
+}
+
+/// Clear E-STOP (`OPERATOR_ONLY` over MCP; refuses if kill-switch file still exists).
+pub fn EstopController.clear_operator_only(
+    c: EstopController,
+    from_mcp: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    if from_mcp {
+        fail CoreError.policy(
+            "OPERATOR_ONLY",
+            "Clearing E-STOP is strictly OPERATOR_ONLY and cannot be called over MCP.",
+        )
+    }
+    if c.kill_switch_present() is .Some(ks) {
+        fail CoreError.policy(
+            "ESTOP_ACTIVE",
+            "Cannot clear E-STOP while kill-switch file still exists at '${ks}'.",
+        )
+    }
+    let p = c.estop_path()
+    let exists = try { std.sys.Fs.exists(p)? } catch { e => fail map_io_error(e, "stat estop.json") }
+    if !exists { return false }
+    try {
+        std.sys.Fs.remove(p)?
+    } catch {
+        e => fail map_io_error(e, "Failed to remove estop.json"),
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Human Takeover Pause Latch (`<runtime_dir>/paused.json`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct PauseRecord {
+    pub paused: bool = false
+    pub reason: str = ""
+    pub paused_by: str = ""
+}
+
+pub fn save_pause(runtime_dir: str, reason: str, paused_by: str) -> PauseRecord needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let rec = PauseRecord {
+        paused: true,
+        reason: if reason.trim().is_empty() { "Paused by operator." } else { reason.trim() },
+        paused_by: if paused_by.trim().is_empty() { "operator" } else { paused_by.trim() },
+    }
+    let encoded = std.json.encode<PauseRecord>(rec)
+    try {
+        std.sys.write_text(path_join(runtime_dir, PAUSE_FILENAME), encoded)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write paused.json"),
+    }
+    rec
+}
+
+pub fn load_pause(runtime_dir: str) -> PauseRecord needs { std.sys.Fs } {
+    let p = path_join(runtime_dir, PAUSE_FILENAME)
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        _ => return PauseRecord { paused: true, reason: "Unreadable paused.json; failing closed.", paused_by: "fail_closed" },
+    }
+    if !exists { return PauseRecord {} }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        _ => return PauseRecord { paused: true, reason: "Unreadable paused.json; failing closed.", paused_by: "fail_closed" },
+    }
+    try {
+        std.json.decode<PauseRecord>(text)?
+    } catch {
+        std.json.Bad { .. } => PauseRecord {
+            paused: true,
+            reason: "Corrupted paused.json; failing closed.",
+            paused_by: "fail_closed",
+        },
+    }
+}
+
+pub fn clear_pause(runtime_dir: str, from_mcp: bool) -> bool needs { std.sys.Fs } fails { CoreError } {
+    if from_mcp {
+        fail CoreError.policy(
+            "OPERATOR_ONLY",
+            "Resuming from pause is strictly OPERATOR_ONLY and cannot be called over MCP.",
+        )
+    }
+    let p = path_join(runtime_dir, PAUSE_FILENAME)
+    let exists = try { std.sys.Fs.exists(p)? } catch { e => fail map_io_error(e, "stat paused.json") }
+    if !exists { return false }
+    try {
+        std.sys.Fs.remove(p)?
+    } catch {
+        e => fail map_io_error(e, "Failed to remove paused.json"),
+    }
+    true
+}
+
+pub fn check_not_paused(runtime_dir: str) needs { std.sys.Fs } fails { CoreError } {
+    let rec = load_pause(runtime_dir)
+    if rec.paused {
+        fail CoreError.policy(
+            "PAUSED_BY_HUMAN",
+            "Device control is paused by '${rec.paused_by}': ${rec.reason}",
+        )
+    }
+}
+
+/// Unified halt latch (`stop`): writes BOTH `<runtime_dir>/paused.json` and `<runtime_dir>/estop.json`.
+pub fn trigger_unified_halt(
+    runtime_dir: str,
+    reason: str,
+    triggered_by: str,
+) -> (PauseRecord, EstopRecord) needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let p = save_pause(runtime_dir, reason, triggered_by)?
+    let e = EstopController.new(runtime_dir).trigger(reason, triggered_by)?
+    (p, e)
+}
+
+// ---------------------------------------------------------------------------
+// MCP Output Path Guard
+// ---------------------------------------------------------------------------
+
+/// Validate an MCP-supplied output path, blocking `..`, NUL, control chars, `/etc`, `/proc`,
+/// `/sys`, `/dev`, `/root`, and `.ssh`.
+pub fn validate_mcp_output_path(path: str) -> str fails { CoreError } {
+    let cleaned = path.trim()
+    if cleaned.is_empty() {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path contains forbidden control or NUL characters.")
+        }
+    }
+    // Check path segments for `..` and `.ssh`
+    let normalized = cleaned.replace("\\", "/")
+    let low = ascii_lower(normalized)
+    if low == "/etc" || low.starts_with("/etc/")
+        || low == "/proc" || low.starts_with("/proc/")
+        || low == "/sys" || low.starts_with("/sys/")
+        || low == "/dev" || low.starts_with("/dev/")
+        || low == "/root" || low.starts_with("/root/")
+    {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path targets protected system directory: ${cleaned}")
+    }
+    for seg in normalized.split("/") {
+        let sl = ascii_lower(seg)
+        if sl == ".." || sl == ".ssh" {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path contains forbidden segment '${seg}': ${cleaned}")
+        }
+    }
+    cleaned
+}

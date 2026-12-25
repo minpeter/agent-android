@@ -1,0 +1,584 @@
+/// UTF-8 stop-mask scanning, PI/bang dispatch, attribute scanning, and tag-span dup checks.
+namespace xml
+
+@cold
+priv fn scan_slow_step(mut s: Scanner) -> Step fails { Error } {
+    if s.poisoned {
+        fail Error.WrongState { at: s.offset() }
+    }
+    let data = s.buf.view_of()
+    let p = s.pos
+    let opts = s.opts
+    match scan_resume(data, p, s.base_offset, s.eof, opts, s.state) {
+        .Token { token, work } => {
+            if opts.reject_duplicate_attrs && token.attr_count >= 2 {
+                if first_duplicate_attr(token, data) is .Some(dup_at) {
+                    s.examined += work
+                    s.poisoned = true
+                    fail Error.Malformed { at: s.base_offset + dup_at, fault: Fault.BadAttribute }
+                }
+            }
+            s.examined += work
+            s.pos = token.end
+            s.state = .Start
+            .Token { token }
+        },
+        .NeedMore { state, work } => { s.examined += work; s.state = state; .NeedMore },
+        .Eof { work } => { s.examined += work; s.state = .Start; .Eof },
+        .Err { err, state, work } => { s.examined += work; s.state = state; s.poisoned = true; fail err },
+    }
+}
+
+/// Advance past valid non-ASCII UTF-8 XML 1.0 `Char` scalars starting at `from` in `rem`.
+/// Stops at the first ASCII byte (`< 0x80`), invalid/incomplete UTF-8, or `U+FFFE`/`U+FFFF`.
+@overflow(wrap)
+priv fn skip_utf8_xml_run(rem: [u8], from: u64) -> u64 {
+    let n = rem.len
+    let q = from
+    while q < n {
+        let b0 = rem[q]
+        if b0 < 0x80 { break }
+        let left = n - q
+        if b0 >= 0xE0 && b0 < 0xF0 {
+            if left < 3 { break }
+            let b1 = rem[q + 1]
+            let b2 = rem[q + 2]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { break }
+            if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) { break }
+            if b0 == 0xEF && b1 == 0xBF && b2 >= 0xBE { break }
+            q += 3
+        } else if b0 >= 0xC2 && b0 < 0xE0 {
+            if left < 2 || (rem[q + 1] & 0xC0) != 0x80 { break }
+            q += 2
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if left < 4 { break }
+            let b1 = rem[q + 1]
+            let b2 = rem[q + 2]
+            let b3 = rem[q + 3]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { break }
+            if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) { break }
+            q += 4
+        } else {
+            break
+        }
+    }
+    q
+}
+
+@inline(always) @overflow(wrap)
+priv fn utf8_xml_stop_mask32(v: simd<u8, 32>, va: simd<u8, 32>, vb: simd<u8, 32>) -> u32 {
+    let ctrl = (v < std.simd.u8x32.splat(0x20u8))
+        & (v != std.simd.u8x32.splat(10u8))
+        & ((v | std.simd.u8x32.splat(4u8)) != std.simd.u8x32.splat(13u8))
+    (ctrl | (v == va) | (v == vb) | (v == std.simd.u8x32.splat(0xEFu8))).bitmask()
+}
+
+priv const UTF8_TEXT_STOP_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x02, 0x02, 0x03, 0x07, 0x02, 0x07, 0x0B,
+])
+priv const UTF8_TEXT_STOP_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x01, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00,
+])
+
+@inline(always) @overflow(wrap)
+priv fn is_benign_ef_lead(rem: [u8], pos: u64, n: u64) -> bool {
+    rem[pos] == 0xEF && pos + 2 < n && (rem[pos + 1] != 0xBF || rem[pos + 2] < 0xBE)
+}
+
+@inline(always) @overflow(wrap)
+priv fn first_real_utf8_stop(rem: [u8], base: u64, n: u64, init_m: u64) -> u64 {
+    let m = init_m
+    while m != 0u64 {
+        let pos = base + m.trailing_zeros()
+        if !is_benign_ef_lead(rem, pos, n) { return pos }
+        m = m & (m - 1u64)
+    }
+    std.u64.MAX
+}
+
+@overflow(wrap)
+priv fn find_utf8_text_stop(rem: [u8], from: u64) -> u64 {
+    let n = rem.len
+    let q = from
+    let lo = std.simd.u8x32.from_array(UTF8_TEXT_STOP_LO32)
+    let hi = std.simd.u8x32.from_array(UTF8_TEXT_STOP_HI32)
+    let zero = std.simd.u8x32.splat(0u8)
+    if n >= 64 {
+        let lim = n - 64
+        while q <= lim {
+            let h0 = lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi)
+            let h1 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 32), lo, hi)
+            if ((h0 | h1) == zero).bitmask() != 0xFFFF_FFFFu32 {
+                let m = (h0 != zero).bitmask().to_u64() | ((h1 != zero).bitmask().to_u64() << 32)
+                let hit = first_real_utf8_stop(rem, q, n, m)
+                if hit != std.u64.MAX { return hit }
+            }
+            q += 64
+        }
+    }
+    if n >= 32 {
+        let lim32 = n - 32
+        while q <= lim32 {
+            let m = (lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi) != zero).bitmask().to_u64()
+            if m != 0u64 {
+                let hit = first_real_utf8_stop(rem, q, n, m)
+                if hit != std.u64.MAX { return hit }
+            }
+            q += 32
+        }
+        if q < n {
+            let m = ((lut_stop_vec32(std.simd.u8x32.load(rem, lim32), lo, hi) != zero).bitmask() >> (q - lim32).to_u32()).to_u64()
+            if m != 0u64 {
+                let hit = first_real_utf8_stop(rem, q, n, m)
+                if hit != std.u64.MAX { return hit }
+            }
+        }
+        return n
+    }
+    while q < n {
+        let c = rem[q]
+        if c == '<' || c == '>' || (c < 0x20 && c != 9 && c != 10 && c != 13) || (c == 0xEF && !is_benign_ef_lead(rem, q, n)) {
+            return q
+        }
+        q += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn find_utf8_xml_stop(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    if a == '<' && b == '>' { return find_utf8_text_stop(rem, from) }
+    let n = rem.len
+    let q = from
+    let va = std.simd.u8x32.splat(a)
+    let vb = std.simd.u8x32.splat(b)
+    if n >= 64 {
+        let lim = n - 64
+        while q <= lim {
+            let m0 = utf8_xml_stop_mask32(std.simd.u8x32.load(rem, q), va, vb)
+            let m1 = utf8_xml_stop_mask32(std.simd.u8x32.load(rem, q + 32), va, vb)
+            if (m0 | m1) != 0u32 {
+                let hit = first_real_utf8_stop(rem, q, n, m0.to_u64() | (m1.to_u64() << 32))
+                if hit != std.u64.MAX { return hit }
+            }
+            q += 64
+        }
+    }
+    if n >= 32 {
+        let lim32 = n - 32
+        while q <= lim32 {
+            let m = utf8_xml_stop_mask32(std.simd.u8x32.load(rem, q), va, vb).to_u64()
+            if m != 0u64 {
+                let hit = first_real_utf8_stop(rem, q, n, m)
+                if hit != std.u64.MAX { return hit }
+            }
+            q += 32
+        }
+        if q < n {
+            let m = (utf8_xml_stop_mask32(std.simd.u8x32.load(rem, lim32), va, vb) >> (q - lim32).to_u32()).to_u64()
+            if m != 0u64 {
+                let hit = first_real_utf8_stop(rem, q, n, m)
+                if hit != std.u64.MAX { return hit }
+            }
+        }
+        return n
+    }
+    while q < n {
+        let c = rem[q]
+        if c == a || c == b || (c < 0x20 && c != 9 && c != 10 && c != 13) || (c == 0xEF && !is_benign_ef_lead(rem, q, n)) {
+            return q
+        }
+        q += 1
+    }
+    n
+}
+
+@cold @overflow(wrap)
+priv fn scan_plain2_utf8_scalar(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n = rem.len
+    let q = from
+    while q < n {
+        let uq = skip_utf8_xml_run(rem, q)
+        if uq == q { return q }
+        q = uq
+        if q >= n { return n }
+        if rem[q] < 0x80 {
+            q = scan_plain2(rem, q, a, b)
+            if q >= n || rem[q] < 0x80 { return q }
+        } else {
+            return q
+        }
+    }
+    n
+}
+
+/// Continue `scan_plain2` across valid non-ASCII UTF-8 XML 1.0 `Char` bytes until hitting
+/// `a`, `b`, a disallowed ASCII control, an invalid/incomplete UTF-8 sequence, `U+FFFE`/`U+FFFF`,
+/// or `rem.len`.
+@overflow(wrap)
+priv fn scan_plain2_utf8(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n = rem.len
+    let q = from
+    while q < n {
+        let stop = find_utf8_xml_stop(rem, q, a, b)
+        let ok = try { std.bytes.validate_utf8(rem[q..stop])?; true } catch { std.Malformed { .. } => false }
+        if !ok {
+            return scan_plain2_utf8_scalar(rem, q, a, b)
+        }
+        if stop >= n || rem[stop] != 0xEF { return stop }
+        if n - stop < 3 { return stop }
+        let b1 = rem[stop + 1]
+        let b2 = rem[stop + 2]
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b1 == 0xBF && b2 >= 0xBE) {
+            return stop
+        }
+        q = stop + 3
+    }
+    n
+}
+
+/// Finish scanning a qualified XML name in `rem` starting at `start` when `rem[start_q] >= 0x80`
+/// (either at the first byte `start_q == start` or after an ASCII prefix). Returns `(0, 0, 0)` on
+/// any non-`NameStartChar`/non-`NameChar`, invalid/incomplete UTF-8, or empty name.
+@cold @overflow(wrap)
+priv fn scan_qname_utf8(rem: [u8], start: u64, start_q: u64, init_pe: u64, init_ls: u64) -> (u64, u64, u64) {
+    let n = rem.len
+    let q = start_q
+    let pe = init_pe
+    let ls = init_ls
+    if q == start {
+        if q >= n || rem[q] < 0x80 { return (0, 0, 0) }
+        match decode_utf8_non_ascii(rem, q, n) {
+            .Scalar { cp, width } => {
+                if !is_name_start_char_non_ascii(cp) { return (0, 0, 0) }
+                q += width
+            },
+            .Incomplete { .. } | .Invalid { .. } => return (0, 0, 0),
+        }
+    }
+    while q < n {
+        let b = rem[q]
+        if b < 0x80 {
+            if (XML_CHAR_CLASS[b.to_u64()] & 2) == 0 { break }
+            if b == ':' { pe = q; ls = q + 1 }
+            q += 1
+        } else {
+            match decode_utf8_non_ascii(rem, q, n) {
+                .Scalar { cp, width } => {
+                    if !is_name_char_non_ascii(cp) { return (0, 0, 0) }
+                    q += width
+                },
+                .Incomplete { .. } | .Invalid { .. } => return (0, 0, 0),
+            }
+        }
+    }
+    if q == start { (0, 0, 0) } else { (q, pe, ls) }
+}
+
+/// Fast path for complete in-buffer comments, CDATA sections, and processing instructions
+/// (including valid UTF-8 bodies and PI targets). Falls back to `scan_slow_step` on declarations,
+/// chunk boundaries, invalid UTF-8, disallowed controls, or errors.
+@cold @overflow(wrap)
+priv fn scan_bang_or_pi(mut s: Scanner, rem: [u8], p: u64) -> Step fails { Error } {
+    let lim = rem.len
+    let c1 = rem[1]
+    if c1 == '!' {
+        if lim >= 7 && rem[2] == '-' && rem[3] == '-' {
+            let (q, extra) = scan_comment_or_cdata(rem, 4, true)
+            if q > 0 {
+                let end_rel = q + 3
+                s.examined += end_rel + extra
+                s.pos = p + end_rel
+                return .Token { token: make_bare(.Comment, p, p + end_rel, p + 4, p + q) }
+            }
+        } else if lim >= 12
+            && rem[2] == '['
+            && std.bytes.load_u32_le(rem, 3) == 0x5441_4443u32
+            && std.bytes.load_u16_le(rem, 7) == 0x5B41u16
+        {
+            let (q, extra) = scan_comment_or_cdata(rem, 9, false)
+            if q > 0 {
+                let end_rel = q + 3
+                s.examined += end_rel + 1 + extra
+                s.pos = p + end_rel
+                return .Token { token: make_bare(.Cdata, p, p + end_rel, p + 9, p + q) }
+            }
+        }
+    } else if lim >= 5 {
+        let c2 = rem[2]
+        let name_end: u64 = 0
+        let pe: u64 = 2
+        let ls: u64 = 2
+        if (XML_CHAR_CLASS[c2.to_u64()] & 1) != 0 {
+            let (ne, p0, l0) = scan_ascii_qname_in(rem, 2, lim)
+            name_end = ne
+            pe = p0
+            ls = l0
+            if name_end < lim && rem[name_end] >= 0x80 {
+                let (ne2, p2, l2) = scan_qname_utf8(rem, 2, name_end, pe, ls)
+                name_end = ne2
+                pe = p2
+                ls = l2
+            }
+        } else if c2 >= 0x80 {
+            let (ne2, p2, l2) = scan_qname_utf8(rem, 2, 2, 2, 2)
+            name_end = ne2
+            pe = p2
+            ls = l2
+        }
+        if name_end > 2 && name_end < lim {
+            let b = rem[name_end]
+            if b == '?' && name_end + 1 < lim && rem[name_end + 1] == '>' {
+                let end_rel = name_end + 2
+                s.examined += end_rel
+                s.pos = p + end_rel
+                return .Token { token: make_named_at(.Pi, p, p + end_rel, p + 2, p + name_end, p + pe, p + ls, p + name_end, p + name_end, 0) }
+            }
+            if is_xml_space(b) {
+                let q = name_end + 1
+                let extra: u64 = 0
+                while q < lim {
+                    q = scan_plain2(rem, q, '?', '?')
+                    if q < lim && rem[q] >= 0x80 { q = scan_plain2_utf8(rem, q, '?', '?') }
+                    if q + 1 >= lim || rem[q] != '?' { break }
+                    if rem[q + 1] == '>' {
+                        let end_rel = q + 2
+                        s.examined += end_rel + extra
+                        s.pos = p + end_rel
+                        return .Token { token: make_named_at(.Pi, p, p + end_rel, p + 2, p + name_end, p + pe, p + ls, p + name_end, p + q, 0) }
+                    }
+                    extra += 1
+                    q += 1
+                }
+            }
+        }
+    }
+    scan_slow_step(mut s)?
+}
+
+@cold @overflow(wrap)
+priv fn scan_attr_val_slow(rem: [u8], from: u64, qb: u8) -> u64 {
+    let q = scan_plain2(rem, from, '<', qb)
+    if q < rem.len && rem[q] >= 0x80 { scan_plain2_utf8(rem, q, '<', qb) } else { q }
+}
+
+@overflow(wrap)
+priv fn scan_attr_val_far(rem: [u8], from: u64, qb: u8) -> u64 {
+    let lim = rem.len
+    let cur = from
+    let v20 = std.simd.u8x32.splat(0x20u8)
+    let v60 = std.simd.u8x32.splat(0x60u8)
+    let vlt = std.simd.u8x32.splat(60u8)
+    let vq = std.simd.u8x32.splat(qb)
+    if lim >= 128 {
+        let end128 = lim - 128
+        while cur <= end128 {
+            let v0 = std.simd.u8x32.load(rem, cur)
+            let v1 = std.simd.u8x32.load(rem, cur + 32)
+            let v2 = std.simd.u8x32.load(rem, cur + 64)
+            let v3 = std.simd.u8x32.load(rem, cur + 96)
+            let b0 = ((v0 - v20) >= v60) | (v0 == vlt) | (v0 == vq)
+            let b1 = ((v1 - v20) >= v60) | (v1 == vlt) | (v1 == vq)
+            let b2 = ((v2 - v20) >= v60) | (v2 == vlt) | (v2 == vq)
+            let b3 = ((v3 - v20) >= v60) | (v3 == vlt) | (v3 == vq)
+            if ((b0 | b1) | (b2 | b3)).bitmask() != 0u32 {
+                let lo = b0.bitmask().to_u64() | (b1.bitmask().to_u64() << 32)
+                let pos = if lo != 0u64 {
+                    cur + lo.trailing_zeros()
+                } else {
+                    cur + 64 + (b2.bitmask().to_u64() | (b3.bitmask().to_u64() << 32)).trailing_zeros()
+                }
+                return if rem[pos] == qb { pos } else { scan_attr_val_slow(rem, pos, qb) }
+            }
+            cur += 128
+        }
+    }
+    if lim >= 64 {
+        let end64 = lim - 64
+        while cur <= end64 {
+            let v0 = std.simd.u8x32.load(rem, cur)
+            let v1 = std.simd.u8x32.load(rem, cur + 32)
+            let b0 = ((v0 - v20) >= v60) | (v0 == vlt) | (v0 == vq)
+            let b1 = ((v1 - v20) >= v60) | (v1 == vlt) | (v1 == vq)
+            if (b0 | b1).bitmask() != 0u32 {
+                let m = b0.bitmask().to_u64() | (b1.bitmask().to_u64() << 32)
+                let pos = cur + m.trailing_zeros()
+                return if rem[pos] == qb { pos } else { scan_attr_val_slow(rem, pos, qb) }
+            }
+            cur += 64
+        }
+    }
+    if lim >= 32 && cur <= lim - 32 {
+        let v0 = std.simd.u8x32.load(rem, cur)
+        let m = (((v0 - v20) >= v60) | (v0 == vlt) | (v0 == vq)).bitmask()
+        if m != 0u32 {
+            let pos = cur + m.trailing_zeros().to_u64()
+            return if rem[pos] == qb { pos } else { scan_attr_val_slow(rem, pos, qb) }
+        }
+        cur += 32
+    }
+    scan_attr_val_slow(rem, cur, qb)
+}
+
+priv const ATTR_BLOOM_MUL: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+@inline(always) @overflow(wrap)
+priv fn attr_name_sig(rem: [u8], a_start: u64, a_end: u64, a_len: u64, c0: u8) -> u64 {
+    let b_last = rem[a_end - 1]
+    let b1 = if a_len > 2 { rem[a_start + 1] } else { c0 }
+    c0.to_u64() | (b_last.to_u64() << 8) | (b1.to_u64() << 16) | (a_len << 24)
+}
+
+/// Fast path for a complete in-buffer start or empty tag whose qualified name is already scanned
+/// and is followed by whitespace (`rem[name_end]` is XML space). Returns `(end_rel, meta)` in two
+/// scalar registers (no `Step` SRET, no `fails`), where `meta` packs
+/// `(attr_count << 2) | (is_empty << 1) | maybe_dup`, or `(0, 0)` to fall back to `scan_slow_step`.
+@cold @overflow(wrap)
+priv fn scan_start_tag_attrs(rem: [u8], name_end: u64, max_attrs: u64) -> (u64, u64) {
+    let lim = rem.len
+    // For attr_count < 2, bm0/bm1 hold raw attribute signatures (c0|b_last|b_mid|len) so 2-attr
+    // tags avoid both bloom hashing and 6 extra live GPRs. On attr_count == 2 they expand into the
+    // two 64-bit bloom bitsets.
+    let bm0: u64 = 0
+    let bm1: u64 = 0
+    let maybe_dup: u64 = 0
+    let attr_count: u64 = 0
+    let q = name_end
+    loop {
+        if q >= lim { return (0, 0) }
+        let c = rem[q]
+        let is_ascii = false
+        if c == ' ' {
+            q += 1
+            if q >= lim { return (0, 0) }
+            c = rem[q]
+            let cls = XML_CHAR_CLASS[c.to_u64()]
+            if (cls & 1) != 0 {
+                is_ascii = true
+            } else {
+                if (cls & 4) != 0 {
+                    while q < lim && is_xml_space(rem[q]) { q += 1 }
+                    if q >= lim { return (0, 0) }
+                    c = rem[q]
+                }
+                if c == '>' { return (q + 1, (attr_count << 2) | maybe_dup) }
+                if c == '/' {
+                    if q + 1 >= lim || rem[q + 1] != '>' { return (0, 0) }
+                    return (q + 2, (attr_count << 2) | 2 | maybe_dup)
+                }
+                is_ascii = (XML_CHAR_CLASS[c.to_u64()] & 1) != 0
+            }
+        } else if c == '>' {
+            return (q + 1, (attr_count << 2) | maybe_dup)
+        } else if c == '/' {
+            if q + 1 >= lim || rem[q + 1] != '>' { return (0, 0) }
+            return (q + 2, (attr_count << 2) | 2 | maybe_dup)
+        } else if is_xml_space(c) {
+            while q < lim && is_xml_space(rem[q]) { q += 1 }
+            if q >= lim { return (0, 0) }
+            c = rem[q]
+            if c == '>' { return (q + 1, (attr_count << 2) | maybe_dup) }
+            if c == '/' {
+                if q + 1 >= lim || rem[q + 1] != '>' { return (0, 0) }
+                return (q + 2, (attr_count << 2) | 2 | maybe_dup)
+            }
+            is_ascii = (XML_CHAR_CLASS[c.to_u64()] & 1) != 0
+        } else {
+            return (0, 0)
+        }
+        if attr_count >= max_attrs { return (0, 0) }
+        let a_start = q
+        let a_end: u64 = 0
+        if is_ascii {
+            a_end = skip_ascii_name_in(rem, q + 1, lim)
+            if a_end < lim && rem[a_end] >= 0x80 {
+                let (ne2, _, _) = scan_qname_utf8(rem, a_start, a_end, a_start, a_start)
+                a_end = ne2
+            }
+        } else if c >= 0x80 {
+            let (ne2, _, _) = scan_qname_utf8(rem, a_start, a_start, a_start, a_start)
+            a_end = ne2
+        }
+        if a_end <= a_start || a_end >= lim { return (0, 0) }
+        let a_len = a_end - a_start
+        let sig = attr_name_sig(rem, a_start, a_end, a_len, c)
+        if attr_count == 0 {
+            bm0 = sig
+        } else if attr_count == 1 {
+            if sig == bm0 { maybe_dup = 1 }
+            bm1 = sig
+        } else {
+            if attr_count == 2 {
+                let h0 = bm0 * ATTR_BLOOM_MUL
+                let h1 = bm1 * ATTR_BLOOM_MUL
+                bm0 = (1u64 << (h0 >> 58)) | (1u64 << (h1 >> 58))
+                bm1 = (1u64 << ((h0 >> 52) & 63)) | (1u64 << ((h1 >> 52) & 63))
+            }
+            let h = sig * ATTR_BLOOM_MUL
+            let k0 = 1u64 << (h >> 58)
+            let k1 = 1u64 << ((h >> 52) & 63)
+            if (bm0 & k0) != 0 && (bm1 & k1) != 0 { maybe_dup = 1 }
+            bm0 = bm0 | k0
+            bm1 = bm1 | k1
+        }
+        q = a_end
+        if rem[q] != '=' {
+            while q < lim && is_xml_space(rem[q]) { q += 1 }
+            if q >= lim || rem[q] != '=' { return (0, 0) }
+        }
+        q += 1
+        if q >= lim { return (0, 0) }
+        let qb = rem[q]
+        if qb != '"' && qb != '\'' {
+            while q < lim && is_xml_space(rem[q]) { q += 1 }
+            if q >= lim { return (0, 0) }
+            qb = rem[q]
+            if qb != '"' && qb != '\'' { return (0, 0) }
+        }
+        let cur = q + 1
+        if lim - cur >= 32 {
+            let v = std.simd.u8x32.load(rem, cur)
+            let vq = if qb == '"' { std.simd.u8x32.splat(34u8) } else { std.simd.u8x32.splat(39u8) }
+            let m = (((v - std.simd.u8x32.splat(0x20u8)) >= std.simd.u8x32.splat(0x60u8)) | (v == std.simd.u8x32.splat(60u8)) | (v == vq)).bitmask()
+            if m != 0u32 {
+                let pos = cur + m.trailing_zeros().to_u64()
+                if rem[pos] == qb {
+                    q = pos + 1
+                    attr_count += 1
+                    continue
+                }
+                q = scan_attr_val_slow(rem, pos, qb)
+            } else {
+                q = scan_attr_val_far(rem, cur + 32, qb)
+            }
+        } else {
+            q = scan_attr_val_slow(rem, cur, qb)
+        }
+        if q >= lim || rem[q] != qb { return (0, 0) }
+        q += 1
+        attr_count += 1
+    }
+    (0, 0)
+}
+
+@cold @overflow(wrap)
+priv fn find_dup_in_tag_span(data: [u8], tag_start: u64, tag_name_end: u64, tag_end: u64, is_empty: bool, attr_count: u64) -> u64 {
+    let tok = Token {
+        kind: if is_empty { .EmptyTag } else { .StartTag },
+        start: tag_start,
+        end: tag_end,
+        name_start: tag_start + 1,
+        name_end: tag_name_end,
+        prefix_end: tag_start + 1,
+        local_start: tag_start + 1,
+        body_start: tag_name_end,
+        body_end: tag_end,
+        attr_count,
+    }
+    match first_duplicate_attr(tok, data) {
+        .Some(dup_at) => dup_at,
+        .None => std.u64.MAX,
+    }
+}

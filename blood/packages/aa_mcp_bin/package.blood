@@ -1,0 +1,10 @@
+Package {
+    name: "aa_mcp_bin"
+    src: "."
+    entry: "aa_mcp_bin.main"
+    caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "aa_ffi", allow_ffi: true }
+        Dep { name: "aa_cli", caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+    ]
+}

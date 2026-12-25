@@ -1,0 +1,466 @@
+/// POSIX.1-2017 BRE (§9.3) and ERE (§9.4) parser feeding `pkg/regex`'s `Parser` and `Part` arena.
+///
+/// Kept separate from `engine/parse_tree.blood` so `Dialect.Default` stays untouched and incurs no
+/// extra branches, while reusing `Parser`'s budgets, set interning, folding, POSIX bracket classes,
+/// and capture allocation. Source-byte spans in `Refused` point directly into the caller's pattern.
+namespace regex
+
+/// Position within a BRE pattern or `\(...\)` subexpression for context-sensitive `^` and `*`.
+@derive(Copy)
+priv enum BrePos {
+    Start,
+    AfterCaret,
+    Body,
+}
+
+/// Parse `p.text` as strict POSIX.1-2017 BRE (`bre == true`) or ERE (`bre == false`).
+///
+/// Refuses backreferences (`\1`–`\9`), collating symbols (`[.ch.]`), equivalence classes
+/// (`[=a=]`), negated `[:^...:]` classes, stacked quantifiers, and malformed repetition bounds.
+/// Unmatched `)` and bare `}` outside a bound match literally in ERE per POSIX.1-2017 §9.4.3.
+priv fn pat_posix_tree(mut p: Parser, u: Unicode, bre: bool) -> u64 fails { Refused } {
+    let stack: buf<Frame> = std.buf.new<Frame>()
+    let frame: Frame = pat_frame(0, p.flags, FrameKind.Plain)
+    let pos: BrePos = BrePos.Start
+    loop {
+        let b: u8 = pat_peek(mut p)
+        if b == PAT_END {
+            if stack.len() > 0 {
+                let close_label: str = if bre { "\\)" } else { ")" }
+                fail Refused { from: frame.open, to: p.at, why: "a group needs `$close_label`" }
+            }
+            return pat_frame_part(mut p, mut frame)?
+        }
+        if bre {
+            if b == '\\' && p.at + 1 < p.text.len && p.text.byte(p.at + 1) == ')' {
+                if stack.len() == 0 {
+                    fail Refused { from: p.at, to: p.at + 2, why: "an unmatched `\\)`" }
+                }
+                frame = pat_posix_close(mut p, mut stack, move frame, true)?
+                pos = BrePos.Body
+            } else {
+                pos = pat_bre_step(mut p, u, mut stack, mut frame, pos, b)?
+            }
+        } else if b == ')' && stack.len() > 0 {
+            frame = pat_posix_close(mut p, mut stack, move frame, false)?
+        } else {
+            pat_ere_step(mut p, u, mut stack, mut frame, b)?
+        }
+    }
+}
+
+priv fn pat_posix_open(mut p: Parser, mut stack: buf<Frame>, mut frame: Frame, delim_len: u64) fails { Refused } {
+    let open: u64 = p.at
+    if stack.len() + 1 >= PAT_DEPTH {
+        fail Refused { from: open, to: open + delim_len, why: "groups nest too deep" }
+    }
+    p.at = p.at + delim_len
+    let idx: u64 = try { pat_alloc_capture(mut p, open, "")? } catch {
+        Refused { from, to, why } => {
+            let wide_to: u64 = if delim_len == 2 && from == open && to == open + 1 && open + 2 <= p.text.len {
+                open + 2
+            } else {
+                to
+            }
+            fail Refused { from, to: wide_to, why }
+        },
+    }
+    stack.push(move frame)
+    frame = pat_frame(open, p.flags, FrameKind.Capture { idx })
+}
+
+priv fn pat_posix_close(mut p: Parser, mut stack: buf<Frame>, move frame: Frame, bre: bool) -> Frame fails { Refused } {
+    let delim_len: u64 = if bre { 2 } else { 1 }
+    let nested: u64 = frame.repeat_depth
+    let FrameKind.Capture { idx } = frame.kind else {
+        fail Refused { from: p.at, to: p.at + delim_len, why: "an unmatched `)`" }
+    }
+    let body: u64 = pat_frame_part(mut p, mut frame)?
+    p.at = p.at + delim_len
+    let wrapped: u64 = pat_part(mut p, Part.Capture { idx, name: "", body })
+    let parent: Frame = stack.pop()
+    let part: u64 = pat_posix_quantified(mut p, bre, wrapped, nested, mut parent.repeat_depth)?
+    pat_push_item(mut parent, part)
+    parent
+}
+
+/// Whether `$` at `p.at` sits at end of pattern or immediately before `\)` (POSIX §9.3.8).
+priv fn pat_bre_at_end(p: Parser) -> bool {
+    let next: u64 = p.at + 1
+    next >= p.text.len || (next + 1 < p.text.len && p.text.byte(next) == '\\' && p.text.byte(next + 1) == ')')
+}
+
+priv fn pat_bre_step(
+    mut p: Parser,
+    u: Unicode,
+    mut stack: buf<Frame>,
+    mut frame: Frame,
+    pos: BrePos,
+    b: u8,
+) -> BrePos fails { Refused } {
+    let from: u64 = p.at
+    if b == '\\' {
+        if from + 1 < p.text.len {
+            let nb: u8 = p.text.byte(from + 1)
+            if nb == '(' {
+                pat_posix_open(mut p, mut stack, mut frame, 2)?
+                return BrePos.Start
+            }
+            if nb == '{' {
+                fail Refused { from, to: from + 2, why: "a repetition bound has nothing before it to repeat" }
+            }
+            if nb == '}' {
+                fail Refused { from, to: from + 2, why: "an unmatched `\\}`" }
+            }
+        }
+        let atom: u64 = pat_posix_escape(mut p, u, from)?
+        let part: u64 = pat_posix_quantified(mut p, true, atom, 0, mut frame.repeat_depth)?
+        pat_push_item(mut frame, part)
+        return BrePos.Body
+    }
+    if b == '^' && (pos is BrePos.Start) {
+        pat_push_item(mut frame, pat_posix_anchor(mut p, true))
+        return BrePos.AfterCaret
+    }
+    if b == '$' && pat_bre_at_end(p) {
+        pat_push_item(mut frame, pat_posix_anchor(mut p, false))
+        return BrePos.Body
+    }
+    if b == '*' && (pos is BrePos.Body) {
+        fail Refused { from, to: from + 1, why: "a repetition has nothing before it to repeat" }
+    }
+    let atom: u64 = pat_posix_basic_atom(mut p, u, from, b)?
+    let part: u64 = pat_posix_quantified(mut p, true, atom, 0, mut frame.repeat_depth)?
+    pat_push_item(mut frame, part)
+    BrePos.Body
+}
+
+priv fn pat_ere_step(
+    mut p: Parser,
+    u: Unicode,
+    mut stack: buf<Frame>,
+    mut frame: Frame,
+    b: u8,
+) fails { Refused } {
+    let from: u64 = p.at
+    if b == '|' {
+        p.at = from + 1
+        frame.alts.push(std.buf.new<u64>())
+        return
+    }
+    if b == '(' {
+        pat_posix_open(mut p, mut stack, mut frame, 1)?
+        return
+    }
+    if b == '^' || b == '$' {
+        pat_push_item(mut frame, pat_posix_anchor(mut p, b == '^'))
+        return
+    }
+    if b == '*' || b == '+' || b == '?' {
+        fail Refused { from, to: from + 1, why: "a repetition has nothing before it to repeat" }
+    }
+    if b == '{' {
+        fail Refused { from, to: from + 1, why: "a repetition bound has nothing before it to repeat" }
+    }
+    let atom: u64 = if b == '\\' {
+        pat_posix_escape(mut p, u, from)?
+    } else {
+        pat_posix_basic_atom(mut p, u, from, b)?
+    }
+    let part: u64 = pat_posix_quantified(mut p, false, atom, 0, mut frame.repeat_depth)?
+    pat_push_item(mut frame, part)
+}
+
+priv fn pat_posix_basic_atom(mut p: Parser, u: Unicode, from: u64, b: u8) -> u64 fails { Refused } {
+    if b == '[' {
+        let s: Set = pat_posix_class(mut p, u)?
+        pat_symbol(mut p, move s, from)?
+    } else if b == '.' {
+        pat_posix_dot(mut p, from)?
+    } else {
+        pat_posix_literal(mut p, u, from)?
+    }
+}
+
+priv fn pat_posix_anchor(mut p: Parser, is_start: bool) -> u64 {
+    p.at = p.at + 1
+    let anchor: Part = if p.flags.multiline {
+        p.has_multiline = true
+        if is_start { Part.LineStart { crlf: p.flags.crlf } } else { Part.LineEnd { crlf: p.flags.crlf } }
+    } else if is_start {
+        Part.AtStart
+    } else {
+        Part.AtEnd
+    }
+    pat_part(mut p, move anchor)
+}
+
+priv fn pat_posix_dot(mut p: Parser, from: u64) -> u64 fails { Refused } {
+    p.at = p.at + 1
+    let s: Set = if p.flags.dotall {
+        if pat_runtime_bytes(p) { pat_byte_all() } else { pat_single(0, PAT_SCALARS) }
+    } else {
+        let breaks: Set = if p.flags.crlf { pat_union(pat_one('\n'), pat_one('\r')) } else { pat_one('\n') }
+        if pat_runtime_bytes(p) { pat_byte_complement(breaks) } else { pat_complement(breaks) }
+    }
+    pat_symbol(mut p, move s, from)?
+}
+
+priv fn pat_posix_literal(mut p: Parser, u: Unicode, from: u64) -> u64 fails { Refused } {
+    let c: u64 = p.text.scalar_at(p.at).to_u64()
+    p.at = p.at + std.text.scalar_len(p.text.byte(p.at))
+    pat_note_scalar(mut p, c)
+    pat_note_nl(mut p, from, c)
+    pat_note_cr(mut p, from, c)
+    pat_note_nul(mut p, from, c)
+    let s: Set = pat_folded(mut p, pat_one(c), u)?
+    pat_symbol(mut p, move s, from)?
+}
+
+/// Outside `[...]`, `\1`–`\9` are refused (no backreference engine) and a trailing `\` is refused.
+/// Every other `\c` matches the literal scalar `c` (no Perl/PCRE escapes such as `\d`, `\w`, `\s`).
+priv fn pat_posix_escape(mut p: Parser, u: Unicode, from: u64) -> u64 fails { Refused } {
+    if from + 1 >= p.text.len {
+        fail Refused { from, to: p.text.len, why: "trailing backslash" }
+    }
+    let nb: u8 = p.text.byte(from + 1)
+    if nb >= '1' && nb <= '9' {
+        fail Refused { from, to: from + 2, why: "backreferences are not supported in POSIX dialect" }
+    }
+    p.at = from + 1
+    pat_posix_literal(mut p, u, from)?
+}
+
+/// Consume at most one POSIX quantifier (`*` or `\{m,n\}` in BRE; `*`, `+`, `?`, `{m,n}` in ERE).
+/// Never treats trailing `?` or `+` as lazy/possessive; a following quantifier fails in the caller.
+priv fn pat_posix_quantified(mut p: Parser, bre: bool, atom: u64, nested: u64, mut deepest: u64) -> u64 fails { Refused } {
+    let b: u8 = pat_peek(mut p)
+    let from: u64 = p.at
+    let min: u64 = 1
+    let max: u64 = 1
+    let matched: bool = false
+    if b == '*' {
+        min = 0
+        max = std.u64.MAX
+        p.at = from + 1
+        matched = true
+    } else if !bre && b == '+' {
+        max = std.u64.MAX
+        p.at = from + 1
+        matched = true
+    } else if !bre && b == '?' {
+        min = 0
+        p.at = from + 1
+        matched = true
+    } else if bre && b == '\\' && from + 1 < p.text.len && p.text.byte(from + 1) == '{' {
+        pat_posix_bounds(mut p, true, mut min, mut max)?
+        matched = true
+    } else if !bre && b == '{' {
+        pat_posix_bounds(mut p, false, mut min, mut max)?
+        matched = true
+    }
+    if !matched {
+        if nested > deepest { deepest = nested }
+        return atom
+    }
+    if nested >= PAT_REPEAT_DEPTH {
+        fail Refused { from, to: p.at, why: "repetitions nest too deep" }
+    }
+    let depth: u64 = nested + 1
+    if depth > deepest { deepest = depth }
+    pat_part(mut p, Part.Repeat { body: atom, min, max, possessive: false, lazy: false })
+}
+
+priv fn pat_posix_at_bound_end(p: Parser, bre: bool) -> bool {
+    if bre {
+        p.at + 1 < p.text.len && p.text.byte(p.at) == '\\' && p.text.byte(p.at + 1) == '}'
+    } else {
+        p.at < p.text.len && p.text.byte(p.at) == '}'
+    }
+}
+
+priv fn pat_posix_decimal(mut p: Parser) -> u64 fails { Refused } {
+    let from: u64 = p.at
+    let v: u64 = 0
+    while pat_peek(mut p) >= '0' && pat_peek(mut p) <= '9' {
+        if v > 429_496_729 {
+            fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+        }
+        v = v * 10 + pat_peek(mut p).to_u64() - 48
+        if v > 4_294_967_295 {
+            fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+        }
+        p.at = p.at + 1
+    }
+    v
+}
+
+/// Strict POSIX `{m}`, `{m,}`, `{m,n}` (or `\{...\}` in BRE): ASCII digits only, no whitespace.
+priv fn pat_posix_bounds(mut p: Parser, bre: bool, mut min: u64, mut max: u64) fails { Refused } {
+    let close_label: str = if bre { "\\}" } else { "}" }
+    let delim_len: u64 = if bre { 2 } else { 1 }
+    let from: u64 = p.at
+    p.at = from + delim_len
+    let low: u64 = p.at
+    let m: u64 = pat_posix_decimal(mut p)?
+    if p.at == low {
+        let err_to: u64 = if p.at < p.text.len { p.at + 1 } else { p.at }
+        fail Refused { from, to: err_to, why: "a repetition bound needs a number" }
+    }
+    if pat_posix_at_bound_end(p, bre) {
+        min = m
+        max = m
+        p.at = p.at + delim_len
+    } else if pat_peek(mut p) == ',' {
+        p.at = p.at + 1
+        min = m
+        max = std.u64.MAX
+        if !pat_posix_at_bound_end(p, bre) {
+            let hi_start: u64 = p.at
+            max = pat_posix_decimal(mut p)?
+            if p.at == hi_start {
+                fail Refused { from, to: p.at, why: "a repetition bound needs a number" }
+            }
+            if !pat_posix_at_bound_end(p, bre) {
+                fail Refused { from, to: p.at, why: "a repetition bound needs `$close_label`" }
+            }
+        }
+        p.at = p.at + delim_len
+        if max < min {
+            fail Refused { from, to: p.at, why: "a repetition bound ends before it starts" }
+        }
+        if !(p.budget is BudgetMode.Runtime) && max != std.u64.MAX && max - min > PAT_UNROLL {
+            fail Refused { from, to: p.at, why: "a repetition is unrolled and may span at most ${PAT_UNROLL}" }
+        }
+    } else {
+        fail Refused { from, to: p.at, why: "a repetition bound needs `$close_label`" }
+    }
+    if !(p.budget is BudgetMode.Runtime) && min > PAT_UNROLL {
+        fail Refused { from, to: p.at, why: "a repetition is unrolled and may span at most ${PAT_UNROLL}" }
+    }
+}
+
+priv fn pat_posix_find_bracket_end(text: str, from: u64, kind: u8) -> Option<u64> {
+    let i: u64 = from
+    while i + 1 < text.len {
+        if text.byte(i) == kind && text.byte(i + 1) == ']' {
+            return Option.Some(i)
+        }
+        i = i + 1
+    }
+    Option.None
+}
+
+priv fn pat_posix_class_item(mut p: Parser, u: Unicode) -> ClassItem fails { Refused } {
+    let at: u64 = p.at
+    let b: u8 = p.text.byte(at)
+    if b == '[' && at + 1 < p.text.len {
+        let kind: u8 = p.text.byte(at + 1)
+        if kind == '.' || kind == '=' {
+            let to: u64 = match pat_posix_find_bracket_end(p.text, at + 2, kind) {
+                .Some(close) => close + 2,
+                Option.None => p.text.len,
+            }
+            let why: str = if kind == '.' {
+                "collating symbols are not supported"
+            } else {
+                "equivalence classes are not supported"
+            }
+            fail Refused { from: at, to, why }
+        }
+        if kind == ':' {
+            let .Some(close) = pat_posix_find_bracket_end(p.text, at + 2, ':') else {
+                fail Refused { from: at, to: p.text.len, why: "an unclosed POSIX character class" }
+            }
+            if at + 2 < close && p.text.byte(at + 2) == '^' {
+                fail Refused { from: at, to: close + 2, why: "negated POSIX character classes `[:^...:]` are not supported" }
+            }
+            let .Some(set) = pat_try_posix(mut p, u)? else {
+                fail Refused { from: at, to: close + 2, why: "unknown POSIX character class" }
+            }
+            return ClassItem { set, is_scalar: false }
+        }
+    }
+    let c: u64 = p.text.scalar_at(at).to_u64()
+    p.at = at + std.text.scalar_len(b)
+    if pat_runtime_bytes(p) && c >= 128 {
+        fail Refused { from: at, to: p.at, why: "Unicode scalar is not allowed in byte class" }
+    }
+    pat_note_scalar(mut p, c)
+    if !p.in_neg_class {
+        pat_note_nl(mut p, at, c)
+        pat_note_cr(mut p, at, c)
+        pat_note_nul(mut p, at, c)
+    }
+    ClassItem { set: pat_one(c), is_scalar: true }
+}
+
+/// POSIX.1-2017 §9.3.5 bracket expression: `\` is literal, `]` is literal when first after `[` or
+/// `[^`, `-` is literal when first or immediately before closing `]`, no nested `[...]` and no set
+/// operators (`&&`, `--`, `~~`). Reuses `pat_try_posix` for `[:class:]` (honoring `ucp`).
+priv fn pat_posix_class(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    let open: u64 = p.at
+    p.at = open + 1
+    let negated: bool = pat_peek(mut p) == '^'
+    if negated { p.at = p.at + 1 }
+    let prev_neg: bool = p.in_neg_class
+    let prev_nl: Option<u64> = p.literal_newline_at
+    let prev_cr: Option<u64> = p.literal_cr_at
+    let prev_nul: Option<u64> = p.literal_nul_at
+    p.in_neg_class = prev_neg || negated
+    let cur: ClassAcc = pat_acc_new()
+    let first: bool = true
+    loop {
+        let b: u8 = pat_peek(mut p)
+        if b == PAT_END {
+            p.in_neg_class = prev_neg
+            fail Refused { from: open, to: p.at, why: "an unclosed character class" }
+        }
+        if b == ']' && !first { break () }
+        let head: ClassItem = pat_posix_class_item(mut p, u)?
+        first = false
+        let dash: u64 = p.at
+        if pat_peek(mut p) == '-' && dash + 1 < p.text.len && p.text.byte(dash + 1) != ']' {
+            if !head.is_scalar {
+                fail Refused { from: dash, to: dash + 1, why: "a class range needs one scalar on each side, in order" }
+            }
+            p.at = dash + 1
+            let tail: ClassItem = pat_posix_class_item(mut p, u)?
+            if !tail.is_scalar {
+                fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+            }
+            let lo_sc: u64 = head.set.ranges.get(0).lo
+            let hi_sc: u64 = tail.set.ranges.get(0).lo
+            if hi_sc < lo_sc {
+                fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+            }
+            if !p.in_neg_class {
+                if lo_sc <= 10 && 10 <= hi_sc { pat_note_nl(mut p, dash, 10) }
+                if lo_sc <= 13 && 13 <= hi_sc { pat_note_cr(mut p, dash, 13) }
+            }
+            let range_set: Set = if pat_runtime_bytes(p) {
+                pat_byte_range(lo_sc.to_u8(), hi_sc.to_u8())
+            } else {
+                pat_single(lo_sc, hi_sc + 1)
+            }
+            pat_push_set(mut cur, pat_folded(mut p, range_set, u)?)
+        } else if head.is_scalar {
+            pat_push_set(mut cur, pat_folded(mut p, head.set, u)?)
+        } else {
+            pat_push_set(mut cur, move head.set)
+        }
+    }
+    p.in_neg_class = prev_neg
+    p.at = p.at + 1
+    let res: Set = pat_acc_finish(move cur)
+    let final_set: Set = if negated {
+        if pat_runtime_bytes(p) { pat_byte_complement(res) } else { pat_complement(res) }
+    } else {
+        res
+    }
+    if !pat_holds(final_set, 10) { p.literal_newline_at = prev_nl }
+    if !pat_holds(final_set, 13) { p.literal_cr_at = prev_cr }
+    let only_nul: bool = final_set.ranges.len() == 1 && final_set.ranges.get(0).lo == 0 && final_set.ranges.get(0).hi == 1
+    if !only_nul { p.literal_nul_at = prev_nul }
+    final_set
+}

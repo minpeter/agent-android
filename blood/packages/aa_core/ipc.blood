@@ -1,0 +1,310 @@
+/// Unix Domain Socket (`0600`) JSON-RPC 2.0 daemon IPC transport using `std.sys.Unix`,
+/// `std.sys.Net`, and vendored `jsonrpc`.
+namespace aa_core;
+
+priv const IPC_SOCKET_FILENAME: str = "daemon.sock"
+priv const IPC_MAX_LINE_BYTES: u64 = 4_194_304u64
+
+/// Return the default daemon Unix Domain Socket path (`<runtime_dir>/daemon.sock`).
+pub fn default_ipc_endpoint(runtime_dir: str) -> str {
+    path_join(runtime_dir, IPC_SOCKET_FILENAME)
+}
+
+/// Return the per-serial isolated daemon Unix Domain Socket endpoint
+/// (`<runtime_dir>/devices/<sanitized_serial>/daemon.sock`, or a deterministic SHA-256
+/// prefix fallback respecting Unix `SUN_LEN < 100` bytes).
+pub fn default_ipc_endpoint_for_serial(
+    runtime_dir: str,
+    serial: Option<str>,
+) -> str needs { aa_ffi.Native } {
+    serial_ipc_endpoint(runtime_dir, serial)
+}
+
+/// Probe whether a live daemon is listening on `sock_path`.
+pub fn daemon_is_alive(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let conn = try {
+        Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Unix.connect(sock_path)?)
+    } catch {
+        e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+    }
+    match conn {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn read_line_from_socket(fd: std.os.Fd) -> str needs { std.sys.Net } fails { CoreError } {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let tmp = std.bytes.Bytes.with_capacity(512)
+    loop {
+        tmp.clear()
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut tmp, 4096u64)?
+        } catch {
+            e => fail map_io_error(e, "IPC socket recv failed"),
+        }
+        if got == 0u64 {
+            break
+        }
+        let chunk = tmp.view_of()
+        let found_nl = false
+        for i in 0u64..chunk.len {
+            if chunk[i] == '\n' {
+                if i > 0 {
+                    buf.push_bytes(chunk[0..i])
+                }
+                found_nl = true
+                break
+            }
+        }
+        if found_nl { break }
+        buf.push_bytes(chunk)
+        if buf.len() > IPC_MAX_LINE_BYTES {
+            fail CoreError.coded("IPC_FRAME_TOO_LARGE", "IPC message exceeded maximum line size.")
+        }
+    }
+    buf.into_str_lossy().trim()
+}
+
+/// Send one compact single-line JSON-RPC 2.0 request to `sock_path` and decode its response `result`.
+pub fn call_ipc(
+    sock_path: str,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net } fails { CoreError } {
+    let trimmed_p = params_json.trim()
+    let req = if trimmed_p.is_empty() {
+        jsonrpc.Request.new(jsonrpc.Id.int(1i64), method.clone())
+    } else {
+        try {
+            jsonrpc.Request.with_params_raw(jsonrpc.Id.int(1i64), method.clone(), trimmed_p)?
+        } catch {
+            e => fail CoreError.coded("INVALID_PARAMS", "Invalid IPC params JSON: ${e.message}"),
+        }
+    }
+    let encoded = try {
+        jsonrpc.encode_request(req)?
+    } catch {
+        e => fail CoreError.coded("IPC_ENCODE_ERROR", "Failed to encode JSON-RPC request: ${e.message}"),
+    }
+
+    let wire = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    wire.push_str(encoded)
+    wire.push_byte('\n')
+
+    let fd = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        e => fail map_io_error(e, "Failed to connect to daemon socket '${sock_path}'"),
+    }
+
+    let res = try {
+        try {
+            std.sys.Net.send(fd, wire.view_of())?
+        } catch {
+            e => fail map_io_error(e, "Failed to send IPC request"),
+        }
+        let line = read_line_from_socket(fd)?
+        if line.is_empty() {
+            fail CoreError.coded("IPC_EOF", "Daemon closed connection without sending a response.")
+        }
+        let resp = try {
+            jsonrpc.parse_response(line)?
+        } catch {
+            e => fail CoreError.coded("IPC_BAD_RESPONSE", "Malformed JSON-RPC response: ${e.message}"),
+        }
+        match resp.outcome {
+            .Result { raw } => Result.Ok<str, CoreError>(raw),
+            .Error { error } => {
+                // Unpack structured CoreError if carried in error.data
+                let err_code = "IPC_REMOTE_ERROR"
+                let err_msg = error.message.clone()
+                if error.data is .Some(data_raw) {
+                    let parsed = try {
+                        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(data_raw)?)
+                    } catch {
+                        bad => Result.Err<std.json.Doc, std.json.Bad>(move bad),
+                    }
+                    if parsed is .Ok(d) {
+                        let r = d.root()
+                        if r.get("code") is .Some(cn) {
+                            if cn.as_str() is .Some(cs) { err_code = cs }
+                        }
+                        if r.get("message") is .Some(mn) {
+                            if mn.as_str() is .Some(ms) { err_msg = ms }
+                        }
+                    }
+                }
+                let ce = if is_policy_error_code(err_code) {
+                    CoreError.policy(err_code, err_msg)
+                } else {
+                    CoreError.coded(err_code, err_msg)
+                }
+                Result.Err<str, CoreError>(ce)
+            }
+        }
+    } catch {
+        e => Result.Err<str, CoreError>(move e),
+    }
+    std.sys.Net.close_quiet(move fd)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn make_rpc_error_response(move id: jsonrpc.Id, err: CoreError) -> jsonrpc.Response {
+    let data_json = err.to_json_str()
+    let rpc_err = try {
+        jsonrpc.RpcError.with_data_raw(-32000i32, err.message.clone(), move data_json)?
+    } catch {
+        _ => jsonrpc.RpcError.new(-32000i32, err.message.clone()),
+    }
+    jsonrpc.Response.err(move id, move rpc_err)
+}
+
+/// Bind a `0600` Unix Domain Socket at `sock_path` and serve JSON-RPC 2.0 requests via
+/// `client.dispatch_rpc`.
+/// - `max_requests == 0` serves until `"daemon_stop"`.
+/// - `max_requests > 0` serves up to `max_requests` requests (deterministic for tests).
+pub fn serve_ipc_once_or_loop(
+    sock_path: str,
+    mut client: AndroidClient,
+    max_requests: u64,
+) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let parent = try { std.path.parent(sock_path)? } catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        ensure_dir_exists(parent)?
+    }
+    // Remove stale socket file if present
+    try {
+        if std.sys.Fs.exists(sock_path)? {
+            std.sys.Fs.remove(sock_path)?
+        }
+    } catch {
+        _ => {}
+    }
+
+    let listener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 64i32, 0o600u32)?
+    } catch {
+        e => fail map_io_error(e, "Failed to bind Unix socket '${sock_path}'"),
+    }
+
+    let served: u64 = 0
+    let stop_requested = false
+
+    loop {
+        if stop_requested { break }
+        if max_requests > 0u64 && served >= max_requests { break }
+
+        let conn_res = try {
+            Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Unix.accept(listener)?)
+        } catch {
+            e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+        }
+        let .Ok(conn) = conn_res else {
+            break
+        }
+
+        // Verify peer credentials are readable (same-UID local socket)
+        let _ = try {
+            let _peer = std.sys.Unix.peer(conn)?
+        } catch {
+            _ => {}
+        }
+
+        let line = try {
+            read_line_from_socket(conn)?
+        } catch {
+            _ => "",
+        }
+        if line.is_empty() {
+            // Probe connection (e.g. daemon_is_alive) — close without counting as an RPC request
+            std.sys.Net.close_quiet(move conn)
+            continue
+        }
+
+        let parsed = try {
+            Result.Ok<jsonrpc.Message, jsonrpc.Error>(jsonrpc.parse_message(line)?)
+        } catch {
+            e => Result.Err<jsonrpc.Message, jsonrpc.Error>(move e),
+        }
+
+        let resp_opt: Option<jsonrpc.Response> = match parsed {
+            .Err(je) => .Some(jsonrpc.Response.err(jsonrpc.Id.null(), jsonrpc.RpcError.new(je.code, je.message))),
+            .Ok(.Request { request }) => {
+                let method_low = ascii_lower(request.method.trim())
+                if method_low == "daemon_stop" {
+                    stop_requested = true
+                }
+                let p_raw = request.params ?? "{}"
+                let dispatched = try {
+                    Result.Ok<str, CoreError>(client.dispatch_rpc(request.method, p_raw)?)
+                } catch {
+                    ce => Result.Err<str, CoreError>(move ce),
+                }
+                match dispatched {
+                    .Ok(res_json) => {
+                        let ok_resp = try {
+                            jsonrpc.Response.ok_raw(request.id.clone(), res_json)?
+                        } catch {
+                            e => jsonrpc.Response.err(request.id.clone(), jsonrpc.RpcError.internal_error(e.message)),
+                        }
+                        .Some(ok_resp)
+                    }
+                    .Err(ce) => .Some(make_rpc_error_response(request.id.clone(), ce)),
+                }
+            }
+            .Ok(.Notification { notification }) => {
+                let method_low = ascii_lower(notification.method.trim())
+                if method_low == "daemon_stop" {
+                    stop_requested = true
+                }
+                let p_raw = notification.params ?? "{}"
+                let _ = try {
+                    let _ = client.dispatch_rpc(notification.method, p_raw)?
+                } catch {
+                    _ => {}
+                }
+                .None
+            }
+            .Ok(.Response { .. }) => .Some(jsonrpc.Response.err(
+                jsonrpc.Id.null(),
+                jsonrpc.RpcError.invalid_request_msg("Unexpected JSON-RPC response sent to daemon"),
+            )),
+        }
+
+        if resp_opt is .Some(resp) {
+            let encoded = try {
+                jsonrpc.encode_response(resp)?
+            } catch {
+                _ => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"encode failed\"}}",
+            }
+            let wire = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+            wire.push_str(encoded)
+            wire.push_byte('\n')
+            let _ = try {
+                std.sys.Net.send(conn, wire.view_of())?
+            } catch {
+                _ => {}
+            }
+        }
+
+        std.sys.Net.close_quiet(move conn)
+        served += 1
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    try {
+        if std.sys.Fs.exists(sock_path)? {
+            std.sys.Fs.remove(sock_path)?
+        }
+    } catch {
+        _ => {}
+    }
+    served
+}

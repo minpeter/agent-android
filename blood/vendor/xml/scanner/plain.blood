@@ -1,0 +1,381 @@
+/// Plain-text SIMD scanners, comment/CDATA scanning, resume, and delimiter helpers.
+namespace xml
+
+@inline
+priv fn check_rel(rel: u64, cap: u64, abs_start: u64) fails { Error } {
+    if rel >= cap {
+        fail Error.TooLarge { at: abs_start, cap }
+    }
+}
+
+/// Decode and validate one XML 1.0 `Char` scalar at `data[p + rel]` inside a markup token.
+/// Refuses prefixes that cross `cap` as `Error.TooLarge` before returning `None` (`NeedMore`).
+@cold @overflow(wrap)
+priv fn step_markup_char(
+    data: [u8],
+    p: u64,
+    rel: u64,
+    cap: u64,
+    abs_start: u64,
+    eof: bool,
+    mut work: u64,
+) -> Option<(u32, u64)> fails { Error } {
+    check_rel(rel, cap, abs_start)?
+    let cap_end = if p < data.len && cap < data.len - p { p + cap } else { data.len }
+    match decode_utf8(data, p + rel, cap_end) {
+        .Scalar { cp, width } => {
+            work += width
+            check_rel(rel + width - 1, cap, abs_start)?
+            if !is_xml_char(cp) {
+                fail Error.Malformed { at: abs_start + rel, fault: Fault.InvalidChar }
+            }
+            .Some((cp, width))
+        },
+        .Incomplete { seen } => {
+            work += seen
+            if p + rel + seen < data.len {
+                fail Error.TooLarge { at: abs_start, cap }
+            }
+            if eof {
+                fail Error.Malformed { at: abs_start + rel, fault: Fault.InvalidUtf8 }
+            }
+            .None
+        },
+        .Invalid { seen } => {
+            work += seen
+            fail Error.Malformed { at: abs_start + rel, fault: Fault.InvalidUtf8 }
+        },
+    }
+}
+
+/// Nibble-lookup tables for XML 1.0 text stop bytes: disallowed ASCII controls (`< 0x20` except
+/// tab/LF/CR), `'<'` (`0x3C`), `'>'` (`0x3E`), and non-ASCII bytes (`>= 0x80`).
+/// `(TEXT_STOP_LO[b & 15] & TEXT_STOP_HI[b >> 4]) != 0` matches exactly those bytes in 5 vector ops.
+priv const TEXT_STOP_LO: [u8; 16] = [
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x02, 0x02, 0x03, 0x07, 0x02, 0x07, 0x03,
+]
+
+priv const TEXT_STOP_HI: [u8; 16] = [
+    0x01, 0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+]
+priv const TEXT_STOP_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32(TEXT_STOP_LO)
+priv const TEXT_STOP_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32(TEXT_STOP_HI)
+priv const DELIM_STOP_LO32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x02, 0x02, 0x03, 0x03, 0x06, 0x03, 0x03,
+])
+priv const CDATA_STOP_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x01, 0x02, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+])
+priv const CMT_STOP_HI32: [u8; 32] = std.bytes.repeat_lut16_to_32([
+    0x01, 0x02, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+])
+
+/// Scan a comment (`is_comment = true`, delim `'-'`) or CDATA (`false`, delim `']'`) body
+/// from `from` in `rem`, draining isolated delimiter bytes inside each 64-byte SIMD bitmask.
+/// Returns `(close_pos, extra)` on `-->` / `]]>`, or `(0, 0)` to fall back to `scan_slow_step`.
+@overflow(wrap)
+priv fn scan_comment_or_cdata(rem: [u8], from: u64, is_comment: bool) -> (u64, u64) {
+    let lim = rem.len
+    let delim: u8 = if is_comment { '-' } else { ']' }
+    let lo = std.simd.u8x32.from_array(DELIM_STOP_LO32)
+    let hi = std.simd.u8x32.from_array(if is_comment { CMT_STOP_HI32 } else { CDATA_STOP_HI32 })
+    let zero = std.simd.u8x32.splat(0u8)
+    let bad_bits = std.simd.u8x32.splat(3u8)
+    let q = from
+    let extra: u64 = 0
+    while q < lim {
+        if lim - q >= 129 {
+            let end128 = lim - 129
+            while q <= end128 {
+                let h0 = lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi)
+                let h1 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 32), lo, hi)
+                let h2 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 64), lo, hi)
+                let h3 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 96), lo, hi)
+                let all = (h0 | h1) | (h2 | h3)
+                if ((all & bad_bits) == zero).bitmask() != 0xFFFF_FFFFu32 { break }
+                let m0 = (h0 != zero).bitmask().to_u64() | ((h1 != zero).bitmask().to_u64() << 32)
+                let m1 = (h2 != zero).bitmask().to_u64() | ((h3 != zero).bitmask().to_u64() << 32)
+                if ((m0 & (m0 << 1)) | (m1 & (m1 << 1))) != 0u64 || ((m0 >> 63) & m1) != 0u64 || (m1 >> 63) != 0u64 { break }
+                extra += m0.popcount() + m1.popcount()
+                q += 128
+            }
+        }
+        if lim - q >= 64 {
+            let h0 = lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi)
+            let h1 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 32), lo, hi)
+            let both = h0 | h1
+            if (both == zero).bitmask() == 0xFFFF_FFFFu32 {
+                q += 64
+                continue
+            }
+            let m = (h0 != zero).bitmask().to_u64() | ((h1 != zero).bitmask().to_u64() << 32)
+            if lim - q >= 65 && ((both & bad_bits) == zero).bitmask() == 0xFFFF_FFFFu32 && (m & (m << 1)) == 0u64 && (m >> 63) == 0u64 {
+                extra += m.popcount()
+                q += 64
+                continue
+            }
+            while m != 0u64 {
+                let pos = q + m.trailing_zeros()
+                m = m & (m - 1u64)
+                let b = rem[pos]
+                if b == delim {
+                    if pos + 2 >= lim { return (0, 0) }
+                    if rem[pos + 1] == delim {
+                        if rem[pos + 2] == '>' { return (pos, extra) }
+                        if is_comment { return (0, 0) }
+                        extra += 2
+                    } else {
+                        extra += 1
+                    }
+                } else if b >= 0x80 {
+                    q = scan_plain2_utf8(rem, pos, delim, delim)
+                    if q < lim && rem[q] != delim { return (0, 0) }
+                    m = 0u64
+                    break
+                } else {
+                    return (0, 0)
+                }
+                if m == 0u64 { q += 64 }
+            }
+            continue
+        }
+        q = scan_plain2(rem, q, delim, delim)
+        if q < lim && rem[q] >= 0x80 { q = scan_plain2_utf8(rem, q, delim, delim) }
+        if q + 2 >= lim || rem[q] != delim { return (0, 0) }
+        if rem[q + 1] == delim {
+            if rem[q + 2] == '>' { return (q, extra) }
+            if is_comment { return (0, 0) }
+            extra += 2
+        } else {
+            extra += 1
+        }
+        q += 1
+    }
+    (0, 0)
+}
+
+
+
+@overflow(wrap)
+priv fn scan_plain_text_far(rem: [u8], from: u64) -> u64 {
+    let n = rem.len
+    if from >= n { return n }
+    let lo = std.simd.u8x32.from_array(TEXT_STOP_LO32)
+    let hi = std.simd.u8x32.from_array(TEXT_STOP_HI32)
+    let zero = std.simd.u8x32.splat(0u8)
+    let q = from
+    if n >= 64 {
+        let lim = n - 64
+        while q <= lim {
+            let h0 = lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi)
+            let h1 = lut_stop_vec32(std.simd.u8x32.load(rem, q + 32), lo, hi)
+            if ((h0 | h1) == zero).bitmask() != 0xFFFF_FFFFu32 {
+                let m0 = (h0 != zero).bitmask()
+                let m1 = (h1 != zero).bitmask()
+                let m = m0.to_u64() | (m1.to_u64() << 32)
+                return q + m.trailing_zeros()
+            }
+            q += 64
+        }
+    }
+    if n >= 32 && q <= n - 32 {
+        let m = (lut_stop_vec32(std.simd.u8x32.load(rem, q), lo, hi) != zero).bitmask()
+        if m != 0u32 { return q + m.trailing_zeros().to_u64() }
+        q += 32
+    }
+    scan_plain2_tail(rem, q, '<', '>')
+}
+
+@inline(always) @overflow(wrap)
+priv fn scan_plain_text(rem: [u8], from: u64) -> u64 {
+    let n = rem.len
+    if from < n {
+        if rem[from] >= 0x80 { return from }
+        if n - from >= 32 {
+            let h = lut_stop_vec32(
+                std.simd.u8x32.load(rem, from),
+                std.simd.u8x32.from_array(TEXT_STOP_LO32),
+                std.simd.u8x32.from_array(TEXT_STOP_HI32),
+            )
+            let m = (h != std.simd.u8x32.splat(0u8)).bitmask()
+            if m != 0u32 { return from + m.trailing_zeros().to_u64() }
+            return scan_plain_text_far(rem, from + 32)
+        }
+    }
+    scan_plain2_tail(rem, from, '<', '>')
+}
+
+/// Bitmask of lanes in `v` outside valid ASCII XML 1.0 `Char` (`0x09`, `0x0A`, `0x0D`,
+/// `0x20..=0x7F`) or equal to `a` or `b` (callers only pass `a, b >= 0x20`). Since `{9, 10, 13}`
+/// is a subset of `bad` and `(b | 4) == 13` matches solely `0x09` and `0x0D`, `bad ^ ws` removes
+/// legal XML whitespace directly in SIMD with zero false positives.
+@inline(always) @overflow(wrap)
+priv fn plain_mask32(v: simd<u8, 32>, a: u8, b: u8) -> u32 {
+    let bad = (v - std.simd.u8x32.splat(0x20u8)) >= std.simd.u8x32.splat(0x60u8)
+    let ws = (v == std.simd.u8x32.splat(10u8)) | ((v | std.simd.u8x32.splat(4u8)) == std.simd.u8x32.splat(13u8))
+    ((bad ^ ws) | (v == std.simd.u8x32.splat(a)) | (v == std.simd.u8x32.splat(b))).bitmask()
+}
+
+@inline(always) @overflow(wrap)
+priv fn plain_mask16(v: simd<u8, 16>, a: u8, b: u8) -> u32 {
+    let bad = (v - std.simd.u8x16.splat(0x20u8)) >= std.simd.u8x16.splat(0x60u8)
+    let ws = (v == std.simd.u8x16.splat(10u8)) | ((v | std.simd.u8x16.splat(4u8)) == std.simd.u8x16.splat(13u8))
+    ((bad ^ ws) | (v == std.simd.u8x16.splat(a)) | (v == std.simd.u8x16.splat(b))).bitmask()
+}
+
+/// Advance past valid ASCII XML 1.0 `Char` bytes except `a` and `b` using 2x `u8x32` (no `u8x64`).
+@overflow(wrap)
+priv fn scan_plain2_far(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n = rem.len
+    if from >= n { return n }
+    let q = from
+    if n >= 64 {
+        let lim = n - 64
+        while q <= lim {
+            let m0 = plain_mask32(std.simd.u8x32.load(rem, q), a, b)
+            let m1 = plain_mask32(std.simd.u8x32.load(rem, q + 32), a, b)
+            if (m0 | m1) != 0u32 {
+                let m = m0.to_u64() | (m1.to_u64() << 32)
+                return q + m.trailing_zeros()
+            }
+            q += 64
+        }
+    }
+    if n >= 32 && q <= n - 32 {
+        let m = plain_mask32(std.simd.u8x32.load(rem, q), a, b)
+        if m != 0u32 { return q + m.trailing_zeros().to_u64() }
+        q += 32
+    }
+    if n >= 16 && q <= n - 16 {
+        let m = plain_mask16(std.simd.u8x16.load(rem, q), a, b)
+        if m != 0u32 { return q + m.trailing_zeros().to_u64() }
+        q += 16
+    }
+    while q < n {
+        let c = rem[q]
+        if c == a || c == b || c >= 0x80 || (c < 0x20 && c != 9 && c != 10 && c != 13) {
+            return q
+        }
+        q += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn scan_plain2_tail(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n = rem.len
+    if from >= n { return n }
+    let q = from
+    if n >= 16 && q <= n - 16 {
+        let m = plain_mask16(std.simd.u8x16.load(rem, q), a, b)
+        if m != 0u32 { return q + m.trailing_zeros().to_u64() }
+        q += 16
+    }
+    while q < n {
+        let c = rem[q]
+        if c == a || c == b || c >= 0x80 || (c < 0x20 && c != 9 && c != 10 && c != 13) {
+            return q
+        }
+        q += 1
+    }
+    n
+}
+
+/// Advance past valid ASCII XML 1.0 `Char` bytes except `a` and `b` (`a, b >= 0x20`).
+@inline(always) @overflow(wrap)
+priv fn scan_plain2(rem: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n = rem.len
+    if from < n && n - from >= 32 {
+        let m = plain_mask32(std.simd.u8x32.load(rem, from), a, b)
+        if m != 0u32 { return from + m.trailing_zeros().to_u64() }
+        return scan_plain2_far(rem, from + 32, a, b)
+    }
+    scan_plain2_tail(rem, from, a, b)
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_ascii_name(rem: [u8], from: u64) -> u64 {
+    skip_ascii_name_in(rem, from, rem.len)
+}
+
+@cold
+priv fn scan_resume(data: [u8], p: u64, base: u64, eof: bool, opts: Options, init_state: ScanState) -> ScanOutcome {
+    let state = init_state
+    let work: u64 = 0
+    let step: Step = try { scan_slow(data, p, base, eof, opts, mut state, mut work)? } catch { e => return .Err { err: e, state, work } }
+    match step {
+        .Token { token } => .Token { token, work },
+        .NeedMore => .NeedMore { state, work },
+        .Eof => .Eof { work },
+    }
+}
+
+/// Advances `q` across valid XML characters until `data[p + q]` matches `d1` or `d2` (returning
+/// `true` after `check_rel(q)`), or until the buffered slice ends (failing `Truncated` at `eof`,
+/// otherwise returning `false` to request `NeedMore`).
+@inline @overflow(wrap)
+priv fn scan_xml_until_delim(
+    data: [u8], rem: [u8], p: u64, n: u64, lim: u64, cap: u64, abs_start: u64, eof: bool,
+    d1: u8, d2: u8, mut q: u64, mut work: u64,
+) -> bool fails { Error } {
+    while p + q < n {
+        if q < lim { let nq = scan_plain2(rem, q, d1, d2); if nq > q { work += nq - q; q = nq; continue } }
+        check_rel(q, cap, abs_start)?
+        let b = data[p + q]
+        if b == d1 || b == d2 { return true }
+        if b >= 0x20 && b < 0x80 {
+            work += 1; q += 1; continue
+        }
+        if b < 0x20 {
+            work += 1
+            if b != '\t' && b != '\n' && b != '\r' {
+                fail Error.Malformed { at: abs_start + q, fault: Fault.InvalidChar }
+            }
+            q += 1; continue
+        }
+        if q < lim { let uq = skip_utf8_xml_run(rem, q); if uq > q { work += uq - q; q = uq; continue } }
+        let .Some((_, width)) = step_markup_char(data, p, q, cap, abs_start, eof, mut work)? else {
+            return false
+        }
+        q += width
+    }
+    if eof { fail Error.Truncated { at: abs_start } }
+    false
+}
+
+/// Scans until `delim delim >` for `.Comment` (`'-'`, forbidding bare `--`) or `.Cdata` (`']'`).
+/// Returns `true` with `q` at the first delimiter byte when found, or `false` on `NeedMore`.
+@inline @overflow(wrap)
+priv fn scan_xml_delim2(
+    data: [u8], rem: [u8], p: u64, n: u64, lim: u64, cap: u64, abs_start: u64, eof: bool,
+    delim: u8, forbid_double: bool, mut q: u64, mut work: u64,
+) -> bool fails { Error } {
+    loop {
+        if !scan_xml_until_delim(data, rem, p, n, lim, cap, abs_start, eof, delim, delim, mut q, mut work)? {
+            return false
+        }
+        work += 1
+        if p + q + 1 >= n {
+            if eof { fail Error.Truncated { at: abs_start } }
+            return false
+        }
+        check_rel(q + 1, cap, abs_start)?
+        work += 1
+        if data[p + q + 1] == delim {
+            if p + q + 2 >= n {
+                if eof { fail Error.Truncated { at: abs_start } }
+                return false
+            }
+            check_rel(q + 2, cap, abs_start)?
+            work += 1
+            if data[p + q + 2] == '>' { return true }
+            if forbid_double { fail Error.Malformed { at: abs_start + q, fault: Fault.InvalidComment } }
+        }
+        q += 1
+    }
+}

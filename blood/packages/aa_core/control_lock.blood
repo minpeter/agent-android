@@ -1,0 +1,467 @@
+/// Multi-session cooperative control lock backed by `<runtime_dir>/control_lock.json`,
+/// enforcing `LockPolicy` (`Auto`, `Strict`, `Advisory`), sliding auto-leases, non-cold-acquiring
+/// `Secret` operations, and monotonic `control_epoch` fencing.
+namespace aa_core;
+
+pub const DEFAULT_LOCK_TTL_S: u64 = 300
+pub const MAX_LOCK_TTL_S: u64 = 3600
+pub const DEFAULT_AUTO_READ_TTL_S: u64 = 25
+pub const DEFAULT_AUTO_CONTROL_TTL_S: u64 = 60
+priv const CONTROL_LOCK_FILENAME: str = "control_lock.json"
+
+@derive(Copy, Eq, Show)
+pub enum LockPolicy {
+    Auto
+    Strict
+    Advisory
+}
+
+pub fn LockPolicy.parse(raw: str) -> Option<LockPolicy> {
+    let low = ascii_lower(raw.trim())
+    if low == "auto" || low == "adaptive" || low == "sliding" {
+        return .Some(.Auto)
+    }
+    if low == "strict" || low == "required" || low == "mandatory" {
+        return .Some(.Strict)
+    }
+    if low == "advisory" || low == "cooperative" || low == "legacy" || low == "off" {
+        return .Some(.Advisory)
+    }
+    .None
+}
+
+pub fn LockPolicy.as_str(p: LockPolicy) -> str {
+    match p {
+        .Auto => "auto",
+        .Strict => "strict",
+        .Advisory => "advisory",
+    }
+}
+
+priv fn lock_policy_rank(p: LockPolicy) -> u8 {
+    match p {
+        .Advisory => 0u8,
+        .Auto => 1u8,
+        .Strict => 2u8,
+    }
+}
+
+/// Monotonically combine two policies so a looser caller can never downgrade a stricter server
+/// (`Advisory < Auto < Strict`).
+pub fn LockPolicy.max_strictness(a: LockPolicy, b: LockPolicy) -> LockPolicy {
+    if lock_policy_rank(b) > lock_policy_rank(a) { b } else { a }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseMode {
+    Explicit
+    Auto
+}
+
+pub fn LeaseMode.as_str(m: LeaseMode) -> str {
+    match m {
+        .Explicit => "explicit",
+        .Auto => "auto",
+    }
+}
+
+pub fn LeaseMode.parse(raw: str) -> LeaseMode {
+    if ascii_lower(raw.trim()) == "auto" { .Auto } else { .Explicit }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LockOpClass {
+    PassiveRead
+    InteractiveRead
+    Mutating
+    Secret
+    LockControl
+}
+
+@derive(Eq, Show)
+pub struct PublicLease {
+    pub owner: str
+    pub reason: str
+    pub session_key: str
+    pub mode: LeaseMode
+    pub control_epoch: u64
+    pub acquired_at_s: u64
+    pub expires_at_s: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct LockDiskState {
+    pub active: bool = false
+    pub owner: str = ""
+    pub reason: str = ""
+    pub session_key: str = ""
+    pub mode: str = "explicit"
+    pub control_epoch: u64 = 0
+    pub acquired_at_s: u64 = 0
+    pub expires_at_s: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ControlLock {
+    pub runtime_dir: str
+}
+
+pub fn ControlLock.new(runtime_dir: str) -> ControlLock {
+    ControlLock { runtime_dir: runtime_dir.clone() }
+}
+
+pub fn ControlLock.lock_path(l: ControlLock) -> str {
+    path_join(l.runtime_dir, CONTROL_LOCK_FILENAME)
+}
+
+priv fn clamp_ttl(ttl_s: u64) -> u64 {
+    if ttl_s == 0 { return DEFAULT_LOCK_TTL_S }
+    if ttl_s > MAX_LOCK_TTL_S { return MAX_LOCK_TTL_S }
+    ttl_s
+}
+
+priv fn disk_to_public(st: LockDiskState) -> PublicLease {
+    PublicLease {
+        owner: st.owner.clone(),
+        reason: st.reason.clone(),
+        session_key: st.session_key.clone(),
+        mode: LeaseMode.parse(st.mode),
+        control_epoch: st.control_epoch,
+        acquired_at_s: st.acquired_at_s,
+        expires_at_s: st.expires_at_s,
+    }
+}
+
+priv fn ControlLock.load_state(l: ControlLock) -> LockDiskState needs { std.sys.Fs } fails { CoreError } {
+    let p = l.lock_path()
+    let exists = try { std.sys.Fs.exists(p)? } catch { e => fail map_io_error(e, "stat control_lock.json") }
+    if !exists {
+        return LockDiskState {}
+    }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed to read control_lock.json"),
+        std.Malformed { .. } => fail CoreError.policy("CONTROL_LOCKED", "Non-UTF8 control_lock.json; failing closed."),
+    }
+    try {
+        std.json.decode<LockDiskState>(text)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.policy(
+            "CONTROL_LOCKED",
+            "Corrupted control_lock.json; failing closed.",
+        ),
+    }
+}
+
+priv fn ControlLock.save_state(l: ControlLock, st: LockDiskState) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(l.runtime_dir)?
+    let encoded = std.json.encode<LockDiskState>(st)
+    try {
+        std.sys.write_text(l.lock_path(), encoded)?
+    } catch {
+        e => fail map_io_error(e, "write control_lock.json"),
+    }
+}
+
+priv fn state_is_active(st: LockDiskState, now_s: u64) -> bool {
+    st.active && st.expires_at_s > now_s
+}
+
+/// Return the currently active (unexpired) lease, or `.None` if free/expired.
+pub fn ControlLock.status(l: ControlLock) -> Option<PublicLease> needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    if state_is_active(st, now_s) {
+        .Some(disk_to_public(st))
+    } else {
+        .None
+    }
+}
+
+/// Return the current monotonic `control_epoch` persisted in `control_lock.json`.
+pub fn ControlLock.current_epoch(l: ControlLock) -> u64 needs { std.sys.Fs } fails { CoreError } {
+    let st = l.load_state()?
+    st.control_epoch
+}
+
+/// Validate lock acquire/preempt/wait(auto_acquire) parameters per PR #19 (`6760059`):
+/// - non-empty `session_key`
+/// - non-empty `reason` (1..=512 bytes after trim)
+/// - `owner` at most 128 bytes (defaults to `session_key` when omitted)
+/// - `ttl_s` within `1..=MAX_LOCK_TTL_S` (defaults to `DEFAULT_LOCK_TTL_S` when 0)
+pub fn ControlLock.validate_acquire_params(
+    session_key: str,
+    owner: str,
+    reason: str,
+    ttl_s: u64,
+) -> (str, str, str, u64) fails { CoreError } {
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "session_key must not be empty to acquire control lock.")
+    }
+    let reason_trimmed = reason.trim()
+    if reason_trimmed.is_empty() || reason_trimmed.len() > 512u64 {
+        fail CoreError.with_hint(
+            "INVALID_PARAMS",
+            "Provide a non-empty lock reason (1-512 characters) describing the task so competing sessions know why the device is locked.",
+            "Pass `--reason \"...\"` (CLI) or `reason=\"...\"` (MCP), e.g. `agent-android --allow-control lock acquire --reason \"...\"`.",
+        )
+    }
+    let eff_ttl = if ttl_s == 0u64 { DEFAULT_LOCK_TTL_S } else { ttl_s }
+    if eff_ttl > MAX_LOCK_TTL_S {
+        fail CoreError.coded(
+            "INVALID_PARAMS",
+            "Control lock ttl_s must be within 1..=${MAX_LOCK_TTL_S} seconds.",
+        )
+    }
+    let eff_owner = if owner.trim().is_empty() { sk.clone() } else { owner.trim() }
+    if eff_owner.len() > 128u64 {
+        fail CoreError.coded("INVALID_PARAMS", "Owner label must be at most 128 characters.")
+    }
+    (sk, eff_owner, reason_trimmed, eff_ttl)
+}
+
+/// Explicitly acquire the control lock for `session_key`.
+/// Upgrades an existing same-session `Auto` lease in-place without bumping `control_epoch`;
+/// fresh acquisition bumps `control_epoch`. Rejects competing active sessions with `CONTROL_LOCKED`.
+/// Requires a non-empty descriptive `reason` (1-512 chars) per PR #19.
+pub fn ControlLock.acquire(
+    l: ControlLock,
+    owner: str,
+    reason: str,
+    session_key: str,
+    ttl_s: u64,
+) -> PublicLease needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let (sk, eff_owner, eff_reason, ttl) = ControlLock.validate_acquire_params(session_key, owner, reason, ttl_s)?
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    if state_is_active(st, now_s) {
+        if st.session_key != sk {
+            fail CoreError.policy_with_hint(
+                "CONTROL_LOCKED",
+                "Control is held by ${st.owner}: ${st.reason} (epoch ${st.control_epoch}).",
+                "Wait via `android_control_lock(operation=\"wait\", auto_acquire=true, reason=\"...\")` or `agent-android --allow-control lock wait --auto-acquire --reason \"...\"`.",
+            )
+        }
+        // Same session: renew / upgrade Auto -> Explicit keeping epoch
+        let updated = LockDiskState {
+            active: true,
+            owner: eff_owner,
+            reason: eff_reason,
+            session_key: sk,
+            mode: "explicit",
+            control_epoch: st.control_epoch,
+            acquired_at_s: st.acquired_at_s,
+            expires_at_s: now_s + ttl,
+        }
+        l.save_state(updated)?
+        return disk_to_public(updated)
+    }
+
+    let next_epoch = st.control_epoch + 1
+    let fresh = LockDiskState {
+        active: true,
+        owner: eff_owner,
+        reason: eff_reason,
+        session_key: sk,
+        mode: "explicit",
+        control_epoch: next_epoch,
+        acquired_at_s: now_s,
+        expires_at_s: now_s + ttl,
+    }
+    l.save_state(fresh)?
+    disk_to_public(fresh)
+}
+
+/// Renew an active lease held by `session_key`.
+pub fn ControlLock.renew(
+    l: ControlLock,
+    session_key: str,
+    ttl_s: u64,
+) -> PublicLease needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let sk = session_key.trim()
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    if !state_is_active(st, now_s) {
+        fail CoreError.policy("CONTROL_LOCK_NOT_HELD", "No active control lock to renew.")
+    }
+    if st.session_key != sk {
+        fail CoreError.policy(
+            "CONTROL_LOCKED",
+            "Cannot renew control lock held by another session ('${st.owner}').",
+        )
+    }
+    let ttl = clamp_ttl(ttl_s)
+    let updated = LockDiskState {
+        active: true,
+        owner: st.owner.clone(),
+        reason: st.reason.clone(),
+        session_key: st.session_key.clone(),
+        mode: st.mode.clone(),
+        control_epoch: st.control_epoch,
+        acquired_at_s: st.acquired_at_s,
+        expires_at_s: now_s + ttl,
+    }
+    l.save_state(updated)?
+    disk_to_public(updated)
+}
+
+/// Preempt any existing lease (always bumping `control_epoch` to fence the previous owner).
+/// Requires a non-empty descriptive `reason` (1-512 chars) per PR #19.
+pub fn ControlLock.preempt(
+    l: ControlLock,
+    owner: str,
+    reason: str,
+    session_key: str,
+    ttl_s: u64,
+) -> PublicLease needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let (sk, eff_owner, eff_reason, ttl) = ControlLock.validate_acquire_params(session_key, owner, reason, ttl_s)?
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    let next_epoch = st.control_epoch + 1
+    let fresh = LockDiskState {
+        active: true,
+        owner: eff_owner,
+        reason: eff_reason,
+        session_key: sk,
+        mode: "explicit",
+        control_epoch: next_epoch,
+        acquired_at_s: now_s,
+        expires_at_s: now_s + ttl,
+    }
+    l.save_state(fresh)?
+    disk_to_public(fresh)
+}
+
+/// Release the active lease (owner match required unless `force == true`).
+/// Preserves `control_epoch` on disk so subsequent acquisitions stay monotonically increasing.
+pub fn ControlLock.release(
+    l: ControlLock,
+    session_key: str,
+    force: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let sk = session_key.trim()
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    if !state_is_active(st, now_s) {
+        return false
+    }
+    if !force && st.session_key != sk {
+        fail CoreError.policy(
+            "CONTROL_LOCKED",
+            "Cannot release control lock owned by '${st.owner}' without force=true.",
+        )
+    }
+    let cleared = LockDiskState {
+        active: false,
+        owner: "",
+        reason: "",
+        session_key: "",
+        mode: "explicit",
+        control_epoch: st.control_epoch,
+        acquired_at_s: 0,
+        expires_at_s: 0,
+    }
+    l.save_state(cleared)?
+    true
+}
+
+/// Admit a device operation under `policy`, `op`, `session_key`, and optional `expected_epoch` fencing.
+/// - `PassiveRead` and `LockControl` are always admitted (checking `expected_epoch` only if given).
+/// - Competing active lease always fails with `CONTROL_LOCKED`.
+/// - `expected_epoch` mismatch fails with `EPOCH_MISMATCH`.
+/// - `Secret` NEVER cold-auto-acquires (`CONTROL_LOCK_NOT_HELD`).
+/// - `Strict` requires an active owned lease (`CONTROL_LOCK_NOT_HELD`).
+/// - `Auto` implicitly acquires/slides a short `LeaseMode.Auto` lease for non-`Secret` ops when `session_key` is non-empty.
+pub fn ControlLock.admit(
+    l: ControlLock,
+    policy: LockPolicy,
+    op: LockOpClass,
+    session_key: str,
+    expected_epoch: Option<u64>,
+) -> Option<PublicLease> needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let st = l.load_state()?
+    let now_s = wall_now_secs()
+    let active = state_is_active(st, now_s)
+
+    if expected_epoch is .Some(exp) {
+        if !active || st.control_epoch != exp {
+            fail CoreError.policy(
+                "EPOCH_MISMATCH",
+                "Control epoch mismatch: expected ${exp}, current is ${st.control_epoch}.",
+            )
+        }
+    }
+
+    if op is .PassiveRead | .LockControl {
+        return if active { .Some(disk_to_public(st)) } else { .None }
+    }
+
+    let sk = session_key.trim()
+    if active {
+        if sk.is_empty() || st.session_key != sk {
+            fail CoreError.policy(
+                "CONTROL_LOCKED",
+                "Device control lock is held by '${st.owner}' (epoch ${st.control_epoch}).",
+            )
+        }
+        // Slide auto lease TTL on owned use
+        if LeaseMode.parse(st.mode) == .Auto {
+            let slide_ttl = if op == .Mutating { DEFAULT_AUTO_CONTROL_TTL_S } else { DEFAULT_AUTO_READ_TTL_S }
+            let next_exp = now_s + slide_ttl
+            if next_exp > st.expires_at_s {
+                let slid = LockDiskState {
+                    active: true,
+                    owner: st.owner.clone(),
+                    reason: st.reason.clone(),
+                    session_key: st.session_key.clone(),
+                    mode: "auto",
+                    control_epoch: st.control_epoch,
+                    acquired_at_s: st.acquired_at_s,
+                    expires_at_s: next_exp,
+                }
+                l.save_state(slid)?
+                return .Some(disk_to_public(slid))
+            }
+        }
+        return .Some(disk_to_public(st))
+    }
+
+    // Lock is currently free/expired.
+    // Secret operations NEVER cold-auto-acquire.
+    if op == .Secret {
+        fail CoreError.policy(
+            "CONTROL_LOCK_NOT_HELD",
+            "Secret operations require an explicitly held control lock and never cold-auto-acquire.",
+        )
+    }
+
+    match policy {
+        .Strict => fail CoreError.policy_with_hint(
+            "CONTROL_LOCK_NOT_HELD",
+            "Active control lock required before executing device operations (lock_policy=strict).",
+            "Acquire the lock first with a descriptive reason: `android_control_lock(operation=\"acquire\", reason=\"...\")` or `agent-android --allow-control lock acquire --reason \"...\"`.",
+        ),
+        .Advisory => .None,
+        .Auto => {
+            if sk.is_empty() {
+                return .None
+            }
+            let auto_ttl = if op == .Mutating { DEFAULT_AUTO_CONTROL_TTL_S } else { DEFAULT_AUTO_READ_TTL_S }
+            let next_epoch = st.control_epoch + 1
+            let auto_st = LockDiskState {
+                active: true,
+                owner: sk.clone(),
+                reason: "auto-acquired",
+                session_key: sk,
+                mode: "auto",
+                control_epoch: next_epoch,
+                acquired_at_s: now_s,
+                expires_at_s: now_s + auto_ttl,
+            }
+            l.save_state(auto_st)?
+            .Some(disk_to_public(auto_st))
+        }
+    }
+}

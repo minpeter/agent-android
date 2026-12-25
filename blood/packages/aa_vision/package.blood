@@ -1,0 +1,10 @@
+Package {
+    name: "aa_vision"
+    src: "."
+    caps: [.Fs, .Process]
+    test_caps: [.Fs, .Process, .Env]
+    deps: [
+        Dep { name: "image" }
+        Dep { name: "aa_ffi", allow_ffi: true }
+    ]
+}
