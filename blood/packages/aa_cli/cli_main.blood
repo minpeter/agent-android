@@ -241,14 +241,15 @@ priv fn default_global_opts() -> GlobalOpts needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient needs { std.sys.Fs, std.sys.Env } fails { aa_core.CoreError } {
+priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { aa_core.CoreError } {
+    let eff_runtime_dir = aa_core.serial_runtime_dir(g.runtime_dir.clone(), g.serial.clone())
     let client = if g.mock {
         aa_core.AndroidClient.mock(
             g.allow_control,
             g.strict_block,
             g.dry_run,
             g.lock_package.clone(),
-            g.runtime_dir.clone(),
+            eff_runtime_dir,
         )
     } else {
         aa_core.AndroidClient.adb(
@@ -257,7 +258,7 @@ priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient needs { std.sys.Fs, 
             g.strict_block,
             g.dry_run,
             g.lock_package.clone(),
-            g.runtime_dir.clone(),
+            eff_runtime_dir,
         )
     }
     client.lock_policy = g.lock_policy
@@ -449,7 +450,7 @@ pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix
     let daemon_ep: Option<str> = if opts.global.no_daemon {
         .None
     } else {
-        .Some(aa_core.default_ipc_endpoint(opts.global.runtime_dir))
+        .Some(aa_core.default_ipc_endpoint_for_serial(opts.global.runtime_dir, opts.global.serial.clone()))
     }
 
     let server = aa_mcp.McpServer.new(
@@ -584,7 +585,7 @@ priv fn dispatch_or_ipc(
 ) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
     let enriched = enrich_daemon_rpc_params(params_json, g.clone())
     if !g.no_daemon {
-        let ep = aa_core.default_ipc_endpoint(g.runtime_dir)
+        let ep = aa_core.default_ipc_endpoint_for_serial(g.runtime_dir, g.serial.clone())
         if aa_core.daemon_is_alive(ep) {
             return aa_core.call_ipc(ep, method, enriched)?
         }
@@ -592,7 +593,7 @@ priv fn dispatch_or_ipc(
     client.dispatch_rpc(method, enriched)?
 }
 
-priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
+priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
     let g = default_global_opts()
     let rest: Vec<str> = []
 
@@ -722,6 +723,8 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return ""
     }
 
+    let serial_rt = aa_core.serial_runtime_dir(g.runtime_dir.clone(), g.serial.clone())
+
     // Operator-only safety latch commands (never exposed over MCP)
     if subcmd == "stop" {
         let reason = "operator_stop"
@@ -734,18 +737,18 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
                 j = j + 1u64
             }
         }
-        let (_pause_rec, rec) = aa_core.trigger_unified_halt(g.runtime_dir, reason, "cli_operator")?
+        let (_pause_rec, rec) = aa_core.trigger_unified_halt(serial_rt, reason, "cli_operator")?
         return "{\"ok\":true,\"halted\":true,\"reason\":\"${json_escape_str(rec.reason)}\",\"triggered_by\":\"${json_escape_str(rec.triggered_by)}\"}"
     }
     if subcmd == "resume" {
-        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let estop = aa_core.EstopController.new(serial_rt)
         let cleared_e = estop.clear_operator_only(false)?
-        let cleared_p = aa_core.clear_pause(g.runtime_dir, false)?
+        let cleared_p = aa_core.clear_pause(serial_rt, false)?
         return "{\"ok\":true,\"resumed\":true,\"estop_cleared\":${if cleared_e { "true" } else { "false" }},\"pause_cleared\":${if cleared_p { "true" } else { "false" }}}"
     }
     if subcmd == "estop" {
         let act = if !rest.is_empty() && !rest[0].starts_with("-") { rest[0].clone() } else { "trigger" }
-        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let estop = aa_core.EstopController.new(serial_rt)
         if act == "status" {
             let rec = estop.status()
             return "{\"ok\":true,\"active\":${if rec.active { "true" } else { "false" }},\"reason\":\"${json_escape_str(rec.reason)}\",\"triggered_by\":\"${json_escape_str(rec.triggered_by)}\"}"
@@ -759,7 +762,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return "{\"ok\":true,\"active\":true,\"reason\":\"${json_escape_str(rec.reason)}\"}"
     }
     if subcmd == "estop-clear" {
-        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let estop = aa_core.EstopController.new(serial_rt)
         let cleared = estop.clear_operator_only(false)?
         return "{\"ok\":true,\"cleared\":${if cleared { "true" } else { "false" }}}"
     }
@@ -774,7 +777,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
                 j = j + 1u64
             }
         }
-        let rec = aa_core.save_pause(g.runtime_dir, reason, "cli_operator")?
+        let rec = aa_core.save_pause(serial_rt, reason, "cli_operator")?
         return "{\"ok\":true,\"paused\":true,\"reason\":\"${json_escape_str(rec.reason)}\"}"
     }
 
@@ -825,7 +828,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
     // Control lock subcommand (`lock` and `control-lock` alias) — PR #19 non-empty reason enforced
     if subcmd == "lock" || subcmd == "control-lock" {
         let action = if rest.is_empty() { "status" } else { rest[0].clone() }
-        let cl = aa_core.ControlLock.new(g.runtime_dir)
+        let cl = aa_core.ControlLock.new(serial_rt)
         let owner = flag_opt_val(rest, "--owner", "") ?? g.owner_hint
         // PR #19: NEVER fabricate a fallback reason; pass empty if omitted so validate_acquire_params rejects with INVALID_PARAMS.
         let reason = flag_opt_val(rest, "--reason", "") ?? ""
@@ -882,7 +885,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
     // Daemon lifecycle subcommands
     if subcmd == "daemon" {
         let action = if rest.is_empty() { "status" } else { rest[0].clone() }
-        let ep = aa_core.default_ipc_endpoint(g.runtime_dir)
+        let ep = aa_core.default_ipc_endpoint_for_serial(g.runtime_dir, g.serial.clone())
         if action == "status" {
             let alive = aa_core.daemon_is_alive(ep)
             if alive {
@@ -1040,7 +1043,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         let daemon_ep: Option<str> = if g.no_daemon {
             .None
         } else {
-            .Some(aa_core.default_ipc_endpoint(g.runtime_dir))
+            .Some(aa_core.default_ipc_endpoint_for_serial(g.runtime_dir, g.serial.clone()))
         }
         return client.run_script_json(code, args_json, max_cpu_ms, max_host_calls, daemon_ep)?
     }
@@ -1145,7 +1148,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
 }
 
 /// Entrypoint for `agent-android` CLI logic (callable from tests or `main`).
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, aa_ffi.Native } {
     let res = try {
         Result.Ok<str, aa_core.CoreError>(run_cli_inner(args)?)
     } catch {

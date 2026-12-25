@@ -12,6 +12,10 @@ pub enum PiiCategory {
     Email
     AuthCode
     SecretToken
+    PersonName
+    Address
+    BankAccount
+    GovernmentId
 }
 
 pub fn PiiCategory.token(c: PiiCategory) -> str {
@@ -24,6 +28,10 @@ pub fn PiiCategory.token(c: PiiCategory) -> str {
         .Email => "EMAIL",
         .AuthCode => "OTP",
         .SecretToken => "SECRET",
+        .PersonName => "NAME",
+        .Address => "ADDRESS",
+        .BankAccount => "BANK_ACCOUNT",
+        .GovernmentId => "GOV_ID",
     }
 }
 
@@ -666,12 +674,7 @@ priv fn resolve_overlapping_spans(move raw: Vec<PiiSpan>) -> Vec<PiiSpan> {
     accepted
 }
 
-/// Detect all deterministic PII spans in `text` (returning byte offsets in `text`).
-pub fn detect_pii_spans(text: str) -> Vec<PiiSpan> {
-    if text.is_empty() { return [] }
-    let nm = normalize_with_orig_map(text)
-    if nm.norm.is_empty() { return [] }
-    let nbs: [u8] = nm.norm
+priv fn collect_deterministic_norm_spans(nbs: [u8]) -> Vec<PiiSpan> {
     let norm_spans: Vec<PiiSpan> = []
     scan_emails(nbs, mut norm_spans)
     scan_korean_rrns(nbs, mut norm_spans)
@@ -680,13 +683,21 @@ pub fn detect_pii_spans(text: str) -> Vec<PiiSpan> {
     scan_cards(nbs, mut norm_spans)
     scan_phones(nbs, mut norm_spans)
     scan_otps(nbs, mut norm_spans)
+    norm_spans
+}
 
+priv fn map_norm_spans_to_orig(
+    text_len: u64,
+    nm: NormWithMap,
+    norm_spans: [PiiSpan],
+) -> Vec<PiiSpan> {
     let mapped: Vec<PiiSpan> = []
-    for sp in norm_spans {
+    for i in 0u64..norm_spans.len {
+        let sp = norm_spans[i]
         if sp.start < sp.end && sp.end <= nm.starts.len() {
             let orig_start = nm.starts[sp.start]
-            let orig_end = nm.ends[sp.end - 1]
-            if orig_start < orig_end && orig_end <= text.len() {
+            let orig_end = nm.ends[sp.end - 1u64]
+            if orig_start < orig_end && orig_end <= text_len {
                 mapped.push(PiiSpan {
                     start: orig_start,
                     end: orig_end,
@@ -696,11 +707,47 @@ pub fn detect_pii_spans(text: str) -> Vec<PiiSpan> {
             }
         }
     }
+    mapped
+}
+
+/// Detect all deterministic + multilingual contextual NER PII spans in `text`
+/// (returning byte offsets in `text`).
+pub fn detect_pii_spans(text: str) -> Vec<PiiSpan> {
+    if text.is_empty() { return [] }
+    let nm = normalize_with_orig_map(text)
+    if nm.norm.is_empty() { return [] }
+    let nbs: [u8] = nm.norm
+    let norm_spans = collect_deterministic_norm_spans(nbs)
+    let ner_spans = detect_ner_spans(nm.norm)
+    for i in 0u64..ner_spans.len() {
+        norm_spans.push(ner_spans[i])
+    }
+    let mapped = map_norm_spans_to_orig(text.len(), nm, norm_spans.view_of())
+    resolve_overlapping_spans(move mapped)
+}
+
+/// Detect deterministic regex/validated PII spans + multilingual contextual NER +
+/// optional ONNX Runtime NER (`ner_pii.onnx`) spans in `text` (returning byte offsets in `text`).
+pub fn detect_pii_spans_hybrid(
+    text: str,
+    model_dir_opt: Option<str>,
+) -> Vec<PiiSpan> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    if text.is_empty() { return [] }
+    let nm = normalize_with_orig_map(text)
+    if nm.norm.is_empty() { return [] }
+    let nbs: [u8] = nm.norm
+    let norm_spans = collect_deterministic_norm_spans(nbs)
+    let ner_spans = detect_ner_spans_hybrid(nm.norm, model_dir_opt)
+    for i in 0u64..ner_spans.len() {
+        norm_spans.push(ner_spans[i])
+    }
+    let mapped = map_norm_spans_to_orig(text.len(), nm, norm_spans.view_of())
     resolve_overlapping_spans(move mapped)
 }
 
 /// Replace all detected PII spans in `text` with bracketed tokens (`[EMAIL]`, `[CARD]`,
-/// `[KR_RRN]`, `[IBAN]`, `[PHONE]`, `[OTP]`, `[SECRET]`).
+/// `[KR_RRN]`, `[IBAN]`, `[PHONE]`, `[OTP]`, `[SECRET]`, `[NAME]`, `[ADDRESS]`,
+/// `[BANK_ACCOUNT]`, `[GOV_ID]`).
 pub fn redact_text(text: str) -> str {
     let spans = detect_pii_spans(text)
     if spans.is_empty() { return text.clone() }
@@ -720,6 +767,49 @@ pub fn redact_text(text: str) -> str {
         out.push_bytes(bs[cursor..bs.len])
     }
     out.into_str_lossy()
+}
+
+/// Redact PII in `text` using hybrid detection (deterministic + multilingual contextual NER +
+/// optional ONNX NER) with `.Irreversible` (`[TOKEN]`) or `.Pseudonymized` (`[TOKEN_<8hex>]`)
+/// replacement mode, returning `(redacted_text, span_count)`.
+pub fn redact_text_hybrid(
+    text: str,
+    mode: RedactionMode,
+    model_dir_opt: Option<str>,
+) -> (str, u64) needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    let spans = detect_pii_spans_hybrid(text, model_dir_opt)
+    if spans.is_empty() { return (text.clone(), 0u64) }
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bs.len + spans.len() * 16u64)
+    let cursor: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.start > cursor && sp.start <= bs.len {
+            out.push_bytes(bs[cursor..sp.start])
+        }
+        out.push_byte('[')
+        out.push_str(sp.category.token())
+        if mode == .Pseudonymized && sp.start < sp.end && sp.end <= bs.len {
+            let tag_hex = try {
+                let full = aa_ffi.sha256_hex(bs[sp.start..sp.end])?
+                let fbs: [u8] = full
+                let take = if fbs.len < 8u64 { fbs.len } else { 8u64 }
+                slice_str(fbs, 0u64, take)
+            } catch {
+                _ => "00000000",
+            }
+            out.push_byte('_')
+            out.push_str(tag_hex)
+        }
+        out.push_byte(']')
+        cursor = sp.end
+        count += 1u64
+    }
+    if cursor < bs.len {
+        out.push_bytes(bs[cursor..bs.len])
+    }
+    (out.into_str_lossy(), count)
 }
 
 /// Redact PII in UI element text/label/content_desc and password fields, returning

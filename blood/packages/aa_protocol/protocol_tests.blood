@@ -1277,3 +1277,203 @@ test "v0.11.0 work profile users, isolation, hotplug supervisor, mdns transport,
     assert crashes.len() == 1 && crashes[0].kind == "crash" && crashes[0].pid == .Some(4321u32)
     assert crashes[0].summary_lines.len() == 1 && crashes[0].summary_lines[0].contains("NullPointerException")
 }
+
+test "wireless direct adb tls self-signed cert, A_STLS framing, pairing header, EKM cipher, and fail-closed errors" {
+    // 1. A_STLS wire frame encode / decode and constants
+    assert A_STLS_VERSION == 0x0100_0000u32
+    assert ADB_PAIRING_HEADER_LEN == 6u64
+    let ekm_label_bs: [u8] = ADB_PAIRING_EKM_LABEL
+    assert ekm_label_bs.len == 10u64 && ekm_label_bs[9] == 0u8
+
+    let stls_msg = AdbWireMessage.new(A_STLS, A_STLS_VERSION, 0u32, [])
+    let stls_wire = stls_msg.encode()
+    assert stls_wire.len() == 24u64
+    let stls_hdr = AdbPacketHeader.unpack_le(stls_wire.view_of())?
+    assert stls_hdr.command == A_STLS
+    assert stls_hdr.arg0 == A_STLS_VERSION
+    assert stls_hdr.arg1 == 0u32
+    assert stls_hdr.data_length == 0u32
+    assert stls_hdr.is_valid_magic()
+
+    // 2. Pairing header roundtrip and malformed header rejection
+    let h_spake = build_adb_pairing_header(PAIRING_TYPE_SPAKE2_MSG, 32u32)
+    assert h_spake.len() == ADB_PAIRING_HEADER_LEN
+    let (pt0, len0) = parse_adb_pairing_header(h_spake.view_of())?
+    assert pt0 == PAIRING_TYPE_SPAKE2_MSG && len0 == 32u32
+
+    let h_peer = build_adb_pairing_header(PAIRING_TYPE_PEER_INFO, 8208u32)
+    let (pt1, len1) = parse_adb_pairing_header(h_peer.view_of())?
+    assert pt1 == PAIRING_TYPE_PEER_INFO && len1 == 8208u32
+
+    let bad_short = try {
+        let _ = parse_adb_pairing_header([1u8, 0u8, 0u8])?
+        false
+    } catch {
+        ProtocolError.InvalidFrame => true,
+        _ => false,
+    }
+    assert bad_short
+
+    let bad_ver = h_spake.clone()
+    bad_ver[0] = 2u8
+    let ver_rejected = try {
+        let _ = parse_adb_pairing_header(bad_ver.view_of())?
+        false
+    } catch {
+        ProtocolError.InvalidFrame => true,
+        _ => false,
+    }
+    assert ver_rejected
+
+    let bad_len_hdr = build_adb_pairing_header(PAIRING_TYPE_PEER_INFO, 200_000u32)
+    let len_rejected = try {
+        let _ = parse_adb_pairing_header(bad_len_hdr.view_of())?
+        false
+    } catch {
+        ProtocolError.InvalidFrame => true,
+        _ => false,
+    }
+    assert len_rejected
+
+    provide { std.sys.Host, aa_ffi.Native } {
+        // 3. AdbKeyPair.self_signed_cert_pem & private_key_pem produce valid PEMs
+        let kp = AdbKeyPair.generate()?
+        let key_pem = kp.private_key_pem()
+        let key_str = std.text.from_utf8_lossy(key_pem.view_of())
+        assert key_str.contains("-----BEGIN PRIVATE KEY-----")
+
+        let cert_pem = kp.self_signed_cert_pem()?
+        let cert_str = std.text.from_utf8_lossy(cert_pem.view_of())
+        assert cert_str.contains("-----BEGIN CERTIFICATE-----")
+        assert cert_str.contains("-----END CERTIFICATE-----")
+
+        // 4. derive_pairing_cipher_from_ekm encrypt/decrypt roundtrip and mismatch rejection
+        let sample_ekm = aa_ffi.rand_bytes(64u64) catch { _ => fail ProtocolError.Crypto { msg: "rand failed" } }
+        let enc_c = derive_pairing_cipher_from_ekm(sample_ekm.view_of(), "482913")?
+        let dec_c = derive_pairing_cipher_from_ekm(sample_ekm.view_of(), "482913")?
+        let ct = enc_c.encrypt([], "adb-peer-info-sample")?
+        let pt = dec_c.decrypt([], ct.view_of())?
+        assert std.text.from_utf8_lossy(pt.view_of()) == "adb-peer-info-sample"
+
+        // Wrong pairing code must fail authentication
+        let wrong_c = derive_pairing_cipher_from_ekm(sample_ekm.view_of(), "999999")?
+        let wrong_code_rejected = try {
+            let _ = wrong_c.decrypt([], ct.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        assert wrong_code_rejected
+
+        // Empty EKM or empty pairing code fails closed
+        let empty_ekm_rejected = try {
+            let _ = derive_pairing_cipher_from_ekm([], "482913")?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        let empty_code_rejected = try {
+            let _ = derive_pairing_cipher_from_ekm(sample_ekm.view_of(), "   ")?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        assert empty_ekm_rejected && empty_code_rejected
+
+        // 5. Null TLS handle wire helpers fail closed
+        let bad_write_h = try {
+            write_adb_wire_tls(0u64, AdbWireMessage.new(A_STLS, A_STLS_VERSION, 0u32, []))?
+            false
+        } catch {
+            ProtocolError.Io { .. } => true,
+            _ => false,
+        }
+        let bad_read_h = try {
+            let _ = read_adb_wire_tls(0u64, 4096u64)?
+            false
+        } catch {
+            ProtocolError.Io { .. } => true,
+            _ => false,
+        }
+        assert bad_write_h && bad_read_h
+
+        // 6. Fail-closed errors for invalid pin length & unreachable loopback port
+        let bad_pin: Vec<u8> = [0x11u8, 0x22u8, 0x33u8]
+        let empty_pin: Vec<u8> = []
+
+        let tls_bad_pin = try {
+            let _ = DirectTlsAdbSession.connect_tls_and_handshake("127.0.0.1", 5555u16, kp, bad_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        let stls_bad_pin = try {
+            let _ = DirectTlsAdbSession.connect_stls_upgrade("127.0.0.1", 5555u16, kp, bad_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        let pair_bad_pin = try {
+            let _ = wireless_adb_pair_tls("127.0.0.1", 37099u16, "482913", kp, bad_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        let pair_empty_code = try {
+            let _ = wireless_adb_pair_tls("127.0.0.1", 37099u16, "  ", kp, empty_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        assert tls_bad_pin && stls_bad_pin && pair_bad_pin && pair_empty_code
+
+        // Obtain a guaranteed-closed ephemeral loopback port
+        let probe_l = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1i32 },
+        )?
+        let closed_port_res = try {
+            Result.Ok<u16, std.sys.IoError>(std.sys.Net.local_port(probe_l)?)
+        } catch {
+            e => Result.Err<u16, std.sys.IoError>(move e),
+        }
+        std.sys.Net.close_quiet(move probe_l)
+        let closed_port = match closed_port_res {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+
+        let tls_unreach = try {
+            let _ = DirectTlsAdbSession.connect_tls_and_handshake("127.0.0.1", closed_port, kp, empty_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            ProtocolError.Io { .. } => true,
+            _ => false,
+        }
+        let stls_unreach = try {
+            let _ = DirectTlsAdbSession.connect_stls_upgrade("127.0.0.1", closed_port, kp, empty_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Io { .. } => true,
+            ProtocolError.Crypto { .. } => true,
+            _ => false,
+        }
+        let pair_unreach = try {
+            let _ = wireless_adb_pair_tls("127.0.0.1", closed_port, "482913", kp, empty_pin.view_of())?
+            false
+        } catch {
+            ProtocolError.Crypto { .. } => true,
+            ProtocolError.Io { .. } => true,
+            _ => false,
+        }
+        assert tls_unreach && stls_unreach && pair_unreach
+    }
+}

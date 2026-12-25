@@ -2927,7 +2927,9 @@ priv fn rs_bench_should_run(suite_low: str, case_name: str) -> bool {
 }
 
 /// Run real deterministic micro-benchmarks across selector matching, AX XML parsing,
-/// PII redaction, SoM rendering, DBNet resize/CTC decode, and mock observe+act.
+/// PII redaction, SoM rendering, DBNet resize/CTC decode, mock observe+act, and the
+/// 116-task offline `android_world`-scale eval corpus (`corpus`, `116`, `android_world`,
+/// `offline_corpus`, `corpus:<category>`, or `all`).
 pub fn AndroidClient.bench_run_json(
     mut c: AndroidClient,
     suite: str,
@@ -2936,6 +2938,59 @@ pub fn AndroidClient.bench_run_json(
 ) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
     let suite_low = ascii_lower(suite.trim())
     let eff_suite = if suite_low.is_empty() { "all" } else { suite_low.clone() }
+
+    if suite_low == "corpus"
+        || suite_low == "116"
+        || suite_low == "android_world"
+        || suite_low == "offline_corpus"
+        || suite_low.starts_with("corpus:")
+    {
+        let cat_opt: Option<str> = if suite_low.starts_with("corpus:") {
+            let sbs: [u8] = suite_low
+            let rest = slice_str(sbs, 7u64, sbs.len).trim()
+            if rest.is_empty() || rest == "all" { .None } else { .Some(rest) }
+        } else {
+            .None
+        }
+        let t0 = rs_now_ms()
+        let report = run_116_task_corpus_offline(cat_opt)
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        if junit_path is .Some(jp) {
+            if !jp.trim().is_empty() {
+                let clean = rs_validate_local_path(jp, enforce_mcp_confinement)?
+                let jcases: Vec<JunitCase> = []
+                if report.categories.is_empty() {
+                    let msg = if report.failures.is_empty() { "" } else { report.failures[0].clone() }
+                    jcases.push(JunitCase {
+                        name: "corpus_offline_eval",
+                        passed: report.all_verified,
+                        message: msg,
+                        time_secs: elapsed.to_f64() / 1000.0,
+                    })
+                } else {
+                    let per_cat_secs = (elapsed.to_f64() / 1000.0) / report.categories.len().to_f64()
+                    for i in 0u64..report.categories.len() {
+                        let cat = report.categories[i]
+                        let cat_ok = cat.pass_snapshots_passed == cat.total && cat.fail_snapshots_rejected == cat.total
+                        jcases.push(JunitCase {
+                            name: "corpus:${cat.category.as_str()}",
+                            passed: cat_ok,
+                            message: if cat_ok {
+                                ""
+                            } else {
+                                "pass=${cat.pass_snapshots_passed}/${cat.total}, reject=${cat.fail_snapshots_rejected}/${cat.total}"
+                            },
+                            time_secs: per_cat_secs,
+                        })
+                    }
+                }
+                let xml = render_junit_xml(JunitSuite { name: "bench:${eff_suite}", cases: move jcases })
+                rs_write_file_text(clean, xml)?
+            }
+        }
+        return corpus_report_to_json(report)
+    }
+
     let cases_buf = std.bytes.Bytes.with_capacity(1024)
     cases_buf.push_byte('[')
     let junit_cases: Vec<JunitCase> = []
@@ -3146,6 +3201,36 @@ pub fn AndroidClient.bench_run_json(
         json_push_kv_u64(mut cases_buf, true, "iterations", 1u64)
         cases_buf.push_byte('}')
         junit_cases.push(JunitCase { name: "mock_observe_act", passed: ok, message: if ok { "" } else { "mock observe+act failed" }, time_secs: elapsed.to_f64() / 1000.0 })
+        total_cases += 1u64
+        if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
+    }
+
+    // Case 7: 116-task offline android_world eval corpus verification
+    if rs_bench_should_run(suite_low, "eval_116_corpus") {
+        let t0 = rs_now_ms()
+        let report = run_116_task_corpus_offline(.None)
+        let ok = report.all_verified
+            && report.total_tasks == 116u64
+            && report.pass_snapshots_passed == 116u64
+            && report.fail_snapshots_rejected == 116u64
+        let elapsed = (if rs_now_ms() > t0 { rs_now_ms() - t0 } else { 0i64 }).to_u64()
+        total_ms += elapsed
+        if total_cases > 0u64 { cases_buf.push_byte(',') }
+        cases_buf.push_byte('{')
+        json_push_kv_str(mut cases_buf, false, "name", "eval_116_corpus")
+        json_push_kv_bool(mut cases_buf, true, "passed", ok)
+        json_push_kv_u64(mut cases_buf, true, "elapsed_ms", elapsed)
+        json_push_kv_u64(mut cases_buf, true, "iterations", report.total_tasks)
+        json_push_kv_u64(mut cases_buf, true, "total_tasks", report.total_tasks)
+        json_push_kv_u64(mut cases_buf, true, "pass_snapshots_passed", report.pass_snapshots_passed)
+        json_push_kv_u64(mut cases_buf, true, "fail_snapshots_rejected", report.fail_snapshots_rejected)
+        cases_buf.push_byte('}')
+        let fail_msg = if ok {
+            ""
+        } else {
+            "eval_116_corpus failed: total=${report.total_tasks}, passed=${report.pass_snapshots_passed}, rejected=${report.fail_snapshots_rejected}"
+        }
+        junit_cases.push(JunitCase { name: "eval_116_corpus", passed: ok, message: fail_msg, time_secs: elapsed.to_f64() / 1000.0 })
         total_cases += 1u64
         if ok { passed_cases += 1u64 } else { failed_cases += 1u64 }
     }

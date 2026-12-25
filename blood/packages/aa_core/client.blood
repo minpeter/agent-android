@@ -372,10 +372,17 @@ pub fn AndroidClient.capabilities_json(c: AndroidClient) -> str {
 }
 
 /// Return device & safety latch status as compact JSON.
-pub fn AndroidClient.status_json(c: AndroidClient) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+pub fn AndroidClient.status_json(c: AndroidClient) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
     let estop = EstopController.new(c.policy.runtime_dir).status()
     let paused = load_pause(c.policy.runtime_dir)
-    let out = std.bytes.Bytes.with_capacity(384)
+    let eff_serial_opt: Option<str> = if c.mode == .Mock {
+        .Some("mock-emulator-5554")
+    } else {
+        c.adb.serial.clone()
+    }
+    let ser_rt_dir = serial_runtime_dir(c.policy.runtime_dir, eff_serial_opt.clone())
+    let ser_ipc_ep = serial_ipc_endpoint(c.policy.runtime_dir, eff_serial_opt)
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('{')
     json_push_kv_bool(mut out, false, "ok", true)
     json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
@@ -384,6 +391,8 @@ pub fn AndroidClient.status_json(c: AndroidClient) -> str needs { std.sys.Net, s
     json_push_kv_u64(mut out, true, "refs_generation", c.refs_generation)
     json_push_kv_bool(mut out, true, "estop_active", estop.active)
     json_push_kv_bool(mut out, true, "paused", paused.paused)
+    json_push_kv_str(mut out, true, "serial_runtime_dir", ser_rt_dir)
+    json_push_kv_str(mut out, true, "serial_ipc_endpoint", ser_ipc_ep)
 
     if c.mode == .Mock {
         json_push_kv_str(mut out, true, "serial", "mock-emulator-5554")
@@ -706,6 +715,19 @@ pub fn AndroidClient.observe_with_mode_json(
     } else {
         ""
     }
+    let glimpse_dhash: u64 = 0u64
+    let glimpse_mean_luma: f64 = 0.0
+    if !png_bytes.is_empty() {
+        let gf_res: Result<aa_vision.GlimpseFrame, aa_vision.VisionError> = try {
+            Result.Ok<aa_vision.GlimpseFrame, aa_vision.VisionError>(aa_vision.compute_glimpse(png_bytes.view_of(), .None)?)
+        } catch {
+            e => Result.Err<aa_vision.GlimpseFrame, aa_vision.VisionError>(move e),
+        }
+        if gf_res is .Ok(gf) {
+            glimpse_dhash = gf.dhash
+            glimpse_mean_luma = gf.mean_luma
+        }
+    }
 
     // v0.11.0 RefStabilizer + structural AX diff against previous observe
     let prev_elements = c.last_elements.clone()
@@ -738,6 +760,8 @@ pub fn AndroidClient.observe_with_mode_json(
     json_push_kv_u64(mut out, true, "vision_detections", vision_count)
     json_push_kv_u64(mut out, true, "png_bytes_len", png_bytes.len())
     json_push_kv_str(mut out, true, "frame_sha256", frame_hash)
+    json_push_kv_u64(mut out, true, "glimpse_dhash", glimpse_dhash)
+    json_push_kv_f64(mut out, true, "glimpse_mean_luma", glimpse_mean_luma)
     json_push_kv_str(mut out, true, "ax_quality", quality.quality.as_str())
     json_push_kv_bool(mut out, true, "screen_changed", ax_diff.screen_changed)
     json_push_kv_str(mut out, true, "ax_dsl", ax_dsl)
@@ -796,7 +820,198 @@ pub fn AndroidClient.screenshot_json(
     out.into_str_lossy()
 }
 
-/// Detect UI icons via `icon_detect_v3.onnx` (when installed) fused with AX icon nodes.
+priv fn format_f64_4dp(v: f64) -> str {
+    if !v.is_finite() { return "0.0" }
+    let scaled = (v * 10000.0).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_v: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 10000u64
+    let frac = abs_v % 10000u64
+    let sign = if neg { "-" } else { "" }
+    if frac == 0u64 {
+        "${sign}${whole}.0"
+    } else if frac < 10u64 {
+        "${sign}${whole}.000${frac}"
+    } else if frac < 100u64 {
+        "${sign}${whole}.00${frac}"
+    } else if frac < 1000u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn json_push_kv_f64(mut out: std.bytes.Bytes, comma: bool, key: str, val: f64) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(format_f64_4dp(val))
+}
+
+priv fn resolve_model_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") {
+        .Some(ed) if !ed.trim().is_empty() => ed.trim(),
+        _ => default_models_dir(),
+    }
+}
+
+priv fn load_siglip_prototypes_file(path: str) -> Option<aa_vision.SiglipPrototypeSet> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .None,
+    }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        _ => return .None,
+    }
+    let root = doc.root()
+    let encoder = param_str(root, "encoder", aa_vision.SIGLIP2_ENCODER_ID)
+    let embed_dim = param_u64(root, "embed_dim", param_u64(root, "dim", aa_vision.SIGLIP2_EMBED_DIM))
+    let arr_opt: Option<std.json.DocNode> = match root.get("prototypes") {
+        .Some(n) => .Some(n),
+        .None => root.get("items"),
+    }
+    let .Some(arr) = arr_opt else { return .None }
+    if !arr.is_array() { return .None }
+    let protos: Vec<aa_vision.SiglipPrototype> = []
+    let n = arr.len()
+    for i in 0u64..n {
+        if arr.at(i) is .Some(item) {
+            let lbl = param_str(item, "label", "")
+            if lbl.is_empty() { continue }
+            if item.get("embedding") is .Some(earr) {
+                if !earr.is_array() { continue }
+                let en = earr.len()
+                let emb: Vec<f32> = Vec.with_capacity(en)
+                for j in 0u64..en {
+                    if earr.at(j) is .Some(vn) {
+                        let fv = match vn.as_f64() {
+                            .Some(f) => f,
+                            .None => match vn.as_i64() {
+                                .Some(iv) => iv.to_f64(),
+                                .None => 0.0,
+                            },
+                        }
+                        emb.push(fv.to_f32())
+                    }
+                }
+                if !emb.is_empty() {
+                    protos.push(aa_vision.SiglipPrototype { label: lbl, embedding: move emb })
+                }
+            }
+        }
+    }
+    if protos.is_empty() { return .None }
+    .Some(aa_vision.SiglipPrototypeSet {
+        encoder,
+        embed_dim,
+        prototypes: move protos,
+    })
+}
+
+priv fn siglip_needs_semantic_label(el: aa_vision.UiElement) -> bool {
+    let eff = ascii_lower(aa_vision.effective_label(el).trim())
+    eff.is_empty() || eff == "icon" || eff == "button" || eff == "image" || eff == "icon_button"
+}
+
+priv fn siglip_classify_elements(
+    png_bytes: [u8],
+    elements: [aa_vision.UiElement],
+    status: aa_vision.SiglipRuntimeStatus,
+) -> (Vec<aa_vision.UiElement>, u64) needs { std.sys.Fs, aa_ffi.Native } {
+    let out: Vec<aa_vision.UiElement> = Vec.with_capacity(elements.len)
+    for el in elements { out.push(el.clone()) }
+    if png_bytes.len == 0u64
+        || !status.vision_onnx_ready
+        || !status.prototypes_ready
+        || status.active_backend != "siglip2_int8_onnx"
+    {
+        return (out, 0u64)
+    }
+    let .Some(protos) = load_siglip_prototypes_file(status.prototypes_path) else {
+        return (out, 0u64)
+    }
+    let img_res: Result<image.Image, image.Error> = try {
+        Result.Ok<image.Image, image.Error>(image.decode(png_bytes, image.Caps.default())?)
+    } catch {
+        e => Result.Err<image.Image, image.Error>(move e),
+    }
+    let .Ok(img) = img_res else {
+        return (out, 0u64)
+    }
+    let cfg = aa_vision.SiglipConfig {
+        intra_threads: aa_vision.resolve_ort_intra_threads(.None),
+    }
+    let sess_res: Result<aa_vision.SiglipSession, aa_vision.VisionError> = try {
+        Result.Ok<aa_vision.SiglipSession, aa_vision.VisionError>(
+            aa_vision.SiglipSession.open(status.vision_onnx_path, cfg)?
+        )
+    } catch {
+        e => Result.Err<aa_vision.SiglipSession, aa_vision.VisionError>(move e),
+    }
+    let .Ok(sess) = sess_res else {
+        return (out, 0u64)
+    }
+    let classified: u64 = 0u64
+    for i in 0u64..out.len() {
+        let el = out[i]
+        if !siglip_needs_semantic_label(el) || el.bounds.width <= 0i64 || el.bounds.height <= 0i64 {
+            continue
+        }
+        let emb_res: Result<Vec<f32>, aa_vision.VisionError> = try {
+            Result.Ok<Vec<f32>, aa_vision.VisionError>(sess.embed_crop(img, el.bounds)?)
+        } catch {
+            e => Result.Err<Vec<f32>, aa_vision.VisionError>(move e),
+        }
+        if emb_res is .Ok(emb) {
+            if aa_vision.match_siglip_prototype(emb.view_of(), protos, cfg.min_sim, cfg.min_margin) is .Some(m) {
+                out[i].label = m.label.clone()
+                out[i].confidence = m.score
+                classified += 1u64
+            }
+        }
+    }
+    sess.close()
+    (out, classified)
+}
+
+/// Inspect SigLIP 2 INT8 zero-shot icon semantics spec, license, runtime availability, and label bank.
+pub fn AndroidClient.siglip_status_json(
+    c: AndroidClient,
+) -> str needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    let _ = c.mode
+    let mdir = resolve_model_dir()
+    let spec = aa_vision.siglip2_int8_model_spec()
+    let st = aa_vision.siglip2_status(mdir)
+    let labels = aa_vision.siglip_canonical_icon_labels()
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "model_dir", mdir)
+    json_push_kv_str(mut out, true, "model_id", spec.model_id)
+    json_push_kv_str(mut out, true, "encoder_id", spec.encoder_id)
+    json_push_kv_str(mut out, true, "license", spec.license)
+    json_push_kv_bool(mut out, true, "permissive_license", aa_vision.is_permissive_siglip_license(spec.license))
+    json_push_kv_u64(mut out, true, "input_size", spec.input_size.to_u64())
+    json_push_kv_u64(mut out, true, "embed_dim", spec.embed_dim)
+    json_push_kv_f64(mut out, true, "approx_size_mib", spec.approx_size_mib)
+    json_push_kv_str(mut out, true, "normalization", spec.normalization)
+    json_push_kv_str(mut out, true, "vision_onnx_relpath", spec.vision_onnx_relpath)
+    json_push_kv_str(mut out, true, "prototypes_relpath", spec.prototypes_relpath)
+    json_push_kv_bool(mut out, true, "vision_onnx_ready", st.vision_onnx_ready)
+    json_push_kv_bool(mut out, true, "prototypes_ready", st.prototypes_ready)
+    json_push_kv_str(mut out, true, "active_backend", st.active_backend)
+    json_push_kv_str(mut out, true, "vision_onnx_path", st.vision_onnx_path)
+    json_push_kv_str(mut out, true, "prototypes_path", st.prototypes_path)
+    json_push_kv_u64(mut out, true, "canonical_icon_labels_count", labels.len())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Detect UI icons via `icon_detect_v3.onnx` (when installed) fused with AX icon nodes
+/// and optional Apache-2.0 SigLIP 2 INT8 semantic icon classification.
 pub fn AndroidClient.icons_json(
     mut c: AndroidClient,
 ) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
@@ -814,10 +1029,23 @@ pub fn AndroidClient.icons_json(
             combined.push(el.clone())
         }
     }
-    let out = std.bytes.Bytes.with_capacity(512)
+    let mdir = resolve_model_dir()
+    let sig_spec = aa_vision.siglip2_int8_model_spec()
+    let sig_status = aa_vision.siglip2_status(mdir)
+    let sig_classified: u64 = 0u64
+    if sig_status.vision_onnx_ready && sig_status.prototypes_ready && !png.is_empty() {
+        let (labeled, n_cls) = siglip_classify_elements(png.view_of(), combined.view_of(), sig_status)
+        combined = move labeled
+        sig_classified = n_cls
+    }
+    let out = std.bytes.Bytes.with_capacity(640)
     out.push_byte('{')
     json_push_kv_bool(mut out, false, "ok", true)
     json_push_kv_str(mut out, true, "source", if onnx_icons.is_empty() { "ax" } else { "onnx+ax" })
+    json_push_kv_str(mut out, true, "siglip2_backend", sig_status.active_backend)
+    json_push_kv_str(mut out, true, "siglip2_license", sig_spec.license)
+    json_push_kv_str(mut out, true, "siglip2_model_id", sig_spec.model_id)
+    json_push_kv_u64(mut out, true, "siglip2_classified_count", sig_classified)
     json_push_kv_u64(mut out, true, "onnx_count", onnx_icons.len())
     json_push_kv_u64(mut out, true, "count", combined.len())
     json_push_kv_raw(mut out, true, "icons", encode_elements_array(combined.view_of()))
@@ -825,7 +1053,7 @@ pub fn AndroidClient.icons_json(
     out.into_str_lossy()
 }
 
-/// Find a visual element by text/label query using local ONNX + PP-OCRv5 + AX fusion.
+/// Find a visual element by text/label query using local ONNX + PP-OCRv5 + SigLIP 2 + AX fusion.
 pub fn AndroidClient.find_visual_json(
     mut c: AndroidClient,
     query: str,
@@ -841,10 +1069,7 @@ pub fn AndroidClient.find_visual_json(
     let vis_els = run_onnx_ui_detect_png(png.view_of(), false)
     for el in vis_els { cands.push(el.clone()) }
 
-    let mdir = match std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") {
-        .Some(ed) if !ed.trim().is_empty() => ed.trim(),
-        _ => default_models_dir(),
-    }
+    let mdir = resolve_model_dir()
     let sep = if mdir.ends_with("/") { "" } else { "/" }
     let lim = if max_side == 0u32 { aa_vision.DEFAULT_DBNET_LIMIT_SIDE_LEN } else { max_side }
     let ocr_els = try {
@@ -861,12 +1086,27 @@ pub fn AndroidClient.find_visual_json(
     }
     for el in ocr_els { cands.push(el.clone()) }
 
+    let sig_status = aa_vision.siglip2_status(mdir)
+    let sig_classified: u64 = 0u64
+    if sig_status.vision_onnx_ready && sig_status.prototypes_ready && !png.is_empty() {
+        let (labeled, n_cls) = siglip_classify_elements(png.view_of(), cands.view_of(), sig_status)
+        cands = move labeled
+        sig_classified = n_cls
+    }
+
     let best = aa_vision.select_best_vision_candidate(cands.view_of(), query)
-    let out = std.bytes.Bytes.with_capacity(384)
+    let out = std.bytes.Bytes.with_capacity(512)
     out.push_byte('{')
     json_push_kv_bool(mut out, false, "ok", true)
     json_push_kv_str(mut out, true, "query", query)
     json_push_kv_u64(mut out, true, "candidates_scanned", cands.len())
+    out.push_str(",\"siglip2_status\":{")
+    json_push_kv_str(mut out, false, "active_backend", sig_status.active_backend)
+    json_push_kv_str(mut out, true, "license", sig_status.license)
+    json_push_kv_bool(mut out, true, "vision_onnx_ready", sig_status.vision_onnx_ready)
+    json_push_kv_bool(mut out, true, "prototypes_ready", sig_status.prototypes_ready)
+    json_push_kv_u64(mut out, true, "classified_count", sig_classified)
+    out.push_byte('}')
     if best is .Some(hit) {
         json_push_kv_bool(mut out, true, "found", true)
         out.push_str(",\"match\":")
@@ -877,6 +1117,684 @@ pub fn AndroidClient.find_visual_json(
     }
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// Render a native-resolution Glimpse crop-and-zoom plus perceptual hash fingerprint & ROI diff.
+pub fn AndroidClient.glimpse_json(
+    mut c: AndroidClient,
+    element_ref: str,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    zoom: f64,
+    padding_px: u32,
+    draw_som: bool,
+    format: str,
+    include_image: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let png = c.capture_screenshot_png()?
+    let els = if c.last_elements.is_empty() { c.refresh_elements_only()? } else { c.last_elements.clone() }
+    let full_frame = try {
+        aa_vision.compute_glimpse(png.view_of(), .None)?
+    } catch {
+        e => fail map_vision_error(e),
+    }
+
+    let opts = if !element_ref.trim().is_empty() {
+        aa_vision.GlimpseOptions.around_ref(element_ref.trim())
+    } else if width > 0i64 && height > 0i64 {
+        aa_vision.GlimpseOptions.around_bbox(aa_vision.BBox.new(x, y, width, height))
+    } else {
+        let cx = if x == 0i64 && y == 0i64 { (full_frame.width / 2u32).to_i64() } else { x }
+        let cy = if x == 0i64 && y == 0i64 { (full_frame.height / 2u32).to_i64() } else { y }
+        aa_vision.GlimpseOptions.around_point(cx, cy)
+    }
+    if zoom > 0.0 && zoom.is_finite() {
+        opts.zoom = zoom
+    }
+    if padding_px > 0u32 {
+        opts.padding_px = padding_px
+    }
+    opts.draw_som = draw_som
+    if !format.trim().is_empty() {
+        opts.format = format.trim()
+    }
+
+    let res = try {
+        aa_vision.render_glimpse_png(png.view_of(), els.view_of(), opts)?
+    } catch {
+        e => fail map_vision_error(e),
+    }
+    let roi_frame = try {
+        aa_vision.compute_glimpse(png.view_of(), .Some(res.resolved_target_bbox))?
+    } catch {
+        e => fail map_vision_error(e),
+    }
+    let diff = aa_vision.compare_glimpses(full_frame, roi_frame, 6u32, 0.05)
+
+    let extra_cap = if include_image { res.inline_image.data.len() } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(1024u64 + extra_cap)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "mime_type", res.mime_type)
+    json_push_kv_u64(mut out, true, "image_bytes_len", res.image_bytes.len())
+    json_push_kv_u64(mut out, true, "dhash", roi_frame.dhash)
+    json_push_kv_u64(mut out, true, "ahash", roi_frame.ahash)
+    json_push_kv_f64(mut out, true, "mean_luma", roi_frame.mean_luma)
+    json_push_kv_u64(mut out, true, "full_frame_dhash", full_frame.dhash)
+    out.push_str(",\"roi_vs_full\":{")
+    json_push_kv_u64(mut out, false, "dhash_hamming", diff.dhash_hamming.to_u64())
+    json_push_kv_u64(mut out, true, "ahash_hamming", diff.ahash_hamming.to_u64())
+    json_push_kv_f64(mut out, true, "mean_abs_diff", diff.mean_abs_diff)
+    json_push_kv_f64(mut out, true, "changed_ratio", diff.changed_ratio)
+    json_push_kv_bool(mut out, true, "settled", diff.settled)
+    json_push_kv_str(mut out, true, "summary", diff.summary)
+    out.push_str("},\"transform\":{")
+    json_push_kv_u64(mut out, false, "origin_x", res.transform.origin_x.to_u64())
+    json_push_kv_u64(mut out, true, "origin_y", res.transform.origin_y.to_u64())
+    json_push_kv_u64(mut out, true, "crop_width", res.transform.crop_width.to_u64())
+    json_push_kv_u64(mut out, true, "crop_height", res.transform.crop_height.to_u64())
+    json_push_kv_u64(mut out, true, "output_width", res.transform.output_width.to_u64())
+    json_push_kv_u64(mut out, true, "output_height", res.transform.output_height.to_u64())
+    json_push_kv_f64(mut out, true, "scale", res.transform.scale)
+    json_push_kv_f64(mut out, true, "scale_x", res.transform.scale_x)
+    json_push_kv_f64(mut out, true, "scale_y", res.transform.scale_y)
+    json_push_kv_str(mut out, true, "coord_space", res.transform.coord_space)
+    out.push_str("},\"resolved_target_bbox\":{\"x\":")
+    out.push_i64(res.resolved_target_bbox.x)
+    out.push_str(",\"y\":")
+    out.push_i64(res.resolved_target_bbox.y)
+    out.push_str(",\"width\":")
+    out.push_i64(res.resolved_target_bbox.width)
+    out.push_str(",\"height\":")
+    out.push_i64(res.resolved_target_bbox.height)
+    out.push_str("}")
+    json_push_kv_u64(mut out, true, "element_count", res.elements.len())
+    out.push_str(",\"elements\":[")
+    for i in 0u64..res.elements.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let ge = res.elements[i]
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "ref", ge.element.ref_id)
+        json_push_kv_str(mut out, true, "label", aa_vision.effective_label(ge.element))
+        json_push_kv_str(mut out, true, "role", ge.element.role)
+        json_push_kv_i64(mut out, true, "crop_center_x", ge.crop_center_x)
+        json_push_kv_i64(mut out, true, "crop_center_y", ge.crop_center_y)
+        json_push_kv_f64(mut out, true, "overlap_ratio", ge.overlap_ratio)
+        out.push_str(",\"crop_bounds\":{\"x\":")
+        out.push_i64(ge.crop_bounds.x)
+        out.push_str(",\"y\":")
+        out.push_i64(ge.crop_bounds.y)
+        out.push_str(",\"width\":")
+        out.push_i64(ge.crop_bounds.width)
+        out.push_str(",\"height\":")
+        out.push_i64(ge.crop_bounds.height)
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+    if include_image {
+        json_push_kv_str(mut out, true, "image_base64", res.inline_image.data)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// WebView / Chromium DevTools Protocol (CDP) Discovery & Inspection
+// ---------------------------------------------------------------------------
+
+priv fn cdp_find_crlfcrlf(bs: [u8]) -> Option<u64> {
+    if bs.len < 4u64 { return .None }
+    let lim = bs.len - 4u64
+    for i in 0u64..=lim {
+        if bs[i] == '\r' && bs[i + 1u64] == '\n' && bs[i + 2u64] == '\r' && bs[i + 3u64] == '\n' {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn cdp_live_http_get(
+    c: AndroidClient,
+    socket_name: str,
+    request_path: str,
+) -> str needs { std.sys.Net } fails { CoreError } {
+    let port = try {
+        c.adb.forward_tcp_to_abstract(socket_name)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let fd_res: Result<std.os.Fd, CoreError> = try {
+        Result.Ok<std.os.Fd, CoreError>(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    } catch {
+        ie => Result.Err<std.os.Fd, CoreError>(map_io_error(ie, "CDP TCP connect failed")),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(ce) => {
+            let _ = try { c.adb.remove_forward(port)? } catch { _ => {} }
+            fail ce
+        }
+    }
+    let io_res: Result<str, CoreError> = try {
+        let req = aa_protocol.build_cdp_http_get_request(request_path)
+        let req_bs: [u8] = req
+        try {
+            std.sys.Net.send(fd, req_bs)?
+        } catch {
+            ie => fail map_io_error(ie, "CDP HTTP send failed"),
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        while buf.len() < aa_protocol.MAX_CDP_HTTP_RESPONSE_BYTES {
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut buf, 8192u64)?
+            } catch {
+                ie => fail map_io_error(ie, "CDP HTTP recv failed"),
+            }
+            if got == 0u64 { break }
+        }
+        Result.Ok<str, CoreError>(std.text.from_utf8_lossy(buf.view_of()))
+    } catch {
+        ce => Result.Err<str, CoreError>(move ce),
+    }
+    std.sys.Net.close_quiet(move fd)
+    let _ = try { c.adb.remove_forward(port)? } catch { _ => {} }
+    match io_res {
+        .Ok(raw) => raw,
+        .Err(ce) => fail ce,
+    }
+}
+
+priv fn cdp_live_ws_command(
+    c: AndroidClient,
+    socket_name: str,
+    ws_path: str,
+    cdp_method: str,
+    cdp_params_json: str,
+) -> str needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    let port = try {
+        c.adb.forward_tcp_to_abstract(socket_name)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let fd_res: Result<std.os.Fd, CoreError> = try {
+        Result.Ok<std.os.Fd, CoreError>(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+    } catch {
+        ie => Result.Err<std.os.Fd, CoreError>(map_io_error(ie, "CDP WS TCP connect failed")),
+    }
+    let fd = match fd_res {
+        .Ok(f) => f,
+        .Err(ce) => {
+            let _ = try { c.adb.remove_forward(port)? } catch { _ => {} }
+            fail ce
+        }
+    }
+    let ws_res: Result<str, CoreError> = try {
+        let key_bytes = try {
+            aa_ffi.rand_bytes(16u64)?
+        } catch {
+            _ => fail CoreError.coded("CRYPTO_ERROR", "Failed to generate CDP WebSocket client key"),
+        }
+        let client_key_b64 = std.enc.base64_str(key_bytes.view_of(), .Standard)
+        let upgrade_req = aa_protocol.build_cdp_ws_upgrade_request(ws_path, "localhost", client_key_b64)
+        let upgrade_bs: [u8] = upgrade_req
+        try {
+            std.sys.Net.send(fd, upgrade_bs)?
+        } catch {
+            ie => fail map_io_error(ie, "CDP WS upgrade send failed"),
+        }
+
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let hdr_end_opt: Option<u64> = .None
+        while rx.len() < 16384u64 {
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+            } catch {
+                ie => fail map_io_error(ie, "CDP WS upgrade recv failed"),
+            }
+            if got == 0u64 { break }
+            hdr_end_opt = cdp_find_crlfcrlf(rx.view_of())
+            if hdr_end_opt.is_some() { break }
+        }
+        let .Some(hdr_end) = hdr_end_opt else {
+            fail CoreError.coded("CDP_WS_HANDSHAKE_FAILED", "Incomplete CDP WebSocket HTTP upgrade response.")
+        }
+        let rx_view = rx.view_of()
+        let head_str = std.text.from_utf8_lossy(rx_view[0u64..hdr_end])
+        let valid = try {
+            aa_protocol.validate_cdp_ws_upgrade_response(head_str, client_key_b64)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        if !valid {
+            fail CoreError.coded("CDP_WS_HANDSHAKE_FAILED", "Invalid CDP WebSocket 101 Switching Protocols response.")
+        }
+
+        let frame_buf = std.bytes.Bytes.with_capacity(4096u64)
+        if hdr_end < rx_view.len {
+            frame_buf.push_bytes(rx_view[hdr_end..rx_view.len])
+        }
+
+        let mask_key = try {
+            aa_ffi.rand_bytes(4u64)?
+        } catch {
+            _ => fail CoreError.coded("CRYPTO_ERROR", "Failed to generate CDP WebSocket mask key"),
+        }
+        let cmd_json = "{\"id\":1,\"method\":${std.json.encode<str>(cdp_method)},\"params\":${cdp_params_json}}"
+        let cmd_bs: [u8] = cmd_json
+        let frame_wire = try {
+            aa_protocol.encode_cdp_ws_client_frame(aa_protocol.CDP_WS_OP_TEXT, cmd_bs, mask_key.view_of())?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        try {
+            std.sys.Net.send(fd, frame_wire.view_of())?
+        } catch {
+            ie => fail map_io_error(ie, "CDP WS frame send failed"),
+        }
+
+        let answer = ""
+        for _ in 0u64..64u64 {
+            let dec_res: Result<(aa_protocol.CdpWsFrame, u64), aa_protocol.ProtocolError> = try {
+                Result.Ok<(aa_protocol.CdpWsFrame, u64), aa_protocol.ProtocolError>(
+                    aa_protocol.decode_cdp_ws_frame(frame_buf.view_of())?
+                )
+            } catch {
+                e => Result.Err<(aa_protocol.CdpWsFrame, u64), aa_protocol.ProtocolError>(move e),
+            }
+            if dec_res is .Ok(pair) {
+                let fr = pair.0
+                let consumed = pair.1
+                let rem_view = frame_buf.view_of()
+                let next_buf = std.bytes.Bytes.with_capacity(rem_view.len)
+                if consumed < rem_view.len {
+                    next_buf.push_bytes(rem_view[consumed..rem_view.len])
+                }
+                frame_buf = move next_buf
+                if fr.opcode == aa_protocol.CDP_WS_OP_TEXT {
+                    let payload_str = std.text.from_utf8_lossy(fr.payload.view_of())
+                    if payload_str.contains("\"id\":1") || payload_str.contains("\"result\"") {
+                        answer = move payload_str
+                        break
+                    }
+                } else if fr.opcode == aa_protocol.CDP_WS_OP_CLOSE {
+                    break
+                }
+                continue
+            }
+            if frame_buf.len() >= aa_protocol.MAX_CDP_HTTP_RESPONSE_BYTES { break }
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut frame_buf, 8192u64)?
+            } catch {
+                ie => fail map_io_error(ie, "CDP WS recv failed"),
+            }
+            if got == 0u64 { break }
+        }
+        if answer.is_empty() {
+            fail CoreError.coded("CDP_WS_EMPTY_RESPONSE", "CDP WebSocket closed before returning a response for '${cdp_method}'.")
+        }
+        Result.Ok<str, CoreError>(answer)
+    } catch {
+        ce => Result.Err<str, CoreError>(move ce),
+    }
+    std.sys.Net.close_quiet(move fd)
+    let _ = try { c.adb.remove_forward(port)? } catch { _ => {} }
+    match ws_res {
+        .Ok(s) => s,
+        .Err(ce) => fail ce,
+    }
+}
+
+/// Discover Android WebView/Chromium DevTools Unix sockets, inspect `/json/list` targets,
+/// or parse CDP AX (`Accessibility.getFullAXTree`) and DOM (`DOM.getDocument`) snapshots.
+pub fn AndroidClient.webview_cdp_json(
+    mut c: AndroidClient,
+    action: str,
+    package_filter: str,
+    socket_name: str,
+    target_id: str,
+    cdp_json: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let _ = c.policy.runtime_dir
+    let act_raw = ascii_lower(action.trim())
+    let act = if act_raw.is_empty() { "discover" } else { act_raw }
+
+    if act == "discover" || act == "sockets" {
+        let pkg_f = package_filter.trim()
+        let proc_net = ""
+        let pm_out = ""
+        let proc_out = ""
+        let all_sockets: Vec<aa_protocol.DevToolsUnixSocket> = []
+
+        if c.mode == .Mock {
+            proc_net = "Num       RefCount Protocol Flags    Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 12345 @webview_devtools_remote_4242\n0000000000000000: 00000002 00000000 00010000 0001 01 12346 @chrome_devtools_remote\n0000000000000000: 00000002 00000000 00010000 0001 01 12347 @webview_devtools_remote_9999\n"
+            pm_out = "package:com.android.settings uid:1000\npackage:com.example.hybrid uid:10234\npackage:com.android.chrome uid:10112\n"
+            proc_out = "===PID 4242===\nUid:\t10234\t10234\t10234\t10234\nCmdline:com.example.hybrid\n===PID 9999===\nUid:\t1000\t1000\t1000\t1000\nCmdline:com.android.settings\n"
+            all_sockets = aa_protocol.parse_devtools_unix_sockets(proc_net)
+            let pids: Vec<u32> = []
+            for s in all_sockets {
+                if s.pid is .Some(p) { pids.push(p) }
+            }
+            let _probe = aa_protocol.build_proc_identity_probe_script(pids.view_of())
+        } else {
+            proc_net = c.exec_adb_shell("cat /proc/net/unix")?
+            all_sockets = aa_protocol.parse_devtools_unix_sockets(proc_net)
+            let pids: Vec<u32> = []
+            for s in all_sockets {
+                if s.pid is .Some(p) { pids.push(p) }
+            }
+            if pkg_f.is_empty() {
+                let win_raw = try { c.exec_adb_shell("dumpsys window windows")? } catch { _ => "" }
+                pkg_f = aa_protocol.parse_foreground_state(win_raw).package_name
+            }
+            pm_out = try { c.exec_adb_shell("pm list packages -U")? } catch { _ => "" }
+            let probe_script = aa_protocol.build_proc_identity_probe_script(pids.view_of())
+            if !probe_script.is_empty() {
+                proc_out = try { c.exec_adb_shell(probe_script)? } catch { _ => "" }
+            }
+        }
+
+        let app_id = aa_protocol.lookup_package_app_id(pm_out, pkg_f)
+        let idents = aa_protocol.parse_proc_pid_identities(proc_out)
+        let total_discovered = all_sockets.len()
+        let selected = if !pkg_f.is_empty() {
+            aa_protocol.filter_devtools_sockets_for_package(
+                all_sockets.view_of(),
+                pkg_f,
+                app_id,
+                idents.view_of(),
+            )
+        } else {
+            move all_sockets
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "discover")
+        json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+        json_push_kv_str(mut out, true, "package_filter", pkg_f)
+        json_push_kv_u64(mut out, true, "total_discovered", total_discovered)
+        json_push_kv_u64(mut out, true, "count", selected.len())
+        out.push_str(",\"sockets\":[")
+        for i in 0u64..selected.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let s = selected[i]
+            out.push_byte('{')
+            json_push_kv_str(mut out, false, "socket_name", s.socket_name)
+            json_push_kv_str(mut out, true, "kind", s.kind.as_str())
+            if s.pid is .Some(p) {
+                json_push_kv_u64(mut out, true, "pid", p.to_u64())
+            } else {
+                json_push_kv_raw(mut out, true, "pid", "null")
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    if act == "targets" {
+        let eff_sock = if !socket_name.trim().is_empty() {
+            socket_name.trim()
+        } else {
+            "webview_devtools_remote_4242"
+        }
+        let body_json = if !cdp_json.trim().is_empty() {
+            let trimmed = cdp_json.trim()
+            if trimmed.starts_with("HTTP/") {
+                try {
+                    aa_protocol.extract_cdp_http_body(trimmed)?
+                } catch {
+                    e => fail map_protocol_error(e, false),
+                }
+            } else {
+                trimmed
+            }
+        } else if c.mode == .Mock {
+            let _req = aa_protocol.build_cdp_http_get_request("/json/list")
+            let mock_http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"id\":\"page-1\",\"type\":\"page\",\"title\":\"Mock Hybrid Checkout\",\"url\":\"https://example.test/checkout\",\"webSocketDebuggerUrl\":\"ws://localhost/devtools/page/page-1\",\"description\":\"{\\\"attached\\\":true,\\\"visible\\\":true}\"}]"
+            try {
+                aa_protocol.extract_cdp_http_body(mock_http)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        } else {
+            let raw_http = cdp_live_http_get(c, eff_sock, "/json/list")?
+            try {
+                aa_protocol.extract_cdp_http_body(raw_http)?
+            } catch {
+                e => fail map_protocol_error(e, false),
+            }
+        }
+
+        let targets = try {
+            aa_protocol.parse_cdp_targets_json(body_json)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "targets")
+        json_push_kv_str(mut out, true, "socket_name", eff_sock)
+        json_push_kv_u64(mut out, true, "count", targets.len())
+        out.push_str(",\"targets\":[")
+        for i in 0u64..targets.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let t = targets[i]
+            out.push_byte('{')
+            json_push_kv_str(mut out, false, "id", t.id)
+            json_push_kv_str(mut out, true, "type", t.target_type)
+            json_push_kv_str(mut out, true, "title", t.title)
+            json_push_kv_str(mut out, true, "url", t.url)
+            json_push_kv_str(mut out, true, "ws_debugger_url", t.ws_debugger_url)
+            json_push_kv_str(mut out, true, "description", t.description)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    if act == "ax" {
+        let eff_sock = if !socket_name.trim().is_empty() { socket_name.trim() } else { "webview_devtools_remote_4242" }
+        let ws_path = if !target_id.trim().is_empty() {
+            if target_id.trim().starts_with("/") { target_id.trim() } else { "/devtools/page/${target_id.trim()}" }
+        } else {
+            "/devtools/page/1"
+        }
+        let raw_ax = if !cdp_json.trim().is_empty() {
+            cdp_json.trim()
+        } else if c.mode == .Mock {
+            "{\"result\":{\"nodes\":[{\"nodeId\":\"1\",\"role\":{\"value\":\"RootWebArea\"},\"name\":{\"value\":\"Mock Hybrid Checkout\"},\"ignored\":false,\"backendDOMNodeId\":10,\"childIds\":[\"2\"]},{\"nodeId\":\"2\",\"role\":{\"value\":\"button\"},\"name\":{\"value\":\"Continue\"},\"ignored\":false,\"backendDOMNodeId\":11,\"childIds\":[]}]}}"
+        } else {
+            cdp_live_ws_command(c, eff_sock, ws_path, "Accessibility.getFullAXTree", "{}")?
+        }
+
+        let nodes = try {
+            aa_protocol.parse_cdp_ax_snapshot_json(raw_ax)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "ax")
+        json_push_kv_str(mut out, true, "target_id", target_id.trim())
+        json_push_kv_u64(mut out, true, "count", nodes.len())
+        out.push_str(",\"nodes\":[")
+        for i in 0u64..nodes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let n = nodes[i]
+            out.push_byte('{')
+            json_push_kv_str(mut out, false, "node_id", n.node_id)
+            json_push_kv_str(mut out, true, "role", n.role)
+            json_push_kv_str(mut out, true, "name", n.name)
+            json_push_kv_str(mut out, true, "value", n.value)
+            json_push_kv_bool(mut out, true, "ignored", n.ignored)
+            if n.backend_dom_node_id is .Some(bid) {
+                json_push_kv_i64(mut out, true, "backend_dom_node_id", bid)
+            } else {
+                json_push_kv_raw(mut out, true, "backend_dom_node_id", "null")
+            }
+            json_push_kv_u64(mut out, true, "child_count", n.child_ids.len())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    if act == "dom" {
+        let eff_sock = if !socket_name.trim().is_empty() { socket_name.trim() } else { "webview_devtools_remote_4242" }
+        let ws_path = if !target_id.trim().is_empty() {
+            if target_id.trim().starts_with("/") { target_id.trim() } else { "/devtools/page/${target_id.trim()}" }
+        } else {
+            "/devtools/page/1"
+        }
+        let raw_dom = if !cdp_json.trim().is_empty() {
+            cdp_json.trim()
+        } else if c.mode == .Mock {
+            "{\"result\":{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"localName\":\"\",\"nodeValue\":\"\",\"childNodeCount\":1,\"children\":[{\"nodeId\":2,\"nodeType\":1,\"nodeName\":\"BUTTON\",\"localName\":\"button\",\"nodeValue\":\"\",\"childNodeCount\":1,\"children\":[{\"nodeId\":3,\"nodeType\":3,\"nodeName\":\"#text\",\"localName\":\"\",\"nodeValue\":\"Continue\",\"childNodeCount\":0}]}]}}}"
+        } else {
+            cdp_live_ws_command(c, eff_sock, ws_path, "DOM.getDocument", "{\"depth\":-1}")?
+        }
+
+        let nodes = try {
+            aa_protocol.parse_cdp_dom_snapshot_json(raw_dom)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "dom")
+        json_push_kv_str(mut out, true, "target_id", target_id.trim())
+        json_push_kv_u64(mut out, true, "count", nodes.len())
+        out.push_str(",\"nodes\":[")
+        for i in 0u64..nodes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let n = nodes[i]
+            out.push_byte('{')
+            json_push_kv_i64(mut out, false, "node_id", n.node_id)
+            json_push_kv_i64(mut out, true, "node_type", n.node_type)
+            json_push_kv_str(mut out, true, "node_name", n.node_name)
+            json_push_kv_str(mut out, true, "local_name", n.local_name)
+            json_push_kv_str(mut out, true, "node_value", n.node_value)
+            json_push_kv_i64(mut out, true, "child_node_count", n.child_node_count)
+            json_push_kv_u64(mut out, true, "depth", n.depth)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded(
+        "INVALID_PARAMS",
+        "Unsupported webview_cdp action '${action}'; expected discover, targets, ax, or dom.",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// SecurityBinding Sign & Fail-Closed Verify Helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_security_binding_node(node: std.json.DocNode) -> SecurityBinding fails { CoreError } {
+    let target = if node.get("binding") is .Some(inner) {
+        if inner.is_object() { inner } else { node }
+    } else {
+        node
+    }
+    if !target.is_object() {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "SecurityBinding JSON must be an object.")
+    }
+    let sk = param_str(target, "session_key", "")
+    let mac = param_str(target, "hmac_hex", "")
+    if sk.trim().is_empty() || mac.trim().is_empty() {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "SecurityBinding JSON missing required 'session_key' or 'hmac_hex'.")
+    }
+    SecurityBinding {
+        session_key: sk,
+        serial: param_str(target, "serial", ""),
+        control_epoch: param_u64(target, "control_epoch", 0u64),
+        bound_package: param_str(target, "bound_package", ""),
+        nonce: param_str(target, "nonce", ""),
+        hmac_hex: mac,
+        issued_at_s: param_u64(target, "issued_at_s", 0u64),
+        expires_at_s: param_u64(target, "expires_at_s", 0u64),
+    }
+}
+
+/// Sign or fail-closed verify an HMAC-SHA256 anti-TOCTOU `SecurityBinding` for this client.
+pub fn AndroidClient.security_binding_json(
+    c: AndroidClient,
+    action: str,
+    secret_key: str,
+    session_key: str,
+    bound_package: str,
+    binding_json: str,
+    ttl_s: u64,
+) -> str needs { std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let act_raw = ascii_lower(action.trim())
+    let act = if act_raw.is_empty() { "verify" } else { act_raw }
+    let eff_serial = if c.mode == .Mock { "mock-emulator-5554" } else { c.adb.serial ?? "" }
+    let eff_pkg = if !bound_package.trim().is_empty() { bound_package.trim() } else { c.mock_package.clone() }
+    let eff_epoch = if c.refs_generation > 0u64 { c.refs_generation } else { 1u64 }
+
+    if act == "sign" {
+        let b = sign_security_binding(
+            secret_key,
+            session_key,
+            eff_serial,
+            eff_epoch,
+            eff_pkg,
+            ttl_s,
+        )?
+        let b_json = b.to_json_str()
+        let out = std.bytes.Bytes.with_capacity(b_json.len() + 96u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "sign")
+        json_push_kv_raw(mut out, true, "binding", b_json)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if act == "verify" {
+        if binding_json.trim().is_empty() {
+            fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "SecurityBinding verify requires non-empty binding_json.")
+        }
+        let doc = try {
+            std.json.Doc.parse(binding_json.trim())?
+        } catch {
+            std.json.Bad { .. } => fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "Malformed SecurityBinding JSON."),
+        }
+        let binding = parse_security_binding_node(doc.root())?
+        verify_security_binding(
+            binding.clone(),
+            secret_key,
+            session_key,
+            eff_serial,
+            eff_epoch,
+            eff_pkg,
+        )?
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "verify")
+        json_push_kv_bool(mut out, true, "verified", true)
+        json_push_kv_str(mut out, true, "session_key", binding.session_key)
+        json_push_kv_str(mut out, true, "serial", binding.serial)
+        json_push_kv_u64(mut out, true, "control_epoch", binding.control_epoch)
+        json_push_kv_str(mut out, true, "bound_package", binding.bound_package)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded("INVALID_PARAMS", "Unsupported security_binding action '${action}'; expected sign or verify.")
 }
 
 priv fn AndroidClient.refresh_elements_only(mut c: AndroidClient) -> Vec<aa_vision.UiElement> needs { std.sys.Net } fails { CoreError } {
@@ -1674,6 +2592,16 @@ priv fn param_u64(root: std.json.DocNode, key: str, fallback: u64) -> u64 {
     fallback
 }
 
+priv fn param_f64(root: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    if root.get(key) is .Some(n) {
+        if n.as_f64() is .Some(v) {
+            if v.is_finite() { return v }
+        }
+        if n.as_i64() is .Some(iv) { return iv.to_f64() }
+    }
+    fallback
+}
+
 /// Unified JSON-RPC method dispatcher returning compact single-line JSON strings.
 pub fn AndroidClient.dispatch_rpc(
     mut c: AndroidClient,
@@ -1743,6 +2671,43 @@ pub fn AndroidClient.dispatch_rpc(
         let lim = param_u64(root, "max_side", 0u64).to_u32()
         return c.find_visual_json(q, lim)?
     }
+    if m == "webview_cdp" || m == "webview" || m == "cdp" || m == "android_webview" {
+        let act = param_str(root, "action", "discover")
+        let pkg = param_str(root, "package", param_str(root, "package_filter", ""))
+        let sock = param_str(root, "socket_name", param_str(root, "socket", ""))
+        let tid = param_str(root, "target_id", param_str(root, "target", ""))
+        let cdp_j = param_str(root, "cdp_json", param_str(root, "json", ""))
+        return c.webview_cdp_json(act, pkg, sock, tid, cdp_j)?
+    }
+    if m == "glimpse" || m == "android_glimpse" {
+        let tref = param_str(root, "ref", param_str(root, "element_ref", ""))
+        let x = param_i64(root, "x", 0i64)
+        let y = param_i64(root, "y", 0i64)
+        let w = param_i64(root, "width", 0i64)
+        let h = param_i64(root, "height", 0i64)
+        let z = param_f64(root, "zoom", aa_vision.DEFAULT_GLIMPSE_ZOOM)
+        let pad = param_u64(root, "padding_px", aa_vision.DEFAULT_GLIMPSE_PADDING_PX.to_u64()).to_u32()
+        let draw_som = param_bool(root, "draw_som", false)
+        let fmt = param_str(root, "format", "jpeg")
+        let inc_img = param_bool(root, "include_image", false)
+        return c.glimpse_json(tref, x, y, w, h, z, pad, draw_som, fmt, inc_img)?
+    }
+    if m == "siglip" || m == "android_siglip" {
+        return c.siglip_status_json()
+    }
+    if m == "security_binding" || m == "android_security_binding" {
+        let act = param_str(root, "action", "verify")
+        let sec = param_str(root, "secret_key", param_str(root, "binding_secret", ""))
+        let sk = param_str(root, "session_key", "")
+        let pkg = param_str(root, "bound_package", param_str(root, "package", ""))
+        let b_json = if root.get("binding") is .Some(bn) {
+            if bn.is_object() { bn.encode() } else { param_str(root, "binding_json", "") }
+        } else {
+            param_str(root, "binding_json", "")
+        }
+        let ttl = param_u64(root, "ttl_s", DEFAULT_SECURITY_BINDING_TTL_S)
+        return c.security_binding_json(act, sec, sk, pkg, b_json, ttl)?
+    }
     if m == "ax" || m == "android_ax" {
         return c.ax_json()?
     }
@@ -1768,6 +2733,21 @@ pub fn AndroidClient.dispatch_rpc(
         let uri = param_str(root, "uri", "")
         let confirm = param_bool(root, "confirm_risky", false)
         let expected_gen = param_u64(root, "expected_gen", 0u64)
+        if root.get("security_binding") is .Some(sb_node) {
+            if !sb_node.is_null() {
+                let sb = parse_security_binding_node(sb_node)?
+                let b_secret = param_str(root, "binding_secret", param_str(root, "secret_key", ""))
+                let exp_sk = param_str(root, "session_key", sb.session_key)
+                let exp_ser = if c.mode == .Mock { "mock-emulator-5554" } else { c.adb.serial ?? "" }
+                let exp_ep = param_u64(root, "control_epoch", if c.refs_generation > 0u64 { c.refs_generation } else { 1u64 })
+                let live_pkg = param_str(root, "live_package", c.mock_package.clone())
+                if c.mode == .Adb && live_pkg.trim().is_empty() {
+                    let win_raw = try { c.exec_adb_shell("dumpsys window windows")? } catch { _ => "" }
+                    live_pkg = aa_protocol.parse_foreground_state(win_raw).package_name
+                }
+                verify_security_binding(sb, b_secret, exp_sk, exp_ser, exp_ep, live_pkg)?
+            }
+        }
         let res = c.act_json(action, target_ref, sel, x, y, text, uri, confirm, expected_gen)?
         if c.trajectory.config.enabled {
             let serial_str = c.adb.serial ?? "mock-emulator-5554"
@@ -1907,6 +2887,11 @@ pub fn AndroidClient.dispatch_rpc(
         let confine = param_bool(root, "_from_mcp", false)
         return c.bench_run_json(suite, opt_j, confine)?
     }
+    if m == "bench_corpus" || m == "eval_corpus" {
+        let cat = param_str(root, "category", "")
+        let cat_opt: Option<str> = if cat.trim().is_empty() { .None } else { .Some(cat.trim()) }
+        return run_bench_corpus_json(cat_opt)
+    }
     if m == "steering" || m == "android_steering" || m == "say" {
         let act = param_str(root, "action", "peek")
         let msg = param_str(root, "message", param_str(root, "text", ""))
@@ -1940,13 +2925,27 @@ pub fn AndroidClient.dispatch_rpc(
     }
     if m == "fleet" || m == "android_fleet" {
         let act = param_str(root, "action", "status")
+        let act_low = ascii_lower(act.trim())
         let cmd = param_str(root, "command", param_str(root, "shell", ""))
         let uid_i = param_i64(root, "user_id", -1i64)
         let opt_uid: Option<u32> = if uid_i >= 0i64 { .Some(uid_i.to_u32()) } else { .None }
         let relay = param_str(root, "relay_url", "")
         let pid = param_str(root, "peer_id", "")
         let lbl = param_str(root, "label", "")
-        if opt_uid.is_some() || !relay.is_empty() || !pid.is_empty() || act == "profiles" || act == "register" || act == "remove" || act == "wan_list" {
+        if opt_uid.is_some()
+            || !relay.is_empty()
+            || !pid.is_empty()
+            || act_low == "profiles"
+            || act_low == "register"
+            || act_low == "remove"
+            || act_low == "wan_list"
+            || act_low == "wan_ping"
+            || act_low == "wan_exec"
+            || act_low == "wan_dispatch"
+            || act_low == "relay"
+            || act_low == "wan_status"
+            || act_low == "peers"
+        {
             return c.fleet_v2_json(act, cmd, opt_uid, relay, pid, lbl)?
         }
         return c.fleet_json(act, cmd)?
@@ -1994,6 +2993,61 @@ pub fn AndroidClient.dispatch_rpc(
     }
     if m == "repl_list" {
         return sticky_repl_list_json(c.policy.runtime_dir)
+    }
+    if m == "repl" || m == "android_repl" {
+        let act = ascii_lower(param_str(root, "action", ""))
+        if act == "list" {
+            return sticky_repl_list_json(c.policy.runtime_dir)
+        }
+        EstopController.new(c.policy.runtime_dir).check_fast()?
+        check_not_paused(c.policy.runtime_dir)?
+        let sid = param_str(root, "session_id", param_str(root, "session_key", "default"))
+        let code = param_str(root, "code", "")
+        let reset = param_bool(root, "reset", false)
+        if !reset && code.trim().is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "repl requires non-empty 'code' (or 'reset': true).")
+        }
+        if !code.trim().is_empty() {
+            validate_script_source(code)?
+        }
+        let timeout_ms = param_u64(root, "timeout_ms", 15000u64)
+        let max_calls = param_u64(root, "max_calls", param_u64(root, "max_host_calls", 128u64)).to_u32()
+        let eff_cpu = if timeout_ms == 0u64 { 15000u64 } else { std.num.clamp<u64>(timeout_ms, 50u64, 120000u64) }
+        let eff_calls = if max_calls == 0u32 { 128u32 } else { std.num.clamp<u32>(max_calls, 1u32, 1024u32) }
+        let raw_out = try {
+            aa_ffi.qjs_session_eval(
+                sid,
+                code,
+                "{}",
+                "",
+                c.policy.allow_control,
+                16777216u64,
+                262144u64,
+                eff_cpu,
+                eff_calls,
+                reset,
+            )?
+        } catch {
+            aa_ffi.FfiError.ScriptFailed { code: rc } => fail CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS session error (code ${rc})"),
+            _ => fail CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS session error"),
+        }
+        let parsed: Result<std.json.Doc, std.json.Bad> = try {
+            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(raw_out)?)
+        } catch {
+            bad => Result.Err<std.json.Doc, std.json.Bad>(move bad),
+        }
+        if parsed is .Ok(rdoc) {
+            let rroot = rdoc.root()
+            if !param_bool(rroot, "ok", true) {
+                let err_code = param_str(rroot, "code", "SCRIPT_ERROR")
+                let err_msg = param_str(rroot, "message", "REPL execution failed.")
+                if is_policy_error_code(err_code) {
+                    fail CoreError.policy(err_code, err_msg)
+                }
+                fail CoreError.coded(err_code, err_msg)
+            }
+        }
+        return raw_out
     }
     if m == "trajectory_status" {
         return c.trajectory.status_json()

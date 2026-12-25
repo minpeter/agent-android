@@ -1408,3 +1408,348 @@ test "36 v0.11.0 FIDES-Lite taint, sticky QuickJS REPL, Work Profile/WAN fleet, 
         assert !html.contains("https://")
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Round 2 Full Parity Verification (tests 37-41)
+// ---------------------------------------------------------------------------
+
+test "37 test_round2_ner_multilingual_and_privacy_wiring" {
+    // 1. Multilingual contextual NER merged into detect_pii_spans / redact_text
+    let kr_name = "성명: 김철수"
+    let kr_name_red = redact_text(kr_name)
+    assert kr_name_red.contains("[NAME]")
+    assert !kr_name_red.contains("김철수")
+
+    let kr_addr = "배송지: 서울시 강남구 테헤란로 152"
+    let kr_addr_red = redact_text(kr_addr)
+    assert kr_addr_red.contains("[ADDRESS]")
+    assert !kr_addr_red.contains("테헤란로 152")
+
+    let en_name = "Full Name: Alice Park"
+    let en_name_spans = detect_pii_spans(en_name)
+    assert !en_name_spans.is_empty()
+    let en_name_red = redact_text(en_name)
+    assert en_name_red.contains("[NAME]")
+    assert !en_name_red.contains("Alice Park")
+
+    // 2. WordPiece tokenizer + SentencePiece Unigram tokenizer.json
+    let wp = WordPieceTokenizer.from_vocab_str("[PAD]\n[UNK]\n[CLS]\n[SEP]\nalice\npark\n", true)
+    assert !wp.is_unigram()
+    assert wp.vocab_size() == 6u64
+    let wp_toks = wp.tokenize("Alice Park", 16u64)
+    assert wp_toks.len() == 4u64
+    assert wp_toks[0].token == "[CLS]"
+    assert wp_toks[1].token == "alice"
+    assert wp_toks[2].token == "park"
+    assert wp_toks[3].token == "[SEP]"
+
+    let xlmr_json = "{\"model\":{\"type\":\"Unigram\",\"unk_id\":3,\"vocab\":[[\"<s>\",0.0],[\"<pad>\",0.0],[\"</s>\",0.0],[\"<unk>\",0.0],[\"▁Alice\",-1.0],[\"▁Park\",-1.2]]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"▁\"}}"
+    let sp_opt: Option<WordPieceTokenizer> = WordPieceTokenizer.from_tokenizer_json_str(xlmr_json)
+    let .Some(sp) = sp_opt else { assert false; return }
+    assert sp.is_unigram()
+    let sp_toks = sp.tokenize("Alice Park", 16u64)
+    assert sp_toks.len() == 4u64
+    assert sp_toks[0].token == "<s>"
+    assert sp_toks[1].token == "▁Alice"
+    assert sp_toks[2].token == "▁Park"
+    assert sp_toks[3].token == "</s>"
+
+    // 3. BIO tag decoder & logit post-processor
+    let bio_labels: Vec<str> = ["O", "B-PER", "I-PER", "O"]
+    let bio_spans = decode_bio_ner_spans(sp_toks.view_of(), bio_labels.view_of())
+    assert bio_spans.len() == 1u64
+    assert bio_spans[0].category == .PersonName
+    assert bio_spans[0].start == 0u64
+    assert bio_spans[0].end == 10u64
+
+    let label_bank = ner_bio_labels()
+    let row_o: Vec<f32> = [5.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32]
+    let row_bper: Vec<f32> = [-2.0f32, 6.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32]
+    let row_iper: Vec<f32> = [-2.0f32, -2.0f32, 6.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32]
+    let row_o2: Vec<f32> = [5.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32, -2.0f32]
+    let logits: Vec<Vec<f32>> = [move row_o, move row_bper, move row_iper, move row_o2]
+    let decoded = detect_ner_spans_from_tokens_and_logits(
+        "Alice Park",
+        sp_toks.view_of(),
+        logits.view_of(),
+        label_bank.view_of(),
+    )
+    assert decoded.len() == 1u64
+    assert decoded[0].category == .PersonName
+    assert decoded[0].start == 0u64
+    assert decoded[0].end == 10u64
+}
+
+test "38 test_round2_bench_corpus_116_tasks" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-r2-corpus-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        let tasks = build_116_task_corpus()
+        assert tasks.len() == 116u64
+
+        let report = run_116_task_corpus_offline(.None)
+        assert report.total_tasks == 116u64
+        assert report.pass_snapshots_passed == 116u64
+        assert report.fail_snapshots_rejected == 116u64
+        assert report.categories.len() == 12u64
+        assert report.all_verified
+        assert report.failures.is_empty()
+
+        let c = AndroidClient.mock(false, false, false, .None, rt)
+        let bench_j = c.bench_run_json("corpus", .None, false)?
+        assert !bench_j.contains("\n")
+        assert bench_j.contains("\"total_tasks\":116")
+        assert bench_j.contains("\"all_verified\":true")
+
+        let rpc_j = c.dispatch_rpc("bench_corpus", "{}")?
+        assert !rpc_j.contains("\n")
+        assert rpc_j.contains("\"total_tasks\":116")
+        assert rpc_j.contains("\"all_verified\":true")
+
+        let cat_j = c.dispatch_rpc("eval_corpus", "{\"category\":\"contacts\"}")?
+        assert !cat_j.contains("\n")
+        assert cat_j.contains("\"total_tasks\":10")
+        assert cat_j.contains("\"all_verified\":true")
+    }
+}
+
+test "39 test_round2_persistent_qjs_repl_closures_and_map" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-r2-repl-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        let c = AndroidClient.mock(false, false, false, .None, rt)
+        let sid = "round2-closure-map-1"
+
+        // Turn 1: create closure, Map, and Set on persistent JSContext
+        let t1 = c.sticky_repl_eval_json(
+            sid,
+            "const makeCounter = () => { let n = 0; return () => ++n; }; globalThis.inc = makeCounter(); globalThis.m = new Map([['k', 42]]); globalThis.s = new Set(['a', 'b']); globalThis.inc()",
+            true,
+            5000u64,
+            16u32,
+        )?
+        assert !t1.contains("\n")
+        assert t1.contains("\"ok\":true")
+        assert t1.contains("\"value\":1")
+
+        // Turn 2: verify live closure state, Map entry, and Set membership persist
+        let t2 = c.sticky_repl_eval_json(
+            sid,
+            "[globalThis.inc(), globalThis.m.get('k'), globalThis.s.has('b')]",
+            false,
+            5000u64,
+            16u32,
+        )?
+        assert !t2.contains("\n")
+        assert t2.contains("\"ok\":true")
+        assert t2.contains("[2,42,true]")
+
+        // Reset clears live JSContext bindings cleanly
+        let t3 = c.sticky_repl_eval_json(
+            sid,
+            "typeof globalThis.inc",
+            true,
+            5000u64,
+            16u32,
+        )?
+        assert !t3.contains("\n")
+        assert t3.contains("\"ok\":true")
+        assert t3.contains("undefined")
+
+        // dispatch_rpc "repl" route works for eval and action="list"
+        let rpc_eval = c.dispatch_rpc(
+            "repl",
+            "{\"session_id\":\"round2-rpc-repl-1\",\"code\":\"globalThis.v = 7; globalThis.v * 6\",\"reset\":true}",
+        )?
+        assert !rpc_eval.contains("\n")
+        assert rpc_eval.contains("\"ok\":true")
+        assert rpc_eval.contains("42")
+
+        let rpc_next = c.dispatch_rpc(
+            "repl",
+            "{\"session_id\":\"round2-rpc-repl-1\",\"code\":\"globalThis.v + 1\"}",
+        )?
+        assert !rpc_next.contains("\n")
+        assert rpc_next.contains("\"ok\":true")
+        assert rpc_next.contains("8")
+
+        let rpc_list = c.dispatch_rpc("repl", "{\"action\":\"list\"}")?
+        assert !rpc_list.contains("\n")
+        assert rpc_list.contains("\"ok\":true")
+        let _ = aa_ffi.qjs_session_reset("round2-rpc-repl-1")
+    }
+}
+
+test "40 test_round2_webview_cdp_glimpse_siglip_wiring" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-r2-wgs-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        let c = AndroidClient.mock(false, false, false, .None, rt)
+
+        // 1. Observe includes Glimpse perceptual hash fields
+        let obs = c.observe_json(false, false)?
+        assert !obs.contains("\n")
+        assert obs.contains("\"glimpse_dhash\":")
+        assert obs.contains("\"glimpse_mean_luma\":")
+
+        // 2. WebView CDP discovery, targets, AX, and DOM inspection (Mock + RPC)
+        let disc = c.webview_cdp_json("discover", "com.example.hybrid", "", "", "")?
+        assert !disc.contains("\n")
+        assert disc.contains("\"ok\":true")
+        assert disc.contains("webview_devtools_remote_4242")
+        assert disc.contains("\"count\":1")
+
+        let tgts = c.webview_cdp_json("targets", "", "webview_devtools_remote_4242", "", "")?
+        assert !tgts.contains("\n")
+        assert tgts.contains("\"ok\":true")
+        assert tgts.contains("Mock Hybrid Checkout")
+
+        let ax_j = c.webview_cdp_json("ax", "", "webview_devtools_remote_4242", "page-1", "")?
+        assert !ax_j.contains("\n")
+        assert ax_j.contains("\"ok\":true")
+        assert ax_j.contains("RootWebArea")
+        assert ax_j.contains("Continue")
+
+        let dom_j = c.webview_cdp_json("dom", "", "webview_devtools_remote_4242", "page-1", "")?
+        assert !dom_j.contains("\n")
+        assert dom_j.contains("\"ok\":true")
+        assert dom_j.contains("BUTTON")
+
+        let rpc_cdp = c.dispatch_rpc("webview_cdp", "{\"action\":\"discover\",\"package\":\"com.example.hybrid\"}")?
+        assert !rpc_cdp.contains("\n")
+        assert rpc_cdp.contains("webview_devtools_remote_4242")
+
+        // 3. Glimpse crop-and-zoom + perceptual diff (direct + RPC)
+        let gl = c.glimpse_json("@e1", 0i64, 0i64, 0i64, 0i64, 2.0, 48u32, true, "jpeg", true)?
+        assert !gl.contains("\n")
+        assert gl.contains("\"ok\":true")
+        assert gl.contains("\"transform\":")
+        assert gl.contains("\"resolved_target_bbox\":")
+        assert gl.contains("\"dhash\":")
+        assert gl.contains("\"roi_vs_full\":")
+        assert gl.contains("\"image_base64\":")
+
+        let rpc_gl = c.dispatch_rpc("glimpse", "{\"ref\":\"@e1\",\"zoom\":2.0,\"padding_px\":48,\"draw_som\":true}")?
+        assert !rpc_gl.contains("\n")
+        assert rpc_gl.contains("\"ok\":true")
+        assert rpc_gl.contains("\"transform\":")
+
+        // 4. SigLIP 2 status, icons, find_visual, and RPC routing
+        let sig_st = c.siglip_status_json()
+        assert !sig_st.contains("\n")
+        assert sig_st.contains("\"ok\":true")
+        assert sig_st.contains("\"license\":\"Apache-2.0\"")
+        assert sig_st.contains("\"permissive_license\":true")
+
+        let rpc_sig = c.dispatch_rpc("siglip", "{}")?
+        assert !rpc_sig.contains("\n")
+        assert rpc_sig.contains("\"license\":\"Apache-2.0\"")
+
+        let icons_j = c.icons_json()?
+        assert !icons_j.contains("\n")
+        assert icons_j.contains("\"siglip2_backend\":")
+        assert icons_j.contains("\"siglip2_license\":\"Apache-2.0\"")
+
+        let fv_j = c.find_visual_json("Wi-Fi", 0u32)?
+        assert !fv_j.contains("\n")
+        assert fv_j.contains("\"siglip2_status\":")
+        assert fv_j.contains("\"found\":true")
+    }
+}
+
+test "41 test_round2_wan_relay_fleet_v2_and_security_binding" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-r2-wan-sec-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let rt = tmp.path()
+
+        let c = AndroidClient.mock(true, false, false, .None, rt.clone())
+        let _ = c.observe_json(false, false)?
+
+        // 1. WAN relay fleet v2: fail-closed on non-TLS non-loopback HTTP, succeed on HTTPS
+        let bad_http = try {
+            let _ = c.fleet_v2_json("register", "", .None, "http://evil.example.com", "bad-peer", "Bad")?
+            false
+        } catch {
+            ce => ce.is_policy,
+        }
+        assert bad_http
+
+        let reg_ok = c.fleet_v2_json("register", "", .None, "https://relay.example.com", "good-peer", "Good")?
+        assert !reg_ok.contains("\n")
+        assert reg_ok.contains("\"ok\":true")
+
+        let wp_j = c.fleet_v2_json("wan_ping", "", .None, "https://relay.example.com", "good-peer", "Good")?
+        assert !wp_j.contains("\n")
+        assert wp_j.contains("\"ok\":true")
+        assert wp_j.contains("\"transport\":\"wan_relay\"")
+        assert wp_j.contains("\"verified_envelope\":true")
+        assert wp_j.contains("\"awr1_bytes\":")
+
+        let rpc_wp = c.dispatch_rpc(
+            "fleet",
+            "{\"action\":\"wan_ping\",\"relay_url\":\"https://relay.example.com\",\"peer_id\":\"good-peer\"}",
+        )?
+        assert !rpc_wp.contains("\n")
+        assert rpc_wp.contains("\"transport\":\"wan_relay\"")
+        assert rpc_wp.contains("\"verified_envelope\":true")
+
+        // 2. SecurityBinding sign/verify + package drift & wrong-key rejection + act RPC gate
+        let bkey = "example-test-binding-key-01"
+        let signed_j = c.security_binding_json("sign", bkey, "sess-r2", "com.android.settings", "", 120u64)?
+        assert !signed_j.contains("\n")
+        assert signed_j.contains("\"ok\":true")
+        assert signed_j.contains("\"hmac_hex\":")
+
+        let verified_j = c.security_binding_json("verify", bkey, "sess-r2", "com.android.settings", signed_j, 120u64)?
+        assert !verified_j.contains("\n")
+        assert verified_j.contains("\"verified\":true")
+
+        let drift_blocked = try {
+            let _ = c.security_binding_json("verify", bkey, "sess-r2", "com.other.app", signed_j, 120u64)?
+            false
+        } catch {
+            ce => ce.is_policy && ce.code == "APPROVAL_CONTEXT_DRIFT",
+        }
+        assert drift_blocked
+
+        let wrong_key_blocked = try {
+            let _ = c.security_binding_json("verify", "example-wrong-key-02", "sess-r2", "com.android.settings", signed_j, 120u64)?
+            false
+        } catch {
+            ce => ce.is_policy && ce.code == "APPROVAL_BINDING_MISMATCH",
+        }
+        assert wrong_key_blocked
+
+        let act_ok_params = "{\"action\":\"tap\",\"ref\":\"@e1\",\"binding_secret\":\"${bkey}\",\"session_key\":\"sess-r2\",\"security_binding\":${signed_j}}"
+        let act_ok = c.dispatch_rpc("act", act_ok_params)?
+        assert !act_ok.contains("\n")
+        assert act_ok.contains("\"ok\":true")
+
+        let act_drift_params = "{\"action\":\"tap\",\"ref\":\"@e1\",\"binding_secret\":\"${bkey}\",\"session_key\":\"sess-r2\",\"live_package\":\"com.other.app\",\"security_binding\":${signed_j}}"
+        let act_drift_blocked = try {
+            let _ = c.dispatch_rpc("act", act_drift_params)?
+            false
+        } catch {
+            ce => ce.is_policy && ce.code == "APPROVAL_CONTEXT_DRIFT",
+        }
+        assert act_drift_blocked
+
+        // 3. Per-serial runtime dir & IPC endpoint in status_json + SUN_LEN < 100 guard
+        let st_j = c.status_json()?
+        assert !st_j.contains("\n")
+        assert st_j.contains("\"serial_runtime_dir\":")
+        assert st_j.contains("\"serial_ipc_endpoint\":")
+
+        let long_rt = "${rt}/very-long-nested-runtime-directory-name-for-sun-len-check-0123456789"
+        let ep = default_ipc_endpoint_for_serial(long_rt, .Some("192.168.1.50:5555"))
+        assert ep.len() <= UNIX_SOCKET_MAX_LEN
+        assert ep.ends_with(".sock")
+    }
+}

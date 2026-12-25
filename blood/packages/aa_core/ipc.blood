@@ -10,6 +10,16 @@ pub fn default_ipc_endpoint(runtime_dir: str) -> str {
     path_join(runtime_dir, IPC_SOCKET_FILENAME)
 }
 
+/// Return the per-serial isolated daemon Unix Domain Socket endpoint
+/// (`<runtime_dir>/devices/<sanitized_serial>/daemon.sock`, or a deterministic SHA-256
+/// prefix fallback respecting Unix `SUN_LEN < 100` bytes).
+pub fn default_ipc_endpoint_for_serial(
+    runtime_dir: str,
+    serial: Option<str>,
+) -> str needs { aa_ffi.Native } {
+    serial_ipc_endpoint(runtime_dir, serial)
+}
+
 /// Probe whether a live daemon is listening on `sock_path`.
 pub fn daemon_is_alive(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net } {
     let conn = try {

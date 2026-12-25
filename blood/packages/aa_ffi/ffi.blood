@@ -39,6 +39,10 @@ pub shareable extern service Native {
         mut out: [u8],
     ) -> i32 = "aa_crypto_aes256_gcm_open";
     fn crypto_rsa2048_generate(mut pem_out: [u8]) -> i32 = "aa_crypto_rsa2048_generate";
+    fn crypto_self_signed_cert_pem(
+        rsa_pem: [u8],
+        mut out_pem: [u8],
+    ) -> i32 = "aa_crypto_self_signed_cert_pem";
     fn crypto_rsa_sign_adb_token(
         pem: [u8],
         token: [u8],
@@ -62,6 +66,13 @@ pub shareable extern service Native {
         client_cert_pem: [u8],
         client_key_pem: [u8],
     ) -> u64 = "aa_tls_client_connect_adb";
+    fn tls_upgrade_fd_adb(
+        fd: i32,
+        host: [u8],
+        pin_sha256: [u8],
+        client_cert_pem: [u8],
+        client_key_pem: [u8],
+    ) -> u64 = "aa_tls_upgrade_fd_adb";
     fn tls_peer_cert_sha256(handle: u64, mut out: [u8]) -> i32 = "aa_tls_peer_cert_sha256";
     fn tls_export_keying_material(handle: u64, label: [u8], mut out: [u8]) -> i32 = "aa_tls_export_keying_material";
     fn tls_read(handle: u64, mut buf: [u8]) -> i32 = "aa_tls_read";
@@ -106,6 +117,21 @@ pub shareable extern service Native {
         max_host_calls: u32,
         mut out: [u8],
     ) -> i32 = "aa_qjs_eval";
+    fn qjs_session_eval(
+        session_id: [u8],
+        code: [u8],
+        args_json: [u8],
+        ipc_sock: [u8],
+        allow_control: u32,
+        max_mem_bytes: u64,
+        max_stack_bytes: u64,
+        max_cpu_ms: u64,
+        max_host_calls: u32,
+        reset: u32,
+        mut out: [u8],
+    ) -> i32 = "aa_qjs_session_eval";
+    fn qjs_session_reset(session_id: [u8]) -> i32 = "aa_qjs_session_reset";
+    fn qjs_session_list_json(mut out: [u8]) -> i32 = "aa_qjs_session_list_json";
 
     fn ort_version(mut out: [u8]) -> i32 = "aa_ort_version";
     fn ort_session_new(model_path: [u8], intra_threads: u32) -> u64 = "aa_ort_session_new";
@@ -120,6 +146,15 @@ pub shareable extern service Native {
         mut out_shape_le: [u8],
         mut out_data_bytes: [u8],
     ) -> i32 = "aa_ort_run_f32";
+    fn ort_run_ner_i64(
+        handle: u64,
+        input_ids_le: [u8],
+        attention_mask_le: [u8],
+        token_type_ids_le: [u8],
+        out_name: [u8],
+        mut out_shape_le: [u8],
+        mut out_data_bytes: [u8],
+    ) -> i32 = "aa_ort_run_ner_i64";
 }
 
 /// Safe hex encoder (lowercase) for digests and keys.
@@ -207,6 +242,18 @@ pub fn rsa2048_generate_pem() -> Vec<u8> needs { Native } fails { FfiError } {
     let out = std.Vec.with_capacity<u8>(4096)
     for _ in 0..4096 { out.push(0u8) }
     let rc = Native.crypto_rsa2048_generate(mut out)
+    if rc <= 0 { fail FfiError.CryptoFailed { code: rc } }
+    out.truncate(rc.to_u64())
+    out
+}
+
+/// Generate a valid X.509v3 self-signed certificate PEM (SHA-256, CN=agent-android, 10 years)
+/// from an RSA private key PEM via OpenSSL.
+pub fn crypto_self_signed_cert_pem(rsa_pem: [u8]) -> Vec<u8> needs { Native } fails { FfiError } {
+    if rsa_pem.len() == 0 { fail FfiError.InvalidInput }
+    let out = std.Vec.with_capacity<u8>(4096)
+    for _ in 0..4096 { out.push(0u8) }
+    let rc = Native.crypto_self_signed_cert_pem(rsa_pem, mut out)
     if rc <= 0 { fail FfiError.CryptoFailed { code: rc } }
     out.truncate(rc.to_u64())
     out
@@ -305,6 +352,63 @@ pub fn qjs_eval(
     try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"code\":\"SCRIPT_UTF8\",\"message\":\"non-utf8 output\"}" }
 }
 
+/// Evaluate synchronous JS inside a persistent process-resident QuickJS-NG REPL session.
+/// Preserves live closures, functions, classes, `Map`, `Set`, and `globalThis` state across turns,
+/// with monotonic read-only `allow_control` clamping and optional `reset`.
+pub fn qjs_session_eval(
+    session_id: str,
+    code: str,
+    args_json: str,
+    ipc_sock: str,
+    allow_control: bool,
+    max_mem_bytes: u64,
+    max_stack_bytes: u64,
+    max_cpu_ms: u64,
+    max_host_calls: u32,
+    reset: bool,
+) -> str needs { Native } fails { FfiError } {
+    if session_id.len() == 0 { fail FfiError.InvalidInput }
+    let cap: u64 = 1048576
+    let out = std.Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { out.push(0u8) }
+    let ctrl: u32 = if allow_control { 1u32 } else { 0u32 }
+    let rst: u32 = if reset { 1u32 } else { 0u32 }
+    let rc = Native.qjs_session_eval(
+        session_id,
+        code,
+        args_json,
+        ipc_sock,
+        ctrl,
+        max_mem_bytes,
+        max_stack_bytes,
+        max_cpu_ms,
+        max_host_calls,
+        rst,
+        mut out,
+    )
+    if rc < 0 { fail FfiError.ScriptFailed { code: rc } }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false,\"code\":\"SCRIPT_UTF8\",\"message\":\"non-utf8 output\"}" }
+}
+
+/// Destroy an existing persistent QuickJS-NG REPL session by ID. Returns true if it existed.
+pub fn qjs_session_reset(session_id: str) -> bool needs { Native } {
+    if session_id.len() == 0 { return false }
+    Native.qjs_session_reset(session_id) > 0
+}
+
+/// Return compact JSON array of active persistent QuickJS-NG REPL sessions.
+pub fn qjs_session_list_json() -> str needs { Native } {
+    let out = std.Vec.with_capacity<u8>(16384)
+    for _ in 0..16384 { out.push(0u8) }
+    let rc = Native.qjs_session_list_json(mut out)
+    if rc <= 0 { return "[]" }
+    out.truncate(rc.to_u64())
+    let b = std.bytes.Bytes.from_vec(move out)
+    try { b.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
 /// Strict HTTPS / TLS client connection (`SSL_VERIFY_PEER` + system root CAs + hostname/IP check).
 pub fn tls_connect_verified(host: str, port: u16) -> u64 needs { Native } fails { FfiError } {
     if host.trim().is_empty() || port == 0u16 { fail FfiError.InvalidInput }
@@ -326,6 +430,32 @@ pub fn tls_connect_adb(
     let h = Native.tls_client_connect_adb(host.trim(), port, pin_sha256, client_cert_pem, client_key_pem)
     if h == 0u64 { fail FfiError.TlsFailed { code: -2 } }
     h
+}
+
+/// Upgrade an already-connected TCP FD to ADB TLS 1.3 (`A_STLS`) using `dup(fd)`.
+/// Enforces `SSL_VERIFY_PEER`, optional 32-byte SHA-256 cert pin, and optional mutual-TLS client cert/key PEM.
+pub fn tls_upgrade_fd_adb(
+    fd_raw: i32,
+    host: str,
+    pin_sha256: [u8],
+    client_cert_pem: [u8],
+    client_key_pem: [u8],
+) -> u64 needs { Native } fails { FfiError } {
+    if fd_raw < 0 { fail FfiError.InvalidInput }
+    if pin_sha256.len != 0u64 && pin_sha256.len != 32u64 { fail FfiError.InvalidInput }
+    let h = Native.tls_upgrade_fd_adb(fd_raw, host.trim(), pin_sha256, client_cert_pem, client_key_pem)
+    if h == 0u64 { fail FfiError.TlsFailed { code: -3 } }
+    h
+}
+
+/// Export RFC 5705 / TLS 1.3 keying material (e.g. `adb-label\0` for Android 11+ SPAKE2 pairing).
+pub fn tls_export_keying_material(handle: u64, label: str, out_len: u64) -> Vec<u8> needs { Native } fails { FfiError } {
+    if handle == 0u64 || label.len() == 0 || out_len == 0u64 { fail FfiError.InvalidInput }
+    let out = std.Vec.with_capacity<u8>(out_len)
+    for _ in 0..out_len { out.push(0u8) }
+    let rc = Native.tls_export_keying_material(handle, label, mut out)
+    if rc < 0 || rc.to_u64() != out_len { fail FfiError.TlsFailed { code: rc } }
+    out
 }
 
 /// Read the verified peer leaf certificate's SHA-256 fingerprint (32 raw bytes).
@@ -371,6 +501,27 @@ pub fn tls_read_to_end(handle: u64, max_bytes: u64) -> Vec<u8> needs { Native } 
         out.push_bytes(chunk[0..take])
     }
     out.into_vec()
+}
+
+/// Read exactly `n` bytes from an open TLS handle without over-reading past `n`.
+pub fn tls_read_exact(handle: u64, n: u64) -> Vec<u8> needs { Native } fails { FfiError } {
+    if handle == 0u64 { fail FfiError.InvalidInput }
+    let out = std.Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(0u8) }
+    if n == 0u64 { return out }
+    {
+        let dst = out.view_of_mut()
+        let got: u64 = 0
+        while got < n {
+            let rc = Native.tls_read(handle, mut dst[got..n])
+            if rc <= 0 {
+                let err_code = if rc == 0 { -4 } else { rc }
+                fail FfiError.TlsFailed { code: err_code }
+            }
+            got += rc.to_u64()
+        }
+    }
+    out
 }
 
 /// Close an open TLS handle safely.
@@ -481,4 +632,70 @@ pub fn ort_run_f32(
         }
     }
     OrtRunOutput { shape: move dims, data_bytes: move out_data }
+}
+
+/// Run multi-input INT64 NER inference (`input_ids`, `attention_mask`, optional `token_type_ids`)
+/// on an open ONNX session, returning `(output_shape, fp32_logits)`.
+pub fn ort_run_ner_i64(
+    handle: u64,
+    input_ids: [i64],
+    attention_mask: [i64],
+    token_type_ids: [i64],
+    out_name: str,
+    max_out_bytes: u64,
+) -> (Vec<i64>, Vec<f32>) needs { Native } fails { FfiError } {
+    if handle == 0u64 || input_ids.len() == 0 || max_out_bytes == 0 {
+        fail FfiError.InvalidInput
+    }
+    if attention_mask.len() != 0 && attention_mask.len() != input_ids.len() {
+        fail FfiError.InvalidInput
+    }
+    if token_type_ids.len() != 0 && token_type_ids.len() != input_ids.len() {
+        fail FfiError.InvalidInput
+    }
+    let ids_buf = std.Vec.with_capacity<u8>(input_ids.len() * 8)
+    for v in input_ids {
+        push_i64_le(mut ids_buf, v)
+    }
+    let mask_buf = std.Vec.with_capacity<u8>(attention_mask.len() * 8)
+    for v in attention_mask {
+        push_i64_le(mut mask_buf, v)
+    }
+    let ttype_buf = std.Vec.with_capacity<u8>(token_type_ids.len() * 8)
+    for v in token_type_ids {
+        push_i64_le(mut ttype_buf, v)
+    }
+    let out_shape_buf = std.Vec.with_capacity<u8>(72)
+    for _ in 0..72 { out_shape_buf.push(0u8) }
+    let out_data = std.Vec.with_capacity<u8>(max_out_bytes)
+    for _ in 0..max_out_bytes { out_data.push(0u8) }
+
+    let rc = Native.ort_run_ner_i64(
+        handle,
+        ids_buf,
+        mask_buf,
+        ttype_buf,
+        out_name,
+        mut out_shape_buf,
+        mut out_data,
+    )
+    if rc < 0 { fail FfiError.OnnxFailed { code: rc } }
+    let byte_len = rc.to_u64()
+    out_data.truncate(byte_len)
+
+    let out_rank = read_i64_le(out_shape_buf, 0)
+    let dims = std.Vec.new<i64>()
+    if out_rank > 0 && out_rank <= 8 {
+        for i in 0..out_rank.to_u64() {
+            dims.push(read_i64_le(out_shape_buf, (i + 1) * 8))
+        }
+    }
+
+    let n_floats = byte_len / 4
+    let floats = std.Vec.with_capacity<f32>(n_floats)
+    for i in 0..n_floats {
+        let bits = std.bytes.load_u32_le(out_data, i * 4)
+        floats.push(std.f32.from_bits(bits))
+    }
+    (move dims, move floats)
 }

@@ -24,6 +24,7 @@
 #define AA_ORT_LOGGING_WARNING 2
 #define AA_ORT_ENABLE_ALL 99
 #define AA_ORT_TENSOR_FLOAT 1
+#define AA_ORT_TENSOR_INT64 7
 #define AA_ORT_ARENA_ALLOCATOR 1
 #define AA_ORT_MEM_TYPE_DEFAULT 0
 
@@ -438,4 +439,230 @@ int32_t aa_ort_run_f32(
     memcpy(out_data_bytes, raw_out, out_bytes);
     ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
     return (int32_t)out_bytes;
+}
+
+/*
+ * Run multi-input INT64 NER inference (`input_ids`, `attention_mask`, optional `token_type_ids`).
+ * - Inspects the session's actual input names via vtable[30]/vtable[36] and binds matching
+ *   `[1, seq_len]` AA_ORT_TENSOR_INT64 tensors.
+ * - If `out_name_len == 0`, queries the session's first output name via vtable[37].
+ * - Writes output rank + dims (i64 LE) into `out_shape_le` and raw FP32 logits into `out_data_bytes`.
+ * Returns output byte count (>0) on success, or negative error code.
+ */
+int32_t aa_ort_run_ner_i64(
+    uint64_t handle,
+    const uint8_t *input_ids_le, size_t input_ids_len,
+    const uint8_t *attention_mask_le, size_t mask_len,
+    const uint8_t *token_type_ids_le, size_t ttype_len,
+    const uint8_t *out_name, size_t out_name_len,
+    uint8_t *out_shape_le, size_t out_shape_cap,
+    uint8_t *out_data_bytes, size_t out_data_cap
+) {
+    void *sess = (void *)(uintptr_t)handle;
+    if (!sess || !input_ids_le || !out_data_bytes || !aa_ort_ready()) {
+        return -1;
+    }
+    if (input_ids_len == 0 || (input_ids_len % 8) != 0) return -2;
+    size_t seq_len = input_ids_len / 8;
+    if (mask_len > 0 && (!attention_mask_le || (mask_len % 8) != 0 || (mask_len / 8) != seq_len)) {
+        return -2;
+    }
+    if (ttype_len > 0 && (!token_type_ids_le || (ttype_len % 8) != 0 || (ttype_len / 8) != seq_len)) {
+        return -2;
+    }
+
+    size_t in_count = 0;
+    void *st = ((fn_SessionGetCount)g_ort.vtable[30])(sess, &in_count);
+    if (st || in_count == 0 || in_count > 8) {
+        ort_release_status(st);
+        return -3;
+    }
+
+    char *in_names_alloc[8] = { NULL };
+    const char *in_names[8] = { NULL };
+    int64_t *in_bufs[8] = { NULL };
+    void *in_vals[8] = { NULL };
+    int64_t shape[2] = { 1, (int64_t)seq_len };
+    size_t tensor_bytes = seq_len * sizeof(int64_t);
+
+    char *out_name_heap = NULL;
+    char *out_name_ort = NULL;
+    const char *resolved_out_name = NULL;
+    int32_t rc = -1;
+
+    for (size_t i = 0; i < in_count; i++) {
+        char *iname = NULL;
+        st = ((fn_SessionGetName)g_ort.vtable[36])(sess, i, g_ort.allocator, &iname);
+        if (st || !iname) {
+            ort_release_status(st);
+            rc = -4;
+            goto cleanup;
+        }
+        in_names_alloc[i] = iname;
+        in_names[i] = iname;
+
+        int64_t *buf = (int64_t *)malloc(tensor_bytes);
+        if (!buf) {
+            rc = -5;
+            goto cleanup;
+        }
+        in_bufs[i] = buf;
+
+        if (strcmp(iname, "input_ids") == 0 || strstr(iname, "input_ids") != NULL) {
+            for (size_t k = 0; k < seq_len; k++) {
+                buf[k] = get_i64_le(input_ids_le + k * 8);
+            }
+        } else if (strcmp(iname, "attention_mask") == 0 || strstr(iname, "mask") != NULL) {
+            if (mask_len > 0) {
+                for (size_t k = 0; k < seq_len; k++) {
+                    buf[k] = get_i64_le(attention_mask_le + k * 8);
+                }
+            } else {
+                for (size_t k = 0; k < seq_len; k++) buf[k] = 1;
+            }
+        } else if (strcmp(iname, "token_type_ids") == 0 || strstr(iname, "token_type") != NULL ||
+                   strstr(iname, "segment") != NULL) {
+            if (ttype_len > 0) {
+                for (size_t k = 0; k < seq_len; k++) {
+                    buf[k] = get_i64_le(token_type_ids_le + k * 8);
+                }
+            } else {
+                memset(buf, 0, tensor_bytes);
+            }
+        } else if (strcmp(iname, "position_ids") == 0) {
+            for (size_t k = 0; k < seq_len; k++) buf[k] = (int64_t)k;
+        } else if (i == 0) {
+            for (size_t k = 0; k < seq_len; k++) {
+                buf[k] = get_i64_le(input_ids_le + k * 8);
+            }
+        } else {
+            rc = -4;
+            goto cleanup;
+        }
+
+        st = ((fn_CreateTensorWithData)g_ort.vtable[49])(
+            g_ort.mem_info, buf, tensor_bytes, shape, 2, AA_ORT_TENSOR_INT64, &in_vals[i]
+        );
+        if (st || !in_vals[i]) {
+            ort_release_status(st);
+            rc = -6;
+            goto cleanup;
+        }
+    }
+
+    if (out_name && out_name_len > 0) {
+        out_name_heap = (char *)malloc(out_name_len + 1);
+        if (!out_name_heap) {
+            rc = -5;
+            goto cleanup;
+        }
+        memcpy(out_name_heap, out_name, out_name_len);
+        out_name_heap[out_name_len] = '\0';
+        resolved_out_name = out_name_heap;
+    } else {
+        size_t out_count = 0;
+        st = ((fn_SessionGetCount)g_ort.vtable[31])(sess, &out_count);
+        if (st || out_count == 0) {
+            ort_release_status(st);
+            rc = -4;
+            goto cleanup;
+        }
+        st = ((fn_SessionGetName)g_ort.vtable[37])(sess, 0, g_ort.allocator, &out_name_ort);
+        if (st || !out_name_ort) {
+            ort_release_status(st);
+            rc = -4;
+            goto cleanup;
+        }
+        resolved_out_name = out_name_ort;
+    }
+
+    const char *out_names[1] = { resolved_out_name };
+    void *out_vals[1] = { NULL };
+    st = ((fn_Run)g_ort.vtable[9])(
+        sess, NULL, in_names, (const void *const *)in_vals, in_count, out_names, 1, out_vals
+    );
+    if (st || !out_vals[0]) {
+        ort_release_status(st);
+        rc = -7;
+        goto cleanup;
+    }
+
+    void *out_info = NULL;
+    st = ((fn_GetTensorTypeAndShape)g_ort.vtable[65])(out_vals[0], &out_info);
+    if (st || !out_info) {
+        ort_release_status(st);
+        ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+        rc = -8;
+        goto cleanup;
+    }
+
+    int out_elem_type = 0;
+    st = ((fn_GetTensorElementType)g_ort.vtable[60])(out_info, &out_elem_type);
+    if (st || out_elem_type != AA_ORT_TENSOR_FLOAT) {
+        ort_release_status(st);
+        ((fn_ReleasePtr)g_ort.vtable[99])(out_info);
+        ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+        rc = -12;
+        goto cleanup;
+    }
+
+    size_t elem_count = 0;
+    st = ((fn_GetTensorShapeElementCount)g_ort.vtable[64])(out_info, &elem_count);
+    if (st) {
+        ort_release_status(st);
+        ((fn_ReleasePtr)g_ort.vtable[99])(out_info);
+        ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+        rc = -9;
+        goto cleanup;
+    }
+
+    if (out_shape_le && out_shape_cap >= 16) {
+        size_t out_rank = 0;
+        void *st2 = ((fn_GetDimensionsCount)g_ort.vtable[61])(out_info, &out_rank);
+        ort_release_status(st2);
+        size_t max_dims = (out_shape_cap / 8) - 1;
+        if (out_rank > max_dims) out_rank = max_dims;
+        if (out_rank > 16) out_rank = 16;
+        put_i64_le(out_shape_le, (int64_t)out_rank);
+        if (out_rank > 0) {
+            int64_t odims[16];
+            st2 = ((fn_GetDimensions)g_ort.vtable[62])(out_info, odims, out_rank);
+            ort_release_status(st2);
+            for (size_t i = 0; i < out_rank; i++) {
+                put_i64_le(out_shape_le + (i + 1) * 8, odims[i]);
+            }
+        }
+    }
+
+    ((fn_ReleasePtr)g_ort.vtable[99])(out_info);
+
+    size_t out_bytes = elem_count * 4;
+    if (out_bytes > out_data_cap) {
+        ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+        rc = -10;
+        goto cleanup;
+    }
+
+    void *raw_out = NULL;
+    st = ((fn_GetTensorMutableData)g_ort.vtable[51])(out_vals[0], &raw_out);
+    if (st || !raw_out) {
+        ort_release_status(st);
+        ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+        rc = -11;
+        goto cleanup;
+    }
+
+    memcpy(out_data_bytes, raw_out, out_bytes);
+    ((fn_ReleasePtr)g_ort.vtable[96])(out_vals[0]);
+    rc = (int32_t)out_bytes;
+
+cleanup:
+    for (size_t i = 0; i < in_count; i++) {
+        if (in_vals[i]) ((fn_ReleasePtr)g_ort.vtable[96])(in_vals[i]);
+        free(in_bufs[i]);
+        if (in_names_alloc[i]) ((fn_AllocatorFree)g_ort.vtable[76])(g_ort.allocator, in_names_alloc[i]);
+    }
+    free(out_name_heap);
+    if (out_name_ort) ((fn_AllocatorFree)g_ort.vtable[76])(g_ort.allocator, out_name_ort);
+    return rc;
 }

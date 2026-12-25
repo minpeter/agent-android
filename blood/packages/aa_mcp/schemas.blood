@@ -372,9 +372,9 @@ pub fn build_tool_catalog(
             mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
             "describe",
             "Describe device state",
-            "Inspect read-only Android state multiplexed by op: status, devices, capabilities, apps, icons, read, read_tree, read_fast, ax, find, logcat, doctor, diagnose, qa, eval_task, audio_listen, visual_assert, cameras, bench, steering, or canvas. Read-only.",
+            "Inspect read-only Android state multiplexed by op: status, devices, capabilities, apps, icons, read, read_tree, read_fast, ax, find, logcat, doctor, diagnose, qa, eval_task, audio_listen, visual_assert, cameras, bench, bench_corpus, steering, canvas, glimpse, webview_cdp, siglip, or fleet (read-only). Read-only.",
             ann_ro(true),
-            "\"op\":{\"type\":\"string\",\"description\":\"Read-only operation: status|devices|capabilities|apps|icons|read|read_tree|read_fast|ax|find|logcat|doctor|diagnose|qa|eval_task|audio_listen|visual_assert|cameras|bench|steering|canvas.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
+            "\"op\":{\"type\":\"string\",\"description\":\"Read-only operation: status|devices|capabilities|apps|icons|read|read_tree|read_fast|ax|find|logcat|doctor|diagnose|qa|eval_task|audio_listen|visual_assert|cameras|bench|bench_corpus|steering|canvas|glimpse|webview_cdp|siglip|fleet.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
             "\"op\"",
         )
         // 2. observe
@@ -382,9 +382,9 @@ pub fn build_tool_catalog(
             mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
             "observe",
             "Observe screen",
-            "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback. Read-only; refuses raw pixels on FLAG_SECURE.",
+            "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback, with optional glimpse crop/zoom or webview_cdp inspection. Read-only; refuses raw pixels on FLAG_SECURE.",
             ann_ro(true),
-            "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+            "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"glimpse\":{\"type\":\"object\",\"description\":\"Optional glimpse crop/zoom spec (ref, x, y, width, height, zoom, padding_px, draw_som, format, include_image).\"},\"webview_cdp\":{\"type\":\"object\",\"description\":\"Optional WebView CDP inspection spec (action, package, socket, target_id, cdp_json).\"},\"session_key\":{\"type\":\"string\"}",
             "",
         )
         // 3. act
@@ -412,9 +412,9 @@ pub fn build_tool_catalog(
             mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
             "control",
             "Device control & sync",
-            "Coordinate device lifecycle and synchronization multiplexed by op: control_lock (or lock), pause, estop (status only), steering, wait, wait_auth, wait_ready, connect, record, flow, vdisplay, dnd, otg, or manage_workflows. Operator-only halts remain local CLI only.",
+            "Coordinate device lifecycle and synchronization multiplexed by op: control_lock (or lock), pause, estop (status only), steering, wait, wait_auth, wait_ready, connect, record, flow, vdisplay, dnd, otg, fleet, security_binding, or manage_workflows. Operator-only halts remain local CLI only.",
             ann_mut(false, false, true),
-            "\"op\":{\"type\":\"string\",\"description\":\"Control operation: control_lock|lock|pause|estop|steering|wait|wait_auth|wait_ready|connect|record|flow|vdisplay|dnd|otg|manage_workflows.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
+            "\"op\":{\"type\":\"string\",\"description\":\"Control operation: control_lock|lock|pause|estop|steering|wait|wait_auth|wait_ready|connect|record|flow|vdisplay|dnd|otg|fleet|security_binding|manage_workflows.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
             "\"op\"",
         )
         return compact_out
@@ -477,7 +477,7 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "icons",
         "Read launcher icons",
-        "Read launcher and app icon layout from the foreground Accessibility tree. Read-only.",
+        "Read launcher and app icon layout via ONNX icon detection, Accessibility tree fusion, and SigLIP-2 backend metadata (siglip2_backend). Read-only.",
         ann_ro(true),
         COMMON_SESSION_PROPS,
         "",
@@ -517,9 +517,9 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "observe",
         "Observe screen",
-        "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback. Read-only; refuses raw pixels on FLAG_SECURE.",
+        "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback, with optional glimpse crop/zoom or webview_cdp inspection. Read-only; refuses raw pixels on FLAG_SECURE.",
         ann_ro(true),
-        "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"glimpse\":{\"type\":\"object\",\"description\":\"Optional glimpse crop/zoom spec (ref, x, y, width, height, zoom, padding_px, draw_som, format, include_image).\"},\"webview_cdp\":{\"type\":\"object\",\"description\":\"Optional WebView CDP inspection spec (action, package, socket, target_id, cdp_json).\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
     // 11. act
@@ -807,9 +807,9 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "bench",
         "Run offline benchmark suite",
-        "Run deterministic offline benchmark suites with optional category filter and JUnit XML export. Read-only.",
+        "Run deterministic offline benchmark suites including the 116-task android_world-scale corpus (suite='corpus' or 'corpus:<category>') with optional category filter and JUnit XML export. Read-only.",
         ann_ro(false),
-        "\"suite\":{\"type\":\"string\"},\"junit_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"suite\":{\"type\":\"string\",\"description\":\"Suite name: all, corpus, corpus:<category>, or specific case name.\"},\"category\":{\"type\":\"string\",\"description\":\"Optional corpus category filter when suite is corpus (e.g. settings, messaging, browser).\"},\"junit_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
     // 40. estop
@@ -837,9 +837,9 @@ pub fn build_tool_catalog(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "canvas",
         "Multi-device canvas orchestrator",
-        "Capture a tiled multi-device contact-sheet screenshot, run concurrent multi-device actions, or inspect fleet status via agent-canvas/v1.",
+        "Capture a tiled multi-device contact-sheet screenshot, run concurrent multi-device actions, or orchestrate local/WAN relay fleet peers via agent-canvas/v1.",
         ann_mut(true, false, true),
-        "\"op\":{\"type\":\"string\",\"description\":\"Operation: status, observe, or act.\"},\"devices\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"session_key\":{\"type\":\"string\"}",
+        "\"op\":{\"type\":\"string\",\"description\":\"Operation: status, observe, act, or WAN fleet action (wan_ping, wan_exec, wan_dispatch, relay, wan_status, peers, profiles, register, remove).\"},\"action\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"},\"relay_url\":{\"type\":\"string\"},\"peer_id\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"user_id\":{\"type\":\"integer\"},\"devices\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"session_key\":{\"type\":\"string\"}",
         "",
     )
 

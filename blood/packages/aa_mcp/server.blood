@@ -548,6 +548,16 @@ priv fn is_daemon_proxied_suffix(suffix: str) -> bool {
         || suffix == "bench"
         || suffix == "steering"
         || suffix == "canvas"
+        || suffix == "glimpse"
+        || suffix == "webview_cdp"
+        || suffix == "webview"
+        || suffix == "cdp"
+        || suffix == "siglip"
+        || suffix == "bench_corpus"
+        || suffix == "eval_corpus"
+        || suffix == "security_binding"
+        || suffix == "fleet"
+        || suffix == "repl"
 }
 
 priv fn McpServer.try_daemon_proxy(
@@ -673,8 +683,25 @@ priv fn McpServer.dispatch_tool_call(
             || op == "icons" || op == "read" || op == "ax" || op == "find"
             || op == "doctor" || op == "diagnose" || op == "qa"
             || op == "visual_assert" || op == "cameras" || op == "bench"
+            || op == "glimpse" || op == "webview_cdp" || op == "webview" || op == "cdp"
+            || op == "siglip" || op == "bench_corpus" || op == "eval_corpus"
         {
             target = op
+        } else if op == "fleet" {
+            let fl_act = match params_opt {
+                .Some(pn) => mcp_ascii_lower(doc_str(pn, "action", "status")),
+                .None => "status",
+            }
+            if fl_act != "status" && fl_act != "list" && fl_act != "profiles"
+                && fl_act != "peers" && fl_act != "wan_list" && fl_act != "wan_status"
+                && fl_act != "wan_ping"
+            {
+                fail aa_core.CoreError.coded(
+                    "INVALID_PARAMS",
+                    "describe(op=\"fleet\") is read-only; use control(op=\"fleet\") for mutating fleet actions.",
+                )
+            }
+            target = "fleet"
         } else if op == "read_tree" {
             target = "read"
             extra_k = .Some("format")
@@ -757,6 +784,7 @@ priv fn McpServer.dispatch_tool_call(
             || op == "wait" || op == "wait_auth" || op == "wait_ready"
             || op == "connect" || op == "record" || op == "flow"
             || op == "vdisplay" || op == "dnd" || op == "otg"
+            || op == "fleet" || op == "security_binding"
             || op == "manage_workflows"
         {
             op
@@ -801,12 +829,39 @@ priv fn McpServer.dispatch_tool_call(
     }
 
     // 2. Core RPCs (routed through live daemon IPC when available, else in-process AndroidClient)
+    if suffix == "observe" {
+        if root.get("glimpse") is .Some(gn) {
+            if gn.is_object() {
+                let merged = merge_compact_params_json(
+                    .Some(gn),
+                    doc_opt_str(root, "serial"),
+                    doc_opt_str(root, "session_key"),
+                    .None,
+                    .None,
+                )
+                return s.call_core_or_daemon("glimpse", merged)?
+            }
+        }
+        if root.get("webview_cdp") is .Some(wn) {
+            if wn.is_object() {
+                let merged = merge_compact_params_json(
+                    .Some(wn),
+                    doc_opt_str(root, "serial"),
+                    doc_opt_str(root, "session_key"),
+                    .None,
+                    .None,
+                )
+                return s.call_core_or_daemon("webview_cdp", merged)?
+            }
+        }
+        return s.call_core_or_daemon("observe", norm_args)?
+    }
+
     if suffix == "devices"
         || suffix == "capabilities"
         || suffix == "status"
         || suffix == "apps"
         || suffix == "ax"
-        || suffix == "observe"
         || suffix == "pause"
         || suffix == "doctor"
         || suffix == "read"
@@ -938,6 +993,24 @@ priv fn McpServer.dispatch_tool_call(
             15000u64
         }
         let max_calls = doc_u64(root, "max_calls", doc_u64(root, "max_host_calls", 128u64)).to_u32()
+        let repl_req = std.bytes.Bytes.with_capacity(code.len() + session_id.len() + 128u64)
+        repl_req.push_str("{\"session_id\":")
+        std.json.push_str(mut repl_req, session_id)
+        repl_req.push_str(",\"code\":")
+        std.json.push_str(mut repl_req, code)
+        repl_req.push_str(",\"reset\":")
+        repl_req.push_str(if reset { "true" } else { "false" })
+        repl_req.push_str(",\"timeout_ms\":")
+        repl_req.push_u64(timeout_ms)
+        repl_req.push_str(",\"max_calls\":")
+        repl_req.push_u64(max_calls.to_u64())
+        repl_req.push_byte('}')
+        if s.try_daemon_proxy("repl", repl_req.into_str_lossy()) is .Some(res) {
+            return match res {
+                .Ok(v) => v,
+                .Err(ce) => fail ce,
+            }
+        }
         return s.client.sticky_repl_eval_json(
             session_id,
             code,
@@ -1071,9 +1144,9 @@ priv fn McpServer.dispatch_tool_call(
         return "{\"ok\":true,\"ready\":${if ready { "true" } else { "false" }},\"estop_active\":${if estop.active { "true" } else { "false" }},\"paused\":${if paused.paused { "true" } else { "false" }},\"lock_held\":${if lock_held { "true" } else { "false" }}}"
     }
 
-    // 8. Icons (real ONNX icon_detect_v3 + AX fusion)
+    // 8. Icons (real ONNX icon_detect_v3 + AX fusion + siglip2_backend metadata)
     if suffix == "icons" {
-        return s.client.icons_json()?
+        return s.call_core_or_daemon("icons", norm_args)?
     }
 
     // 9. Logcat / Record / DND / Connect / Diagnose — real runtime_services
@@ -1304,9 +1377,27 @@ priv fn McpServer.dispatch_tool_call(
     }
 
     if suffix == "bench" {
-        let suite = doc_str(root, "suite", "all")
+        let raw_suite = doc_str(root, "suite", "").trim()
+        let category = doc_str(root, "category", "").trim()
+        let suite = if !category.is_empty() && (raw_suite.is_empty() || mcp_ascii_lower(raw_suite) == "corpus") {
+            "corpus:${category}"
+        } else if raw_suite.is_empty() {
+            "all"
+        } else {
+            raw_suite
+        }
         let jp = doc_opt_str(root, "junit_path")
-        return s.client.bench_run_json(suite, jp, true)?
+        let req = std.bytes.Bytes.with_capacity(suite.len() + 128u64)
+        req.push_str("{\"suite\":")
+        std.json.push_str(mut req, suite)
+        if jp is .Some(jpath) {
+            if !jpath.trim().is_empty() {
+                req.push_str(",\"junit_path\":")
+                std.json.push_str(mut req, jpath.trim())
+            }
+        }
+        req.push_str(",\"_from_mcp\":true}")
+        return s.call_core_or_daemon("bench", req.into_str_lossy())?
     }
 
     if suffix == "steering" {
@@ -1323,6 +1414,19 @@ priv fn McpServer.dispatch_tool_call(
 
     if suffix == "canvas" {
         let op = mcp_ascii_lower(doc_str(root, "op", doc_str(root, "action", "status")))
+        if op == "wan_ping" || op == "wan_exec" || op == "wan_dispatch" || op == "relay"
+            || op == "wan_status" || op == "peers" || op == "wan_list"
+            || op == "profiles" || op == "register" || op == "remove"
+        {
+            let fleet_req = merge_compact_params_json(
+                .Some(root),
+                doc_opt_str(root, "serial"),
+                doc_opt_str(root, "session_key"),
+                .Some("action"),
+                .Some(op),
+            )
+            return s.call_core_or_daemon("fleet", fleet_req)?
+        }
         let shape = doc_str(root, "shape", "line")
         let pts = if root.get("points") is .Some(n) { n.encode() } else { doc_str(root, "points_json", "[]") }
         let x1 = doc_i64(root, "x1", doc_i64(root, "x", 0i64))
@@ -1331,6 +1435,26 @@ priv fn McpServer.dispatch_tool_call(
         let y2 = doc_i64(root, "y2", 0i64)
         let dur = doc_u64(root, "duration_ms", 300u64)
         return s.client.canvas_json(op, shape, pts, x1, y1, x2, y2, dur)?
+    }
+
+    // 13. Wave B4 direct RPC routes (glimpse, webview_cdp, siglip, bench_corpus, security_binding, fleet)
+    if suffix == "glimpse" {
+        return s.call_core_or_daemon("glimpse", norm_args)?
+    }
+    if suffix == "webview_cdp" || suffix == "webview" || suffix == "cdp" {
+        return s.call_core_or_daemon("webview_cdp", norm_args)?
+    }
+    if suffix == "siglip" {
+        return s.call_core_or_daemon("siglip", norm_args)?
+    }
+    if suffix == "bench_corpus" || suffix == "eval_corpus" {
+        return s.call_core_or_daemon("bench_corpus", norm_args)?
+    }
+    if suffix == "security_binding" {
+        return s.call_core_or_daemon("security_binding", norm_args)?
+    }
+    if suffix == "fleet" {
+        return s.call_core_or_daemon("fleet", norm_args)?
     }
 
     fail aa_core.CoreError.coded("TOOL_NOT_FOUND", "Unknown MCP tool '${raw_name}'.")

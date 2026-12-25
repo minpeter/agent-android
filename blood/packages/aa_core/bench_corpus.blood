@@ -1,0 +1,2600 @@
+/// 116-task `android_world`-scale deterministic benchmark corpus and offline composable
+/// postcondition evaluator for `agent-android` (`aa_core`).
+///
+/// Covers all 12 Android automation categories (`Contacts`, `Clock`, `Calendar`, `Notes`,
+/// `Files`, `Settings`, `Messaging`, `FinanceLedger`, `Recipes`, `Media`, `Tasks`, `CrossApp`)
+/// with 116 distinct tasks (`10+10+10+10+10+10+10+10+9+9+9+9 = 116`), each paired with
+/// deterministic `mock_pass_snapshot` and `mock_fail_snapshot` fixtures.
+namespace aa_core;
+
+// ---------------------------------------------------------------------------
+// 1. BenchCategory (12 categories)
+// ---------------------------------------------------------------------------
+
+/// 12 `android_world`-aligned Android benchmark categories totaling 116 tasks.
+@derive(Copy, Eq, Show)
+pub enum BenchCategory {
+    Contacts
+    Clock
+    Calendar
+    Notes
+    Files
+    Settings
+    Messaging
+    FinanceLedger
+    Recipes
+    Media
+    Tasks
+    CrossApp
+}
+
+pub fn BenchCategory.as_str(c: BenchCategory) -> str {
+    match c {
+        .Contacts => "contacts",
+        .Clock => "clock",
+        .Calendar => "calendar",
+        .Notes => "notes",
+        .Files => "files",
+        .Settings => "settings",
+        .Messaging => "messaging",
+        .FinanceLedger => "finance_ledger",
+        .Recipes => "recipes",
+        .Media => "media",
+        .Tasks => "tasks",
+        .CrossApp => "cross_app",
+    }
+}
+
+pub fn BenchCategory.all() -> Vec<BenchCategory> {
+    let out: Vec<BenchCategory> = [
+        .Contacts,
+        .Clock,
+        .Calendar,
+        .Notes,
+        .Files,
+        .Settings,
+        .Messaging,
+        .FinanceLedger,
+        .Recipes,
+        .Media,
+        .Tasks,
+        .CrossApp,
+    ]
+    out
+}
+
+pub fn BenchCategory.parse(raw: str) -> Option<BenchCategory> {
+    let low = ascii_lower(raw.trim()).replace("-", "_")
+    if low == "contacts" { return .Some(.Contacts) }
+    if low == "clock" { return .Some(.Clock) }
+    if low == "calendar" { return .Some(.Calendar) }
+    if low == "notes" { return .Some(.Notes) }
+    if low == "files" { return .Some(.Files) }
+    if low == "settings" { return .Some(.Settings) }
+    if low == "messaging" { return .Some(.Messaging) }
+    if low == "finance_ledger" || low == "finance" || low == "financeledger" {
+        return .Some(.FinanceLedger)
+    }
+    if low == "recipes" { return .Some(.Recipes) }
+    if low == "media" { return .Some(.Media) }
+    if low == "tasks" { return .Some(.Tasks) }
+    if low == "cross_app" || low == "crossapp" { return .Some(.CrossApp) }
+    .None
+}
+
+priv fn bc_category_index(c: BenchCategory) -> u64 {
+    match c {
+        .Contacts => 0u64,
+        .Clock => 1u64,
+        .Calendar => 2u64,
+        .Notes => 3u64,
+        .Files => 4u64,
+        .Settings => 5u64,
+        .Messaging => 6u64,
+        .FinanceLedger => 7u64,
+        .Recipes => 8u64,
+        .Media => 9u64,
+        .Tasks => 10u64,
+        .CrossApp => 11u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Composable CorpusPostcondition AST & Offline Evaluator
+// ---------------------------------------------------------------------------
+
+/// Composable multi-signal postcondition AST matching every Rust `Postcondition` variant.
+/// Recursive combinators (`All`, `Any`, `Not`) hold children in heap-allocated `Vec`s.
+pub enum CorpusPostcondition {
+    All { conditions: Vec<CorpusPostcondition> }
+    Any { conditions: Vec<CorpusPostcondition> }
+    Not { inner: Vec<CorpusPostcondition> }
+    TextContains { text: str }
+    TextGone { text: str }
+    ForegroundPackage { package: str }
+    ForegroundActivity { activity: str }
+    SettingEquals { ns: str, key: str, value: str }
+    LogcatRegex { pattern: str }
+    ScreenChanged
+    ContentProviderQuery {
+        uri: str,
+        projection: Vec<str>,
+        where_clause: Option<str>,
+        expect_contains: Option<str>,
+        min_rows: Option<u64>,
+    }
+    DeviceFileExists {
+        path: str,
+        expect_contains: Option<str>,
+        min_bytes: Option<u64>,
+        sha256: Option<str>,
+    }
+    SqliteQuery {
+        db_path: str,
+        query: str,
+        expect_contains: Option<str>,
+        expect_row_count: Option<u64>,
+    }
+    AppInstalled { package: str, present: bool }
+    NotificationMatches { package: Option<str>, pattern: str }
+}
+
+/// Named assertion pairing a label with a composable `CorpusPostcondition`.
+pub struct CorpusAssertion {
+    pub name: str
+    pub condition: CorpusPostcondition
+}
+
+/// Deterministic multi-signal device state snapshot for offline postcondition evaluation.
+///
+/// Tuple layouts:
+/// - `settings`: `(ns, key, value)`
+/// - `content_queries`: `(query_key, rows)`
+/// - `device_files`: `(path, exists, size_bytes, text_lossy, sha256)`
+/// - `sqlite_results`: `(db_path, query, row_count, serialized_rows)`
+/// - `notifications`: `(package, title, text)`
+pub struct CorpusEvalSnapshot {
+    pub visible_texts: Vec<str> = []
+    pub foreground_package: str = ""
+    pub foreground_activity: str = ""
+    pub screen_changed: bool = false
+    pub settings: Vec<(str, str, str)> = []
+    pub logcat_lines: Vec<str> = []
+    pub content_queries: Vec<(str, Vec<str>)> = []
+    pub device_files: Vec<(str, bool, u64, str, str)> = []
+    pub sqlite_results: Vec<(str, str, u64, str)> = []
+    pub installed_packages: Vec<str> = []
+    pub notifications: Vec<(str, str, str)> = []
+}
+
+priv fn bc_clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len)
+    for i in 0u64..xs.len {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn bc_clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+priv fn bc_content_query_key(uri: str, projection: [str], where_clause: Option<str>) -> str {
+    let u = uri.trim()
+    let proj_buf = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..projection.len {
+        if i > 0u64 { proj_buf.push_byte(',') }
+        proj_buf.push_str(projection[i])
+    }
+    let pj = proj_buf.into_str_lossy()
+    let wt = match where_clause {
+        .Some(w) => w.trim(),
+        .None => "",
+    }
+    "${u}|${pj}|${wt}"
+}
+
+priv fn bc_snap_contains_text(snap: CorpusEvalSnapshot, needle: str) -> bool {
+    let low = ascii_lower(needle.trim())
+    if low.is_empty() { return true }
+    for i in 0u64..snap.visible_texts.len() {
+        if ascii_lower(snap.visible_texts[i]).contains(low) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bc_check_cp_rows(rows: [str], expect_contains: Option<str>, min_rows: Option<u64>) -> bool {
+    if min_rows is .Some(min) {
+        if rows.len < min { return false }
+    }
+    if expect_contains is .Some(needle) {
+        let low = ascii_lower(needle.trim())
+        if !low.is_empty() {
+            let found = false
+            for i in 0u64..rows.len {
+                if ascii_lower(rows[i]).contains(low) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+    }
+    true
+}
+
+priv fn bc_regex_matches_any(pattern: str, lines: [str]) -> bool {
+    let opts = regex.CompileOptions {}
+    try {
+        let m = regex.Matcher.compile(pattern, opts)?
+        let matched = false
+        for i in 0u64..lines.len {
+            if m.find_bytes_at(lines[i], 0u64).is_some() {
+                matched = true
+                break
+            }
+        }
+        matched
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn bc_notif_matches(
+    pattern: str,
+    package_filter: Option<str>,
+    notifications: [(str, str, str)],
+) -> bool {
+    let opts = regex.CompileOptions {}
+    try {
+        let m = regex.Matcher.compile(pattern, opts)?
+        let has_pkg = false
+        let want_pkg = ""
+        if package_filter is .Some(pkg) {
+            has_pkg = true
+            want_pkg = ascii_lower(pkg.trim())
+        }
+        let matched = false
+        for i in 0u64..notifications.len {
+            let n = notifications[i]
+            if has_pkg && ascii_lower(n.0.trim()) != want_pkg {
+                continue
+            }
+            let title = n.1
+            let body = n.2
+            let combined = "${title} ${body}"
+            if m.find_bytes_at(combined, 0u64).is_some()
+                || m.find_bytes_at(title, 0u64).is_some()
+                || m.find_bytes_at(body, 0u64).is_some()
+            {
+                matched = true
+                break
+            }
+        }
+        matched
+    } catch {
+        _ => false,
+    }
+}
+
+/// Evaluate a single composable `CorpusPostcondition` against `snap`.
+pub fn evaluate_corpus_condition(cond: CorpusPostcondition, snap: CorpusEvalSnapshot) -> bool {
+    match cond {
+        .All { conditions } => {
+            if conditions.is_empty() { return false }
+            for i in 0u64..conditions.len() {
+                if !evaluate_corpus_condition(conditions[i], snap) {
+                    return false
+                }
+            }
+            true
+        }
+        .Any { conditions } => {
+            for i in 0u64..conditions.len() {
+                if evaluate_corpus_condition(conditions[i], snap) {
+                    return true
+                }
+            }
+            false
+        }
+        .Not { inner } => {
+            if inner.is_empty() { return false }
+            !evaluate_corpus_condition(inner[0], snap)
+        }
+        .TextContains { text } => bc_snap_contains_text(snap, text),
+        .TextGone { text } => !bc_snap_contains_text(snap, text),
+        .ForegroundPackage { package } => {
+            let needle = ascii_lower(package.trim())
+            if needle.is_empty() { return false }
+            let fg = ascii_lower(snap.foreground_package.trim())
+            if fg.is_empty() { return false }
+            let dot_prefix = "${needle}."
+            fg == needle || fg.starts_with(dot_prefix)
+        }
+        .ForegroundActivity { activity } => {
+            let needle = ascii_lower(activity.trim())
+            if needle.is_empty() { return false }
+            let act = ascii_lower(snap.foreground_activity.trim())
+            if act.is_empty() { return false }
+            let slash_suffix = "/${needle}"
+            act == needle || act.ends_with(needle) || act.ends_with(slash_suffix)
+        }
+        .SettingEquals { ns, key, value } => {
+            let want_ns = ascii_lower(ns.trim())
+            let want_key = key.trim()
+            let want_val = value.trim()
+            for i in 0u64..snap.settings.len() {
+                let s = snap.settings[i]
+                if ascii_lower(s.0.trim()) == want_ns && s.1.trim() == want_key {
+                    return s.2.trim() == want_val
+                }
+            }
+            false
+        }
+        .LogcatRegex { pattern } => bc_regex_matches_any(pattern, snap.logcat_lines.view_of()),
+        .ScreenChanged => snap.screen_changed,
+        .ContentProviderQuery { uri, projection, where_clause, expect_contains, min_rows } => {
+            let full_key = bc_content_query_key(uri, projection.view_of(), where_clause)
+            let bare_ok = projection.is_empty() && where_clause is .None
+            let bare_uri = uri.trim()
+            for i in 0u64..snap.content_queries.len() {
+                let entry_key = snap.content_queries[i].0
+                if entry_key == full_key || (bare_ok && entry_key.trim() == bare_uri) {
+                    return bc_check_cp_rows(
+                        snap.content_queries[i].1.view_of(),
+                        expect_contains,
+                        min_rows,
+                    )
+                }
+            }
+            false
+        }
+        .DeviceFileExists { path, expect_contains, min_bytes, sha256 } => {
+            let want_path = path.trim()
+            for i in 0u64..snap.device_files.len() {
+                let f = snap.device_files[i]
+                if f.0.trim() == want_path {
+                    if !f.1 { return false }
+                    if min_bytes is .Some(min) {
+                        if f.2 < min { return false }
+                    }
+                    if sha256 is .Some(expected_sha) {
+                        let exp = ascii_lower(expected_sha.trim())
+                        let act = ascii_lower(f.4.trim())
+                        if act.is_empty() || act != exp { return false }
+                    }
+                    if expect_contains is .Some(needle) {
+                        let low = ascii_lower(needle.trim())
+                        if !low.is_empty() && !ascii_lower(f.3).contains(low) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            }
+            false
+        }
+        .SqliteQuery { db_path, query, expect_contains, expect_row_count } => {
+            let want_db = db_path.trim()
+            for i in 0u64..snap.sqlite_results.len() {
+                let r = snap.sqlite_results[i]
+                if r.0.trim() == want_db && r.1 == query {
+                    if expect_row_count is .Some(exp_cnt) {
+                        if r.2 != exp_cnt { return false }
+                    }
+                    if expect_contains is .Some(needle) {
+                        let low = ascii_lower(needle.trim())
+                        if !low.is_empty() && !ascii_lower(r.3).contains(low) {
+                            return false
+                        }
+                    }
+                    return true
+                }
+            }
+            false
+        }
+        .AppInstalled { package, present } => {
+            let want = ascii_lower(package.trim())
+            if want.is_empty() { return false }
+            let exists = false
+            for i in 0u64..snap.installed_packages.len() {
+                if ascii_lower(snap.installed_packages[i].trim()) == want {
+                    exists = true
+                    break
+                }
+            }
+            exists == present
+        }
+        .NotificationMatches { package, pattern } => {
+            bc_notif_matches(pattern, package, snap.notifications.view_of())
+        }
+    }
+}
+
+/// Evaluate all `assertions` against `snap`, returning `(all_passed, failed_assertion_names)`.
+pub fn evaluate_corpus_task(assertions: [CorpusAssertion], snap: CorpusEvalSnapshot) -> (bool, Vec<str>) {
+    let failed: Vec<str> = []
+    for i in 0u64..assertions.len {
+        if !evaluate_corpus_condition(assertions[i].condition, snap) {
+            failed.push(assertions[i].name.clone())
+        }
+    }
+    let ok = failed.is_empty()
+    (ok, move failed)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Corpus Task, Breakdown, Report & Offline Runner
+// ---------------------------------------------------------------------------
+
+/// A single deterministic benchmark task with both passing and failing evaluation fixtures.
+pub struct CorpusTask {
+    pub id: str
+    pub name: str
+    pub category: BenchCategory
+    pub difficulty: str
+    pub package: str
+    pub assertions: Vec<CorpusAssertion>
+    pub mock_pass_snapshot: CorpusEvalSnapshot
+    pub mock_fail_snapshot: CorpusEvalSnapshot
+}
+
+/// Per-category pass/fail fixture verification stats.
+@derive(Copy, Eq, Show)
+pub struct CategoryBreakdown {
+    pub category: BenchCategory
+    pub total: u64
+    pub pass_snapshots_passed: u64
+    pub fail_snapshots_rejected: u64
+}
+
+/// Aggregate result of running `run_116_task_corpus_offline`.
+@derive(Eq, Show)
+pub struct CorpusReport {
+    pub mode: str
+    pub live_emulator_harness: bool
+    pub total_tasks: u64
+    pub pass_snapshots_passed: u64
+    pub fail_snapshots_rejected: u64
+    pub all_verified: bool
+    pub categories: Vec<CategoryBreakdown>
+    pub failures: Vec<str>
+}
+
+/// Verify the 116-task corpus completely offline against every task's `mock_pass_snapshot`
+/// and `mock_fail_snapshot`, returning a per-category breakdown.
+pub fn run_116_task_corpus_offline(category_filter: Option<str>) -> CorpusReport {
+    let filter_cat: Option<BenchCategory> = .None
+    if category_filter is .Some(raw) {
+        let trimmed = ascii_lower(raw.trim())
+        if !trimmed.is_empty() && trimmed != "all" {
+            if BenchCategory.parse(trimmed) is .Some(parsed) {
+                filter_cat = .Some(parsed)
+            } else {
+                let errs: Vec<str> = []
+                errs.push("unknown category filter: ${raw}")
+                return CorpusReport {
+                    mode: "offline_eval_self_check",
+                    live_emulator_harness: false,
+                    total_tasks: 0u64,
+                    pass_snapshots_passed: 0u64,
+                    fail_snapshots_rejected: 0u64,
+                    all_verified: false,
+                    categories: [],
+                    failures: move errs,
+                }
+            }
+        }
+    }
+
+    let corpus = build_116_task_corpus()
+    let cat_totals: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cat_passed: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let cat_rejected: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+    let failures: Vec<str> = []
+    let total_tasks: u64 = 0u64
+    let pass_snapshots_passed: u64 = 0u64
+    let fail_snapshots_rejected: u64 = 0u64
+
+    for i in 0u64..corpus.len() {
+        let cat = corpus[i].category
+        if filter_cat is .Some(want_cat) {
+            if cat != want_cat { continue }
+        }
+        let tid = corpus[i].id
+        let cidx = bc_category_index(cat)
+        total_tasks += 1u64
+        cat_totals[cidx] = cat_totals[cidx] + 1u64
+
+        let (pass_ok, _) = evaluate_corpus_task(
+            corpus[i].assertions.view_of(),
+            corpus[i].mock_pass_snapshot,
+        )
+        if pass_ok {
+            pass_snapshots_passed += 1u64
+            cat_passed[cidx] = cat_passed[cidx] + 1u64
+        } else {
+            failures.push("${tid}: mock_pass_snapshot failed")
+        }
+
+        let (fail_ok, _) = evaluate_corpus_task(
+            corpus[i].assertions.view_of(),
+            corpus[i].mock_fail_snapshot,
+        )
+        if !fail_ok {
+            fail_snapshots_rejected += 1u64
+            cat_rejected[cidx] = cat_rejected[cidx] + 1u64
+        } else {
+            failures.push("${tid}: mock_fail_snapshot unexpectedly passed")
+        }
+    }
+
+    let all_cats = BenchCategory.all()
+    let categories: Vec<CategoryBreakdown> = []
+    for i in 0u64..all_cats.len() {
+        let c = all_cats[i]
+        let cidx = bc_category_index(c)
+        if cat_totals[cidx] > 0u64 {
+            categories.push(CategoryBreakdown {
+                category: c,
+                total: cat_totals[cidx],
+                pass_snapshots_passed: cat_passed[cidx],
+                fail_snapshots_rejected: cat_rejected[cidx],
+            })
+        }
+    }
+
+    let verified = failures.is_empty()
+        && pass_snapshots_passed == total_tasks
+        && fail_snapshots_rejected == total_tasks
+
+    CorpusReport {
+        mode: "offline_eval_self_check",
+        live_emulator_harness: false,
+        total_tasks,
+        pass_snapshots_passed,
+        fail_snapshots_rejected,
+        all_verified: verified,
+        categories: move categories,
+        failures: move failures,
+    }
+}
+
+/// Serialize a `CorpusReport` as compact single-line JSON (zero embedded newlines).
+pub fn corpus_report_to_json(r: CorpusReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "mode", r.mode)
+    json_push_kv_bool(mut out, true, "live_emulator_harness", r.live_emulator_harness)
+    json_push_kv_u64(mut out, true, "total_tasks", r.total_tasks)
+    json_push_kv_u64(mut out, true, "pass_snapshots_passed", r.pass_snapshots_passed)
+    json_push_kv_u64(mut out, true, "fail_snapshots_rejected", r.fail_snapshots_rejected)
+    json_push_kv_bool(mut out, true, "all_verified", r.all_verified)
+    out.push_str(",\"categories\":[")
+    for i in 0u64..r.categories.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let c = r.categories[i]
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "category", c.category.as_str())
+        json_push_kv_u64(mut out, true, "total", c.total)
+        json_push_kv_u64(mut out, true, "pass_snapshots_passed", c.pass_snapshots_passed)
+        json_push_kv_u64(mut out, true, "fail_snapshots_rejected", c.fail_snapshots_rejected)
+        out.push_byte('}')
+    }
+    out.push_str("],\"failures\":[")
+    for i in 0u64..r.failures.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, r.failures[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Run the offline 116-task corpus verification and return compact single-line JSON.
+pub fn run_bench_corpus_json(category_filter: Option<str>) -> str {
+    let report = run_116_task_corpus_offline(category_filter)
+    corpus_report_to_json(report)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Fixture Construction Helpers (strictly `bc_`-prefixed)
+// ---------------------------------------------------------------------------
+
+priv fn bc_one(name: str, move cond: CorpusPostcondition) -> Vec<CorpusAssertion> {
+    let out: Vec<CorpusAssertion> = []
+    out.push(CorpusAssertion { name: name.clone(), condition: move cond })
+    out
+}
+
+priv fn bc_not(move inner_cond: CorpusPostcondition) -> CorpusPostcondition {
+    let items: Vec<CorpusPostcondition> = []
+    items.push(move inner_cond)
+    CorpusPostcondition.Not { inner: move items }
+}
+
+priv fn bc_all2(move a: CorpusPostcondition, move b: CorpusPostcondition) -> CorpusPostcondition {
+    let items: Vec<CorpusPostcondition> = []
+    items.push(move a)
+    items.push(move b)
+    CorpusPostcondition.All { conditions: move items }
+}
+
+priv fn bc_all3(
+    move a: CorpusPostcondition,
+    move b: CorpusPostcondition,
+    move c: CorpusPostcondition,
+) -> CorpusPostcondition {
+    let items: Vec<CorpusPostcondition> = []
+    items.push(move a)
+    items.push(move b)
+    items.push(move c)
+    CorpusPostcondition.All { conditions: move items }
+}
+
+priv fn bc_fg(package: str) -> CorpusPostcondition {
+    CorpusPostcondition.ForegroundPackage { package: package.clone() }
+}
+
+priv fn bc_text(text: str) -> CorpusPostcondition {
+    CorpusPostcondition.TextContains { text: text.clone() }
+}
+
+priv fn bc_text_gone(text: str) -> CorpusPostcondition {
+    CorpusPostcondition.TextGone { text: text.clone() }
+}
+
+priv fn bc_setting_cond(ns: str, key: str, value: str) -> CorpusPostcondition {
+    CorpusPostcondition.SettingEquals { ns: ns.clone(), key: key.clone(), value: value.clone() }
+}
+
+priv fn bc_notif_cond(package: Option<str>, pattern: str) -> CorpusPostcondition {
+    CorpusPostcondition.NotificationMatches {
+        package: bc_clone_opt_str(package),
+        pattern: pattern.clone(),
+    }
+}
+
+priv fn bc_app_cond(package: str, present: bool) -> CorpusPostcondition {
+    CorpusPostcondition.AppInstalled { package: package.clone(), present }
+}
+
+priv fn bc_sql_cond(
+    db_path: str,
+    query: str,
+    expect_contains: Option<str>,
+    expect_row_count: Option<u64>,
+) -> CorpusPostcondition {
+    CorpusPostcondition.SqliteQuery {
+        db_path: db_path.clone(),
+        query: query.clone(),
+        expect_contains: bc_clone_opt_str(expect_contains),
+        expect_row_count,
+    }
+}
+
+priv fn bc_cp_cond(
+    uri: str,
+    projection: [str],
+    where_clause: Option<str>,
+    expect_contains: Option<str>,
+    min_rows: Option<u64>,
+) -> CorpusPostcondition {
+    CorpusPostcondition.ContentProviderQuery {
+        uri: uri.clone(),
+        projection: bc_clone_str_vec(projection),
+        where_clause: bc_clone_opt_str(where_clause),
+        expect_contains: bc_clone_opt_str(expect_contains),
+        min_rows,
+    }
+}
+
+priv fn bc_file_cond(
+    path: str,
+    expect_contains: Option<str>,
+    min_bytes: Option<u64>,
+    sha256: Option<str>,
+) -> CorpusPostcondition {
+    CorpusPostcondition.DeviceFileExists {
+        path: path.clone(),
+        expect_contains: bc_clone_opt_str(expect_contains),
+        min_bytes,
+        sha256: bc_clone_opt_str(sha256),
+    }
+}
+
+priv fn bc_snap_sql(db: str, query: str, row_count: u64, serialized_rows: str) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.sqlite_results.push((db.clone(), query.clone(), row_count, serialized_rows.clone()))
+    s
+}
+
+priv fn bc_snap_cp(
+    uri: str,
+    projection: [str],
+    where_clause: Option<str>,
+    rows: [str],
+) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    let key = bc_content_query_key(uri, projection, where_clause)
+    let owned_rows = bc_clone_str_vec(rows)
+    s.content_queries.push((move key, move owned_rows))
+    s
+}
+
+priv fn bc_snap_file(
+    path: str,
+    size_bytes: u64,
+    text: str,
+    sha256: str,
+) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.device_files.push((path.clone(), true, size_bytes, text.clone(), sha256.clone()))
+    s
+}
+
+priv fn bc_snap_missing_file(path: str) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.device_files.push((path.clone(), false, 0u64, "", ""))
+    s
+}
+
+priv fn bc_snap_setting(ns: str, key: str, val: str) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.settings.push((ns.clone(), key.clone(), val.clone()))
+    s
+}
+
+priv fn bc_snap_notif(package: str, title: str, text: str) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.notifications.push((package.clone(), title.clone(), text.clone()))
+    s
+}
+
+priv fn bc_snap_fg_text(package: str, texts: [str]) -> CorpusEvalSnapshot {
+    let s = CorpusEvalSnapshot {}
+    s.foreground_package = package.clone()
+    for i in 0u64..texts.len {
+        s.visible_texts.push(texts[i].clone())
+    }
+    s
+}
+
+priv fn bc_mk_task(
+    mut out: Vec<CorpusTask>,
+    id: str,
+    name: str,
+    category: BenchCategory,
+    difficulty: str,
+    package: str,
+    move assertions: Vec<CorpusAssertion>,
+    move mock_pass_snapshot: CorpusEvalSnapshot,
+    move mock_fail_snapshot: CorpusEvalSnapshot,
+) {
+    out.push(CorpusTask {
+        id: id.clone(),
+        name: name.clone(),
+        category,
+        difficulty: difficulty.clone(),
+        package: package.clone(),
+        assertions: move assertions,
+        mock_pass_snapshot: move mock_pass_snapshot,
+        mock_fail_snapshot: move mock_fail_snapshot,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Category Builders (10+10+10+10+10+10+10+10+9+9+9+9 = 116 distinct tasks)
+// ---------------------------------------------------------------------------
+
+priv fn bc_push_contacts_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/com.android.providers.contacts/databases/contacts2.db"
+    let pkg = "com.google.android.contacts"
+    let uri = "content://com.android.contacts/data/phones"
+
+    bc_mk_task(
+        mut out,
+        "contacts_01",
+        "Create contact Minjun Kim with mobile number",
+        .Contacts,
+        "easy",
+        pkg,
+        bc_one(
+            "phone_row",
+            bc_cp_cond(uri, ["display_name", "data1"], .Some("display_name='Minjun Kim'"), .Some("010-5550-1234"), .Some(1u64)),
+        ),
+        bc_snap_cp(uri, ["display_name", "data1"], .Some("display_name='Minjun Kim'"), ["Row: 0 display_name=Minjun Kim, data1=010-5550-1234"]),
+        bc_snap_cp(uri, ["display_name", "data1"], .Some("display_name='Minjun Kim'"), []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_02",
+        "Add work email to contact Sora Park",
+        .Contacts,
+        "easy",
+        pkg,
+        bc_one(
+            "email_row",
+            bc_cp_cond("content://com.android.contacts/data/emails", ["display_name", "data1"], .Some("display_name='Sora Park'"), .Some("sora@example.org"), .Some(1u64)),
+        ),
+        bc_snap_cp("content://com.android.contacts/data/emails", ["display_name", "data1"], .Some("display_name='Sora Park'"), ["Row: 0 display_name=Sora Park, data1=sora@example.org"]),
+        bc_snap_cp("content://com.android.contacts/data/emails", ["display_name", "data1"], .Some("display_name='Sora Park'"), ["Row: 0 display_name=Sora Park, data1=old@example.org"]),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_03",
+        "Star favorite contact Jihoon Lee",
+        .Contacts,
+        "easy",
+        pkg,
+        bc_one(
+            "starred_sql",
+            bc_sql_cond(db, "SELECT display_name, starred FROM raw_contacts WHERE display_name = 'Jihoon Lee' AND starred = '1'", .Some("Jihoon Lee"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT display_name, starred FROM raw_contacts WHERE display_name = 'Jihoon Lee' AND starred = '1'", 1u64, "Jihoon Lee | 1"),
+        bc_snap_sql(db, "SELECT display_name, starred FROM raw_contacts WHERE display_name = 'Jihoon Lee' AND starred = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_04",
+        "Delete temporary vendor contact",
+        .Contacts,
+        "medium",
+        pkg,
+        bc_one(
+            "deleted_sql",
+            bc_sql_cond(db, "SELECT display_name FROM raw_contacts WHERE display_name = 'Temp Vendor' AND deleted = '0'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT display_name FROM raw_contacts WHERE display_name = 'Temp Vendor' AND deleted = '0'", 0u64, ""),
+        bc_snap_sql(db, "SELECT display_name FROM raw_contacts WHERE display_name = 'Temp Vendor' AND deleted = '0'", 1u64, "Temp Vendor"),
+    )
+
+    let c05_q = "SELECT data1, data4 FROM data WHERE mimetype = 'vnd.android.cursor.item/organization'"
+    bc_mk_task(
+        mut out,
+        "contacts_05",
+        "Set company Acme Robotics and title Staff Engineer on contact",
+        .Contacts,
+        "medium",
+        pkg,
+        bc_one(
+            "org_info",
+            bc_all2(
+                bc_sql_cond(db, c05_q, .Some("Acme Robotics"), .Some(1u64)),
+                bc_sql_cond(db, c05_q, .Some("Staff Engineer"), .Some(1u64)),
+            ),
+        ),
+        bc_snap_sql(db, c05_q, 1u64, "Acme Robotics | Staff Engineer"),
+        bc_snap_sql(db, c05_q, 1u64, "Acme Robotics | Intern"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_06",
+        "Assign contact Hana Cho to VIP group",
+        .Contacts,
+        "medium",
+        pkg,
+        bc_one(
+            "vip_group",
+            bc_cp_cond("content://com.android.contacts/groups", ["title", "member"], .Some("title='VIP'"), .Some("Hana Cho"), .Some(1u64)),
+        ),
+        bc_snap_cp("content://com.android.contacts/groups", ["title", "member"], .Some("title='VIP'"), ["Row: 0 title=VIP, member=Hana Cho"]),
+        bc_snap_cp("content://com.android.contacts/groups", ["title", "member"], .Some("title='VIP'"), []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_07",
+        "Add birthday 1994-08-19 to contact Noah Kang",
+        .Contacts,
+        "medium",
+        pkg,
+        bc_one(
+            "birthday_row",
+            bc_sql_cond(db, "SELECT display_name, birthday FROM contact_events WHERE display_name = 'Noah Kang'", .Some("1994-08-19"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT display_name, birthday FROM contact_events WHERE display_name = 'Noah Kang'", 1u64, "Noah Kang | 1994-08-19"),
+        bc_snap_sql(db, "SELECT display_name, birthday FROM contact_events WHERE display_name = 'Noah Kang'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_08",
+        "Block unknown spam number in Dialer",
+        .Contacts,
+        "medium",
+        "com.google.android.dialer",
+        bc_one(
+            "blocked_number",
+            bc_cp_cond("content://com.android.blockednumber/blocked", ["original_number"], .None, .Some("+15550199"), .Some(1u64)),
+        ),
+        bc_snap_cp("content://com.android.blockednumber/blocked", ["original_number"], .None, ["Row: 0 original_number=+15550199"]),
+        bc_snap_cp("content://com.android.blockednumber/blocked", ["original_number"], .None, []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "contacts_09",
+        "Export contacts archive to Downloads VCF",
+        .Contacts,
+        "hard",
+        pkg,
+        bc_one(
+            "vcf_file",
+            bc_file_cond("/sdcard/Download/contacts_backup.vcf", .Some("BEGIN:VCARD"), .Some(64u64), .None),
+        ),
+        bc_snap_file("/sdcard/Download/contacts_backup.vcf", 256u64, "BEGIN:VCARD\nVERSION:3.0\nFN:Minjun Kim\nEND:VCARD", ""),
+        bc_snap_missing_file("/sdcard/Download/contacts_backup.vcf"),
+    )
+
+    let c10_pass = bc_snap_cp(uri, ["display_name", "data1"], .Some("note='ICE'"), ["Row: 0 display_name=Mom, data1=010-1111-2222"])
+    c10_pass.foreground_package = pkg.clone()
+    c10_pass.visible_texts.push("Emergency Info: Mom")
+    bc_mk_task(
+        mut out,
+        "contacts_10",
+        "Verify ICE emergency contact visible in emergency info",
+        .Contacts,
+        "hard",
+        pkg,
+        bc_one(
+            "ice_verified",
+            bc_all3(
+                bc_fg(pkg),
+                bc_text("Emergency"),
+                bc_cp_cond(uri, ["display_name", "data1"], .Some("note='ICE'"), .Some("Mom"), .Some(1u64)),
+            ),
+        ),
+        move c10_pass,
+        bc_snap_cp(uri, ["display_name", "data1"], .Some("note='ICE'"), []),
+    )
+}
+
+priv fn bc_push_clock_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/com.google.android.deskclock/databases/alarms.db"
+    let pkg = "com.google.android.deskclock"
+
+    bc_mk_task(
+        mut out,
+        "clock_01",
+        "Set weekday 07:00 alarm",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "alarm_7am",
+            bc_sql_cond(db, "SELECT hour, minutes, enabled FROM alarm_templates WHERE hour = '7' AND minutes = '0' AND enabled = '1'", .None, .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT hour, minutes, enabled FROM alarm_templates WHERE hour = '7' AND minutes = '0' AND enabled = '1'", 1u64, "7 | 0 | 1"),
+        bc_snap_sql(db, "SELECT hour, minutes, enabled FROM alarm_templates WHERE hour = '7' AND minutes = '0' AND enabled = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_02",
+        "Disable Sunday 08:30 alarm",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "alarm_disabled",
+            bc_sql_cond(db, "SELECT label, enabled FROM alarm_templates WHERE label = 'Sunday' AND enabled = '0'", .Some("Sunday"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT label, enabled FROM alarm_templates WHERE label = 'Sunday' AND enabled = '0'", 1u64, "Sunday | 0"),
+        bc_snap_sql(db, "SELECT label, enabled FROM alarm_templates WHERE label = 'Sunday' AND enabled = '0'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_03",
+        "Create recurring Mon/Wed/Fri 06:30 gym alarm",
+        .Clock,
+        "medium",
+        pkg,
+        bc_one(
+            "gym_alarm",
+            bc_sql_cond(db, "SELECT label, daysofweek, enabled FROM alarm_templates WHERE label = 'Gym' AND enabled = '1'", .Some("MWF"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT label, daysofweek, enabled FROM alarm_templates WHERE label = 'Gym' AND enabled = '1'", 1u64, "Gym | MWF | 1"),
+        bc_snap_sql(db, "SELECT label, daysofweek, enabled FROM alarm_templates WHERE label = 'Gym' AND enabled = '1'", 1u64, "Gym | Sun | 1"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_04",
+        "Rename 09:45 alarm label to Daily Standup",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "label_standup",
+            bc_sql_cond(db, "SELECT hour, minutes, label FROM alarm_templates WHERE hour = '9' AND minutes = '45'", .Some("Daily Standup"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT hour, minutes, label FROM alarm_templates WHERE hour = '9' AND minutes = '45'", 1u64, "9 | 45 | Daily Standup"),
+        bc_snap_sql(db, "SELECT hour, minutes, label FROM alarm_templates WHERE hour = '9' AND minutes = '45'", 1u64, "9 | 45 | Alarm"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_05",
+        "Delete expired 05:15 Flight alarm",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "deleted_flight",
+            bc_sql_cond(db, "SELECT label FROM alarm_templates WHERE label = 'Flight'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT label FROM alarm_templates WHERE label = 'Flight'", 0u64, ""),
+        bc_snap_sql(db, "SELECT label FROM alarm_templates WHERE label = 'Flight'", 1u64, "Flight"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_06",
+        "Start 5-minute tea timer and verify active notification",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "timer_notif",
+            bc_notif_cond(.Some(pkg.clone()), "(?i)timer.*0[45]:[0-5]\\d"),
+        ),
+        bc_snap_notif(pkg, "Timer", "04:58 remaining"),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_07",
+        "Dismiss active timer notification",
+        .Clock,
+        "easy",
+        pkg,
+        bc_one(
+            "timer_cleared",
+            bc_not(bc_notif_cond(.Some(pkg.clone()), "(?i)remaining")),
+        ),
+        CorpusEvalSnapshot {},
+        bc_snap_notif(pkg, "Timer", "02:10 remaining"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_08",
+        "Add Tokyo to Clock world cities list",
+        .Clock,
+        "medium",
+        pkg,
+        bc_one(
+            "world_city",
+            bc_sql_cond(db, "SELECT city_name FROM selected_cities WHERE city_name = 'Tokyo'", .Some("Tokyo"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT city_name FROM selected_cities WHERE city_name = 'Tokyo'", 1u64, "Tokyo"),
+        bc_snap_sql(db, "SELECT city_name FROM selected_cities WHERE city_name = 'Tokyo'", 0u64, ""),
+    )
+
+    let prefs_db = "/data/data/com.google.android.deskclock/databases/prefs.db"
+    bc_mk_task(
+        mut out,
+        "clock_09",
+        "Set alarm snooze duration to 10 minutes",
+        .Clock,
+        "medium",
+        pkg,
+        bc_one(
+            "snooze_10",
+            bc_sql_cond(prefs_db, "SELECT key, value FROM prefs WHERE key = 'snooze_duration'", .Some("10"), .Some(1u64)),
+        ),
+        bc_snap_sql(prefs_db, "SELECT key, value FROM prefs WHERE key = 'snooze_duration'", 1u64, "snooze_duration | 10"),
+        bc_snap_sql(prefs_db, "SELECT key, value FROM prefs WHERE key = 'snooze_duration'", 1u64, "snooze_duration | 5"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "clock_10",
+        "Open stopwatch tab and start lap timer",
+        .Clock,
+        "medium",
+        pkg,
+        bc_one(
+            "stopwatch_running",
+            bc_all2(bc_fg(pkg), bc_text("Lap")),
+        ),
+        bc_snap_fg_text(pkg, ["Lap 1 00:04.21"]),
+        CorpusEvalSnapshot {},
+    )
+}
+
+priv fn bc_push_calendar_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/com.android.providers.calendar/databases/calendar.db"
+    let pkg = "com.google.android.calendar"
+    let ev_uri = "content://com.android.calendar/events"
+
+    bc_mk_task(
+        mut out,
+        "calendar_01",
+        "Create 1-on-1 sync event tomorrow at 10:00",
+        .Calendar,
+        "easy",
+        pkg,
+        bc_one(
+            "event_created",
+            bc_cp_cond(ev_uri, ["title", "eventLocation"], .Some("title='1-on-1 Sync'"), .Some("1-on-1 Sync"), .Some(1u64)),
+        ),
+        bc_snap_cp(ev_uri, ["title", "eventLocation"], .Some("title='1-on-1 Sync'"), ["Row: 0 title=1-on-1 Sync, eventLocation=Room B"]),
+        bc_snap_cp(ev_uri, ["title", "eventLocation"], .Some("title='1-on-1 Sync'"), []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_02",
+        "Schedule dentist appointment at Seoul Dental Clinic",
+        .Calendar,
+        "easy",
+        pkg,
+        bc_one(
+            "dentist_loc",
+            bc_cp_cond(ev_uri, ["title", "eventLocation"], .Some("title='Dentist'"), .Some("Seoul Dental Clinic"), .Some(1u64)),
+        ),
+        bc_snap_cp(ev_uri, ["title", "eventLocation"], .Some("title='Dentist'"), ["Row: 0 title=Dentist, eventLocation=Seoul Dental Clinic"]),
+        bc_snap_cp(ev_uri, ["title", "eventLocation"], .Some("title='Dentist'"), ["Row: 0 title=Dentist, eventLocation="]),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_03",
+        "Add all-day Team Offsite holiday event",
+        .Calendar,
+        "medium",
+        pkg,
+        bc_one(
+            "all_day",
+            bc_sql_cond(db, "SELECT title, allDay FROM Events WHERE title = 'Team Offsite' AND allDay = '1'", .Some("Team Offsite"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, allDay FROM Events WHERE title = 'Team Offsite' AND allDay = '1'", 1u64, "Team Offsite | 1"),
+        bc_snap_sql(db, "SELECT title, allDay FROM Events WHERE title = 'Team Offsite' AND allDay = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_04",
+        "Set 15-minute popup reminder on Design Review",
+        .Calendar,
+        "medium",
+        pkg,
+        bc_one(
+            "reminder_15",
+            bc_cp_cond("content://com.android.calendar/reminders", ["minutes", "method"], .Some("minutes=15"), .Some("15"), .Some(1u64)),
+        ),
+        bc_snap_cp("content://com.android.calendar/reminders", ["minutes", "method"], .Some("minutes=15"), ["Row: 0 minutes=15, method=1"]),
+        bc_snap_cp("content://com.android.calendar/reminders", ["minutes", "method"], .Some("minutes=15"), []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_05",
+        "Move Sprint Demo to Room 402",
+        .Calendar,
+        "medium",
+        pkg,
+        bc_one(
+            "room_updated",
+            bc_sql_cond(db, "SELECT title, eventLocation FROM Events WHERE title = 'Sprint Demo'", .Some("Room 402"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, eventLocation FROM Events WHERE title = 'Sprint Demo'", 1u64, "Sprint Demo | Room 402"),
+        bc_snap_sql(db, "SELECT title, eventLocation FROM Events WHERE title = 'Sprint Demo'", 1u64, "Sprint Demo | Room 101"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_06",
+        "Delete canceled Lunch Catchup event",
+        .Calendar,
+        "easy",
+        pkg,
+        bc_one(
+            "canceled_deleted",
+            bc_sql_cond(db, "SELECT title FROM Events WHERE title = 'Lunch Catchup' AND deleted = '0'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT title FROM Events WHERE title = 'Lunch Catchup' AND deleted = '0'", 0u64, ""),
+        bc_snap_sql(db, "SELECT title FROM Events WHERE title = 'Lunch Catchup' AND deleted = '0'", 1u64, "Lunch Catchup"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_07",
+        "Invite alex@example.org to Architecture Review",
+        .Calendar,
+        "medium",
+        pkg,
+        bc_one(
+            "attendee_added",
+            bc_cp_cond("content://com.android.calendar/attendees", ["attendeeEmail"], .Some("attendeeEmail='alex@example.org'"), .Some("alex@example.org"), .Some(1u64)),
+        ),
+        bc_snap_cp("content://com.android.calendar/attendees", ["attendeeEmail"], .Some("attendeeEmail='alex@example.org'"), ["Row: 0 attendeeEmail=alex@example.org"]),
+        bc_snap_cp("content://com.android.calendar/attendees", ["attendeeEmail"], .Some("attendeeEmail='alex@example.org'"), []),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_08",
+        "Create recurring weekly Piano Lesson event",
+        .Calendar,
+        "hard",
+        pkg,
+        bc_one(
+            "weekly_rrule",
+            bc_sql_cond(db, "SELECT title, rrule FROM Events WHERE title = 'Piano Lesson'", .Some("FREQ=WEEKLY"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, rrule FROM Events WHERE title = 'Piano Lesson'", 1u64, "Piano Lesson | FREQ=WEEKLY;BYDAY=SA"),
+        bc_snap_sql(db, "SELECT title, rrule FROM Events WHERE title = 'Piano Lesson'", 1u64, "Piano Lesson | "),
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_09",
+        "Switch calendar display to Schedule agenda view",
+        .Calendar,
+        "easy",
+        pkg,
+        bc_one(
+            "agenda_view",
+            bc_all2(bc_fg(pkg), bc_text("Schedule")),
+        ),
+        bc_snap_fg_text(pkg, ["Schedule"]),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "calendar_10",
+        "Export weekly schedule ICS file to Downloads",
+        .Calendar,
+        "hard",
+        pkg,
+        bc_one(
+            "ics_export",
+            bc_file_cond("/sdcard/Download/week_schedule.ics", .Some("BEGIN:VCALENDAR"), .Some(64u64), .None),
+        ),
+        bc_snap_file("/sdcard/Download/week_schedule.ics", 180u64, "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR", ""),
+        bc_snap_missing_file("/sdcard/Download/week_schedule.ics"),
+    )
+}
+
+priv fn bc_push_notes_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/com.simplemobiletools.notes.pro/databases/notes.db"
+    let pkg = "com.simplemobiletools.notes.pro"
+
+    bc_mk_task(
+        mut out,
+        "notes_01",
+        "Create Grocery List note with Milk and Eggs",
+        .Notes,
+        "easy",
+        pkg,
+        bc_one(
+            "grocery_note",
+            bc_sql_cond(db, "SELECT title, value FROM notes WHERE title = 'Grocery List'", .Some("Eggs"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, value FROM notes WHERE title = 'Grocery List'", 1u64, "Grocery List | Milk, Eggs"),
+        bc_snap_sql(db, "SELECT title, value FROM notes WHERE title = 'Grocery List'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_02",
+        "Append Passport to Packing Checklist note",
+        .Notes,
+        "easy",
+        pkg,
+        bc_one(
+            "packing_item",
+            bc_sql_cond(db, "SELECT title, value FROM notes WHERE title = 'Packing Checklist'", .Some("Passport"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, value FROM notes WHERE title = 'Packing Checklist'", 1u64, "Packing Checklist | Charger\nPassport"),
+        bc_snap_sql(db, "SELECT title, value FROM notes WHERE title = 'Packing Checklist'", 1u64, "Packing Checklist | Charger"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_03",
+        "Pin Travel Itinerary note to top",
+        .Notes,
+        "easy",
+        pkg,
+        bc_one(
+            "pinned_note",
+            bc_sql_cond(db, "SELECT title, is_pinned FROM notes WHERE title = 'Travel Itinerary' AND is_pinned = '1'", .Some("Travel Itinerary"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, is_pinned FROM notes WHERE title = 'Travel Itinerary' AND is_pinned = '1'", 1u64, "Travel Itinerary | 1"),
+        bc_snap_sql(db, "SELECT title, is_pinned FROM notes WHERE title = 'Travel Itinerary' AND is_pinned = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_04",
+        "Archive completed Q3 Retro note",
+        .Notes,
+        "medium",
+        pkg,
+        bc_one(
+            "archived_note",
+            bc_sql_cond(db, "SELECT title, archived FROM notes WHERE title = 'Q3 Retro' AND archived = '1'", .Some("Q3 Retro"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, archived FROM notes WHERE title = 'Q3 Retro' AND archived = '1'", 1u64, "Q3 Retro | 1"),
+        bc_snap_sql(db, "SELECT title, archived FROM notes WHERE title = 'Q3 Retro' AND archived = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_05",
+        "Delete Scratchpad note",
+        .Notes,
+        "easy",
+        pkg,
+        bc_one(
+            "scratchpad_deleted",
+            bc_sql_cond(db, "SELECT title FROM notes WHERE title = 'Scratchpad'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT title FROM notes WHERE title = 'Scratchpad'", 0u64, ""),
+        bc_snap_sql(db, "SELECT title FROM notes WHERE title = 'Scratchpad'", 1u64, "Scratchpad"),
+    )
+
+    let joplin_db = "/data/data/net.cozic.joplin/databases/joplin.sqlite"
+    bc_mk_task(
+        mut out,
+        "notes_06",
+        "Tag Architecture note with rust-core",
+        .Notes,
+        "medium",
+        "net.cozic.joplin",
+        bc_one(
+            "tag_attached",
+            bc_sql_cond(joplin_db, "SELECT note_title, tag_title FROM note_tags WHERE note_title = 'Architecture'", .Some("rust-core"), .Some(1u64)),
+        ),
+        bc_snap_sql(joplin_db, "SELECT note_title, tag_title FROM note_tags WHERE note_title = 'Architecture'", 1u64, "Architecture | rust-core"),
+        bc_snap_sql(joplin_db, "SELECT note_title, tag_title FROM note_tags WHERE note_title = 'Architecture'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_07",
+        "Export Architecture note to Documents markdown",
+        .Notes,
+        "medium",
+        pkg,
+        bc_one(
+            "md_exported",
+            bc_file_cond("/sdcard/Documents/notes/architecture.md", .Some("# Architecture"), .Some(32u64), .None),
+        ),
+        bc_snap_file("/sdcard/Documents/notes/architecture.md", 128u64, "# Architecture\nFive pure-Rust crates.", ""),
+        bc_snap_missing_file("/sdcard/Documents/notes/architecture.md"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_08",
+        "Search and open Release Checklist in Notes",
+        .Notes,
+        "easy",
+        pkg,
+        bc_one(
+            "search_open",
+            bc_all2(bc_fg(pkg), bc_text("Release Checklist")),
+        ),
+        bc_snap_fg_text(pkg, ["Release Checklist"]),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_09",
+        "Check off 2 completed items in Sprint Checklist",
+        .Notes,
+        "medium",
+        pkg,
+        bc_one(
+            "checked_items",
+            bc_sql_cond(db, "SELECT title, checked_count FROM checklists WHERE title = 'Sprint Checklist'", .Some("2"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, checked_count FROM checklists WHERE title = 'Sprint Checklist'", 1u64, "Sprint Checklist | 2"),
+        bc_snap_sql(db, "SELECT title, checked_count FROM checklists WHERE title = 'Sprint Checklist'", 1u64, "Sprint Checklist | 0"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "notes_10",
+        "Close sensitive API draft note so title is off-screen",
+        .Notes,
+        "medium",
+        pkg,
+        bc_one(
+            "draft_hidden",
+            bc_all2(bc_text_gone("Private Draft"), bc_fg(pkg)),
+        ),
+        bc_snap_fg_text(pkg, ["All Notes"]),
+        bc_snap_fg_text(pkg, ["Private Draft"]),
+    )
+}
+
+priv fn bc_push_files_tasks(mut out: Vec<CorpusTask>) {
+    let pkg = "com.google.android.documentsui"
+
+    bc_mk_task(
+        mut out,
+        "files_01",
+        "Create folder placeholder /sdcard/Documents/Receipts2026/.keep",
+        .Files,
+        "easy",
+        pkg,
+        bc_one(
+            "folder_keep",
+            bc_file_cond("/sdcard/Documents/Receipts2026/.keep", .None, .Some(0u64), .None),
+        ),
+        bc_snap_file("/sdcard/Documents/Receipts2026/.keep", 0u64, "", ""),
+        bc_snap_missing_file("/sdcard/Documents/Receipts2026/.keep"),
+    )
+
+    let f02_pass = bc_snap_file("/sdcard/Download/final_report.txt", 42u64, "Q4 Summary", "")
+    f02_pass.device_files.push(("/sdcard/Download/draft.txt", false, 0u64, "", ""))
+    bc_mk_task(
+        mut out,
+        "files_02",
+        "Rename draft.txt to final_report.txt in Download",
+        .Files,
+        "medium",
+        pkg,
+        bc_one(
+            "renamed_file",
+            bc_all2(
+                bc_file_cond("/sdcard/Download/final_report.txt", .Some("Q4 Summary"), .Some(10u64), .None),
+                bc_not(bc_file_cond("/sdcard/Download/draft.txt", .None, .None, .None)),
+            ),
+        ),
+        move f02_pass,
+        bc_snap_file("/sdcard/Download/draft.txt", 42u64, "Q4 Summary", ""),
+    )
+
+    let f03_pass = bc_snap_file("/sdcard/Pictures/Trip/cover.jpg", 2048u64, "", "")
+    f03_pass.device_files.push(("/sdcard/Download/cover.jpg", false, 0u64, "", ""))
+    bc_mk_task(
+        mut out,
+        "files_03",
+        "Move cover.jpg from Download to Pictures/Trip",
+        .Files,
+        "medium",
+        pkg,
+        bc_one(
+            "moved_photo",
+            bc_all2(
+                bc_file_cond("/sdcard/Pictures/Trip/cover.jpg", .None, .Some(512u64), .None),
+                bc_not(bc_file_cond("/sdcard/Download/cover.jpg", .None, .None, .None)),
+            ),
+        ),
+        move f03_pass,
+        bc_snap_file("/sdcard/Download/cover.jpg", 2048u64, "", ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_04",
+        "Delete temporary file /sdcard/Download/debug_tmp.log",
+        .Files,
+        "easy",
+        pkg,
+        bc_one(
+            "tmp_deleted",
+            bc_not(bc_file_cond("/sdcard/Download/debug_tmp.log", .None, .None, .None)),
+        ),
+        bc_snap_missing_file("/sdcard/Download/debug_tmp.log"),
+        bc_snap_file("/sdcard/Download/debug_tmp.log", 128u64, "debug line", ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_05",
+        "Compress docs into /sdcard/Download/bundle.zip (>= 256B)",
+        .Files,
+        "medium",
+        pkg,
+        bc_one(
+            "zip_exists",
+            bc_file_cond("/sdcard/Download/bundle.zip", .None, .Some(256u64), .None),
+        ),
+        bc_snap_file("/sdcard/Download/bundle.zip", 1024u64, "", ""),
+        bc_snap_file("/sdcard/Download/bundle.zip", 16u64, "", ""),
+    )
+
+    let empty_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    bc_mk_task(
+        mut out,
+        "files_06",
+        "Verify backup.json SHA-256 integrity after copy",
+        .Files,
+        "hard",
+        pkg,
+        bc_one(
+            "sha_match",
+            bc_file_cond("/sdcard/Documents/backup.json", .None, .Some(12u64), .Some(empty_sha.clone())),
+        ),
+        bc_snap_file("/sdcard/Documents/backup.json", 64u64, "", empty_sha),
+        bc_snap_file("/sdcard/Documents/backup.json", 64u64, "", "0000"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_07",
+        "Extract expenses.csv into Documents with CSV header",
+        .Files,
+        "medium",
+        pkg,
+        bc_one(
+            "csv_header",
+            bc_file_cond("/sdcard/Documents/expenses.csv", .Some("category,amount"), .Some(16u64), .None),
+        ),
+        bc_snap_file("/sdcard/Documents/expenses.csv", 120u64, "category,amount\nCoffee,4.50", ""),
+        bc_snap_missing_file("/sdcard/Documents/expenses.csv"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_08",
+        "Star quarterly_deck.pdf in Files app",
+        .Files,
+        "easy",
+        pkg,
+        bc_one(
+            "starred_ui",
+            bc_all3(bc_fg(pkg), bc_text("Starred"), bc_text("quarterly_deck.pdf")),
+        ),
+        bc_snap_fg_text(pkg, ["Starred", "quarterly_deck.pdf"]),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_09",
+        "Remove stale staging file /sdcard/Download/staging.part",
+        .Files,
+        "easy",
+        pkg,
+        bc_one(
+            "staging_removed",
+            bc_not(bc_file_cond("/sdcard/Download/staging.part", .None, .None, .None)),
+        ),
+        bc_snap_missing_file("/sdcard/Download/staging.part"),
+        bc_snap_file("/sdcard/Download/staging.part", 500u64, "", ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "files_10",
+        "Open Downloads directory sorted by Largest first",
+        .Files,
+        "easy",
+        pkg,
+        bc_one(
+            "sorted_largest",
+            bc_all2(bc_fg(pkg), bc_text("Largest first")),
+        ),
+        bc_snap_fg_text(pkg, ["Largest first"]),
+        CorpusEvalSnapshot {},
+    )
+}
+
+priv fn bc_push_settings_case(
+    mut out: Vec<CorpusTask>,
+    id: str,
+    name: str,
+    ns: str,
+    key: str,
+    want: str,
+    bad: str,
+) {
+    bc_mk_task(
+        mut out,
+        id,
+        name,
+        .Settings,
+        "easy",
+        "com.android.settings",
+        bc_one("setting_val", bc_setting_cond(ns, key, want)),
+        bc_snap_setting(ns, key, want),
+        bc_snap_setting(ns, key, bad),
+    )
+}
+
+priv fn bc_push_settings_tasks(mut out: Vec<CorpusTask>) {
+    bc_push_settings_case(mut out, "settings_01", "Enable system-wide Dark theme", "secure", "ui_night_mode", "2", "1")
+    bc_push_settings_case(mut out, "settings_02", "Set display sleep timeout to 120 seconds", "system", "screen_off_timeout", "120000", "30000")
+    bc_push_settings_case(mut out, "settings_03", "Enable Do Not Disturb priority mode", "global", "zen_mode", "1", "0")
+    bc_push_settings_case(mut out, "settings_04", "Disable auto-rotate screen orientation", "system", "accelerometer_rotation", "0", "1")
+    bc_push_settings_case(mut out, "settings_05", "Increase display font scale to 1.15", "system", "font_scale", "1.15", "1.0")
+    bc_push_settings_case(mut out, "settings_06", "Enable Battery Saver mode", "global", "low_power", "1", "0")
+    bc_push_settings_case(mut out, "settings_07", "Disable always-on Wi-Fi background scanning", "global", "wifi_scan_always_enabled", "0", "1")
+    bc_push_settings_case(mut out, "settings_08", "Enable developer option Show taps", "system", "show_touches", "1", "0")
+    bc_push_settings_case(mut out, "settings_09", "Set window animation scale to 0.5x", "global", "window_animation_scale", "0.5", "1.0")
+    bc_push_settings_case(mut out, "settings_10", "Disable Bluetooth radio cleanly", "global", "bluetooth_on", "0", "1")
+}
+
+priv fn bc_push_messaging_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/org.thoughtcrime.securesms/databases/messages_bench.db"
+    let pkg = "org.thoughtcrime.securesms"
+
+    bc_mk_task(
+        mut out,
+        "messaging_01",
+        "Open Alex thread and compose reply in Signal",
+        .Messaging,
+        "easy",
+        pkg,
+        bc_one(
+            "compose_open",
+            bc_all2(bc_fg(pkg), bc_text("Alex")),
+        ),
+        bc_snap_fg_text(pkg, ["Alex"]),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_02",
+        "Send 'Running 5 min late' message to Alex",
+        .Messaging,
+        "easy",
+        pkg,
+        bc_one(
+            "sent_msg",
+            bc_sql_cond(db, "SELECT recipient, body FROM messages WHERE recipient = 'Alex'", .Some("Running 5 min late"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT recipient, body FROM messages WHERE recipient = 'Alex'", 1u64, "Alex | Running 5 min late"),
+        bc_snap_sql(db, "SELECT recipient, body FROM messages WHERE recipient = 'Alex'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_03",
+        "Mute noisy Project Updates group notifications",
+        .Messaging,
+        "medium",
+        pkg,
+        bc_one(
+            "muted_thread",
+            bc_sql_cond(db, "SELECT title, muted FROM threads WHERE title = 'Project Updates' AND muted = '1'", .Some("Project Updates"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, muted FROM threads WHERE title = 'Project Updates' AND muted = '1'", 1u64, "Project Updates | 1"),
+        bc_snap_sql(db, "SELECT title, muted FROM threads WHERE title = 'Project Updates' AND muted = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_04",
+        "Pin Family chat thread to conversation top",
+        .Messaging,
+        "easy",
+        pkg,
+        bc_one(
+            "pinned_thread",
+            bc_sql_cond(db, "SELECT title, pinned FROM threads WHERE title = 'Family' AND pinned = '1'", .Some("Family"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, pinned FROM threads WHERE title = 'Family' AND pinned = '1'", 1u64, "Family | 1"),
+        bc_snap_sql(db, "SELECT title, pinned FROM threads WHERE title = 'Family' AND pinned = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_05",
+        "Archive Old Promo chat thread",
+        .Messaging,
+        "easy",
+        pkg,
+        bc_one(
+            "archived_thread",
+            bc_sql_cond(db, "SELECT title, archived FROM threads WHERE title = 'Old Promo' AND archived = '1'", .Some("Old Promo"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, archived FROM threads WHERE title = 'Old Promo' AND archived = '1'", 1u64, "Old Promo | 1"),
+        bc_snap_sql(db, "SELECT title, archived FROM threads WHERE title = 'Old Promo' AND archived = '1'", 0u64, ""),
+    )
+
+    let m06_q = "SELECT title, unread_count FROM threads WHERE title = 'Alex'"
+    let m06_fail = bc_snap_sql(db, m06_q, 1u64, "Alex | 1")
+    m06_fail.notifications.push((pkg.clone(), "Alex", "1 unread message"))
+    bc_mk_task(
+        mut out,
+        "messaging_06",
+        "Mark unread message notification as read",
+        .Messaging,
+        "medium",
+        pkg,
+        bc_one(
+            "read_and_cleared",
+            bc_all2(
+                bc_sql_cond(db, m06_q, .Some("0"), .Some(1u64)),
+                bc_not(bc_notif_cond(.Some(pkg.clone()), "(?i)unread")),
+            ),
+        ),
+        bc_snap_sql(db, m06_q, 1u64, "Alex | 0"),
+        move m06_fail,
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_07",
+        "Share meeting address link in Engineering chat",
+        .Messaging,
+        "medium",
+        pkg,
+        bc_one(
+            "link_shared",
+            bc_sql_cond(db, "SELECT thread, body FROM messages WHERE thread = 'Engineering'", .Some("https://maps.example.org/hq"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT thread, body FROM messages WHERE thread = 'Engineering'", 1u64, "Engineering | Meet at https://maps.example.org/hq"),
+        bc_snap_sql(db, "SELECT thread, body FROM messages WHERE thread = 'Engineering'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_08",
+        "Add thumbs-up reaction to latest message",
+        .Messaging,
+        "medium",
+        pkg,
+        bc_one(
+            "reaction_saved",
+            bc_sql_cond(db, "SELECT msg_id, emoji FROM reactions WHERE msg_id = '104'", .Some("thumbs_up"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT msg_id, emoji FROM reactions WHERE msg_id = '104'", 1u64, "104 | thumbs_up"),
+        bc_snap_sql(db, "SELECT msg_id, emoji FROM reactions WHERE msg_id = '104'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_09",
+        "Save received photo attachment to Pictures/Messenger",
+        .Messaging,
+        "medium",
+        pkg,
+        bc_one(
+            "saved_photo",
+            bc_file_cond("/sdcard/Pictures/Messenger/photo_01.jpg", .None, .Some(256u64), .None),
+        ),
+        bc_snap_file("/sdcard/Pictures/Messenger/photo_01.jpg", 4096u64, "", ""),
+        bc_snap_missing_file("/sdcard/Pictures/Messenger/photo_01.jpg"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "messaging_10",
+        "Detect incoming courier notification alert",
+        .Messaging,
+        "easy",
+        pkg,
+        bc_one(
+            "notif_present",
+            bc_notif_cond(.Some(pkg.clone()), "(?i)package delivered"),
+        ),
+        bc_snap_notif(pkg, "Courier Bot", "Package delivered at lobby"),
+        CorpusEvalSnapshot {},
+    )
+}
+
+priv fn bc_push_finance_ledger_tasks(mut out: Vec<CorpusTask>) {
+    // Offline personal expense ledger (`org.totschnig.myexpenses`), NEVER banking/payment apps.
+    let db = "/data/data/org.totschnig.myexpenses/databases/data"
+    let pkg = "org.totschnig.myexpenses"
+
+    bc_mk_task(
+        mut out,
+        "finance_01",
+        "Log 14.50 coffee expense in local MyExpenses ledger",
+        .FinanceLedger,
+        "easy",
+        pkg,
+        bc_one(
+            "coffee_tx",
+            bc_sql_cond(db, "SELECT payee, amount, category FROM transactions WHERE payee = 'Roastery'", .Some("14.50"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT payee, amount, category FROM transactions WHERE payee = 'Roastery'", 1u64, "Roastery | 14.50 | Dining"),
+        bc_snap_sql(db, "SELECT payee, amount, category FROM transactions WHERE payee = 'Roastery'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_02",
+        "Log 82.00 grocery receipt under Groceries category",
+        .FinanceLedger,
+        "easy",
+        pkg,
+        bc_one(
+            "grocery_tx",
+            bc_sql_cond(db, "SELECT category, amount FROM transactions WHERE category = 'Groceries'", .Some("82.00"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT category, amount FROM transactions WHERE category = 'Groceries'", 1u64, "Groceries | 82.00"),
+        bc_snap_sql(db, "SELECT category, amount FROM transactions WHERE category = 'Groceries'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_03",
+        "Record monthly salary income entry in offline ledger",
+        .FinanceLedger,
+        "easy",
+        pkg,
+        bc_one(
+            "salary_entry",
+            bc_sql_cond(db, "SELECT kind, amount FROM transactions WHERE kind = 'income'", .Some("2400.00"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT kind, amount FROM transactions WHERE kind = 'income'", 1u64, "income | 2400.00"),
+        bc_snap_sql(db, "SELECT kind, amount FROM transactions WHERE kind = 'income'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_04",
+        "Create Travel budget envelope capped at 500",
+        .FinanceLedger,
+        "medium",
+        pkg,
+        bc_one(
+            "travel_budget",
+            bc_sql_cond(db, "SELECT title, budget_limit FROM budgets WHERE title = 'Travel'", .Some("500"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, budget_limit FROM budgets WHERE title = 'Travel'", 1u64, "Travel | 500"),
+        bc_snap_sql(db, "SELECT title, budget_limit FROM budgets WHERE title = 'Travel'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_05",
+        "Split dinner entry into Food and Beverages rows",
+        .FinanceLedger,
+        "hard",
+        pkg,
+        bc_one(
+            "split_rows",
+            bc_sql_cond(db, "SELECT parent_id, category FROM split_parts WHERE parent_id = '77'", .None, .Some(2u64)),
+        ),
+        bc_snap_sql(db, "SELECT parent_id, category FROM split_parts WHERE parent_id = '77'", 2u64, "77 | Food\n77 | Beverages"),
+        bc_snap_sql(db, "SELECT parent_id, category FROM split_parts WHERE parent_id = '77'", 1u64, "77 | Food"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_06",
+        "Tag team lunch transaction as Reimbursable",
+        .FinanceLedger,
+        "medium",
+        pkg,
+        bc_one(
+            "tag_reimbursable",
+            bc_sql_cond(db, "SELECT tx_id, tag FROM tx_tags WHERE tx_id = '88'", .Some("Reimbursable"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT tx_id, tag FROM tx_tags WHERE tx_id = '88'", 1u64, "88 | Reimbursable"),
+        bc_snap_sql(db, "SELECT tx_id, tag FROM tx_tags WHERE tx_id = '88'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_07",
+        "Delete duplicate test ledger transaction",
+        .FinanceLedger,
+        "easy",
+        pkg,
+        bc_one(
+            "dup_removed",
+            bc_sql_cond(db, "SELECT payee FROM transactions WHERE payee = 'DUP_TEST'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT payee FROM transactions WHERE payee = 'DUP_TEST'", 0u64, ""),
+        bc_snap_sql(db, "SELECT payee FROM transactions WHERE payee = 'DUP_TEST'", 1u64, "DUP_TEST"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_08",
+        "Export monthly ledger CSV to Downloads",
+        .FinanceLedger,
+        "medium",
+        pkg,
+        bc_one(
+            "csv_exported",
+            bc_file_cond("/sdcard/Download/myexpenses_2026_12.csv", .Some("Roastery"), .Some(24u64), .None),
+        ),
+        bc_snap_file("/sdcard/Download/myexpenses_2026_12.csv", 128u64, "Payee,Amount\nRoastery,14.50", ""),
+        bc_snap_missing_file("/sdcard/Download/myexpenses_2026_12.csv"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_09",
+        "Mark ledger month reconciled",
+        .FinanceLedger,
+        "medium",
+        pkg,
+        bc_one(
+            "reconciled_flag",
+            bc_sql_cond(db, "SELECT month, reconciled FROM ledger_months WHERE month = '2026-12' AND reconciled = '1'", .Some("2026-12"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT month, reconciled FROM ledger_months WHERE month = '2026-12' AND reconciled = '1'", 1u64, "2026-12 | 1"),
+        bc_snap_sql(db, "SELECT month, reconciled FROM ledger_months WHERE month = '2026-12' AND reconciled = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "finance_10",
+        "Set offline ledger display currency to KRW",
+        .FinanceLedger,
+        "easy",
+        pkg,
+        bc_one(
+            "currency_krw",
+            bc_sql_cond(db, "SELECT key, value FROM ledger_settings WHERE key = 'currency'", .Some("KRW"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT key, value FROM ledger_settings WHERE key = 'currency'", 1u64, "currency | KRW"),
+        bc_snap_sql(db, "SELECT key, value FROM ledger_settings WHERE key = 'currency'", 1u64, "currency | USD"),
+    )
+}
+
+priv fn bc_push_recipes_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/com.broccoli.recipes/databases/recipes.db"
+    let pkg = "com.broccoli.recipes"
+
+    bc_mk_task(
+        mut out,
+        "recipes_01",
+        "Create Kimchi Fried Rice recipe entry",
+        .Recipes,
+        "easy",
+        pkg,
+        bc_one(
+            "recipe_created",
+            bc_sql_cond(db, "SELECT title, prep_mins FROM recipes WHERE title = 'Kimchi Fried Rice'", .Some("15"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, prep_mins FROM recipes WHERE title = 'Kimchi Fried Rice'", 1u64, "Kimchi Fried Rice | 15"),
+        bc_snap_sql(db, "SELECT title, prep_mins FROM recipes WHERE title = 'Kimchi Fried Rice'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_02",
+        "Bookmark Tomato Pasta recipe as favorite",
+        .Recipes,
+        "easy",
+        pkg,
+        bc_one(
+            "fav_recipe",
+            bc_sql_cond(db, "SELECT title, favorite FROM recipes WHERE title = 'Tomato Pasta' AND favorite = '1'", .Some("Tomato Pasta"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, favorite FROM recipes WHERE title = 'Tomato Pasta' AND favorite = '1'", 1u64, "Tomato Pasta | 1"),
+        bc_snap_sql(db, "SELECT title, favorite FROM recipes WHERE title = 'Tomato Pasta' AND favorite = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_03",
+        "Scale Pancake recipe servings from 2 to 4",
+        .Recipes,
+        "medium",
+        pkg,
+        bc_one(
+            "servings_4",
+            bc_sql_cond(db, "SELECT title, servings FROM recipes WHERE title = 'Pancakes'", .Some("4"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, servings FROM recipes WHERE title = 'Pancakes'", 1u64, "Pancakes | 4"),
+        bc_snap_sql(db, "SELECT title, servings FROM recipes WHERE title = 'Pancakes'", 1u64, "Pancakes | 2"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_04",
+        "Add Gochujang 2 tbsp to Bibimbap ingredients",
+        .Recipes,
+        "medium",
+        pkg,
+        bc_one(
+            "ingredient_added",
+            bc_sql_cond(db, "SELECT recipe_title, ingredient FROM ingredients WHERE recipe_title = 'Bibimbap'", .Some("Gochujang 2 tbsp"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT recipe_title, ingredient FROM ingredients WHERE recipe_title = 'Bibimbap'", 1u64, "Bibimbap | Gochujang 2 tbsp"),
+        bc_snap_sql(db, "SELECT recipe_title, ingredient FROM ingredients WHERE recipe_title = 'Bibimbap'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_05",
+        "Filter recipe catalog by Vegan category",
+        .Recipes,
+        "easy",
+        pkg,
+        bc_one(
+            "vegan_filter",
+            bc_all2(bc_fg(pkg), bc_text("Vegan")),
+        ),
+        bc_snap_fg_text(pkg, ["Category: Vegan"]),
+        CorpusEvalSnapshot {},
+    )
+
+    let grocery_db = "/data/data/com.broccoli.recipes/databases/grocery.db"
+    bc_mk_task(
+        mut out,
+        "recipes_06",
+        "Send Miso Soup ingredients to recipe grocery list",
+        .Recipes,
+        "medium",
+        pkg,
+        bc_one(
+            "grocery_sync",
+            bc_sql_cond(grocery_db, "SELECT source_recipe, item FROM grocery WHERE source_recipe = 'Miso Soup'", .Some("Tofu"), .Some(1u64)),
+        ),
+        bc_snap_sql(grocery_db, "SELECT source_recipe, item FROM grocery WHERE source_recipe = 'Miso Soup'", 1u64, "Miso Soup | Tofu"),
+        bc_snap_sql(grocery_db, "SELECT source_recipe, item FROM grocery WHERE source_recipe = 'Miso Soup'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_07",
+        "Export Kimchi Fried Rice recipe text to Downloads",
+        .Recipes,
+        "medium",
+        pkg,
+        bc_one(
+            "recipe_txt",
+            bc_file_cond("/sdcard/Download/kimchi_fried_rice.txt", .Some("Kimchi"), .Some(20u64), .None),
+        ),
+        bc_snap_file("/sdcard/Download/kimchi_fried_rice.txt", 90u64, "Title: Kimchi Fried Rice\nStep 1: Chop Kimchi", ""),
+        bc_snap_missing_file("/sdcard/Download/kimchi_fried_rice.txt"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_08",
+        "Remove expired Monday meal-plan slot",
+        .Recipes,
+        "easy",
+        pkg,
+        bc_one(
+            "slot_removed",
+            bc_sql_cond(db, "SELECT day_slot FROM meal_plan WHERE day_slot = 'OldMonday'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT day_slot FROM meal_plan WHERE day_slot = 'OldMonday'", 0u64, ""),
+        bc_snap_sql(db, "SELECT day_slot FROM meal_plan WHERE day_slot = 'OldMonday'", 1u64, "OldMonday"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "recipes_09",
+        "Start baking step timer notification in Recipes",
+        .Recipes,
+        "medium",
+        pkg,
+        bc_one(
+            "bake_timer",
+            bc_notif_cond(.Some(pkg.clone()), "(?i)bake.*timer"),
+        ),
+        bc_snap_notif(pkg, "Bake Timer", "20:00 remaining"),
+        CorpusEvalSnapshot {},
+    )
+}
+
+priv fn bc_push_media_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/org.videolan.vlc/databases/vlc_media.db"
+    let pkg = "org.videolan.vlc"
+
+    bc_mk_task(
+        mut out,
+        "media_01",
+        "Create Focus Beats playlist in VLC",
+        .Media,
+        "easy",
+        pkg,
+        bc_one(
+            "playlist_created",
+            bc_sql_cond(db, "SELECT name, track_count FROM playlists WHERE name = 'Focus Beats'", .Some("Focus Beats"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT name, track_count FROM playlists WHERE name = 'Focus Beats'", 1u64, "Focus Beats | 3"),
+        bc_snap_sql(db, "SELECT name, track_count FROM playlists WHERE name = 'Focus Beats'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_02",
+        "Favorite Lo-Fi Horizon audio track",
+        .Media,
+        "easy",
+        pkg,
+        bc_one(
+            "fav_track",
+            bc_sql_cond(db, "SELECT title, is_favorite FROM media WHERE title = 'Lo-Fi Horizon' AND is_favorite = '1'", .Some("Lo-Fi Horizon"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, is_favorite FROM media WHERE title = 'Lo-Fi Horizon' AND is_favorite = '1'", 1u64, "Lo-Fi Horizon | 1"),
+        bc_snap_sql(db, "SELECT title, is_favorite FROM media WHERE title = 'Lo-Fi Horizon' AND is_favorite = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_03",
+        "Enable Repeat One playback mode in VLC",
+        .Media,
+        "easy",
+        pkg,
+        bc_one(
+            "repeat_one",
+            bc_all2(bc_fg(pkg), bc_text("Repeat One")),
+        ),
+        bc_snap_fg_text(pkg, ["Repeat One"]),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_04",
+        "Save recorded voice clip WAV to Music/Recordings",
+        .Media,
+        "medium",
+        "com.dimowner.audiorecorder",
+        bc_one(
+            "wav_saved",
+            bc_file_cond("/sdcard/Music/Recordings/standup_clip.wav", .Some("RIFF"), .Some(128u64), .None),
+        ),
+        bc_snap_file("/sdcard/Music/Recordings/standup_clip.wav", 4096u64, "RIFF....WAVE", ""),
+        bc_snap_missing_file("/sdcard/Music/Recordings/standup_clip.wav"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_05",
+        "Save album cover PNG thumbnail to Pictures/Covers",
+        .Media,
+        "easy",
+        pkg,
+        bc_one(
+            "cover_png",
+            bc_file_cond("/sdcard/Pictures/Covers/cover.png", .None, .Some(64u64), .None),
+        ),
+        bc_snap_file("/sdcard/Pictures/Covers/cover.png", 1024u64, "", ""),
+        bc_snap_missing_file("/sdcard/Pictures/Covers/cover.png"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_06",
+        "Set speaker media playback volume to 8",
+        .Media,
+        "easy",
+        "com.android.settings",
+        bc_one(
+            "volume_8",
+            bc_setting_cond("system", "volume_music_speaker", "8"),
+        ),
+        bc_snap_setting("system", "volume_music_speaker", "8"),
+        bc_snap_setting("system", "volume_music_speaker", "2"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_07",
+        "Verify active Now Playing media notification",
+        .Media,
+        "easy",
+        pkg,
+        bc_one(
+            "now_playing",
+            bc_notif_cond(.Some(pkg.clone()), "(?i)lo-fi horizon"),
+        ),
+        bc_snap_notif(pkg, "Lo-Fi Horizon", "Playing"),
+        CorpusEvalSnapshot {},
+    )
+
+    bc_mk_task(
+        mut out,
+        "media_08",
+        "Remove finished episode from VLC playback queue",
+        .Media,
+        "medium",
+        pkg,
+        bc_one(
+            "queue_cleared",
+            bc_sql_cond(db, "SELECT title FROM play_queue WHERE title = 'Episode 01'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT title FROM play_queue WHERE title = 'Episode 01'", 0u64, ""),
+        bc_snap_sql(db, "SELECT title FROM play_queue WHERE title = 'Episode 01'", 1u64, "Episode 01"),
+    )
+
+    let m09_pass = bc_snap_file("/sdcard/Podcasts/rust_talk_ep42.mp3", 8192u64, "", "")
+    let m09_key = bc_content_query_key("content://media/external/audio/media", ["_display_name"], .Some("_display_name='rust_talk_ep42.mp3'"))
+    let m09_rows = bc_clone_str_vec(["Row: 0 _display_name=rust_talk_ep42.mp3"])
+    m09_pass.content_queries.push((move m09_key, move m09_rows))
+    bc_mk_task(
+        mut out,
+        "media_09",
+        "Verify downloaded podcast MP3 >= 1024 bytes in MediaStore",
+        .Media,
+        "hard",
+        "de.danoeh.antennapod",
+        bc_one(
+            "podcast_ready",
+            bc_all2(
+                bc_file_cond("/sdcard/Podcasts/rust_talk_ep42.mp3", .None, .Some(1024u64), .None),
+                bc_cp_cond("content://media/external/audio/media", ["_display_name"], .Some("_display_name='rust_talk_ep42.mp3'"), .Some("rust_talk_ep42.mp3"), .Some(1u64)),
+            ),
+        ),
+        move m09_pass,
+        bc_snap_missing_file("/sdcard/Podcasts/rust_talk_ep42.mp3"),
+    )
+}
+
+priv fn bc_push_tasks_app_tasks(mut out: Vec<CorpusTask>) {
+    let db = "/data/data/org.tasks/databases/tasks.db"
+    let pkg = "org.tasks"
+
+    bc_mk_task(
+        mut out,
+        "tasks_01",
+        "Create high-priority task 'Ship v0.4.0 release'",
+        .Tasks,
+        "easy",
+        pkg,
+        bc_one(
+            "task_created",
+            bc_sql_cond(db, "SELECT title, priority FROM tasks WHERE title = 'Ship v0.4.0 release'", .Some("high"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, priority FROM tasks WHERE title = 'Ship v0.4.0 release'", 1u64, "Ship v0.4.0 release | high"),
+        bc_snap_sql(db, "SELECT title, priority FROM tasks WHERE title = 'Ship v0.4.0 release'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_02",
+        "Set due date 2026-12-09 on 'Submit expense report'",
+        .Tasks,
+        "easy",
+        pkg,
+        bc_one(
+            "due_date_set",
+            bc_sql_cond(db, "SELECT title, due_date FROM tasks WHERE title = 'Submit expense report'", .Some("2026-12-09"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, due_date FROM tasks WHERE title = 'Submit expense report'", 1u64, "Submit expense report | 2026-12-09"),
+        bc_snap_sql(db, "SELECT title, due_date FROM tasks WHERE title = 'Submit expense report'", 1u64, "Submit expense report | "),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_03",
+        "Mark task 'Buy oat milk' completed",
+        .Tasks,
+        "easy",
+        pkg,
+        bc_one(
+            "task_done",
+            bc_sql_cond(db, "SELECT title, completed FROM tasks WHERE title = 'Buy oat milk' AND completed = '1'", .Some("Buy oat milk"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, completed FROM tasks WHERE title = 'Buy oat milk' AND completed = '1'", 1u64, "Buy oat milk | 1"),
+        bc_snap_sql(db, "SELECT title, completed FROM tasks WHERE title = 'Buy oat milk' AND completed = '1'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_04",
+        "Add subtask 'Run clippy 1.100' under Release task",
+        .Tasks,
+        "medium",
+        pkg,
+        bc_one(
+            "subtask_added",
+            bc_sql_cond(db, "SELECT parent_title, title FROM subtasks WHERE parent_title = 'Ship v0.4.0 release'", .Some("Run clippy 1.100"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT parent_title, title FROM subtasks WHERE parent_title = 'Ship v0.4.0 release'", 1u64, "Ship v0.4.0 release | Run clippy 1.100"),
+        bc_snap_sql(db, "SELECT parent_title, title FROM subtasks WHERE parent_title = 'Ship v0.4.0 release'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_05",
+        "Move 'Audit dependencies' task to Engineering list",
+        .Tasks,
+        "medium",
+        pkg,
+        bc_one(
+            "moved_list",
+            bc_sql_cond(db, "SELECT title, list_name FROM tasks WHERE title = 'Audit dependencies'", .Some("Engineering"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, list_name FROM tasks WHERE title = 'Audit dependencies'", 1u64, "Audit dependencies | Engineering"),
+        bc_snap_sql(db, "SELECT title, list_name FROM tasks WHERE title = 'Audit dependencies'", 1u64, "Audit dependencies | Inbox"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_06",
+        "Set weekly recurrence on 'Water indoor plants'",
+        .Tasks,
+        "medium",
+        pkg,
+        bc_one(
+            "recurrence_weekly",
+            bc_sql_cond(db, "SELECT title, recurrence FROM tasks WHERE title = 'Water indoor plants'", .Some("FREQ=WEEKLY"), .Some(1u64)),
+        ),
+        bc_snap_sql(db, "SELECT title, recurrence FROM tasks WHERE title = 'Water indoor plants'", 1u64, "Water indoor plants | FREQ=WEEKLY"),
+        bc_snap_sql(db, "SELECT title, recurrence FROM tasks WHERE title = 'Water indoor plants'", 0u64, ""),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_07",
+        "Delete obsolete 'Old errand' task",
+        .Tasks,
+        "easy",
+        pkg,
+        bc_one(
+            "task_deleted",
+            bc_sql_cond(db, "SELECT title FROM tasks WHERE title = 'Old errand'", .None, .Some(0u64)),
+        ),
+        bc_snap_sql(db, "SELECT title FROM tasks WHERE title = 'Old errand'", 0u64, ""),
+        bc_snap_sql(db, "SELECT title FROM tasks WHERE title = 'Old errand'", 1u64, "Old errand"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_08",
+        "Clear overdue task reminder notification",
+        .Tasks,
+        "easy",
+        pkg,
+        bc_one(
+            "overdue_cleared",
+            bc_not(bc_notif_cond(.Some(pkg.clone()), "(?i)overdue")),
+        ),
+        CorpusEvalSnapshot {},
+        bc_snap_notif(pkg, "Tasks", "1 overdue task"),
+    )
+
+    bc_mk_task(
+        mut out,
+        "tasks_09",
+        "Export Tasks JSON backup to Documents",
+        .Tasks,
+        "medium",
+        pkg,
+        bc_one(
+            "tasks_json",
+            bc_file_cond("/sdcard/Documents/tasks_backup.json", .Some("Ship v0.4.0"), .Some(32u64), .None),
+        ),
+        bc_snap_file("/sdcard/Documents/tasks_backup.json", 120u64, "{\"tasks\":[\"Ship v0.4.0\"]}", ""),
+        bc_snap_missing_file("/sdcard/Documents/tasks_backup.json"),
+    )
+}
+
+priv fn bc_push_cross_app_tasks(mut out: Vec<CorpusTask>) {
+    let alarms_db = "/data/data/com.google.android.deskclock/databases/alarms.db"
+    let notes_db = "/data/data/com.simplemobiletools.notes.pro/databases/notes.db"
+    let tasks_db = "/data/data/org.tasks/databases/tasks.db"
+    let signal_db = "/data/data/org.thoughtcrime.securesms/databases/messages_bench.db"
+    let recipes_db = "/data/data/com.broccoli.recipes/databases/recipes.db"
+
+    let x01_q = "SELECT hour, minutes, enabled FROM alarm_templates WHERE hour = '5' AND minutes = '30' AND enabled = '1'"
+    let x01_pass = bc_snap_sql(alarms_db, x01_q, 1u64, "5 | 30 | 1")
+    let x01_key = bc_content_query_key("content://com.android.calendar/events", ["title"], .Some("title='Early Flight'"))
+    let x01_rows = bc_clone_str_vec(["Row: 0 title=Early Flight"])
+    x01_pass.content_queries.push((move x01_key, move x01_rows))
+    bc_mk_task(
+        mut out,
+        "cross_app_01",
+        "Read Flight check-in from Calendar and set 05:30 Clock alarm",
+        .CrossApp,
+        "hard",
+        "com.google.android.deskclock",
+        bc_one(
+            "calendar_plus_alarm",
+            bc_all2(
+                bc_cp_cond("content://com.android.calendar/events", ["title"], .Some("title='Early Flight'"), .Some("Early Flight"), .Some(1u64)),
+                bc_sql_cond(alarms_db, x01_q, .None, .Some(1u64)),
+            ),
+        ),
+        move x01_pass,
+        bc_snap_cp("content://com.android.calendar/events", ["title"], .Some("title='Early Flight'"), ["Row: 0 title=Early Flight"]),
+    )
+
+    let x02_q = "SELECT title FROM notes WHERE title = 'Weekly Digest'"
+    let x02_pass = bc_snap_sql(notes_db, x02_q, 1u64, "Weekly Digest")
+    x02_pass.device_files.push(("/sdcard/Documents/digest.txt", true, 64u64, "Action items: ship", ""))
+    x02_pass.foreground_package = "com.google.android.documentsui"
+    bc_mk_task(
+        mut out,
+        "cross_app_02",
+        "Copy Note summary to digest.txt and view in Files app",
+        .CrossApp,
+        "hard",
+        "com.google.android.documentsui",
+        bc_one(
+            "note_to_file",
+            bc_all3(
+                bc_sql_cond(notes_db, x02_q, .Some("Weekly Digest"), .Some(1u64)),
+                bc_file_cond("/sdcard/Documents/digest.txt", .Some("Action items"), .Some(16u64), .None),
+                bc_fg("com.google.android.documentsui"),
+            ),
+        ),
+        move x02_pass,
+        bc_snap_missing_file("/sdcard/Documents/digest.txt"),
+    )
+
+    let x03_q = "SELECT title FROM tasks WHERE title = 'File expense report'"
+    let x03_pass = bc_snap_sql(tasks_db, x03_q, 1u64, "File expense report")
+    x03_pass.device_files.push(("/sdcard/Download/nov_expenses.csv", true, 48u64, "total,96.50", ""))
+    bc_mk_task(
+        mut out,
+        "cross_app_03",
+        "Export expense CSV and create 'File expense report' task",
+        .CrossApp,
+        "hard",
+        "org.tasks",
+        bc_one(
+            "csv_plus_task",
+            bc_all2(
+                bc_file_cond("/sdcard/Download/nov_expenses.csv", .Some("96.50"), .Some(16u64), .None),
+                bc_sql_cond(tasks_db, x03_q, .Some("File expense report"), .Some(1u64)),
+            ),
+        ),
+        move x03_pass,
+        bc_snap_missing_file("/sdcard/Download/nov_expenses.csv"),
+    )
+
+    let x04_q = "SELECT recipient, body FROM messages WHERE recipient = 'Maya'"
+    let x04_pass = bc_snap_sql(signal_db, x04_q, 1u64, "Maya | See you at 3")
+    let x04_key = bc_content_query_key("content://com.android.contacts/data/phones", ["display_name"], .Some("display_name='Maya'"))
+    let x04_rows = bc_clone_str_vec(["Row: 0 display_name=Maya"])
+    x04_pass.content_queries.push((move x04_key, move x04_rows))
+    bc_mk_task(
+        mut out,
+        "cross_app_04",
+        "Look up Maya phone in Contacts and send Signal greeting",
+        .CrossApp,
+        "hard",
+        "org.thoughtcrime.securesms",
+        bc_one(
+            "contact_to_signal",
+            bc_all2(
+                bc_cp_cond("content://com.android.contacts/data/phones", ["display_name"], .Some("display_name='Maya'"), .Some("Maya"), .Some(1u64)),
+                bc_sql_cond(signal_db, x04_q, .Some("See you at 3"), .Some(1u64)),
+            ),
+        ),
+        move x04_pass,
+        bc_snap_sql(signal_db, x04_q, 0u64, ""),
+    )
+
+    let x05_pass = bc_snap_setting("global", "zen_mode", "1")
+    x05_pass.notifications.push(("com.google.android.deskclock", "Pomodoro", "24:59 remaining"))
+    bc_mk_task(
+        mut out,
+        "cross_app_05",
+        "Enable Focus DND setting and start 25m Clock Pomodoro timer",
+        .CrossApp,
+        "medium",
+        "com.google.android.deskclock",
+        bc_one(
+            "focus_mode",
+            bc_all2(
+                bc_setting_cond("global", "zen_mode", "1"),
+                bc_notif_cond(.Some("com.google.android.deskclock"), "(?i)2[45]:"),
+            ),
+        ),
+        move x05_pass,
+        bc_snap_setting("global", "zen_mode", "0"),
+    )
+
+    let x06_q = "SELECT title FROM recipes WHERE title = 'Curry'"
+    let x06_pass = bc_snap_sql(recipes_db, x06_q, 1u64, "Curry")
+    x06_pass.device_files.push(("/sdcard/Documents/shopping.txt", true, 32u64, "Coconut Milk\nCarrots", ""))
+    bc_mk_task(
+        mut out,
+        "cross_app_06",
+        "Export Curry recipe ingredients into Documents shopping.txt",
+        .CrossApp,
+        "hard",
+        "com.broccoli.recipes",
+        bc_one(
+            "recipe_to_shopping_txt",
+            bc_all2(
+                bc_sql_cond(recipes_db, x06_q, .Some("Curry"), .Some(1u64)),
+                bc_file_cond("/sdcard/Documents/shopping.txt", .Some("Coconut Milk"), .Some(12u64), .None),
+            ),
+        ),
+        move x06_pass,
+        bc_snap_missing_file("/sdcard/Documents/shopping.txt"),
+    )
+
+    let x07_pass = bc_snap_file("/sdcard/Music/Recordings/interview.wav", 2048u64, "", "")
+    let x07_key = bc_content_query_key("content://media/external/audio/media", ["_display_name"], .Some("_display_name='interview.wav'"))
+    let x07_rows = bc_clone_str_vec(["Row: 0 _display_name=interview.wav"])
+    x07_pass.content_queries.push((move x07_key, move x07_rows))
+    bc_mk_task(
+        mut out,
+        "cross_app_07",
+        "Verify recorded clip WAV saved and indexed in MediaStore",
+        .CrossApp,
+        "hard",
+        "com.dimowner.audiorecorder",
+        bc_one(
+            "recording_indexed",
+            bc_all2(
+                bc_file_cond("/sdcard/Music/Recordings/interview.wav", .None, .Some(256u64), .None),
+                bc_cp_cond("content://media/external/audio/media", ["_display_name"], .Some("_display_name='interview.wav'"), .Some("interview.wav"), .Some(1u64)),
+            ),
+        ),
+        move x07_pass,
+        bc_snap_missing_file("/sdcard/Music/Recordings/interview.wav"),
+    )
+
+    let x08_pass = CorpusEvalSnapshot {}
+    x08_pass.installed_packages.push("org.tasks")
+    x08_pass.installed_packages.push("org.videolan.vlc")
+    let x08_fail = CorpusEvalSnapshot {}
+    x08_fail.installed_packages.push("org.tasks")
+    x08_fail.installed_packages.push("com.unwanted.adware")
+    bc_mk_task(
+        mut out,
+        "cross_app_08",
+        "Verify productivity suite packages installed and unwanted package absent",
+        .CrossApp,
+        "easy",
+        "org.tasks",
+        bc_one(
+            "packages_checked",
+            bc_all3(
+                bc_app_cond("org.tasks", true),
+                bc_app_cond("org.videolan.vlc", true),
+                bc_app_cond("com.unwanted.adware", false),
+            ),
+        ),
+        move x08_pass,
+        move x08_fail,
+    )
+
+    let x09_q = "SELECT title, completed FROM tasks WHERE title = 'Daily Review' AND completed = '1'"
+    let x09_pass = bc_snap_sql(tasks_db, x09_q, 1u64, "Daily Review | 1")
+    x09_pass.settings.push(("global", "bluetooth_on", "0"))
+    x09_pass.settings.push(("secure", "ui_night_mode", "2"))
+    bc_mk_task(
+        mut out,
+        "cross_app_09",
+        "Workday shutdown: Bluetooth off, Dark theme on, Daily Review done",
+        .CrossApp,
+        "hard",
+        "org.tasks",
+        bc_one(
+            "evening_routine",
+            bc_all3(
+                bc_setting_cond("global", "bluetooth_on", "0"),
+                bc_setting_cond("secure", "ui_night_mode", "2"),
+                bc_sql_cond(tasks_db, x09_q, .Some("Daily Review"), .Some(1u64)),
+            ),
+        ),
+        move x09_pass,
+        bc_snap_setting("global", "bluetooth_on", "1"),
+    )
+}
+
+/// Build the full 116-task deterministic Android benchmark corpus across all 12 categories.
+pub fn build_116_task_corpus() -> Vec<CorpusTask> {
+    let out: Vec<CorpusTask> = Vec.with_capacity(116u64)
+    bc_push_contacts_tasks(mut out)
+    bc_push_clock_tasks(mut out)
+    bc_push_calendar_tasks(mut out)
+    bc_push_notes_tasks(mut out)
+    bc_push_files_tasks(mut out)
+    bc_push_settings_tasks(mut out)
+    bc_push_messaging_tasks(mut out)
+    bc_push_finance_ledger_tasks(mut out)
+    bc_push_recipes_tasks(mut out)
+    bc_push_media_tasks(mut out)
+    bc_push_tasks_app_tasks(mut out)
+    bc_push_cross_app_tasks(mut out)
+    out
+}

@@ -1,0 +1,2725 @@
+/// Multilingual (Korean + English) Contextual NER PII detector, WordPiece & XLM-RoBERTa
+/// SentencePiece Unigram tokenizer, BIO tag span decoder / logit post-processor, and
+/// ONNX Runtime (`ner_pii.onnx`) hybrid NER inference pipeline for `aa_core`.
+namespace aa_core;
+
+priv const NER_MODEL_FILENAME: str = "ner_pii.onnx"
+priv const NER_MAX_SEQ_TOKENS: u64 = 512u64
+priv const NER_MAX_ORT_OUT_BYTES: u64 = 4_194_304u64
+priv const NER_ENTITY_PROB_THRESHOLD: f64 = 0.55
+
+// ---------------------------------------------------------------------------
+// Internal Unicode / UTF-8 / normalization helpers (strictly `ner_`-prefixed)
+// ---------------------------------------------------------------------------
+
+priv struct NerNormMap {
+    norm: str
+    starts: Vec<u64>
+    ends: Vec<u64>
+}
+
+priv struct NerWordSpan {
+    word: str
+    start: u64
+    end: u64
+}
+
+priv fn ner_is_zero_width_cp(cp: u32) -> bool {
+    cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0x00ADu32
+        || cp == 0x2060u32
+        || cp == 0xFEFFu32
+}
+
+priv fn ner_normalize_compat_cp(cp: u32) -> u32 {
+    // Fullwidth ASCII U+FF01..=U+FF5E -> ASCII 0x21..=0x7E
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        return cp - 0xFEE0u32
+    }
+    // Ideographic space U+3000 -> ASCII space
+    if cp == 0x3000u32 {
+        return 0x20u32
+    }
+    cp
+}
+
+priv fn ner_utf8_char_len(cp: u32) -> u64 {
+    if cp < 0x80u32 {
+        1u64
+    } else if cp < 0x800u32 {
+        2u64
+    } else if cp < 0x10000u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+priv fn ner_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn ner_is_char_boundary(bs: [u8], at: u64) -> bool {
+    if at == 0u64 || at == bs.len {
+        return true
+    }
+    if at > bs.len {
+        return false
+    }
+    (bs[at] & 0xC0u8) != 0x80u8
+}
+
+priv fn ner_decode_utf8_at(bs: [u8], at: u64) -> (u32, u64) {
+    if at >= bs.len {
+        return (0u32, 0u64)
+    }
+    let b0 = bs[at]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && at + 1u64 < bs.len {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (bs[at + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && at + 2u64 < bs.len {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((bs[at + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bs[at + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && at + 3u64 < bs.len {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((bs[at + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((bs[at + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (bs[at + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+priv fn ner_prev_char_at(bs: [u8], end: u64) -> (u64, u32) {
+    let p = end - 1u64
+    while p > 0u64 && (bs[p] & 0xC0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    let (cp, _) = ner_decode_utf8_at(bs, p)
+    (p, cp)
+}
+
+priv fn ner_slice_str(bs: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= bs.len {
+        return ""
+    }
+    let end = if to <= bs.len { to } else { bs.len }
+    std.text.from_utf8_lossy(bs[from..end])
+}
+
+priv fn ner_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ner_ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ner_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn ner_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ner_is_ascii_alnum(b: u8) -> bool {
+    ner_is_ascii_digit(b) || ner_is_ascii_alpha(b)
+}
+
+priv fn ner_is_word_byte(b: u8) -> bool {
+    ner_is_ascii_alnum(b) || b == '_'
+}
+
+priv fn ner_is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn ner_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn ner_is_unicode_whitespace(cp: u32) -> bool {
+    cp == 0x20u32
+        || cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Du32
+        || cp == 0x0Bu32
+        || cp == 0x0Cu32
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+priv fn ner_is_ascii_punctuation(cp: u32) -> bool {
+    (cp >= 33u32 && cp <= 47u32)
+        || (cp >= 58u32 && cp <= 64u32)
+        || (cp >= 91u32 && cp <= 96u32)
+        || (cp >= 123u32 && cp <= 126u32)
+}
+
+priv fn ner_is_hangul_syllable(cp: u32) -> bool {
+    cp >= 0xAC00u32 && cp <= 0xD7A3u32
+}
+
+priv fn ner_is_cjk_or_hangul(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || (cp >= 0x1100u32 && cp <= 0x11FFu32)
+        || (cp >= 0x3130u32 && cp <= 0x318Fu32)
+        || (cp >= 0x3040u32 && cp <= 0x309Fu32)
+        || (cp >= 0x30A0u32 && cp <= 0x30FFu32)
+}
+
+priv fn ner_is_unicode_alnum(cp: u32) -> bool {
+    if cp < 128u32 {
+        return ner_is_ascii_alnum(cp.to_u8())
+    }
+    if ner_is_cjk_or_hangul(cp) {
+        return true
+    }
+    // Latin-1 / Latin Extended / Greek / Cyrillic / Arabic / Devanagari / Thai letters & digits
+    (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x024Fu32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0900u32 && cp <= 0x097Fu32)
+        || (cp >= 0x0E00u32 && cp <= 0x0E7Fu32)
+}
+
+priv fn ner_is_bert_punctuation(cp: u32) -> bool {
+    ner_is_ascii_punctuation(cp) || (!ner_is_unicode_alnum(cp) && !ner_is_unicode_whitespace(cp))
+}
+
+priv fn ner_count_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _ in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+priv fn ner_has_hangul(s: str) -> bool {
+    for cp in s.chars() {
+        if ner_is_hangul_syllable(cp) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ner_lowercase_cp(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        return cp + 32u32
+    }
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+        return cp + 32u32
+    }
+    cp
+}
+
+priv fn ner_normalize_with_orig_map(input: str) -> NerNormMap {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let starts: Vec<u64> = Vec.with_capacity(input.len())
+    let ends: Vec<u64> = Vec.with_capacity(input.len())
+    let pos: u64 = 0u64
+    for cp in input.chars() {
+        let orig_len = ner_utf8_char_len(cp)
+        let orig_start = pos
+        let orig_end = pos + orig_len
+        pos = orig_end
+        if ner_is_zero_width_cp(cp) {
+            continue
+        }
+        let ncp = ner_normalize_compat_cp(cp)
+        let before = out.len()
+        ner_push_utf8(mut out, ncp)
+        let added = out.len() - before
+        for _ in 0u64..added {
+            starts.push(orig_start)
+            ends.push(orig_end)
+        }
+    }
+    NerNormMap {
+        norm: out.into_str_lossy(),
+        starts: move starts,
+        ends: move ends,
+    }
+}
+
+priv fn ner_map_norm_span(nm: NerNormMap, start: u64, end: u64) -> Option<(u64, u64)> {
+    if start >= end || end > nm.starts.len() {
+        return .None
+    }
+    let orig_start = nm.starts[start]
+    let orig_end = nm.ends[end - 1u64]
+    if orig_start < orig_end {
+        .Some((orig_start, orig_end))
+    } else {
+        .None
+    }
+}
+
+priv fn ner_match_at(bs: [u8], pos: u64, lit: str) -> bool {
+    let lbs: [u8] = lit
+    if pos + lbs.len > bs.len {
+        return false
+    }
+    for k in 0u64..lbs.len {
+        if bs[pos + k] != lbs[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ner_match_ci_at(bs: [u8], pos: u64, lit_lower: str) -> bool {
+    let lbs: [u8] = lit_lower
+    if pos + lbs.len > bs.len {
+        return false
+    }
+    for k in 0u64..lbs.len {
+        let c = bs[pos + k]
+        let cl = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if cl != lbs[k] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ner_skip_horiz_ws(bs: [u8], pos: u64) -> u64 {
+    let p = pos
+    while p < bs.len && ner_is_horiz_ws(bs[p]) {
+        p += 1u64
+    }
+    p
+}
+
+priv fn ner_skip_sep_after_label(bs: [u8], pos: u64) -> u64 {
+    let p = ner_skip_horiz_ws(bs, pos)
+    if p < bs.len && (bs[p] == ':' || bs[p] == '-') {
+        p += 1u64
+    } else if ner_match_at(bs, p, "：") {
+        p += 3u64
+    }
+    ner_skip_horiz_ws(bs, p)
+}
+
+priv fn ner_has_clean_digit_boundaries(bs: [u8], start: u64, end: u64) -> bool {
+    let prev_ok = if start == 0u64 {
+        true
+    } else {
+        !ner_is_ascii_alnum(bs[start - 1u64])
+    }
+    let next_ok = if end >= bs.len {
+        true
+    } else {
+        !ner_is_ascii_alnum(bs[end])
+    }
+    prev_ok && next_ok
+}
+
+priv fn ner_has_clean_trailing_digit_boundary(bs: [u8], end: u64) -> bool {
+    if end >= bs.len {
+        return true
+    }
+    !ner_is_ascii_digit(bs[end])
+}
+
+priv fn ner_is_non_name_placeholder(candidate: str) -> bool {
+    let trimmed = candidate.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let lower = ner_ascii_lower(trimmed)
+    if lower == "none"
+        || lower == "null"
+        || lower == "na"
+        || lower == "n/a"
+        || lower == "unknown"
+        || lower == "enter"
+        || lower == "select"
+        || lower == "required"
+        || lower == "optional"
+        || lower == "name"
+        || lower == "holder"
+        || lower == "recipient"
+        || lower == "account"
+    {
+        return true
+    }
+    trimmed == "입력"
+        || trimmed == "입력하세요"
+        || trimmed == "선택"
+        || trimmed == "선택하세요"
+        || trimmed == "없음"
+        || trimmed == "미정"
+        || trimmed == "미입력"
+        || trimmed == "확인"
+        || trimmed == "이름"
+        || trimmed == "성명"
+        || trimmed == "예금주"
+        || trimmed == "수취인"
+        || trimmed == "받는분"
+        || trimmed == "보내는분"
+        || trimmed == "고객명"
+        || trimmed == "변경"
+        || trimmed == "조회"
+}
+
+priv fn ner_push_unique_span(mut spans: Vec<PiiSpan>, sp: PiiSpan) {
+    for i in 0u64..spans.len() {
+        let ex = spans[i]
+        if ex.start == sp.start && ex.end == sp.end && ex.category == sp.category {
+            return
+        }
+    }
+    spans.push(sp)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multilingual (Korean + English) Contextual NER PII Detector
+// ---------------------------------------------------------------------------
+
+priv fn ner_match_ko_name_trigger(bs: [u8], pos: u64) -> u64 {
+    // Handle whitespace-flexible triggers first: `받는\s*사람`, `받는\s*분`, `보내는\s*분`
+    if ner_match_at(bs, pos, "받는") {
+        let p = pos + 6u64
+        while p < bs.len && ner_is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        if ner_match_at(bs, p, "사람") {
+            return (p + 6u64) - pos
+        }
+        if ner_match_at(bs, p, "분") {
+            return (p + 3u64) - pos
+        }
+    }
+    if ner_match_at(bs, pos, "보내는") {
+        let p = pos + 9u64
+        while p < bs.len && ner_is_ascii_ws(bs[p]) {
+            p += 1u64
+        }
+        if ner_match_at(bs, p, "분") {
+            return (p + 3u64) - pos
+        }
+    }
+    let triggers: [str; 8] = [
+        "수취인",
+        "예금주",
+        "성명",
+        "이름",
+        "고객명",
+        "입금자",
+        "송금인",
+        "가입자",
+    ]
+    for kw in triggers {
+        if ner_match_at(bs, pos, kw) {
+            let kbs: [u8] = kw
+            return kbs.len
+        }
+    }
+    0u64
+}
+
+priv fn ner_scan_korean_names(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let tlen = ner_match_ko_name_trigger(bs, i)
+        if tlen > 0u64 {
+            let p = ner_skip_sep_after_label(bs, i + tlen)
+            let name_start = p
+            let syls: u64 = 0u64
+            while p < n && syls < 5u64 {
+                let (cp, clen) = ner_decode_utf8_at(bs, p)
+                if clen == 0u64 || !ner_is_hangul_syllable(cp) {
+                    break
+                }
+                p += clen
+                syls += 1u64
+            }
+            if syls >= 2u64 && syls <= 5u64 {
+                let val = ner_slice_str(bs, name_start, p)
+                if !ner_is_non_name_placeholder(val) {
+                    if ner_map_norm_span(nm, name_start, p) is .Some(pair) {
+                        let (orig_s, orig_e) = pair
+                        ner_push_unique_span(
+                            mut spans,
+                            PiiSpan {
+                                start: orig_s,
+                                end: orig_e,
+                                category: .PersonName,
+                                priority: 2u8,
+                            },
+                        )
+                    }
+                }
+                i = p
+                continue
+            }
+            i += tlen
+            continue
+        }
+        let (_, step) = ner_decode_utf8_at(bs, i)
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+priv fn ner_match_en_name_trigger(bs: [u8], pos: u64) -> u64 {
+    if pos > 0u64 && ner_is_word_byte(bs[pos - 1u64]) {
+        return 0u64
+    }
+    // Multi-word triggers: `account\s+holder`, `full\s+name`, `customer\s+name`
+    if ner_match_ci_at(bs, pos, "account") {
+        let p = pos + 7u64
+        let ws: u64 = 0u64
+        while p < bs.len && ner_is_ascii_ws(bs[p]) {
+            p += 1u64
+            ws += 1u64
+        }
+        if ws > 0u64 && ner_match_ci_at(bs, p, "holder") {
+            return (p + 6u64) - pos
+        }
+    }
+    if ner_match_ci_at(bs, pos, "full") {
+        let p = pos + 4u64
+        let ws: u64 = 0u64
+        while p < bs.len && ner_is_ascii_ws(bs[p]) {
+            p += 1u64
+            ws += 1u64
+        }
+        if ws > 0u64 && ner_match_ci_at(bs, p, "name") {
+            return (p + 4u64) - pos
+        }
+    }
+    if ner_match_ci_at(bs, pos, "customer") {
+        let p = pos + 8u64
+        let ws: u64 = 0u64
+        while p < bs.len && ner_is_ascii_ws(bs[p]) {
+            p += 1u64
+            ws += 1u64
+        }
+        if ws > 0u64 && ner_match_ci_at(bs, p, "name") {
+            return (p + 4u64) - pos
+        }
+    }
+    let single_triggers: [str; 5] = [
+        "beneficiary",
+        "recipient",
+        "holder",
+        "sender",
+        "payee",
+    ]
+    for kw in single_triggers {
+        if ner_match_ci_at(bs, pos, kw) {
+            let kbs: [u8] = kw
+            return kbs.len
+        }
+    }
+    0u64
+}
+
+priv fn ner_is_en_name_tail_byte(b: u8) -> bool {
+    ner_is_ascii_alpha(b) || b == '.' || b == '\'' || b == '-'
+}
+
+priv fn ner_parse_en_name_word(bs: [u8], pos: u64) -> u64 {
+    if pos >= bs.len || !ner_is_ascii_alpha(bs[pos]) {
+        return 0u64
+    }
+    let p = pos + 1u64
+    let tail: u64 = 0u64
+    while p < bs.len && tail < 24u64 && ner_is_en_name_tail_byte(bs[p]) {
+        p += 1u64
+        tail += 1u64
+    }
+    if tail < 1u64 {
+        return 0u64
+    }
+    p - pos
+}
+
+priv fn ner_scan_english_names(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let tlen = ner_match_en_name_trigger(bs, i)
+        if tlen > 0u64 {
+            let after_kw = i + tlen
+            // Require a delimiter (` `, `\t`, `:`, `-`, `：`) so words like `holders` do not match.
+            let has_delim = after_kw < n
+                && (ner_is_horiz_ws(bs[after_kw])
+                    || bs[after_kw] == ':'
+                    || bs[after_kw] == '-'
+                    || ner_match_at(bs, after_kw, "："))
+            if has_delim {
+                let p = ner_skip_sep_after_label(bs, after_kw)
+                let w1 = ner_parse_en_name_word(bs, p)
+                if w1 > 0u64 {
+                    let name_start = p
+                    let name_end = p + w1
+                    let words: u64 = 1u64
+                    while words < 3u64 {
+                        let q = name_end
+                        let sp_cnt: u64 = 0u64
+                        while q < n && ner_is_horiz_ws(bs[q]) {
+                            q += 1u64
+                            sp_cnt += 1u64
+                        }
+                        if sp_cnt == 0u64 {
+                            break
+                        }
+                        let wn = ner_parse_en_name_word(bs, q)
+                        if wn == 0u64 {
+                            break
+                        }
+                        name_end = q + wn
+                        words += 1u64
+                    }
+                    let val = ner_slice_str(bs, name_start, name_end)
+                    if !ner_is_non_name_placeholder(val) {
+                        if ner_map_norm_span(nm, name_start, name_end) is .Some(pair) {
+                            let (orig_s, orig_e) = pair
+                            ner_push_unique_span(
+                                mut spans,
+                                PiiSpan {
+                                    start: orig_s,
+                                    end: orig_e,
+                                    category: .PersonName,
+                                    priority: 2u8,
+                                },
+                            )
+                        }
+                    }
+                    i = name_end
+                    continue
+                }
+            }
+            i += tlen
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn ner_match_ko_province(bs: [u8], pos: u64) -> (u64, bool) {
+    // Ordered longest-first so e.g. `서울특별시` matches before `서울시` and `서울`.
+    let provs: [str; 45] = [
+        "서울특별시", "서울시", "서울",
+        "부산광역시", "부산시", "부산",
+        "대구광역시", "대구시", "대구",
+        "인천광역시", "인천시", "인천",
+        "광주광역시", "광주시", "광주",
+        "대전광역시", "대전시", "대전",
+        "울산광역시", "울산시", "울산",
+        "세종특별자치시", "세종시", "세종",
+        "경기도", "경기",
+        "강원특별자치도", "강원도", "강원",
+        "충청북도", "충북",
+        "충청남도", "충남",
+        "전북특별자치도", "전라북도", "전북",
+        "전라남도", "전남",
+        "경상북도", "경북",
+        "경상남도", "경남",
+        "제주특별자치도", "제주도", "제주",
+    ]
+    let idx: u64 = 0u64
+    for p in provs {
+        if ner_match_at(bs, pos, p) {
+            let pbs: [u8] = p
+            let is_sejong = idx >= 21u64 && idx <= 23u64
+            return (pbs.len, is_sejong)
+        }
+        idx += 1u64
+    }
+    (0u64, false)
+}
+
+priv fn ner_parse_ko_admin_subunit(bs: [u8], pos: u64) -> u64 {
+    // Matches `[가-힣0-9]{1,12}(?:시|군|구)` as a whole whitespace-delimited token
+    let n = bs.len
+    let p = pos
+    let chars: u64 = 0u64
+    let last_cp: u32 = 0u32
+    while p < n && chars < 13u64 {
+        let (cp, clen) = ner_decode_utf8_at(bs, p)
+        if clen == 0u64 {
+            break
+        }
+        let is_digit = cp >= 0x30u32 && cp <= 0x39u32
+        if ner_is_hangul_syllable(cp) || is_digit {
+            last_cp = cp
+            p += clen
+            chars += 1u64
+        } else {
+            break
+        }
+    }
+    if chars < 2u64 || chars > 13u64 {
+        return 0u64
+    }
+    // Check that token ended at whitespace or end (not mid-word)
+    if p < n && !ner_is_horiz_ws(bs[p]) {
+        return 0u64
+    }
+    // `시` = U+C2DC, `군` = U+AD70, `구` = U+AD6C
+    if last_cp == 0xC2DCu32 || last_cp == 0xAD70u32 || last_cp == 0xAD6Cu32 {
+        return p - pos
+    }
+    0u64
+}
+
+priv fn ner_parse_ko_road_token(bs: [u8], pos: u64) -> u64 {
+    // Matches `[가-힣0-9·\-]{1,20}(?:대로|번길|로|길|동|읍|면|가)`
+    let n = bs.len
+    let p = pos
+    let chars: u64 = 0u64
+    while p < n && chars < 22u64 {
+        let (cp, clen) = ner_decode_utf8_at(bs, p)
+        if clen == 0u64 {
+            break
+        }
+        let ok = ner_is_hangul_syllable(cp)
+            || (cp >= 0x30u32 && cp <= 0x39u32)
+            || cp == 0x00B7u32
+            || cp == 0x002Du32
+        if !ok {
+            break
+        }
+        p += clen
+        chars += 1u64
+    }
+    if chars < 2u64 {
+        return 0u64
+    }
+    if p < n && !ner_is_horiz_ws(bs[p]) {
+        return 0u64
+    }
+    let tok = ner_slice_str(bs, pos, p)
+    let suffixes2: [str; 2] = ["대로", "번길"]
+    for sf in suffixes2 {
+        if tok.ends_with(sf) && chars >= 3u64 && chars <= 22u64 {
+            return p - pos
+        }
+    }
+    let suffixes1: [str; 6] = ["로", "길", "동", "읍", "면", "가"]
+    for sf in suffixes1 {
+        if tok.ends_with(sf) && chars >= 2u64 && chars <= 21u64 {
+            return p - pos
+        }
+    }
+    0u64
+}
+
+priv fn ner_parse_ko_addr_number(bs: [u8], pos: u64) -> u64 {
+    // Matches `\d{1,5}(?:-\d{1,5})?(?:번지|호)?(?:[ \t]+\d{1,4}(?:동|층|호))?`
+    let n = bs.len
+    let p = pos
+    let d1: u64 = 0u64
+    while p < n && d1 < 5u64 && ner_is_ascii_digit(bs[p]) {
+        p += 1u64
+        d1 += 1u64
+    }
+    if d1 == 0u64 {
+        return 0u64
+    }
+    // Optional `-\d{1,5}`
+    if p + 1u64 < n && bs[p] == '-' && ner_is_ascii_digit(bs[p + 1u64]) {
+        let q = p + 1u64
+        let d2: u64 = 0u64
+        while q < n && d2 < 5u64 && ner_is_ascii_digit(bs[q]) {
+            q += 1u64
+            d2 += 1u64
+        }
+        p = q
+    }
+    // Optional `번지|호`
+    if ner_match_at(bs, p, "번지") {
+        p += 6u64
+    } else if ner_match_at(bs, p, "호") {
+        p += 3u64
+    }
+    // Optional `[ \t]+\d{1,4}(?:동|층|호)`
+    let q = p
+    let ws: u64 = 0u64
+    while q < n && ner_is_horiz_ws(bs[q]) {
+        q += 1u64
+        ws += 1u64
+    }
+    if ws > 0u64 && q < n && ner_is_ascii_digit(bs[q]) {
+        let r = q
+        let d3: u64 = 0u64
+        while r < n && d3 < 4u64 && ner_is_ascii_digit(bs[r]) {
+            r += 1u64
+            d3 += 1u64
+        }
+        if d3 > 0u64 {
+            if ner_match_at(bs, r, "동") || ner_match_at(bs, r, "층") || ner_match_at(bs, r, "호") {
+                p = r + 3u64
+            }
+        }
+    }
+    p - pos
+}
+
+priv fn ner_scan_korean_addresses(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let (prov_len, is_sejong) = ner_match_ko_province(bs, i)
+        if prov_len > 0u64 {
+            let p = i + prov_len
+            let sub_count: u64 = 0u64
+            // Consume 0..=2 administrative subunits (`시`/`군`/`구`)
+            while sub_count < 2u64 {
+                let q = ner_skip_horiz_ws(bs, p)
+                if q == p {
+                    break
+                }
+                let slen = ner_parse_ko_admin_subunit(bs, q)
+                if slen == 0u64 {
+                    break
+                }
+                p = q + slen
+                sub_count += 1u64
+            }
+            if is_sejong || sub_count >= 1u64 {
+                let r_ws = ner_skip_horiz_ws(bs, p)
+                if r_ws > p {
+                    let rlen = ner_parse_ko_road_token(bs, r_ws)
+                    if rlen > 0u64 {
+                        let after_road = r_ws + rlen
+                        let num_ws = ner_skip_horiz_ws(bs, after_road)
+                        if num_ws > after_road {
+                            let nlen = ner_parse_ko_addr_number(bs, num_ws)
+                            if nlen > 0u64 {
+                                let addr_end = num_ws + nlen
+                                if ner_map_norm_span(nm, i, addr_end) is .Some(pair) {
+                                    let (orig_s, orig_e) = pair
+                                    ner_push_unique_span(
+                                        mut spans,
+                                        PiiSpan {
+                                            start: orig_s,
+                                            end: orig_e,
+                                            category: .Address,
+                                            priority: 2u8,
+                                        },
+                                    )
+                                }
+                                i = addr_end
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (_, step) = ner_decode_utf8_at(bs, i)
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+priv fn ner_match_ko_bank_name(bs: [u8], pos: u64) -> u64 {
+    let banks: [str; 38] = [
+        "kb국민은행", "kb국민", "국민은행", "국민",
+        "신한은행", "신한",
+        "우리은행", "우리",
+        "하나은행", "하나",
+        "nh농협은행", "nh농협", "농협은행", "농협",
+        "카카오뱅크", "토스뱅크", "케이뱅크",
+        "ibk기업은행", "ibk기업", "기업은행", "기업",
+        "sc제일은행", "sc제일",
+        "새마을금고", "새마을",
+        "우체국", "신협", "수협",
+        "대구은행", "부산은행", "경남은행", "광주은행", "전북은행", "제주은행",
+        "씨티은행", "씨티",
+        "ibk", "nh",
+    ]
+    let banks_short: [str; 2] = ["kb", "sc"]
+    for b in banks {
+        let bbs: [u8] = b
+        let starts_ascii = bbs.len > 0u64 && ner_is_ascii_alpha(bbs[0u64])
+        if starts_ascii && pos > 0u64 && ner_is_ascii_alnum(bs[pos - 1u64]) {
+            continue
+        }
+        if ner_match_ci_at(bs, pos, b) {
+            return bbs.len
+        }
+    }
+    for b in banks_short {
+        if pos > 0u64 && ner_is_ascii_alnum(bs[pos - 1u64]) {
+            continue
+        }
+        if ner_match_ci_at(bs, pos, b) {
+            let bbs: [u8] = b
+            return bbs.len
+        }
+    }
+    0u64
+}
+
+priv fn ner_scan_korean_bank_accounts(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let blen = ner_match_ko_bank_name(bs, i)
+        if blen > 0u64 {
+            let p = i + blen
+            // Optional `은행` or `금고`
+            if ner_match_at(bs, p, "은행") || ner_match_at(bs, p, "금고") {
+                p += 6u64
+            }
+            // Optional `[ \t]*(?:계좌번호|계좌)`
+            let q = ner_skip_horiz_ws(bs, p)
+            if ner_match_at(bs, q, "계좌번호") {
+                p = q + 12u64
+            } else if ner_match_at(bs, q, "계좌") {
+                p = q + 6u64
+            }
+            p = ner_skip_sep_after_label(bs, p)
+            if p < n && ner_is_ascii_digit(bs[p]) {
+                let acc_start = p
+                let digits: u64 = 1u64
+                p += 1u64
+                while p < n && digits < 14u64 {
+                    if ner_is_ascii_digit(bs[p]) {
+                        digits += 1u64
+                        p += 1u64
+                    } else if (bs[p] == '-' || bs[p] == ' ')
+                        && p + 1u64 < n
+                        && ner_is_ascii_digit(bs[p + 1u64])
+                    {
+                        digits += 1u64
+                        p += 2u64
+                    } else {
+                        break
+                    }
+                }
+                if digits >= 10u64 && digits <= 14u64 && ner_has_clean_trailing_digit_boundary(bs, p) {
+                    if ner_map_norm_span(nm, acc_start, p) is .Some(pair) {
+                        let (orig_s, orig_e) = pair
+                        ner_push_unique_span(
+                            mut spans,
+                            PiiSpan {
+                                start: orig_s,
+                                end: orig_e,
+                                category: .BankAccount,
+                                priority: 3u8,
+                            },
+                        )
+                    }
+                    i = p
+                    continue
+                }
+            }
+            i += blen
+            continue
+        }
+        let (_, step) = ner_decode_utf8_at(bs, i)
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+priv fn ner_match_ko_dl_prefix(bs: [u8], pos: u64) -> u64 {
+    // 2-digit region code `11..=28`
+    if pos + 2u64 <= bs.len && ner_is_ascii_digit(bs[pos]) && ner_is_ascii_digit(bs[pos + 1u64]) {
+        let b0 = bs[pos]
+        let b1 = bs[pos + 1u64]
+        if (b0 == '1' && b1 >= '1' && b1 <= '9') || (b0 == '2' && b1 >= '0' && b1 <= '8') {
+            return 2u64
+        }
+    }
+    let regions: [str; 16] = [
+        "서울", "부산", "대구", "인천", "광주", "대전", "울산", "경기",
+        "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주",
+    ]
+    for r in regions {
+        if ner_match_at(bs, pos, r) {
+            return 6u64
+        }
+    }
+    0u64
+}
+
+priv fn ner_scan_driver_licenses(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let plen = ner_match_ko_dl_prefix(bs, i)
+        if plen > 0u64 {
+            // Check `-DD-DDDDDD-DD` (13 bytes)
+            let p = i + plen
+            if p + 13u64 <= n
+                && bs[p] == '-'
+                && ner_is_ascii_digit(bs[p + 1u64])
+                && ner_is_ascii_digit(bs[p + 2u64])
+                && bs[p + 3u64] == '-'
+                && ner_is_ascii_digit(bs[p + 4u64])
+                && ner_is_ascii_digit(bs[p + 5u64])
+                && ner_is_ascii_digit(bs[p + 6u64])
+                && ner_is_ascii_digit(bs[p + 7u64])
+                && ner_is_ascii_digit(bs[p + 8u64])
+                && ner_is_ascii_digit(bs[p + 9u64])
+                && bs[p + 10u64] == '-'
+                && ner_is_ascii_digit(bs[p + 11u64])
+                && ner_is_ascii_digit(bs[p + 12u64])
+            {
+                let end = p + 13u64
+                if ner_has_clean_digit_boundaries(bs, i, end) {
+                    if ner_map_norm_span(nm, i, end) is .Some(pair) {
+                        let (orig_s, orig_e) = pair
+                        ner_push_unique_span(
+                            mut spans,
+                            PiiSpan {
+                                start: orig_s,
+                                end: orig_e,
+                                category: .GovernmentId,
+                                priority: 2u8,
+                            },
+                        )
+                    }
+                    i = end
+                    continue
+                }
+            }
+        }
+        let (_, step) = ner_decode_utf8_at(bs, i)
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+priv fn ner_scan_passports(nm: NerNormMap, bs: [u8], mut spans: Vec<PiiSpan>) {
+    let n = bs.len
+    // 1. Standalone Korean passport: `\b(?:[MSRG]\d{8}|M\d{3}[A-Z]\d{4})\b`
+    let i: u64 = 0u64
+    while i + 9u64 <= n {
+        let left_ok = i == 0u64 || !ner_is_word_byte(bs[i - 1u64])
+        let right_ok = (i + 9u64 == n) || !ner_is_word_byte(bs[i + 9u64])
+        if left_ok && right_ok {
+            let b0 = bs[i]
+            let is_std = (b0 == 'M' || b0 == 'S' || b0 == 'R' || b0 == 'G')
+                && ner_is_ascii_digit(bs[i + 1u64])
+                && ner_is_ascii_digit(bs[i + 2u64])
+                && ner_is_ascii_digit(bs[i + 3u64])
+                && ner_is_ascii_digit(bs[i + 4u64])
+                && ner_is_ascii_digit(bs[i + 5u64])
+                && ner_is_ascii_digit(bs[i + 6u64])
+                && ner_is_ascii_digit(bs[i + 7u64])
+                && ner_is_ascii_digit(bs[i + 8u64])
+            let is_new_m = b0 == 'M'
+                && ner_is_ascii_digit(bs[i + 1u64])
+                && ner_is_ascii_digit(bs[i + 2u64])
+                && ner_is_ascii_digit(bs[i + 3u64])
+                && bs[i + 4u64] >= 'A'
+                && bs[i + 4u64] <= 'Z'
+                && ner_is_ascii_digit(bs[i + 5u64])
+                && ner_is_ascii_digit(bs[i + 6u64])
+                && ner_is_ascii_digit(bs[i + 7u64])
+                && ner_is_ascii_digit(bs[i + 8u64])
+            if is_std || is_new_m {
+                if ner_map_norm_span(nm, i, i + 9u64) is .Some(pair) {
+                    let (orig_s, orig_e) = pair
+                    ner_push_unique_span(
+                        mut spans,
+                        PiiSpan {
+                            start: orig_s,
+                            end: orig_e,
+                            category: .GovernmentId,
+                            priority: 2u8,
+                        },
+                    )
+                }
+                i += 9u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+
+    // 2. Context passport: `(?i)(?:여권번호|여권|passport(?:\s*(?:no\.?|number|#))?)[ \t]*[:：\-]?[ \t]*([A-Z0-9]{6,10})\b`
+    i = 0u64
+    while i < n {
+        let tlen: u64 = 0u64
+        if ner_match_at(bs, i, "여권번호") {
+            tlen = 12u64
+        } else if ner_match_at(bs, i, "여권") {
+            tlen = 6u64
+        } else if (i == 0u64 || !ner_is_word_byte(bs[i - 1u64])) && ner_match_ci_at(bs, i, "passport") {
+            let p = i + 8u64
+            let q = p
+            while q < n && ner_is_ascii_ws(bs[q]) {
+                q += 1u64
+            }
+            if ner_match_ci_at(bs, q, "number") {
+                p = q + 6u64
+            } else if ner_match_ci_at(bs, q, "no.") {
+                p = q + 3u64
+            } else if ner_match_ci_at(bs, q, "no") {
+                p = q + 2u64
+            } else if q < n && bs[q] == '#' {
+                p = q + 1u64
+            }
+            tlen = p - i
+        }
+        if tlen > 0u64 {
+            let p = ner_skip_sep_after_label(bs, i + tlen)
+            let val_start = p
+            let digits: u64 = 0u64
+            while p < n && (p - val_start) < 10u64 && ner_is_ascii_alnum(bs[p]) {
+                if ner_is_ascii_digit(bs[p]) {
+                    digits += 1u64
+                }
+                p += 1u64
+            }
+            let vlen = p - val_start
+            let right_ok = p == n || !ner_is_word_byte(bs[p])
+            if vlen >= 6u64 && vlen <= 10u64 && digits >= 4u64 && right_ok {
+                if ner_map_norm_span(nm, val_start, p) is .Some(pair) {
+                    let (orig_s, orig_e) = pair
+                    ner_push_unique_span(
+                        mut spans,
+                        PiiSpan {
+                            start: orig_s,
+                            end: orig_e,
+                            category: .GovernmentId,
+                            priority: 2u8,
+                        },
+                    )
+                }
+                i = p
+                continue
+            }
+            i += tlen
+            continue
+        }
+        let (_, step) = ner_decode_utf8_at(bs, i)
+        i += if step > 0u64 { step } else { 1u64 }
+    }
+}
+
+/// Detect multilingual (Korean + English) contextual NER PII spans on `text`, returning
+/// exact UTF-8 byte offsets into the original `text`.
+pub fn detect_ner_spans(text: str) -> Vec<PiiSpan> {
+    if text.trim().is_empty() {
+        return []
+    }
+    let nm = ner_normalize_with_orig_map(text)
+    if nm.norm.trim().is_empty() {
+        return []
+    }
+    let bs: [u8] = nm.norm
+    let spans: Vec<PiiSpan> = []
+    ner_scan_korean_names(nm, bs, mut spans)
+    ner_scan_english_names(nm, bs, mut spans)
+    ner_scan_korean_addresses(nm, bs, mut spans)
+    ner_scan_korean_bank_accounts(nm, bs, mut spans)
+    ner_scan_driver_licenses(nm, bs, mut spans)
+    ner_scan_passports(nm, bs, mut spans)
+    spans
+}
+
+// ---------------------------------------------------------------------------
+// 2. WordPiece & XLM-RoBERTa SentencePiece Unigram Tokenizer
+// ---------------------------------------------------------------------------
+
+/// Token emitted by `WordPieceTokenizer` carrying its exact UTF-8 byte range in the source text.
+@derive(Eq, Show)
+pub struct WordPieceToken {
+    pub id: u32
+    pub token: str
+    pub byte_start: u64
+    pub byte_end: u64
+}
+
+/// Pure-Blood BERT WordPiece & XLM-RoBERTa SentencePiece Unigram tokenizer compatible with
+/// `ner_pii.onnx` (`tokenizer.json`, `vocab.txt`, `ner_vocab.txt`).
+pub struct WordPieceTokenizer {
+    priv vocab: Map<str, u32>
+    priv unk_token: str
+    priv unk_id: u32
+    priv cls_id: u32
+    priv sep_id: u32
+    priv lowercase: bool
+    priv max_input_chars_per_word: u64
+    priv unigram_mode: bool
+    priv unigram_pieces: Map<str, u32>
+    priv unigram_scores: Vec<f64>
+    priv metaspace: u32
+    priv bos_token: str
+    priv eos_token: str
+    priv max_piece_bytes: u64
+}
+
+priv fn ner_strip_line_endings(line: str) -> str {
+    let bs: [u8] = line
+    let end = bs.len
+    while end > 0u64 && (bs[end - 1u64] == '\r' || bs[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    ner_slice_str(bs, 0u64, end)
+}
+
+priv fn ner_from_vocab_map(move vocab: Map<str, u32>, lowercase: bool) -> WordPieceTokenizer {
+    let unk_id = vocab.lookup_str("[UNK]") ?? 0u32
+    let cls_id = vocab.lookup_str("[CLS]") ?? unk_id
+    let sep_id = vocab.lookup_str("[SEP]") ?? unk_id
+    WordPieceTokenizer {
+        vocab: move vocab,
+        unk_token: "[UNK]",
+        unk_id,
+        cls_id,
+        sep_id,
+        lowercase,
+        max_input_chars_per_word: 100u64,
+        unigram_mode: false,
+        unigram_pieces: Map.new(),
+        unigram_scores: [],
+        metaspace: 0x2581u32,
+        bos_token: "[CLS]",
+        eos_token: "[SEP]",
+        max_piece_bytes: 16u64,
+    }
+}
+
+/// Construct a WordPiece tokenizer from newline-delimited `vocab.txt` content.
+pub fn WordPieceTokenizer.from_vocab_str(vocab_txt: str, lowercase: bool) -> WordPieceTokenizer {
+    let lines = vocab_txt.lines()
+    let vocab: Map<str, u32> = Map.with_capacity(lines.len())
+    for i in 0u64..lines.len() {
+        let tok = ner_strip_line_endings(lines[i])
+        if !tok.is_empty() && !vocab.contains_str(tok) {
+            if i <= 4_294_967_295u64 {
+                vocab.insert(move tok, i.to_u32())
+            }
+        }
+    }
+    ner_from_vocab_map(move vocab, lowercase)
+}
+
+priv fn ner_extract_metaspace_cp(root: std.json.DocNode) -> u32 {
+    if root.get("pre_tokenizer") is .Some(pre) {
+        if pre.get("type") is .Some(tn) {
+            if tn.as_str() is .Some(ts) {
+                if ts == "Metaspace" {
+                    if pre.get("replacement") is .Some(rn) {
+                        if rn.as_str() is .Some(rs) {
+                            for cp in rs.chars() {
+                                return cp
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pre.get("pretokenizers") is .Some(arr) {
+            if arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(sub) {
+                    if sub.get("type") is .Some(tn2) {
+                        if tn2.as_str() is .Some(ts2) {
+                            if ts2 == "Metaspace" {
+                                if sub.get("replacement") is .Some(rn2) {
+                                    if rn2.as_str() is .Some(rs2) {
+                                        for cp in rs2.chars() {
+                                            return cp
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0x2581u32
+}
+
+/// Construct a tokenizer from a HuggingFace `tokenizer.json` string (`model.vocab`).
+/// Supports both WordPiece object `model.vocab` and SentencePiece Unigram array `model.vocab`
+/// with metaspace `▁` and Viterbi DP segmentation.
+pub fn WordPieceTokenizer.from_tokenizer_json_str(json_str: str) -> Option<WordPieceTokenizer> {
+    let doc = try {
+        std.json.Doc.parse(json_str)?
+    } catch {
+        _ => return .None,
+    }
+    let root = doc.root()
+    let .Some(model) = root.get("model") else { return .None }
+    let .Some(vocab_val) = model.get("vocab") else { return .None }
+
+    let lowercase = false
+    if root.get("normalizer") is .Some(norm_node) {
+        if norm_node.get("lowercase") is .Some(lc_node) {
+            if lc_node.as_bool() is .Some(b) {
+                lowercase = b
+            }
+        }
+    }
+
+    // WordPiece object form: `{ "token": id, ... }`
+    if vocab_val.is_object() {
+        let vocab: Map<str, u32> = Map.with_capacity(vocab_val.len())
+        let fit = vocab_val.fields()
+        while fit.next(vocab_val) is .Some(fld) {
+            if fld.value.as_u64() is .Some(id_u64) {
+                if id_u64 <= 4_294_967_295u64 {
+                    let key = fld.key_str()
+                    vocab.insert(move key, id_u64.to_u32())
+                }
+            }
+        }
+        if vocab.is_empty() {
+            return .None
+        }
+        return .Some(ner_from_vocab_map(move vocab, lowercase))
+    }
+
+    // SentencePiece Unigram array form: `[["token", score], ...]`
+    if !vocab_val.is_array() {
+        return .None
+    }
+    let arr_len = vocab_val.len()
+    if arr_len == 0u64 {
+        return .None
+    }
+    let vocab: Map<str, u32> = Map.with_capacity(arr_len)
+    let pieces: Map<str, u32> = Map.with_capacity(arr_len)
+    let scores: Vec<f64> = Vec.with_capacity(arr_len)
+    let max_piece_bytes: u64 = 0u64
+    let idx: u64 = 0u64
+    let eit = vocab_val.elems()
+    while eit.next(vocab_val) is .Some(entry) {
+        if !entry.is_array() {
+            return .None
+        }
+        let pit = entry.elems()
+        let .Some(tok_node) = pit.next(entry) else { return .None }
+        let .Some(tok_s) = tok_node.as_str() else { return .None }
+        let score: f64 = if pit.next(entry) is .Some(sc_node) {
+            sc_node.as_f64() ?? 0.0
+        } else {
+            0.0
+        }
+        if idx > 4_294_967_295u64 {
+            return .None
+        }
+        let id = idx.to_u32()
+        scores.push(score)
+        if !tok_s.is_empty() {
+            if tok_s.len() > max_piece_bytes {
+                max_piece_bytes = tok_s.len()
+            }
+            pieces.insert(tok_s.clone(), id)
+        }
+        vocab.insert(move tok_s, id)
+        idx += 1u64
+    }
+
+    if root.get("added_tokens") is .Some(added) {
+        if added.is_array() {
+            let ait = added.elems()
+            while ait.next(added) is .Some(item) {
+                let id_opt: Option<u64> = if item.get("id") is .Some(idn) { idn.as_u64() } else { .None }
+                let content_opt: Option<str> = if item.get("content") is .Some(cn) { cn.as_str() } else { .None }
+                if id_opt is .Some(id_u64) {
+                    if move content_opt is .Some(content) {
+                        if id_u64 <= 4_294_967_295u64 && !vocab.contains_str(content) {
+                            vocab.insert(move content, id_u64.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if vocab.is_empty() {
+        return .None
+    }
+
+    let unk_token = if vocab.contains_str("<unk>") { "<unk>" } else { "[UNK]" }
+    let model_unk_opt: Option<u32> = if model.get("unk_id") is .Some(un) {
+        if un.as_u64() is .Some(u) {
+            if u <= 4_294_967_295u64 { .Some(u.to_u32()) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let unk_id: u32 = match model_unk_opt {
+        .Some(u) => u,
+        .None => vocab.lookup_str(unk_token) ?? 3u32,
+    }
+
+    let bos_token = "[CLS]"
+    let cls_id = vocab.lookup_str("[CLS]") ?? 0u32
+    if vocab.lookup_str("<s>") is .Some(sid) {
+        bos_token = "<s>"
+        cls_id = sid
+    }
+
+    let eos_token = "[SEP]"
+    let sep_id = vocab.lookup_str("[SEP]") ?? 2u32
+    if vocab.lookup_str("</s>") is .Some(eid) {
+        eos_token = "</s>"
+        sep_id = eid
+    }
+
+    let metaspace = ner_extract_metaspace_cp(root)
+    let eff_max_piece = std.num.max<u64>(max_piece_bytes, 16u64)
+
+    .Some(WordPieceTokenizer {
+        vocab: move vocab,
+        unk_token,
+        unk_id,
+        cls_id,
+        sep_id,
+        lowercase,
+        max_input_chars_per_word: 256u64,
+        unigram_mode: true,
+        unigram_pieces: move pieces,
+        unigram_scores: move scores,
+        metaspace,
+        bos_token,
+        eos_token,
+        max_piece_bytes: eff_max_piece,
+    })
+}
+
+/// Return the number of vocabulary entries in `tok`.
+pub fn WordPieceTokenizer.vocab_size(tok: WordPieceTokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+/// Return `true` when loaded from a SentencePiece Unigram `tokenizer.json` (e.g. XLM-RoBERTa).
+pub fn WordPieceTokenizer.is_unigram(tok: WordPieceTokenizer) -> bool {
+    tok.unigram_mode
+}
+
+priv fn ner_normalize_token_word(raw_word: str, lowercase: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw_word.len())
+    for cp in raw_word.chars() {
+        if ner_is_zero_width_cp(cp) {
+            continue
+        }
+        let ncp = ner_normalize_compat_cp(cp)
+        let fcp = if lowercase { ner_lowercase_cp(ncp) } else { ncp }
+        ner_push_utf8(mut out, fcp)
+    }
+    out.into_str_lossy()
+}
+
+priv fn ner_map_subword_bytes(
+    raw_word: str,
+    w_start: u64,
+    w_end: u64,
+    norm_start: u64,
+    norm_end: u64,
+    norm_len: u64,
+) -> (u64, u64) {
+    let rbs: [u8] = raw_word
+    if rbs.len == norm_len
+        && ner_is_char_boundary(rbs, norm_start)
+        && ner_is_char_boundary(rbs, norm_end)
+    {
+        (w_start + norm_start, w_start + norm_end)
+    } else {
+        (w_start, w_end)
+    }
+}
+
+priv fn ner_basic_tokenize_with_offsets(text: str) -> Vec<NerWordSpan> {
+    let bs: [u8] = text
+    let out: Vec<NerWordSpan> = []
+    let has_cur = false
+    let cur_start: u64 = 0u64
+    let pos: u64 = 0u64
+    for cp in text.chars() {
+        let clen = ner_utf8_char_len(cp)
+        let end = pos + clen
+        if ner_is_unicode_whitespace(cp) || ner_is_zero_width_cp(cp) {
+            if has_cur {
+                out.push(NerWordSpan {
+                    word: ner_slice_str(bs, cur_start, pos),
+                    start: cur_start,
+                    end: pos,
+                })
+                has_cur = false
+            }
+        } else if ner_is_cjk_or_hangul(cp) || ner_is_bert_punctuation(cp) {
+            if has_cur {
+                out.push(NerWordSpan {
+                    word: ner_slice_str(bs, cur_start, pos),
+                    start: cur_start,
+                    end: pos,
+                })
+                has_cur = false
+            }
+            out.push(NerWordSpan {
+                word: ner_slice_str(bs, pos, end),
+                start: pos,
+                end,
+            })
+        } else if !has_cur {
+            cur_start = pos
+            has_cur = true
+        }
+        pos = end
+    }
+    if has_cur {
+        out.push(NerWordSpan {
+            word: ner_slice_str(bs, cur_start, bs.len),
+            start: cur_start,
+            end: bs.len,
+        })
+    }
+    out
+}
+
+priv fn ner_whitespace_split_with_offsets(text: str) -> Vec<NerWordSpan> {
+    let bs: [u8] = text
+    let out: Vec<NerWordSpan> = []
+    let has_cur = false
+    let cur_start: u64 = 0u64
+    let pos: u64 = 0u64
+    for cp in text.chars() {
+        let clen = ner_utf8_char_len(cp)
+        if ner_is_unicode_whitespace(cp) || ner_is_zero_width_cp(cp) {
+            if has_cur {
+                out.push(NerWordSpan {
+                    word: ner_slice_str(bs, cur_start, pos),
+                    start: cur_start,
+                    end: pos,
+                })
+                has_cur = false
+            }
+        } else if !has_cur {
+            cur_start = pos
+            has_cur = true
+        }
+        pos += clen
+    }
+    if has_cur {
+        out.push(NerWordSpan {
+            word: ner_slice_str(bs, cur_start, bs.len),
+            start: cur_start,
+            end: bs.len,
+        })
+    }
+    out
+}
+
+priv fn ner_tokenize_unigram(
+    tok: WordPieceTokenizer,
+    text: str,
+    max_tokens: u64,
+) -> Vec<WordPieceToken> {
+    let cap = std.num.max<u64>(max_tokens, 2u64)
+    let out: Vec<WordPieceToken> = Vec.with_capacity(std.num.min<u64>(cap, 128u64))
+    out.push(WordPieceToken {
+        id: tok.cls_id,
+        token: tok.bos_token.clone(),
+        byte_start: 0u64,
+        byte_end: 0u64,
+    })
+
+    let meta_len = ner_utf8_char_len(tok.metaspace)
+    let words = ner_whitespace_split_with_offsets(text)
+    let hit_cap = false
+
+    for wi in 0u64..words.len() {
+        if hit_cap || out.len() + 1u64 >= cap {
+            break
+        }
+        let raw_word = words[wi].word.clone()
+        let w_start = words[wi].start
+        let w_end = words[wi].end
+
+        let normalized = ner_normalize_token_word(raw_word, tok.lowercase)
+        if normalized.is_empty() {
+            continue
+        }
+        let norm_len = normalized.len()
+        let pbuf = std.bytes.Bytes.with_capacity(meta_len + norm_len)
+        ner_push_utf8(mut pbuf, tok.metaspace)
+        pbuf.push_str(normalized)
+        let piece_str = pbuf.into_str_lossy()
+        let pbs: [u8] = piece_str
+
+        let boundaries: Vec<u64> = []
+        let bpos: u64 = 0u64
+        for cp in piece_str.chars() {
+            boundaries.push(bpos)
+            bpos += ner_utf8_char_len(cp)
+        }
+        boundaries.push(pbs.len)
+        let m = boundaries.len() - 1u64
+
+        let dp: Vec<f64> = Vec.filled(m + 1u64, std.f64.NEG_INFINITY)
+        let back_prev: Vec<u64> = Vec.filled(m + 1u64, 0u64)
+        let back_id: Vec<u32> = Vec.filled(m + 1u64, tok.unk_id)
+        let back_sb: Vec<u64> = Vec.filled(m + 1u64, 0u64)
+        let back_eb: Vec<u64> = Vec.filled(m + 1u64, 0u64)
+        dp[0u64] = 0.0
+
+        for start_c in 0u64..m {
+            if !dp[start_c].is_finite() {
+                continue
+            }
+            let start_b = boundaries[start_c]
+            let matched_any = false
+            for end_c in (start_c + 1u64)..(m + 1u64) {
+                let end_b = boundaries[end_c]
+                if end_b - start_b > tok.max_piece_bytes {
+                    break
+                }
+                if tok.unigram_pieces.lookup_bytes(pbs[start_b..end_b]) is .Some(id) {
+                    let score = if id.to_u64() < tok.unigram_scores.len() {
+                        tok.unigram_scores[id.to_u64()]
+                    } else {
+                        0.0
+                    }
+                    let cand = dp[start_c] + score
+                    if cand > dp[end_c] {
+                        dp[end_c] = cand
+                        back_prev[end_c] = start_c
+                        back_id[end_c] = id
+                        back_sb[end_c] = start_b
+                        back_eb[end_c] = end_b
+                    }
+                    matched_any = true
+                }
+            }
+            if !matched_any {
+                let end_b = boundaries[start_c + 1u64]
+                let cand = dp[start_c] - 100.0
+                if cand > dp[start_c + 1u64] {
+                    dp[start_c + 1u64] = cand
+                    back_prev[start_c + 1u64] = start_c
+                    back_id[start_c + 1u64] = tok.unk_id
+                    back_sb[start_c + 1u64] = start_b
+                    back_eb[start_c + 1u64] = end_b
+                }
+            }
+        }
+
+        let seg_ids: Vec<u32> = []
+        let seg_sbs: Vec<u64> = []
+        let seg_ebs: Vec<u64> = []
+        let cur = m
+        while cur > 0u64 {
+            let prev_c = back_prev[cur]
+            seg_ids.push(back_id[cur])
+            seg_sbs.push(back_sb[cur])
+            seg_ebs.push(back_eb[cur])
+            if prev_c >= cur {
+                break
+            }
+            cur = prev_c
+        }
+
+        let si = seg_ids.len()
+        while si > 0u64 {
+            si -= 1u64
+            if out.len() + 1u64 >= cap {
+                hit_cap = true
+                break
+            }
+            let id = seg_ids[si]
+            let p_start = seg_sbs[si]
+            let p_end = seg_ebs[si]
+            let tok_str = if id == tok.unk_id {
+                tok.unk_token.clone()
+            } else {
+                ner_slice_str(pbs, p_start, p_end)
+            }
+            let norm_start = if p_start > meta_len { p_start - meta_len } else { 0u64 }
+            let norm_end = if p_end > meta_len { p_end - meta_len } else { 0u64 }
+            let (byte_start, byte_end) = if norm_end <= norm_start {
+                (w_start, w_start)
+            } else {
+                ner_map_subword_bytes(raw_word, w_start, w_end, norm_start, norm_end, norm_len)
+            }
+            out.push(WordPieceToken {
+                id,
+                token: move tok_str,
+                byte_start,
+                byte_end,
+            })
+        }
+    }
+
+    out.push(WordPieceToken {
+        id: tok.sep_id,
+        token: tok.eos_token.clone(),
+        byte_start: 0u64,
+        byte_end: 0u64,
+    })
+    out
+}
+
+/// Tokenize `text` into `[CLS] ... [SEP]` (WordPiece) or `<s> ... </s>` (Unigram) tokens
+/// capped at `max_tokens`, preserving exact UTF-8 byte offsets into `text`.
+pub fn WordPieceTokenizer.tokenize(
+    tok: WordPieceTokenizer,
+    text: str,
+    max_tokens: u64,
+) -> Vec<WordPieceToken> {
+    if tok.unigram_mode {
+        return ner_tokenize_unigram(tok, text, max_tokens)
+    }
+    let cap = std.num.max<u64>(max_tokens, 2u64)
+    let out: Vec<WordPieceToken> = Vec.with_capacity(std.num.min<u64>(cap, 128u64))
+    out.push(WordPieceToken {
+        id: tok.cls_id,
+        token: "[CLS]",
+        byte_start: 0u64,
+        byte_end: 0u64,
+    })
+
+    let words = ner_basic_tokenize_with_offsets(text)
+    let hit_cap = false
+
+    for wi in 0u64..words.len() {
+        if hit_cap || out.len() + 1u64 >= cap {
+            break
+        }
+        let raw_word = words[wi].word.clone()
+        let w_start = words[wi].start
+        let w_end = words[wi].end
+
+        let normalized = ner_normalize_token_word(raw_word, tok.lowercase)
+        if normalized.is_empty() {
+            continue
+        }
+        if ner_count_chars(normalized) > tok.max_input_chars_per_word {
+            out.push(WordPieceToken {
+                id: tok.unk_id,
+                token: tok.unk_token.clone(),
+                byte_start: w_start,
+                byte_end: w_end,
+            })
+            continue
+        }
+
+        let nbs: [u8] = normalized
+        let total_bytes = nbs.len
+        let char_starts: Vec<u64> = []
+        let cpos: u64 = 0u64
+        for cp in normalized.chars() {
+            char_starts.push(cpos)
+            cpos += ner_utf8_char_len(cp)
+        }
+        let num_chars = char_starts.len()
+
+        let sub_tokens: Vec<WordPieceToken> = []
+        let byte_pos: u64 = 0u64
+        let bad = false
+
+        while byte_pos < total_bytes {
+            let end_idx = num_chars
+            let found = false
+            let found_id: u32 = 0u32
+            let found_tok = ""
+            let found_next: u64 = 0u64
+
+            while end_idx > 0u64 {
+                let end_byte = if end_idx == num_chars {
+                    total_bytes
+                } else {
+                    char_starts[end_idx]
+                }
+                if end_byte <= byte_pos {
+                    break
+                }
+                let sub = ner_slice_str(nbs, byte_pos, end_byte)
+                let cand = if byte_pos == 0u64 {
+                    move sub
+                } else {
+                    "##${sub}"
+                }
+                if tok.vocab.lookup_str(cand) is .Some(id) {
+                    found = true
+                    found_id = id
+                    found_tok = move cand
+                    found_next = end_byte
+                    break
+                }
+                end_idx -= 1u64
+            }
+
+            if found {
+                let (sb, eb) = ner_map_subword_bytes(
+                    raw_word,
+                    w_start,
+                    w_end,
+                    byte_pos,
+                    found_next,
+                    total_bytes,
+                )
+                sub_tokens.push(WordPieceToken {
+                    id: found_id,
+                    token: move found_tok,
+                    byte_start: sb,
+                    byte_end: eb,
+                })
+                byte_pos = found_next
+            } else {
+                bad = true
+                break
+            }
+        }
+
+        if bad || sub_tokens.is_empty() {
+            out.push(WordPieceToken {
+                id: tok.unk_id,
+                token: tok.unk_token.clone(),
+                byte_start: w_start,
+                byte_end: w_end,
+            })
+        } else {
+            for si in 0u64..sub_tokens.len() {
+                if out.len() + 1u64 >= cap {
+                    hit_cap = true
+                    break
+                }
+                out.push(WordPieceToken {
+                    id: sub_tokens[si].id,
+                    token: sub_tokens[si].token.clone(),
+                    byte_start: sub_tokens[si].byte_start,
+                    byte_end: sub_tokens[si].byte_end,
+                })
+            }
+        }
+    }
+
+    out.push(WordPieceToken {
+        id: tok.sep_id,
+        token: "[SEP]",
+        byte_start: 0u64,
+        byte_end: 0u64,
+    })
+    out
+}
+
+priv fn ner_is_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        match st.kind {
+            .File => true,
+            _ => false,
+        }
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn ner_path_basename(path: str) -> str {
+    let bs: [u8] = path
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && bs[start - 1u64] != '/' {
+        start -= 1u64
+    }
+    ner_slice_str(bs, start, end)
+}
+
+priv fn ner_path_join(dir: str, leaf: str) -> str {
+    if dir.is_empty() {
+        return leaf.clone()
+    }
+    if dir.ends_with("/") {
+        "${dir}${leaf}"
+    } else {
+        "${dir}/${leaf}"
+    }
+}
+
+priv fn ner_load_vocab_lines_file(path: str) -> Option<WordPieceTokenizer> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let has_cased = false
+    for line in raw.lines() {
+        if !line.starts_with("[") {
+            let lbs: [u8] = line
+            for b in lbs {
+                if b >= 'A' && b <= 'Z' {
+                    has_cased = true
+                    break
+                }
+            }
+            if has_cased {
+                break
+            }
+        }
+    }
+    let tok = WordPieceTokenizer.from_vocab_str(raw, !has_cased)
+    if tok.vocab_size() > 0u64 {
+        .Some(move tok)
+    } else {
+        .None
+    }
+}
+
+priv fn ner_load_tokenizer_json_file(path: str) -> Option<WordPieceTokenizer> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    WordPieceTokenizer.from_tokenizer_json_str(raw)
+}
+
+/// Load a `WordPieceTokenizer` from a `vocab.txt` / `ner_vocab.txt` / `tokenizer.json` file
+/// or from a directory containing one of those files.
+pub fn load_wordpiece_vocab_file(
+    model_dir_or_file: str,
+) -> Option<WordPieceTokenizer> needs { std.sys.Fs } {
+    let target = model_dir_or_file.trim()
+    if target.is_empty() {
+        return .None
+    }
+    if ner_is_file(target) {
+        let fname = ner_ascii_lower(ner_path_basename(target))
+        if fname == "tokenizer.json" {
+            return ner_load_tokenizer_json_file(target)
+        }
+        return ner_load_vocab_lines_file(target)
+    }
+    let v1 = ner_path_join(target, "vocab.txt")
+    if ner_is_file(v1) {
+        match ner_load_vocab_lines_file(v1) {
+            .Some(tok) => return .Some(move tok),
+            .None => {}
+        }
+    }
+    let v2 = ner_path_join(target, "ner_vocab.txt")
+    if ner_is_file(v2) {
+        match ner_load_vocab_lines_file(v2) {
+            .Some(tok) => return .Some(move tok),
+            .None => {}
+        }
+    }
+    let tj = ner_path_join(target, "tokenizer.json")
+    if ner_is_file(tj) {
+        match ner_load_tokenizer_json_file(tj) {
+            .Some(tok) => return .Some(move tok),
+            .None => {}
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 3. BIO Tag Span Decoder & Logit Post-Processor
+// ---------------------------------------------------------------------------
+
+/// Standard 9-class CoNLL / WikiANN BIO tag vocabulary fallback.
+pub fn ner_bio_labels() -> Vec<str> {
+    [
+        "O",
+        "B-PER",
+        "I-PER",
+        "B-ORG",
+        "I-ORG",
+        "B-LOC",
+        "I-LOC",
+        "B-MISC",
+        "I-MISC",
+    ]
+}
+
+/// Exact 35-class `id2label` vocabulary for the pinned `onnx-community/multilang-pii-ner-ONNX`
+/// XLM-RoBERTa model (`ner_pii.onnx` + `tokenizer.json`).
+pub fn multilang_pii_ner_labels() -> Vec<str> {
+    [
+        "B-AGE",
+        "B-BUILDINGNUM",
+        "B-CITY",
+        "B-CREDITCARDNUMBER",
+        "B-DATE",
+        "B-DRIVERLICENSENUM",
+        "B-EMAIL",
+        "B-GENDER",
+        "B-GIVENNAME",
+        "B-IDCARDNUM",
+        "B-PASSPORTNUM",
+        "B-SEX",
+        "B-SOCIALNUM",
+        "B-STREET",
+        "B-SURNAME",
+        "B-TAXNUM",
+        "B-TELEPHONENUM",
+        "B-TIME",
+        "B-TITLE",
+        "B-ZIPCODE",
+        "I-BUILDINGNUM",
+        "I-CITY",
+        "I-DATE",
+        "I-DRIVERLICENSENUM",
+        "I-EMAIL",
+        "I-GIVENNAME",
+        "I-SOCIALNUM",
+        "I-STREET",
+        "I-SURNAME",
+        "I-TAXNUM",
+        "I-TELEPHONENUM",
+        "I-TIME",
+        "I-TITLE",
+        "I-ZIPCODE",
+        "O",
+    ]
+}
+
+/// Select the matching BIO label table for an ONNX model's output logit dimensionality.
+pub fn ner_labels_for_dim(num_labels: u64) -> Vec<str> {
+    if num_labels == 35u64 {
+        multilang_pii_ner_labels()
+    } else {
+        ner_bio_labels()
+    }
+}
+
+priv fn ner_bio_tag_to_category(tag_body: str) -> Option<PiiCategory> {
+    let u = ner_ascii_upper(tag_body.trim())
+    if u == "PER" || u == "PERSON" || u == "PERSON_NAME" || u == "NAME" || u == "GIVENNAME" || u == "SURNAME" {
+        return .Some(.PersonName)
+    }
+    if u == "ADDR"
+        || u == "ADDRESS"
+        || u == "LOC"
+        || u == "LOCATION"
+        || u == "BUILDINGNUM"
+        || u == "CITY"
+        || u == "STREET"
+        || u == "ZIPCODE"
+    {
+        return .Some(.Address)
+    }
+    if u == "ACCT" || u == "ACCOUNT" || u == "BANK_ACCOUNT" || u == "BANK" {
+        return .Some(.BankAccount)
+    }
+    if u == "ID"
+        || u == "GOV_ID"
+        || u == "GOVERNMENT_ID"
+        || u == "PASSPORT"
+        || u == "PASSPORTNUM"
+        || u == "DRIVER_LICENSE"
+        || u == "DRIVERLICENSENUM"
+        || u == "IDCARDNUM"
+        || u == "SOCIALNUM"
+        || u == "TAXNUM"
+    {
+        return .Some(.GovernmentId)
+    }
+    if u == "RRN" || u == "KR_RRN" {
+        return .Some(.KoreanRrn)
+    }
+    if u == "CARD" || u == "CREDIT_CARD" || u == "CREDITCARDNUMBER" {
+        return .Some(.Card)
+    }
+    if u == "IBAN" {
+        return .Some(.Iban)
+    }
+    if u == "PHONE" || u == "TEL" || u == "TELEPHONENUM" {
+        return .Some(.Phone)
+    }
+    if u == "EMAIL" {
+        return .Some(.Email)
+    }
+    if u == "OTP" || u == "AUTH_CODE" {
+        return .Some(.AuthCode)
+    }
+    if u == "SECRET" || u == "SECRET_TOKEN" || u == "CREDENTIAL" || u == "PASSWORD" {
+        return .Some(.SecretToken)
+    }
+    .None
+}
+
+/// Decode BIO-tagged NER predictions aligned to `tokens` into merged UTF-8 byte `PiiSpan`s.
+/// Supports `B-<TYPE>` / `I-<TYPE>` / `O` (plus bare `<TYPE>` tags). Bare SentencePiece
+/// metaspace `▁` does not close an active span; special tokens (`byte_start >= byte_end`) do.
+pub fn decode_bio_ner_spans(tokens: [WordPieceToken], labels: [str]) -> Vec<PiiSpan> {
+    let out: Vec<PiiSpan> = []
+    let has_active = false
+    let act_cat: PiiCategory = .PersonName
+    let act_start: u64 = 0u64
+    let act_end: u64 = 0u64
+
+    let len = std.num.min<u64>(tokens.len, labels.len)
+    for i in 0u64..len {
+        let tok_str = tokens[i].token.clone()
+        let tok_start = tokens[i].byte_start
+        let tok_end = tokens[i].byte_end
+        let lbl = labels[i].trim()
+
+        // Bare SentencePiece metaspace `'▁'` must NOT close an active span.
+        if tok_str == "▁" {
+            continue
+        }
+        if tok_start >= tok_end {
+            if has_active {
+                out.push(PiiSpan {
+                    start: act_start,
+                    end: act_end,
+                    category: act_cat,
+                    priority: 2u8,
+                })
+                has_active = false
+            }
+            continue
+        }
+
+        if lbl.is_empty() || ner_ascii_upper(lbl) == "O" {
+            if has_active {
+                out.push(PiiSpan {
+                    start: act_start,
+                    end: act_end,
+                    category: act_cat,
+                    priority: 2u8,
+                })
+                has_active = false
+            }
+            continue
+        }
+
+        let is_begin = true
+        let body = lbl.clone()
+        let lbs: [u8] = lbl
+        if lbl.starts_with("B-") || lbl.starts_with("b-") {
+            is_begin = true
+            body = ner_slice_str(lbs, 2u64, lbs.len)
+        } else if lbl.starts_with("I-") || lbl.starts_with("i-") {
+            is_begin = false
+            body = ner_slice_str(lbs, 2u64, lbs.len)
+        }
+
+        let cat_opt = ner_bio_tag_to_category(body)
+        let .Some(cat) = cat_opt else {
+            if has_active {
+                out.push(PiiSpan {
+                    start: act_start,
+                    end: act_end,
+                    category: act_cat,
+                    priority: 2u8,
+                })
+                has_active = false
+            }
+            continue
+        }
+
+        if has_active
+            && act_cat == cat
+            && ((!is_begin && tok_start >= act_end) || tok_start == act_end)
+        {
+            act_end = std.num.max<u64>(act_end, tok_end)
+        } else {
+            if has_active {
+                out.push(PiiSpan {
+                    start: act_start,
+                    end: act_end,
+                    category: act_cat,
+                    priority: 2u8,
+                })
+            }
+            has_active = true
+            act_cat = cat
+            act_start = tok_start
+            act_end = tok_end
+        }
+    }
+
+    if has_active {
+        out.push(PiiSpan {
+            start: act_start,
+            end: act_end,
+            category: act_cat,
+            priority: 2u8,
+        })
+    }
+    out
+}
+
+priv fn ner_is_expand_word_cp(cp: u32) -> bool {
+    !ner_is_unicode_whitespace(cp) && !ner_is_ascii_punctuation(cp)
+}
+
+priv fn ner_expand_span_word_boundaries(text: str, start: u64, end: u64) -> (u64, u64) {
+    let bs: [u8] = text
+    if start >= end
+        || end > bs.len
+        || !ner_is_char_boundary(bs, start)
+        || !ner_is_char_boundary(bs, end)
+    {
+        return (start, end)
+    }
+
+    let s = start
+    while s > 0u64 {
+        let (prev_pos, prev_cp) = ner_prev_char_at(bs, s)
+        if ner_is_expand_word_cp(prev_cp) {
+            s = prev_pos
+        } else {
+            break
+        }
+    }
+
+    let e = end
+    while e < bs.len {
+        let (next_cp, clen) = ner_decode_utf8_at(bs, e)
+        if clen > 0u64 && ner_is_expand_word_cp(next_cp) {
+            e += clen
+        } else {
+            break
+        }
+    }
+
+    // Trim trailing Korean agglutinative particles (`역삼동에서` -> `역삼동`, `김철수님이` -> `김철수`).
+    let slice = ner_slice_str(bs, s, e)
+    let multi_particles: [str; 6] = ["에서", "님이", "으로", "께서", "에게", "한테"]
+    let single_particles: [str; 6] = ["을", "를", "은", "는", "이", "가"]
+    let trimmed_end = e
+    let matched = false
+
+    for p in multi_particles {
+        let pbs: [u8] = p
+        if slice.ends_with(p) && e - s > pbs.len {
+            let stem_end = e - pbs.len
+            let stem = ner_slice_str(bs, s, stem_end)
+            if ner_count_chars(stem) >= 2u64 && ner_has_hangul(stem) {
+                trimmed_end = stem_end
+                matched = true
+                break
+            }
+        }
+    }
+
+    if !matched && e > end {
+        for p in single_particles {
+            let pbs: [u8] = p
+            if slice.ends_with(p) && e - s > pbs.len {
+                let stem_end = e - pbs.len
+                if stem_end >= end {
+                    let stem = ner_slice_str(bs, s, stem_end)
+                    if ner_count_chars(stem) >= 2u64 && ner_has_hangul(stem) {
+                        trimmed_end = stem_end
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    (s, trimmed_end)
+}
+
+/// Decode per-token ONNX classification logits (`[seq_len][num_labels]`) aligned with
+/// pre-computed `tokens` into validated UTF-8 byte `PiiSpan`s (softmax entity_prob >= 0.55,
+/// word-boundary expansion, Korean particle trimming, and adjacent same-category merging).
+pub fn detect_ner_spans_from_tokens_and_logits(
+    text: str,
+    tokens: [WordPieceToken],
+    logits: [Vec<f32>],
+    labels: [str],
+) -> Vec<PiiSpan> {
+    if text.trim().is_empty() || tokens.len == 0u64 || logits.len == 0u64 || labels.len == 0u64 {
+        return []
+    }
+
+    let o_idx_opt: Option<u64> = .None
+    for i in 0u64..labels.len {
+        if ner_ascii_upper(labels[i].trim()) == "O" {
+            o_idx_opt = .Some(i)
+            break
+        }
+    }
+
+    let n = std.num.min<u64>(tokens.len, logits.len)
+    let predicted: Vec<str> = Vec.with_capacity(n)
+
+    for ti in 0u64..n {
+        let row_len = logits[ti].len()
+        let has_finite = false
+        let max_val: f64 = std.f64.NEG_INFINITY
+        let best_non_o_opt: Option<u64> = .None
+        let best_non_o_val: f64 = std.f64.NEG_INFINITY
+
+        for j in 0u64..row_len {
+            let sc = logits[ti][j].to_f64()
+            if !sc.is_finite() {
+                continue
+            }
+            if !has_finite || sc > max_val {
+                max_val = sc
+                has_finite = true
+            }
+            let is_o = match o_idx_opt {
+                .Some(oi) => oi == j,
+                .None => false,
+            }
+            if !is_o && (best_non_o_opt.is_none() || sc > best_non_o_val) {
+                best_non_o_val = sc
+                best_non_o_opt = .Some(j)
+            }
+        }
+
+        let entity_prob: f64 = if has_finite {
+            let denom: f64 = 0.0
+            for j in 0u64..row_len {
+                let sc = logits[ti][j].to_f64()
+                if sc.is_finite() {
+                    denom += std.f64.exp(sc - max_val)
+                }
+            }
+            let prob_o: f64 = if denom > 0.0 {
+                match o_idx_opt {
+                    .Some(oi) if oi < row_len => {
+                        let osc = logits[ti][oi].to_f64()
+                        if osc.is_finite() {
+                            std.f64.exp(osc - max_val) / denom
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            }
+            if denom > 0.0 { 1.0 - prob_o } else { 0.0 }
+        } else {
+            0.0
+        }
+
+        let chosen = "O"
+        if entity_prob >= NER_ENTITY_PROB_THRESHOLD {
+            if best_non_o_opt is .Some(bi) {
+                if bi < labels.len {
+                    chosen = labels[bi].clone()
+                }
+            }
+        }
+        predicted.push(move chosen)
+    }
+
+    let raw_spans = decode_bio_ner_spans(tokens[0u64..n], predicted.view_of())
+    let bs: [u8] = text
+    let valid_spans: Vec<PiiSpan> = Vec.with_capacity(raw_spans.len())
+
+    for i in 0u64..raw_spans.len() {
+        let sp = raw_spans[i]
+        let (ns, ne) = ner_expand_span_word_boundaries(text, sp.start, sp.end)
+        if ns < ne
+            && ne <= bs.len
+            && ner_is_char_boundary(bs, ns)
+            && ner_is_char_boundary(bs, ne)
+        {
+            valid_spans.push(PiiSpan {
+                start: ns,
+                end: ne,
+                category: sp.category,
+                priority: sp.priority,
+            })
+        }
+    }
+
+    valid_spans.sort_by({ (a: PiiSpan, b: PiiSpan) -> std.Ordering =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+
+    let merged: Vec<PiiSpan> = Vec.with_capacity(valid_spans.len())
+    for i in 0u64..valid_spans.len() {
+        let s = valid_spans[i]
+        if !merged.is_empty() {
+            let last_idx = merged.len() - 1u64
+            let prev = merged[last_idx]
+            let single_space_gap = s.start == prev.end + 1u64
+                && prev.end < bs.len
+                && bs[prev.end] == ' '
+            if prev.category == s.category && (s.start <= prev.end || single_space_gap) {
+                merged[last_idx] = PiiSpan {
+                    start: prev.start,
+                    end: std.num.max<u64>(prev.end, s.end),
+                    category: prev.category,
+                    priority: prev.priority,
+                }
+                continue
+            }
+        }
+        merged.push(s)
+    }
+    merged
+}
+
+/// Tokenize `text` with `tok` and decode per-token ONNX classification logits into `PiiSpan`s.
+pub fn detect_ner_spans_from_logits(
+    text: str,
+    tok: WordPieceTokenizer,
+    logits: [Vec<f32>],
+    labels: [str],
+) -> Vec<PiiSpan> {
+    if text.trim().is_empty() || logits.len == 0u64 || labels.len == 0u64 {
+        return []
+    }
+    let max_toks = std.num.max<u64>(logits.len, 2u64)
+    let tokens = tok.tokenize(text, max_toks)
+    detect_ner_spans_from_tokens_and_logits(text, tokens.view_of(), logits, labels)
+}
+
+// ---------------------------------------------------------------------------
+// 4. ONNX Runtime NER Inference Pipeline (`OnnxNerPiiDetector` & hybrid runner)
+// ---------------------------------------------------------------------------
+
+/// Loaded ONNX NER PII detector combining the resolved `ner_pii.onnx` path and tokenizer.
+pub struct OnnxNerPiiDetector {
+    pub model_path: str
+    pub tokenizer: WordPieceTokenizer
+}
+
+/// Attempt to load `ner_pii.onnx` and its paired tokenizer (`tokenizer.json` / `vocab.txt` /
+/// `ner_vocab.txt`) from `model_dir`.
+pub fn OnnxNerPiiDetector.try_load_from_dir(
+    model_dir: str,
+) -> Option<OnnxNerPiiDetector> needs { std.sys.Fs } {
+    let dir = model_dir.trim()
+    if dir.is_empty() {
+        return .None
+    }
+    let model_path = ner_path_join(dir, NER_MODEL_FILENAME)
+    if !ner_is_file(model_path) {
+        return .None
+    }
+
+    // Prefer `tokenizer.json` (pinned XLM-RoBERTa Unigram), then fallback to `vocab.txt` / `ner_vocab.txt`.
+    let tj = ner_path_join(dir, "tokenizer.json")
+    if ner_is_file(tj) {
+        match ner_load_tokenizer_json_file(tj) {
+            .Some(tok) => return .Some(OnnxNerPiiDetector {
+                model_path: move model_path,
+                tokenizer: move tok,
+            }),
+            .None => {}
+        }
+    }
+    match load_wordpiece_vocab_file(dir) {
+        .Some(tok) => return .Some(OnnxNerPiiDetector {
+            model_path: move model_path,
+            tokenizer: move tok,
+        }),
+        .None => {}
+    }
+    .None
+}
+
+priv fn ner_validate_neural_pii_span(text: str, sp: PiiSpan) -> bool {
+    let bs: [u8] = text
+    if sp.start >= sp.end
+        || sp.end > bs.len
+        || !ner_is_char_boundary(bs, sp.start)
+        || !ner_is_char_boundary(bs, sp.end)
+    {
+        return false
+    }
+    let trimmed = ner_slice_str(bs, sp.start, sp.end).trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let tbs: [u8] = trimmed
+    match sp.category {
+        .Card => {
+            let digits: u64 = 0u64
+            for b in tbs {
+                if ner_is_ascii_digit(b) {
+                    digits += 1u64
+                }
+            }
+            digits >= 13u64 && digits <= 19u64 && luhn_valid(trimmed)
+        }
+        .Phone => {
+            let digits: u64 = 0u64
+            for b in tbs {
+                if ner_is_ascii_digit(b) {
+                    digits += 1u64
+                }
+            }
+            digits >= 7u64
+        }
+        .Email => {
+            let at_pos: u64 = 0u64
+            let found_at = false
+            for i in 0u64..tbs.len {
+                if tbs[i] == '@' {
+                    at_pos = i
+                    found_at = true
+                    break
+                }
+            }
+            if !found_at || at_pos == 0u64 || at_pos + 2u64 >= tbs.len {
+                return false
+            }
+            let has_dot = false
+            for i in (at_pos + 1u64)..tbs.len {
+                if tbs[i] == '.' {
+                    has_dot = true
+                    break
+                }
+            }
+            has_dot
+        }
+        .PersonName => ner_count_chars(trimmed) >= 2u64 && !ner_is_non_name_placeholder(trimmed),
+        .Address => ner_count_chars(trimmed) >= 2u64,
+        .GovernmentId => {
+            let alnum: u64 = 0u64
+            for cp in trimmed.chars() {
+                if ner_is_unicode_alnum(cp) {
+                    alnum += 1u64
+                }
+            }
+            alnum >= 5u64
+        }
+        _ => true,
+    }
+}
+
+/// Run ONNX Runtime token-classification NER inference on `text`, decode BIO logits, and
+/// validate neural PII spans (`Card` Luhn, `Phone` >=7 digits, `Email` `@`+`.`,
+/// `PersonName` >=2 chars & non-placeholder).
+pub fn OnnxNerPiiDetector.detect_spans(
+    det: OnnxNerPiiDetector,
+    text: str,
+) -> Vec<PiiSpan> needs { aa_ffi.Native } {
+    if text.trim().is_empty() {
+        return []
+    }
+    if aa_ffi.ort_version().is_empty() {
+        return []
+    }
+    let tokens = det.tokenizer.tokenize(text, NER_MAX_SEQ_TOKENS)
+    if tokens.len() <= 2u64 {
+        return []
+    }
+
+    let seq_in = tokens.len()
+    let input_ids: Vec<i64> = Vec.with_capacity(seq_in)
+    let attention_mask: Vec<i64> = Vec.with_capacity(seq_in)
+    for i in 0u64..seq_in {
+        input_ids.push(tokens[i].id.to_i64())
+        attention_mask.push(1i64)
+    }
+    let empty_ttype: Vec<i64> = []
+
+    let handle = try {
+        aa_ffi.ort_session_new(det.model_path, 2u32)?
+    } catch {
+        _ => return [],
+    }
+    let out_opt: Option<(Vec<i64>, Vec<f32>)> = try {
+        .Some(
+            aa_ffi.ort_run_ner_i64(
+                handle,
+                input_ids.view_of(),
+                attention_mask.view_of(),
+                empty_ttype.view_of(),
+                "",
+                NER_MAX_ORT_OUT_BYTES,
+            )?,
+        )
+    } catch {
+        _ => .None,
+    }
+    aa_ffi.ort_session_free(handle)
+
+    let .Some(ort_pair) = out_opt else { return [] }
+    let seq_len: u64 = 0u64
+    let num_labels: u64 = 0u64
+    if ort_pair.0.len() == 3u64
+        && ort_pair.0[0u64] == 1i64
+        && ort_pair.0[1u64] > 0i64
+        && ort_pair.0[2u64] > 0i64
+    {
+        seq_len = ort_pair.0[1u64].to_u64()
+        num_labels = ort_pair.0[2u64].to_u64()
+    } else if ort_pair.0.len() == 2u64
+        && ort_pair.0[0u64] > 0i64
+        && ort_pair.0[1u64] > 0i64
+    {
+        seq_len = ort_pair.0[0u64].to_u64()
+        num_labels = ort_pair.0[1u64].to_u64()
+    } else {
+        return []
+    }
+
+    let total_elems = seq_len * num_labels
+    if ort_pair.1.len() < total_elems {
+        return []
+    }
+
+    let logits: Vec<Vec<f32>> = Vec.with_capacity(seq_len)
+    for t in 0u64..seq_len {
+        let row: Vec<f32> = Vec.with_capacity(num_labels)
+        let row_base = t * num_labels
+        for c in 0u64..num_labels {
+            row.push(ort_pair.1[row_base + c])
+        }
+        logits.push(move row)
+    }
+
+    let labels = ner_labels_for_dim(num_labels)
+    let raw_spans = detect_ner_spans_from_tokens_and_logits(
+        text,
+        tokens.view_of(),
+        logits.view_of(),
+        labels.view_of(),
+    )
+    let validated: Vec<PiiSpan> = Vec.with_capacity(raw_spans.len())
+    for i in 0u64..raw_spans.len() {
+        let sp = raw_spans[i]
+        if ner_validate_neural_pii_span(text, sp) {
+            validated.push(sp)
+        }
+    }
+    validated
+}
+
+priv fn ner_resolve_model_dir(model_dir_opt: Option<str>) -> str needs { std.sys.Env } {
+    if model_dir_opt is .Some(d) {
+        let trimmed = d.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    if std.sys.Env.var("AGENT_ANDROID_MODEL_DIR") is .Some(ed) {
+        let trimmed = ed.trim()
+        if !trimmed.is_empty() {
+            return trimmed
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.trim().is_empty() {
+        return ""
+    }
+    "${home.trim()}/.cache/agent-android/models"
+}
+
+priv fn ner_worth_neural_pass(trimmed: str) -> bool {
+    let chars: u64 = 0u64
+    let has_alnum = false
+    for cp in trimmed.chars() {
+        chars += 1u64
+        if ner_is_unicode_alnum(cp) {
+            has_alnum = true
+        }
+    }
+    chars >= 4u64 && has_alnum
+}
+
+/// Hybrid offline NER PII detector: always runs deterministic multilingual contextual NER,
+/// and augments with ONNX Runtime token-classification (`ner_pii.onnx` + tokenizer) when
+/// installed in `model_dir_opt` / `AGENT_ANDROID_MODEL_DIR` / `$HOME/.cache/agent-android/models`.
+pub fn detect_ner_spans_hybrid(
+    text: str,
+    model_dir_opt: Option<str>,
+) -> Vec<PiiSpan> needs { std.sys.Fs, std.sys.Env, aa_ffi.Native } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let spans = detect_ner_spans(text)
+
+    if ner_worth_neural_pass(trimmed) && !aa_ffi.ort_version().is_empty() {
+        let dir = ner_resolve_model_dir(model_dir_opt)
+        if !dir.is_empty() {
+            if OnnxNerPiiDetector.try_load_from_dir(dir) is .Some(det) {
+                let onnx_spans = det.detect_spans(text)
+                for i in 0u64..onnx_spans.len() {
+                    ner_push_unique_span(mut spans, onnx_spans[i])
+                }
+            }
+        }
+    }
+
+    spans.sort_by({ (a: PiiSpan, b: PiiSpan) -> std.Ordering =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end > b.end {
+            .Less
+        } else if a.end < b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    spans
+}

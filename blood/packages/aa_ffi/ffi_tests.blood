@@ -222,5 +222,175 @@ test "tls strict verify and adb pin validation reject invalid args and unreachab
             _ => false,
         }
         assert bad_handle
+
+        // FD upgrade rejects negative fd, EKM and read_exact reject null handle
+        let bad_fd = try {
+            let _ = tls_upgrade_fd_adb(-1i32, "127.0.0.1", empty_pem, empty_pem, empty_pem)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_fd
+
+        let bad_ekm = try {
+            let _ = tls_export_keying_material(0u64, "adb-label", 64u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_ekm
+
+        let bad_read = try {
+            let _ = tls_read_exact(0u64, 16u64)?
+            false
+        } catch {
+            FfiError.InvalidInput => true,
+            _ => false,
+        }
+        assert bad_read
+    }
+}
+
+test "quickjs-ng persistent session preserves closures classes map set and clamps read-only" {
+    provide { aa_ffi.Native } {
+        let sid = "ffi-test-repl-session"
+        let _ = qjs_session_reset(sid)
+
+        // Turn 1: define closure, function, class, Map, Set, and __state entry
+        let t1 = qjs_session_eval(
+            sid,
+            "function makeAcc(base) { let n = base; return (d) => { n += d; return n; }; } globalThis.acc = makeAcc(10); class Counter { constructor(v) { this.v = v; } inc(k) { this.v += k; return this.v; } } globalThis.ctr = new Counter(100); globalThis.m = new Map([['a', 1]]); globalThis.s = new Set(['x']); __state.tag = 'turn1'; ({ acc: acc(5), ctr: ctr.inc(7), mSize: m.size, sHas: s.has('x') })",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            true,
+        )?
+        assert t1.contains("\"ok\":true")
+        assert t1.contains("\"persistent\":true")
+        assert t1.contains("\"eval_count\":1")
+        assert t1.contains("\"allow_control\":true")
+        assert t1.contains("\"acc\":15")
+        assert t1.contains("\"ctr\":107")
+        assert t1.contains("\"mSize\":1")
+        assert t1.contains("\"sHas\":true")
+
+        // Turn 2: mutate live closure/class/Map/Set and clamp allow_control -> false
+        let t2 = qjs_session_eval(
+            sid,
+            "m.set('b', args.v); s.add('y'); ({ acc: acc(args.v), ctr: ctr.inc(3), mb: m.get('b'), sSize: s.size, tag: __state.tag })",
+            "{\"v\":20}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t2.contains("\"ok\":true")
+        assert t2.contains("\"eval_count\":2")
+        assert t2.contains("\"allow_control\":false")
+        assert t2.contains("\"acc\":35")
+        assert t2.contains("\"ctr\":110")
+        assert t2.contains("\"mb\":20")
+        assert t2.contains("\"sSize\":2")
+        assert t2.contains("\"tag\":\"turn1\"")
+
+        // Turn 3: request allow_control: true -> monotonic clamping keeps it false & blocks tap
+        let t3_ok = qjs_session_eval(
+            sid,
+            "({ acc: acc(7), ctr: ctr.inc(5), mSize: m.size, sHasY: s.has('y') })",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t3_ok.contains("\"ok\":true")
+        assert t3_ok.contains("\"eval_count\":3")
+        assert t3_ok.contains("\"allow_control\":false")
+        assert t3_ok.contains("\"acc\":42")
+        assert t3_ok.contains("\"ctr\":115")
+        assert t3_ok.contains("\"mSize\":2")
+        assert t3_ok.contains("\"sHasY\":true")
+
+        let t3_blocked = qjs_session_eval(
+            sid,
+            "android.tap(10, 20)",
+            "{}",
+            "",
+            true,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert t3_blocked.contains("\"ok\":false")
+        assert t3_blocked.contains("CONTROL_DISABLED")
+
+        // List active sessions includes our session
+        let listed = qjs_session_list_json()
+        assert listed.contains(sid)
+        assert listed.contains("\"eval_count\":3")
+
+        // Reset with empty code recreates fresh session and clears prior globals
+        let r0 = qjs_session_eval(
+            sid,
+            "",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            true,
+        )?
+        assert r0.contains("\"ok\":true")
+        assert r0.contains("\"reset\":true")
+        assert r0.contains("\"eval_count\":0")
+
+        let after_reset = qjs_session_eval(
+            sid,
+            "({ hasAcc: typeof globalThis.acc !== 'undefined', hasCtr: typeof globalThis.ctr !== 'undefined', hasState: typeof __state === 'object' })",
+            "{}",
+            "",
+            false,
+            16777216,
+            262144,
+            2000,
+            16,
+            false,
+        )?
+        assert after_reset.contains("\"ok\":true")
+        assert after_reset.contains("\"eval_count\":1")
+        assert after_reset.contains("\"hasAcc\":false")
+        assert after_reset.contains("\"hasCtr\":false")
+        assert after_reset.contains("\"hasState\":true")
+
+        // Explicit qjs_session_reset returns true once, then false
+        assert qjs_session_reset(sid)
+        assert !qjs_session_reset(sid)
+    }
+}
+
+test "openssl self-signed x509 cert pem from rsa2048 key" {
+    provide { aa_ffi.Native } {
+        let key_pem = rsa2048_generate_pem()?
+        let cert_pem = crypto_self_signed_cert_pem(key_pem)?
+        let cert_bytes = std.bytes.Bytes.from_vec(move cert_pem)
+        let cert_str = try { cert_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+        assert cert_str.contains("-----BEGIN CERTIFICATE-----")
+        assert cert_str.contains("-----END CERTIFICATE-----")
     }
 }

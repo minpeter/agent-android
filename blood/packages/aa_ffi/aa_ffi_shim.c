@@ -209,6 +209,62 @@ done:
 }
 
 /*
+ * Generate a valid X.509v3 self-signed certificate PEM signed with SHA-256
+ * from an RSA private key PEM (serial 1, CN=agent-android, valid 10 years).
+ */
+int32_t aa_crypto_self_signed_cert_pem(
+    const uint8_t *rsa_pem, size_t rsa_pem_len,
+    uint8_t *out_pem, size_t out_len
+) {
+    if (!rsa_pem || rsa_pem_len == 0 || !out_pem || out_len < 512) return -1;
+
+    BIO *kbio = BIO_new_mem_buf(rsa_pem, (int)rsa_pem_len);
+    if (!kbio) return -2;
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL);
+    BIO_free(kbio);
+    if (!pkey) return -3;
+
+    X509 *cert = X509_new();
+    BIO *obio = NULL;
+    int rc = -4;
+    if (!cert) goto done;
+
+    if (X509_set_version(cert, 2) != 1) goto done; /* X.509v3 */
+    if (ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) != 1) goto done;
+    if (!X509_gmtime_adj(X509_getm_notBefore(cert), 0)) goto done;
+    if (!X509_gmtime_adj(X509_getm_notAfter(cert), 10L * 365L * 24L * 3600L)) goto done;
+    if (X509_set_pubkey(cert, pkey) != 1) goto done;
+
+    X509_NAME *name = X509_get_subject_name(cert);
+    if (!name) goto done;
+    if (X509_NAME_add_entry_by_txt(
+            name, "CN", MBSTRING_ASC, (const unsigned char *)"agent-android", -1, -1, 0) != 1) {
+        goto done;
+    }
+    if (X509_set_issuer_name(cert, name) != 1) goto done;
+    if (X509_sign(cert, pkey, EVP_sha256()) <= 0) goto done;
+
+    obio = BIO_new(BIO_s_mem());
+    if (!obio) goto done;
+    if (PEM_write_bio_X509(obio, cert) != 1) goto done;
+
+    BUF_MEM *bptr = NULL;
+    BIO_get_mem_ptr(obio, &bptr);
+    if (!bptr || bptr->length == 0 || bptr->length > out_len) {
+        rc = -5;
+        goto done;
+    }
+    memcpy(out_pem, bptr->data, bptr->length);
+    rc = (int32_t)bptr->length;
+
+done:
+    if (obio) BIO_free(obio);
+    if (cert) X509_free(cert);
+    EVP_PKEY_free(pkey);
+    return rc;
+}
+
+/*
  * ADB A_AUTH_SIGNATURE signs the raw 20-byte SHA-1 token directly with
  * PKCS#1 v1.5 + SHA-1 DigestInfo (RSA_sign(NID_sha1, token, 20, ...)),
  * matching Android adbd `ADB_AUTH_SIGNATURE`.
@@ -517,6 +573,95 @@ static int aa_adb_tls_verify_cb(int preverify_ok, X509_STORE_CTX *store_ctx) {
 }
 
 /*
+ * Internal helper: perform strict TLS 1.3 handshake (`SSL_VERIFY_PEER` + `aa_adb_tls_verify_cb`,
+ * optional 32-byte SHA-256 cert pin, optional mutual-TLS client cert/key PEM) over an owned FD.
+ * Takes ownership of `owned_fd` and closes it on any failure.
+ */
+static uint64_t aa_tls_adb_handshake_owned_fd(
+    int owned_fd,
+    const char *host_z,
+    const uint8_t *pin_sha256, size_t pin_len,
+    const uint8_t *client_cert_pem, size_t client_cert_len,
+    const uint8_t *client_key_pem, size_t client_key_len
+) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) { close(owned_fd); return 0; }
+    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, aa_adb_tls_verify_cb);
+
+    if (client_cert_pem && client_cert_len > 0 && client_key_pem && client_key_len > 0) {
+        BIO *cbio = BIO_new_mem_buf(client_cert_pem, (int)client_cert_len);
+        BIO *kbio = BIO_new_mem_buf(client_key_pem, (int)client_key_len);
+        X509 *cert = cbio ? PEM_read_bio_X509(cbio, NULL, NULL, NULL) : NULL;
+        EVP_PKEY *pkey = kbio ? PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
+        if (cbio) BIO_free(cbio);
+        if (kbio) BIO_free(kbio);
+        int ok_client = (cert && pkey &&
+                         SSL_CTX_use_certificate(ctx, cert) == 1 &&
+                         SSL_CTX_use_PrivateKey(ctx, pkey) == 1 &&
+                         SSL_CTX_check_private_key(ctx) == 1);
+        if (cert) X509_free(cert);
+        if (pkey) EVP_PKEY_free(pkey);
+        if (!ok_client) {
+            SSL_CTX_free(ctx);
+            close(owned_fd);
+            return 0;
+        }
+    }
+
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) { SSL_CTX_free(ctx); close(owned_fd); return 0; }
+    SSL_set_fd(ssl, owned_fd);
+    if (host_z && host_z[0] != '\0') {
+        SSL_set_tlsext_host_name(ssl, host_z);
+    }
+
+    if (SSL_connect(ssl) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(owned_fd);
+        return 0;
+    }
+
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    if (!peer) {
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        close(owned_fd);
+        return 0;
+    }
+
+    if (pin_len == 32) {
+        uint8_t digest[32];
+        unsigned int dlen = 0;
+        int ok_pin = (X509_digest(peer, EVP_sha256(), digest, &dlen) == 1 &&
+                      dlen == 32 &&
+                      CRYPTO_memcmp(digest, pin_sha256, 32) == 0);
+        if (!ok_pin) {
+            X509_free(peer);
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            close(owned_fd);
+            return 0;
+        }
+    }
+    X509_free(peer);
+
+    AaTlsConn *conn = (AaTlsConn *)calloc(1, sizeof(AaTlsConn));
+    if (!conn) {
+        SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ctx); close(owned_fd);
+        return 0;
+    }
+    conn->ctx = ctx;
+    conn->ssl = ssl;
+    conn->fd = owned_fd;
+    return (uint64_t)(uintptr_t)conn;
+}
+
+/*
  * Dedicated TLS 1.3 connector for Wireless Direct ADB (`A_STLS` and Android 11+ SPAKE2 pairing).
  * - Requires TLS 1.3 strictly.
  * - Sets `SSL_VERIFY_PEER` (never `SSL_VERIFY_NONE`).
@@ -539,79 +684,45 @@ uint64_t aa_tls_client_connect_adb(
     int fd = aa_tcp_connect_host_port(host_z, port);
     if (fd < 0) return 0;
 
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) { close(fd); return 0; }
-    SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
-    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, aa_adb_tls_verify_cb);
+    return aa_tls_adb_handshake_owned_fd(
+        fd, host_z, pin_sha256, pin_len,
+        client_cert_pem, client_cert_len,
+        client_key_pem, client_key_len
+    );
+}
 
-    if (client_cert_pem && client_cert_len > 0 && client_key_pem && client_key_len > 0) {
-        BIO *cbio = BIO_new_mem_buf(client_cert_pem, (int)client_cert_len);
-        BIO *kbio = BIO_new_mem_buf(client_key_pem, (int)client_key_len);
-        X509 *cert = cbio ? PEM_read_bio_X509(cbio, NULL, NULL, NULL) : NULL;
-        EVP_PKEY *pkey = kbio ? PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL) : NULL;
-        if (cbio) BIO_free(cbio);
-        if (kbio) BIO_free(kbio);
-        int ok_client = (cert && pkey &&
-                         SSL_CTX_use_certificate(ctx, cert) == 1 &&
-                         SSL_CTX_use_PrivateKey(ctx, pkey) == 1 &&
-                         SSL_CTX_check_private_key(ctx) == 1);
-        if (cert) X509_free(cert);
-        if (pkey) EVP_PKEY_free(pkey);
-        if (!ok_client) {
-            SSL_CTX_free(ctx);
-            close(fd);
-            return 0;
-        }
+/*
+ * Upgrade an ALREADY-CONNECTED TCP file descriptor to ADB TLS 1.3 (`A_STLS`).
+ * Uses `dup(fd)` so Blood's `std.os.Fd` ownership never double-closes the descriptor.
+ * Enforces `SSL_VERIFY_PEER` (`aa_adb_tls_verify_cb`), optional 32-byte SHA-256 pin check,
+ * and optional mutual-TLS client certificate/key PEM.
+ */
+uint64_t aa_tls_upgrade_fd_adb(
+    int32_t fd,
+    const uint8_t *host, size_t host_len,
+    const uint8_t *pin_sha256, size_t pin_len,
+    const uint8_t *client_cert_pem, size_t client_cert_len,
+    const uint8_t *client_key_pem, size_t client_key_len
+) {
+    if (fd < 0 || host_len > 255) return 0;
+    if (pin_len != 0 && (!pin_sha256 || pin_len != 32)) return 0;
+
+    char host_z[256];
+    if (host && host_len > 0) {
+        memcpy(host_z, host, host_len);
+        host_z[host_len] = '\0';
+    } else {
+        host_z[0] = '\0';
     }
 
-    SSL *ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); close(fd); return 0; }
-    SSL_set_fd(ssl, fd);
-    SSL_set_tlsext_host_name(ssl, host_z);
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) return 0;
 
-    if (SSL_connect(ssl) != 1) {
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        close(fd);
-        return 0;
-    }
-
-    X509 *peer = SSL_get1_peer_certificate(ssl);
-    if (!peer) {
-        SSL_shutdown(ssl);
-        SSL_free(ssl);
-        SSL_CTX_free(ctx);
-        close(fd);
-        return 0;
-    }
-
-    if (pin_len == 32) {
-        uint8_t digest[32];
-        unsigned int dlen = 0;
-        int ok_pin = (X509_digest(peer, EVP_sha256(), digest, &dlen) == 1 &&
-                      dlen == 32 &&
-                      CRYPTO_memcmp(digest, pin_sha256, 32) == 0);
-        if (!ok_pin) {
-            X509_free(peer);
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-            SSL_CTX_free(ctx);
-            close(fd);
-            return 0;
-        }
-    }
-    X509_free(peer);
-
-    AaTlsConn *conn = (AaTlsConn *)calloc(1, sizeof(AaTlsConn));
-    if (!conn) {
-        SSL_shutdown(ssl); SSL_free(ssl); SSL_CTX_free(ctx); close(fd);
-        return 0;
-    }
-    conn->ctx = ctx;
-    conn->ssl = ssl;
-    conn->fd = fd;
-    return (uint64_t)(uintptr_t)conn;
+    return aa_tls_adb_handshake_owned_fd(
+        dup_fd, host_z, pin_sha256, pin_len,
+        client_cert_pem, client_cert_len,
+        client_key_pem, client_key_len
+    );
 }
 
 int32_t aa_tls_peer_cert_sha256(uint64_t handle, uint8_t *out, size_t out_len) {

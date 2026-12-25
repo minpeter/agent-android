@@ -92,6 +92,10 @@ priv fn is_boolean_flag(a: str) -> bool {
         || a == "--force"
         || a == "--som"
         || a == "--include-som"
+        || a == "--draw-som"
+        || a == "--include-image"
+        || a == "--corpus"
+        || a == "--mock"
         || a == "--redact"
         || a == "--privacy-redact"
         || a == "--read-only"
@@ -428,21 +432,550 @@ priv fn semver_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
     a.2 > b.2
 }
 
-/// Offline-safe upgrade check & release URL/version report (`agent-android upgrade [--check] [--version <v>] [--install-dir <dir>]`).
-pub fn handle_upgrade_cmd(rest: [str]) -> str needs { std.sys.Env } {
+priv const UPGRADE_MAX_REDIRECTS: u64 = 5u64
+priv const UPGRADE_MAX_API_BYTES: u64 = 1_048_576u64
+priv const UPGRADE_MAX_SUMS_BYTES: u64 = 1_048_576u64
+priv const UPGRADE_MAX_ARCHIVE_BYTES: u64 = 134_217_728u64
+
+priv fn cli_slice_str(bs: [u8], start: u64, end: u64) -> str {
+    if start >= end || start >= bs.len { return "" }
+    let eff_end = if end > bs.len { bs.len } else { end }
+    std.text.from_utf8_lossy(bs[start..eff_end])
+}
+
+priv fn cli_is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn cli_constant_time_eq(a: str, b: str) -> bool {
+    let abs: [u8] = a
+    let bbs: [u8] = b
+    let max_len = if abs.len > bbs.len { abs.len } else { bbs.len }
+    let diff: u8 = if abs.len == bbs.len { 0u8 } else { 1u8 }
+    for i in 0u64..max_len {
+        let ba: u8 = if i < abs.len { abs[i] } else { 0u8 }
+        let bb: u8 = if i < bbs.len { bbs[i] } else { 0u8 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
+priv fn cli_find_subslice(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len == 0u64 || hay.len < needle.len || start > hay.len - needle.len {
+        return .None
+    }
+    let last = hay.len - needle.len
+    let i = start
+    while i <= last {
+        let ok = true
+        for j in 0u64..needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn cli_decode_chunked_body(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len)
+    let pos: u64 = 0u64
+    let crlf: [u8] = "\r\n"
+    while pos < body.len {
+        let .Some(line_end) = cli_find_subslice(body, crlf, pos) else { break }
+        let hex_line = cli_slice_str(body, pos, line_end).trim()
+        let hbs: [u8] = hex_line
+        let semi = hbs.len
+        for i in 0u64..hbs.len {
+            if hbs[i] == ';' { semi = i; break }
+        }
+        let hex_clean = cli_slice_str(hbs, 0u64, semi).trim()
+        let chunk_len: u64 = 0u64
+        let valid_hex = !hex_clean.is_empty()
+        let cbs: [u8] = hex_clean
+        for b in cbs {
+            if b >= '0' && b <= '9' {
+                chunk_len = (chunk_len << 4) | (b - '0').to_u64()
+            } else if b >= 'a' && b <= 'f' {
+                chunk_len = (chunk_len << 4) | ((b - 'a').to_u64() + 10u64)
+            } else if b >= 'A' && b <= 'F' {
+                chunk_len = (chunk_len << 4) | ((b - 'A').to_u64() + 10u64)
+            } else {
+                valid_hex = false
+                break
+            }
+        }
+        if !valid_hex || chunk_len == 0u64 { break }
+        let data_start = line_end + 2u64
+        if data_start + chunk_len > body.len {
+            out.push_bytes(body[data_start..body.len])
+            break
+        }
+        out.push_bytes(body[data_start..data_start + chunk_len])
+        pos = data_start + chunk_len
+        if pos + 2u64 <= body.len && body[pos] == '\r' && body[pos + 1u64] == '\n' {
+            pos = pos + 2u64
+        }
+    }
+    out.into_vec()
+}
+
+@derive(Show)
+priv struct CliHttpsUrl {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+priv fn cli_parse_https_url(raw_url: str) -> CliHttpsUrl fails { aa_core.CoreError } {
+    let u = raw_url.trim()
+    let ubs: [u8] = u
+    for b in ubs {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "URL contains forbidden control characters.")
+        }
+    }
+    if !u.starts_with("https://") {
+        fail aa_core.CoreError.policy("UPGRADE_INSECURE_URL", "Refusing non-HTTPS upgrade URL '${u}'; verified TLS is required.")
+    }
+    let rest = cli_slice_str(ubs, 8u64, ubs.len)
+    let rbs: [u8] = rest
+    let slash_pos = rbs.len
+    for i in 0u64..rbs.len {
+        if rbs[i] == '/' || rbs[i] == '?' {
+            slash_pos = i
+            break
+        }
+    }
+    let authority = cli_slice_str(rbs, 0u64, slash_pos)
+    if authority.is_empty() || authority.contains("@") {
+        fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Invalid authority in HTTPS URL.")
+    }
+    let raw_path = if slash_pos < rbs.len { cli_slice_str(rbs, slash_pos, rbs.len) } else { "/" }
+    let path = if raw_path.starts_with("?") { "/${raw_path}" } else if raw_path.is_empty() { "/" } else { raw_path }
+
+    let host = ""
+    let port: u16 = 443u16
+    let abs: [u8] = authority
+    if abs.len > 0u64 && abs[0] == '[' {
+        let close_b: u64 = 0u64
+        let found = false
+        for i in 1u64..abs.len {
+            if abs[i] == ']' { close_b = i; found = true; break }
+        }
+        if !found {
+            fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Malformed IPv6 host in HTTPS URL.")
+        }
+        host = cli_slice_str(abs, 1u64, close_b)
+        if close_b + 2u64 <= abs.len && abs[close_b + 1u64] == ':' {
+            let p_str = cli_slice_str(abs, close_b + 2u64, abs.len)
+            let p64 = try { std.num.parse_u64(p_str)? } catch { _ => fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Invalid port in HTTPS URL.") }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Port out of range in HTTPS URL.")
+            }
+            port = p64.to_u16()
+        }
+    } else {
+        let colon_pos: Option<u64> = .None
+        for i in 0u64..abs.len {
+            if abs[i] == ':' { colon_pos = .Some(i); break }
+        }
+        if colon_pos is .Some(cp) {
+            host = cli_slice_str(abs, 0u64, cp)
+            let p_str = cli_slice_str(abs, cp + 1u64, abs.len)
+            let p64 = try { std.num.parse_u64(p_str)? } catch { _ => fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Invalid port in HTTPS URL.") }
+            if p64 == 0u64 || p64 > 65535u64 {
+                fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Port out of range in HTTPS URL.")
+            }
+            port = p64.to_u16()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.trim().is_empty() {
+        fail aa_core.CoreError.coded("UPGRADE_INVALID_URL", "Empty host in HTTPS URL.")
+    }
+    CliHttpsUrl { host, port, path }
+}
+
+priv fn cli_resolve_redirect_url(current: CliHttpsUrl, location: str) -> str fails { aa_core.CoreError } {
+    let loc = location.trim()
+    if loc.is_empty() {
+        fail aa_core.CoreError.coded("UPGRADE_INVALID_REDIRECT", "Empty Location header in redirect response.")
+    }
+    let lbs: [u8] = loc
+    for b in lbs {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail aa_core.CoreError.coded("UPGRADE_INVALID_REDIRECT", "Redirect Location contains control characters.")
+        }
+    }
+    if loc.starts_with("https://") {
+        return loc.clone()
+    }
+    if loc.starts_with("http://") {
+        fail aa_core.CoreError.policy("UPGRADE_INSECURE_REDIRECT", "Refusing HTTPS-to-HTTP downgrade redirect to '${loc}'.")
+    }
+    if loc.starts_with("//") {
+        return "https:${loc}"
+    }
+    if loc.starts_with("/") {
+        if current.port == 443u16 {
+            return "https://${current.host}${loc}"
+        }
+        return "https://${current.host}:${current.port}${loc}"
+    }
+    fail aa_core.CoreError.coded("UPGRADE_INVALID_REDIRECT", "Unsupported redirect Location '${loc}'.")
+}
+
+priv fn cli_https_get_bytes(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+) -> (u64, Vec<u8>) needs { aa_ffi.Native } fails { aa_core.CoreError } {
+    let cur_url = url.trim().clone()
+    let hops: u64 = 0u64
+    loop {
+        let parsed = cli_parse_https_url(cur_url)?
+        let req = std.bytes.Bytes.with_capacity(parsed.path.len() + parsed.host.len() + 192u64)
+        req.push_str("GET ")
+        req.push_str(parsed.path)
+        req.push_str(" HTTP/1.1\r\nHost: ")
+        req.push_str(parsed.host)
+        if parsed.port != 443u16 {
+            req.push_byte(':')
+            req.push_u64(parsed.port.to_u64())
+        }
+        req.push_str("\r\nUser-Agent: agent-android/")
+        req.push_str(VERSION)
+        req.push_str("\r\nAccept: ")
+        req.push_str(accept)
+        req.push_str("\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+        let req_bytes = req.into_vec()
+
+        let h = try {
+            aa_ffi.tls_connect_verified(parsed.host, parsed.port)?
+        } catch {
+            e => fail aa_core.CoreError.coded("UPGRADE_TLS_ERROR", "Verified TLS connect to ${parsed.host}:${parsed.port} failed: ${e}"),
+        }
+        let tls_res = try {
+            aa_ffi.tls_write_all(h, req_bytes.view_of())?
+            let data = aa_ffi.tls_read_to_end(h, max_bytes)?
+            Result.Ok<Vec<u8>, aa_ffi.FfiError>(move data)
+        } catch {
+            e => Result.Err<Vec<u8>, aa_ffi.FfiError>(move e),
+        }
+        aa_ffi.tls_close(h)
+
+        let raw_resp = match tls_res {
+            .Ok(v) => v,
+            .Err(e) => fail aa_core.CoreError.coded("UPGRADE_TLS_ERROR", "Verified TLS I/O to ${parsed.host} failed: ${e}"),
+        }
+
+        let raw_view = raw_resp.view_of()
+        let sep: [u8] = "\r\n\r\n"
+        let .Some(hdr_end) = cli_find_subslice(raw_view, sep, 0u64) else {
+            fail aa_core.CoreError.coded("UPGRADE_PROTOCOL_ERROR", "Malformed HTTP response from ${parsed.host}.")
+        }
+        let hdr_text = std.text.from_utf8_lossy(raw_view[0u64..hdr_end])
+        let body_raw = raw_view[(hdr_end + 4u64)..raw_view.len]
+
+        let status: u64 = 0u64
+        let is_chunked = false
+        let location: Option<str> = .None
+        let first_line = true
+        for raw_line in hdr_text.lines() {
+            let line = raw_line.trim()
+            if first_line {
+                first_line = false
+                let parts: Vec<str> = []
+                for tok in line.split(" ") {
+                    let t = tok.trim()
+                    if !t.is_empty() { parts.push(t) }
+                }
+                if parts.len() >= 2u64 {
+                    status = try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 }
+                }
+            } else {
+                let lbs: [u8] = line
+                for i in 0u64..lbs.len {
+                    if lbs[i] == ':' {
+                        let k = cli_ascii_lower(cli_slice_str(lbs, 0u64, i).trim())
+                        let v = cli_slice_str(lbs, i + 1u64, lbs.len).trim()
+                        if k == "transfer-encoding" && cli_ascii_lower(v).contains("chunked") {
+                            is_chunked = true
+                        } else if k == "location" {
+                            location = .Some(v.clone())
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if status == 301u64 || status == 302u64 || status == 303u64 || status == 307u64 || status == 308u64 {
+            if hops >= UPGRADE_MAX_REDIRECTS {
+                fail aa_core.CoreError.coded("UPGRADE_TOO_MANY_REDIRECTS", "Exceeded maximum HTTPS redirects (${UPGRADE_MAX_REDIRECTS}).")
+            }
+            let .Some(loc) = location else {
+                fail aa_core.CoreError.coded("UPGRADE_INVALID_REDIRECT", "Redirect status ${status} missing Location header.")
+            }
+            cur_url = cli_resolve_redirect_url(parsed, loc)?
+            hops = hops + 1u64
+            continue
+        }
+
+        if is_chunked {
+            return (status, cli_decode_chunked_body(body_raw))
+        }
+        let body_out = std.bytes.Bytes.with_capacity(body_raw.len)
+        body_out.push_bytes(body_raw)
+        return (status, body_out.into_vec())
+    }
+}
+
+/// Parse a `SHA256SUMS` file and return the lowercase 64-char hex digest matching `archive_name`.
+/// Accepts standard `<64-hex>  <name>` and GNU binary `<64-hex> *<name>` formats (including `./` or path prefixes).
+pub fn parse_sha256sums_entry(sums_content: str, archive_name: str) -> Option<str> {
+    let want = archive_name.trim()
+    if want.is_empty() { return .None }
+    for raw_line in sums_content.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let lbs: [u8] = line
+        let ws_pos: u64 = 0u64
+        while ws_pos < lbs.len && lbs[ws_pos] != ' ' && lbs[ws_pos] != '\t' {
+            ws_pos = ws_pos + 1u64
+        }
+        if ws_pos != 64u64 || ws_pos >= lbs.len { continue }
+        let hex_ok = true
+        for i in 0u64..64u64 {
+            if !cli_is_hex_digit(lbs[i]) {
+                hex_ok = false
+                break
+            }
+        }
+        if !hex_ok { continue }
+        let hex_lower = cli_ascii_lower(cli_slice_str(lbs, 0u64, 64u64))
+        let rest_name = cli_slice_str(lbs, ws_pos, lbs.len).trim()
+        let rbs: [u8] = rest_name
+        if rbs.len > 0u64 && rbs[0] == '*' {
+            rest_name = cli_slice_str(rbs, 1u64, rbs.len).trim()
+        }
+        if rest_name.starts_with("./") {
+            let nbs: [u8] = rest_name
+            rest_name = cli_slice_str(nbs, 2u64, nbs.len)
+        }
+        let rnb: [u8] = rest_name
+        let last_slash: Option<u64> = .None
+        for i in 0u64..rnb.len {
+            if rnb[i] == '/' || rnb[i] == '\\' { last_slash = .Some(i) }
+        }
+        let basename = match last_slash {
+            .Some(si) => cli_slice_str(rnb, si + 1u64, rnb.len),
+            .None => rest_name.clone(),
+        }
+        if rest_name == want || basename == want || rest_name.ends_with("/${want}") {
+            return .Some(hex_lower)
+        }
+    }
+    .None
+}
+
+/// Verify `archive_bytes` against `expected_hex` using audited OpenSSL SHA-256 (`aa_ffi.sha256_hex`).
+pub fn verify_archive_sha256(archive_bytes: [u8], expected_hex: str) -> bool needs { aa_ffi.Native } {
+    let exp = expected_hex.trim()
+    let ebs: [u8] = exp
+    if ebs.len != 64u64 { return false }
+    for b in ebs {
+        if !cli_is_hex_digit(b) { return false }
+    }
+    let exp_lower = cli_ascii_lower(exp)
+    let actual = try {
+        aa_ffi.sha256_hex(archive_bytes)?
+    } catch {
+        _ => return false,
+    }
+    cli_constant_time_eq(cli_ascii_lower(actual.trim()), exp_lower)
+}
+
+/// Parse the GitHub Releases API JSON response and return its non-empty `"tag_name"`.
+pub fn parse_github_release_tag(api_json: str) -> Option<str> {
+    let doc_res = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(api_json)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let .Ok(doc) = doc_res else { return .None }
+    let .Some(tn) = doc.root().get("tag_name") else { return .None }
+    let .Some(s) = tn.as_str() else { return .None }
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed.clone())
+}
+
+/// Atomically install a binary from `src_path` into `<dest_dir>/<bin_name>` via
+/// `<dest_dir>/<bin_name>.new` -> `chmod 0755` -> atomic `rename`.
+pub fn atomic_install_binary(
+    src_path: str,
+    dest_dir: str,
+    bin_name: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { aa_core.CoreError } {
+    let name = bin_name.trim()
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid binary name '${bin_name}'.")
+    }
+    let nbs: [u8] = name
+    for b in nbs {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "Binary name contains forbidden control characters.")
+        }
+    }
+    let dir = dest_dir.trim()
+    if dir.is_empty() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Destination install_dir must not be empty.")
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "create install directory '${dir}'"),
+    }
+    let data = try {
+        std.sys.Fs.read(src_path)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "read source binary '${src_path}'"),
+    }
+    let sep = if dir.ends_with("/") { "" } else { "/" }
+    let staging = "${dir}${sep}${name}.new"
+    let final_path = "${dir}${sep}${name}"
+
+    try {
+        std.sys.Fs.write(staging, data)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "write staging binary '${staging}'"),
+    }
+
+    let chmod_cmd = std.sys.command("chmod")
+    std.sys.arg(mut chmod_cmd, "0755")
+    std.sys.arg(mut chmod_cmd, staging.clone())
+    let chmod_out = try {
+        std.sys.Process.run_status(chmod_cmd)?
+    } catch {
+        e => {
+            try { std.sys.Fs.remove(staging)? } catch { _ => {} }
+            fail aa_core.map_io_error(e, "chmod 0755 staging binary '${staging}'")
+        }
+    }
+    let chmod_ok = match chmod_out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !chmod_ok {
+        try { std.sys.Fs.remove(staging)? } catch { _ => {} }
+        fail aa_core.CoreError.coded("INSTALL_FAILED", "chmod 0755 failed on '${staging}': ${chmod_out.stderr.trim()}")
+    }
+
+    try {
+        std.sys.Fs.rename(staging, final_path)?
+    } catch {
+        e => {
+            try { std.sys.Fs.remove(staging)? } catch { _ => {} }
+            fail aa_core.map_io_error(e, "atomic rename '${staging}' -> '${final_path}'")
+        }
+    }
+    final_path
+}
+
+priv fn cli_path_is_file(p: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        Result.Ok<std.sys.Stat, std.sys.IoError>(std.sys.Fs.stat(p)?)
+    } catch {
+        e => Result.Err<std.sys.Stat, std.sys.IoError>(move e),
+    }
+    match st {
+        .Ok(s) => s.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_extracted_binary(extract_dir: str, bin_name: str) -> Option<str> needs { std.sys.Fs } {
+    let sep = if extract_dir.ends_with("/") { "" } else { "/" }
+    let direct = "${extract_dir}${sep}${bin_name}"
+    if cli_path_is_file(direct) {
+        return .Some(direct)
+    }
+    let entries = try {
+        std.sys.Fs.list(extract_dir)?
+    } catch {
+        _ => return .None,
+    }
+    for i in 0u64..entries.len() {
+        let ent = entries[i]
+        if ent.kind == .Dir {
+            let sub = "${extract_dir}${sep}${ent.name}"
+            let cand = "${sub}/${bin_name}"
+            if cli_path_is_file(cand) {
+                return .Some(cand)
+            }
+            let sub_entries = try {
+                std.sys.Fs.list(sub)?
+            } catch {
+                _ => continue,
+            }
+            for j in 0u64..sub_entries.len() {
+                if sub_entries[j].kind == .Dir {
+                    let cand2 = "${sub}/${sub_entries[j].name}/${bin_name}"
+                    if cli_path_is_file(cand2) {
+                        return .Some(cand2)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Real verified-TLS self-upgrade (`agent-android upgrade [--check] [--mock] [--version <v>] [--install-dir <dir>] [--api-base <url>]`).
+/// Fetches GitHub Releases metadata, verifies `SHA256SUMS` fail-closed via `aa_ffi.sha256_hex`,
+/// extracts in an isolated `/tmp/aa-upgrade-<rand>` directory, and atomically installs binaries.
+pub fn handle_upgrade_cmd(rest: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, aa_ffi.Native } fails { aa_core.CoreError } {
     let check_only = flag_has(rest, "--check", "")
+    let is_mock = flag_has(rest, "--mock", "")
     let req_ver = flag_opt_val(rest, "--version", "") ?? ""
+    let forced_version = !req_ver.trim().is_empty()
+    let api_base_trimmed = (flag_opt_val(rest, "--api-base", "") ?? "https://api.github.com").trim()
+    let api_base = if api_base_trimmed.ends_with("/") {
+        let abs: [u8] = api_base_trimmed
+        cli_slice_str(abs, 0u64, abs.len - 1u64)
+    } else {
+        api_base_trimmed
+    }
     let install_dir = flag_opt_val(rest, "--install-dir", "") ?? (match std.sys.Env.var("HOME") {
         .Some(h) if !h.trim().is_empty() => "${h.trim()}/.local/bin",
         _ => ".local/bin",
     })
     let (triple, archive_suffix) = detect_platform_triple()
-    let target_tag = if !req_ver.trim().is_empty() {
+
+    let target_tag = if forced_version {
         let tv = req_ver.trim()
         if tv.starts_with("v") || tv.starts_with("V") { tv } else { "v${tv}" }
-    } else {
+    } else if is_mock {
         "v${VERSION}"
+    } else {
+        let api_url = "${api_base}/repos/minpeter/agent-android/releases/latest"
+        let (status, api_body) = cli_https_get_bytes(api_url, "application/vnd.github+json", UPGRADE_MAX_API_BYTES)?
+        if status < 200u64 || status >= 300u64 {
+            fail aa_core.CoreError.coded("UPGRADE_API_ERROR", "GitHub Releases API returned HTTP ${status} for ${api_url}.")
+        }
+        let api_text = std.text.from_utf8_lossy(api_body.view_of())
+        let .Some(tag) = parse_github_release_tag(api_text) else {
+            fail aa_core.CoreError.coded("UPGRADE_API_ERROR", "GitHub Releases API response missing 'tag_name'.")
+        }
+        tag
     }
+
     let latest_ver = if target_tag.starts_with("v") || target_tag.starts_with("V") {
         let tbs: [u8] = target_tag
         std.text.from_utf8_lossy(tbs[1u64..tbs.len])
@@ -461,10 +994,123 @@ pub fn handle_upgrade_cmd(rest: [str]) -> str needs { std.sys.Env } {
     let checksums_url = "https://github.com/minpeter/agent-android/releases/download/${target_tag}/SHA256SUMS"
     let install_cmd = "AGENT_ANDROID_VERSION=${target_tag} AGENT_ANDROID_INSTALL_DIR=${install_dir} curl -LsSf https://raw.githubusercontent.com/minpeter/agent-android/main/scripts/install.sh | bash"
 
-    let out = std.bytes.Bytes.with_capacity(640)
-    out.push_str("{\"ok\":true,\"outcome\":\"done\",\"offline\":true,\"check_only\":")
-    out.push_str(if check_only { "true" } else { "false" })
-    out.push_str(",\"current\":")
+    if is_mock || check_only || (!forced_version && !update_available) {
+        let out = std.bytes.Bytes.with_capacity(640)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"offline\":")
+        out.push_str(if is_mock { "true" } else { "false" })
+        if is_mock {
+            out.push_str(",\"mock\":true")
+        }
+        out.push_str(",\"check_only\":")
+        out.push_str(if check_only { "true" } else { "false" })
+        out.push_str(",\"current\":")
+        std.json.push_str(mut out, VERSION)
+        out.push_str(",\"current_version\":")
+        std.json.push_str(mut out, VERSION)
+        out.push_str(",\"latest_version\":")
+        std.json.push_str(mut out, latest_ver)
+        out.push_str(",\"latest_tag\":")
+        std.json.push_str(mut out, target_tag)
+        out.push_str(",\"update_available\":")
+        out.push_str(if update_available { "true" } else { "false" })
+        out.push_str(",\"platform_triple\":")
+        std.json.push_str(mut out, triple)
+        out.push_str(",\"archive_name\":")
+        std.json.push_str(mut out, archive_name)
+        out.push_str(",\"release_url\":")
+        std.json.push_str(mut out, release_url)
+        out.push_str(",\"archive_url\":")
+        std.json.push_str(mut out, archive_url)
+        out.push_str(",\"checksums_url\":")
+        std.json.push_str(mut out, checksums_url)
+        out.push_str(",\"install_dir\":")
+        std.json.push_str(mut out, install_dir)
+        out.push_str(",\"install_instructions\":")
+        std.json.push_str(mut out, install_cmd)
+        out.push_str(",\"recommended_command\":")
+        std.json.push_str(mut out, install_cmd)
+        out.push_str(",\"upgraded\":false}")
+        return out.into_str_lossy()
+    }
+
+    // 1. Download SHA256SUMS over verified HTTPS and require a matching entry (fail-closed)
+    let (sums_status, sums_bytes) = cli_https_get_bytes(checksums_url, "text/plain", UPGRADE_MAX_SUMS_BYTES)?
+    if sums_status < 200u64 || sums_status >= 300u64 {
+        fail aa_core.CoreError.coded("CHECKSUM_MISSING", "Failed to download SHA256SUMS (HTTP ${sums_status}); refusing unverified upgrade.")
+    }
+    let sums_text = std.text.from_utf8_lossy(sums_bytes.view_of())
+    let .Some(expected_sha256) = parse_sha256sums_entry(sums_text, archive_name) else {
+        fail aa_core.CoreError.coded("CHECKSUM_MISSING", "No SHA-256 entry for '${archive_name}' in SHA256SUMS; refusing unverified upgrade.")
+    }
+
+    // 2. Download release archive over verified HTTPS (following HTTPS-only redirects)
+    let (arch_status, arch_bytes) = cli_https_get_bytes(archive_url, "application/octet-stream", UPGRADE_MAX_ARCHIVE_BYTES)?
+    if arch_status < 200u64 || arch_status >= 300u64 {
+        fail aa_core.CoreError.coded("UPGRADE_DOWNLOAD_FAILED", "Failed to download release archive '${archive_name}' (HTTP ${arch_status}).")
+    }
+
+    // 3. Fail-closed SHA-256 integrity verification
+    if !verify_archive_sha256(arch_bytes.view_of(), expected_sha256) {
+        fail aa_core.CoreError.policy("CHECKSUM_MISMATCH", "SHA-256 mismatch for '${archive_name}'; aborting upgrade without installing.")
+    }
+
+    // 4. Extract archive in an isolated /tmp/aa-upgrade-<rand> directory (cleaned up via defer)
+    let rand_hex = try {
+        let rb = aa_ffi.rand_bytes(8u64)?
+        aa_ffi.hex_lower(rb.view_of())
+    } catch {
+        e => fail aa_core.CoreError.coded("CRYPTO_FAILED", "Failed to generate staging nonce: ${e}"),
+    }
+    let tmp_dir = "/tmp/aa-upgrade-${rand_hex}"
+    let extract_dir = "${tmp_dir}/extract"
+    try {
+        std.sys.Fs.make_dir_all(extract_dir)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "create upgrade staging dir '${extract_dir}'"),
+    }
+    defer {
+        try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+    }
+
+    let archive_path = "${tmp_dir}/${archive_name}"
+    try {
+        std.sys.Fs.write(archive_path, arch_bytes)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "write archive '${archive_path}'"),
+    }
+
+    let tar_cmd = std.sys.command("tar")
+    std.sys.arg(mut tar_cmd, "-xzf")
+    std.sys.arg(mut tar_cmd, archive_path.clone())
+    std.sys.arg(mut tar_cmd, "-C")
+    std.sys.arg(mut tar_cmd, extract_dir.clone())
+    let tar_out = try {
+        std.sys.Process.run_status(tar_cmd)?
+    } catch {
+        e => fail aa_core.map_io_error(e, "extract archive '${archive_name}' via tar"),
+    }
+    let tar_ok = match tar_out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !tar_ok {
+        fail aa_core.CoreError.coded("UPGRADE_EXTRACT_FAILED", "tar -xzf failed for '${archive_name}': ${tar_out.stderr.trim()}")
+    }
+
+    // 5. Locate binaries and install atomically (<bin>.new -> chmod 0755 -> rename)
+    let .Some(cli_src) = find_extracted_binary(extract_dir, "agent-android") else {
+        fail aa_core.CoreError.coded("UPGRADE_BINARY_MISSING", "Extracted archive '${archive_name}' does not contain 'agent-android' binary.")
+    }
+    let installed: Vec<str> = []
+    let installed_cli = atomic_install_binary(cli_src, install_dir, "agent-android")?
+    installed.push(installed_cli)
+    if find_extracted_binary(extract_dir, "agent-android-mcp") is .Some(mcp_src) {
+        let installed_mcp = atomic_install_binary(mcp_src, install_dir, "agent-android-mcp")?
+        installed.push(installed_mcp)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("{\"ok\":true,\"outcome\":\"done\",\"offline\":false,\"check_only\":false,\"current\":")
     std.json.push_str(mut out, VERSION)
     out.push_str(",\"current_version\":")
     std.json.push_str(mut out, VERSION)
@@ -486,11 +1132,14 @@ pub fn handle_upgrade_cmd(rest: [str]) -> str needs { std.sys.Env } {
     std.json.push_str(mut out, checksums_url)
     out.push_str(",\"install_dir\":")
     std.json.push_str(mut out, install_dir)
-    out.push_str(",\"install_instructions\":")
-    std.json.push_str(mut out, install_cmd)
-    out.push_str(",\"recommended_command\":")
-    std.json.push_str(mut out, install_cmd)
-    out.push_str(",\"upgraded\":false}")
+    out.push_str(",\"checksum_verified\":true,\"sha256\":")
+    std.json.push_str(mut out, expected_sha256)
+    out.push_str(",\"installed_binaries\":[")
+    for i in 0u64..installed.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, installed[i])
+    }
+    out.push_str("],\"upgraded\":true}")
     out.into_str_lossy()
 }
 
@@ -796,7 +1445,7 @@ pub fn handle_repl_js_cmd(
     rest: [str],
 ) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
     if flag_has(rest, "--list", "") {
-        return aa_core.sticky_repl_list_json(g.runtime_dir)
+        return aa_core.sticky_repl_list_json(client.policy.runtime_dir)
     }
     let sid = flag_opt_val(rest, "--session-id", "") ?? (flag_opt_val(rest, "--session", "") ?? "")
     if sid.trim().is_empty() {
@@ -831,7 +1480,7 @@ pub fn handle_repl_js_cmd(
 
 /// Interactive/piped line-oriented REPL (`agent-android repl`).
 /// Reads commands line-by-line from stdin until EOF or `exit`/`quit`, dispatching each line via `run_cli_inner`.
-pub fn handle_repl_cmd(g: GlobalOpts) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } {
+pub fn handle_repl_cmd(g: GlobalOpts) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, aa_ffi.Native } {
     let pending = std.bytes.Bytes.with_capacity(2048)
     let chunk = std.bytes.Bytes.with_capacity(2048)
     let executed: u64 = 0u64
@@ -924,7 +1573,8 @@ pub fn dispatch_extended_cli(
     rest: [str],
     g: GlobalOpts,
     mut client: aa_core.AndroidClient,
-) -> Option<str> needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
+) -> Option<str> needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
+    let eff_rt = client.policy.runtime_dir.clone()
     if subcmd == "schema" {
         return .Some(handle_schema_cmd(rest))
     }
@@ -941,7 +1591,13 @@ pub fn dispatch_extended_cli(
         return .Some(handle_completions_cmd(rest)?)
     }
     if subcmd == "upgrade" {
-        return .Some(handle_upgrade_cmd(rest))
+        if g.mock && !flag_has(rest, "--mock", "") {
+            let forwarded: Vec<str> = Vec.with_capacity(rest.len + 1u64)
+            for item in rest { forwarded.push(item.clone()) }
+            forwarded.push("--mock")
+            return .Some(handle_upgrade_cmd(forwarded.view_of())?)
+        }
+        return .Some(handle_upgrade_cmd(rest)?)
     }
     if subcmd == "share" {
         return .Some(handle_share_cmd(mut client, rest)?)
@@ -977,6 +1633,93 @@ pub fn dispatch_extended_cli(
     }
     if subcmd == "cameras" {
         return .Some(dispatch_or_ipc(mut client, g, "cameras", "{}")?)
+    }
+    if subcmd == "webview" || subcmd == "cdp" {
+        let p0 = first_positional(rest)
+        let act = flag_opt_val(rest, "--action", "") ?? (if !p0.is_empty() { p0 } else { "discover" })
+        let pkg = flag_opt_val(rest, "--package", "") ?? ""
+        let sock = flag_opt_val(rest, "--socket", "") ?? ""
+        let tid = flag_opt_val(rest, "--target-id", "") ?? (flag_opt_val(rest, "--target", "") ?? "")
+        let cdp_json = flag_opt_val(rest, "--cdp-json", "") ?? (flag_opt_val(rest, "--json", "") ?? "")
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"action\":")
+        std.json.push_str(mut out, act)
+        if !pkg.is_empty() { out.push_str(",\"package\":"); std.json.push_str(mut out, pkg) }
+        if !sock.is_empty() { out.push_str(",\"socket\":"); std.json.push_str(mut out, sock) }
+        if !tid.is_empty() { out.push_str(",\"target_id\":"); std.json.push_str(mut out, tid) }
+        if !cdp_json.is_empty() { out.push_str(",\"cdp_json\":"); std.json.push_str(mut out, cdp_json) }
+        out.push_byte('}')
+        return .Some(dispatch_or_ipc(mut client, g, "webview_cdp", out.into_str_lossy())?)
+    }
+    if subcmd == "glimpse" {
+        let ref_id = flag_opt_val(rest, "--ref", "") ?? (flag_opt_val(rest, "--ref-id", "") ?? "")
+        let x = parse_i64_or(flag_opt_val(rest, "--x", "") ?? "0", 0i64)
+        let y = parse_i64_or(flag_opt_val(rest, "--y", "") ?? "0", 0i64)
+        let w = parse_i64_or(flag_opt_val(rest, "--width", "") ?? (flag_opt_val(rest, "--w", "") ?? "0"), 0i64)
+        let h = parse_i64_or(flag_opt_val(rest, "--height", "") ?? (flag_opt_val(rest, "--h", "") ?? "0"), 0i64)
+        let zoom_raw = (flag_opt_val(rest, "--zoom", "") ?? "2.0").trim()
+        let zoom_ok = !zoom_raw.is_empty()
+        let zbs: [u8] = zoom_raw
+        for b in zbs {
+            if !((b >= '0' && b <= '9') || b == '.') {
+                zoom_ok = false
+                break
+            }
+        }
+        let zoom_json = if zoom_ok { zoom_raw } else { "2.0" }
+        let pad = parse_i64_or(flag_opt_val(rest, "--padding", "") ?? (flag_opt_val(rest, "--padding-px", "") ?? "16"), 16i64)
+        let draw_som = flag_has(rest, "--som", "") || flag_has(rest, "--draw-som", "")
+        let fmt = flag_opt_val(rest, "--format", "") ?? "jpeg"
+        let include_img = flag_has(rest, "--include-image", "")
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"x\":")
+        out.push_str("${x}")
+        out.push_str(",\"y\":")
+        out.push_str("${y}")
+        out.push_str(",\"width\":")
+        out.push_str("${w}")
+        out.push_str(",\"height\":")
+        out.push_str("${h}")
+        out.push_str(",\"padding_px\":")
+        out.push_str("${pad}")
+        out.push_str(",\"zoom\":")
+        out.push_str(zoom_json)
+        out.push_str(",\"draw_som\":")
+        out.push_str(if draw_som { "true" } else { "false" })
+        out.push_str(",\"format\":")
+        std.json.push_str(mut out, fmt)
+        out.push_str(",\"include_image\":")
+        out.push_str(if include_img { "true" } else { "false" })
+        if !ref_id.is_empty() {
+            out.push_str(",\"ref\":")
+            std.json.push_str(mut out, ref_id)
+        }
+        out.push_byte('}')
+        return .Some(dispatch_or_ipc(mut client, g, "glimpse", out.into_str_lossy())?)
+    }
+    if subcmd == "siglip" {
+        return .Some(dispatch_or_ipc(mut client, g, "siglip", "{}")?)
+    }
+    if subcmd == "security-binding" || subcmd == "security_binding" {
+        let p0 = first_positional(rest)
+        let act = flag_opt_val(rest, "--action", "") ?? (if !p0.is_empty() { p0 } else { "verify" })
+        let sec = flag_opt_val(rest, "--secret-key", "") ?? (flag_opt_val(rest, "--secret", "") ?? "")
+        let sk = flag_opt_val(rest, "--session-key", "") ?? g.session_key.clone()
+        let pkg = flag_opt_val(rest, "--bound-package", "") ?? (flag_opt_val(rest, "--package", "") ?? "")
+        let bj = flag_opt_val(rest, "--binding-json", "") ?? (flag_opt_val(rest, "--binding", "") ?? "")
+        let ttl = parse_u64_or(flag_opt_val(rest, "--ttl", "") ?? (flag_opt_val(rest, "--ttl-s", "") ?? "300"), 300u64)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"session_key\":")
+        std.json.push_str(mut out, sk)
+        out.push_str(",\"ttl_s\":")
+        out.push_u64(ttl)
+        if !sec.is_empty() { out.push_str(",\"secret_key\":"); std.json.push_str(mut out, sec) }
+        if !pkg.is_empty() { out.push_str(",\"bound_package\":"); std.json.push_str(mut out, pkg) }
+        if !bj.is_empty() { out.push_str(",\"binding_json\":"); std.json.push_str(mut out, bj) }
+        out.push_byte('}')
+        return .Some(dispatch_or_ipc(mut client, g, "security_binding", out.into_str_lossy())?)
     }
 
     // Action shorthands: tap, swipe, stroke, scroll, pinch, type, fill, key, button, home, back, rotate, display-power, launch/open, terminate
@@ -1061,7 +1804,7 @@ pub fn dispatch_extended_cli(
         if p0 == "set" {
             let alias = nth_positional(rest, 1u64)
             let val = nth_positional(rest, 2u64)
-            return .Some(aa_core.store_secret_json(g.runtime_dir, alias, val)?)
+            return .Some(aa_core.store_secret_json(eff_rt, alias, val)?)
         }
         let alias = flag_opt_val(rest, "--alias", "") ?? p0
         let tref = flag_opt_val(rest, "--ref", "") ?? ""
@@ -1214,15 +1957,15 @@ pub fn dispatch_extended_cli(
         let ttl = parse_u64_or(flag_opt_val(rest, "--ttl", "") ?? "${aa_core.DEFAULT_LOCK_TTL_S}", aa_core.DEFAULT_LOCK_TTL_S)
         if auto_acq {
             aa_core.check_control_allowed(client.policy)?
-            aa_core.EstopController.new(g.runtime_dir).check_fast()?
-            aa_core.check_not_paused(g.runtime_dir)?
+            aa_core.EstopController.new(eff_rt).check_fast()?
+            aa_core.check_not_paused(eff_rt)?
             let _ = aa_core.ControlLock.validate_acquire_params(g.session_key, owner, reason, ttl)?
-            let lease = aa_core.ControlLock.new(g.runtime_dir).acquire(owner, reason, g.session_key, ttl)?
+            let lease = aa_core.ControlLock.new(eff_rt).acquire(owner, reason, g.session_key, ttl)?
             return .Some("{\"ok\":true,\"ready\":true,\"acquired\":true,\"control_epoch\":${lease.control_epoch}}")
         }
-        let estop = aa_core.EstopController.new(g.runtime_dir).status()
-        let paused = aa_core.load_pause(g.runtime_dir)
-        let lock_st = aa_core.ControlLock.new(g.runtime_dir).status()?
+        let estop = aa_core.EstopController.new(eff_rt).status()
+        let paused = aa_core.load_pause(eff_rt)
+        let lock_st = aa_core.ControlLock.new(eff_rt).status()?
         let lock_held = lock_st.is_some()
         let ready = !estop.active && !paused.paused && !lock_held
         return .Some("{\"ok\":true,\"ready\":${if ready { "true" } else { "false" }},\"estop_active\":${if estop.active { "true" } else { "false" }},\"paused\":${if paused.paused { "true" } else { "false" }},\"lock_held\":${if lock_held { "true" } else { "false" }}}")
@@ -1299,8 +2042,14 @@ pub fn dispatch_extended_cli(
         return .Some(res)
     }
     if subcmd == "bench" {
+        let use_corpus = flag_has(rest, "--corpus", "")
+        let category = (flag_opt_val(rest, "--category", "") ?? "").trim()
         let suite = flag_opt_val(rest, "--suite", "") ?? first_positional(rest)
-        if suite.is_empty() { suite = "all" }
+        if use_corpus || cli_ascii_lower(suite.trim()) == "corpus" {
+            suite = if !category.is_empty() { "corpus:${category}" } else { "corpus" }
+        } else if suite.is_empty() {
+            suite = if !category.is_empty() { "corpus:${category}" } else { "all" }
+        }
         let jp = flag_opt_val(rest, "--junit", "") ?? ""
         let params = "{\"suite\":\"${json_escape_str(suite)}\",\"junit_path\":\"${json_escape_str(jp)}\"}"
         return .Some(dispatch_or_ipc(mut client, g, "bench", params)?)
@@ -1345,11 +2094,33 @@ pub fn dispatch_extended_cli(
         return .Some(dispatch_or_ipc(mut client, g, "canvas", params)?)
     }
     if subcmd == "fleet" {
-        let act = first_positional(rest)
-        if act.is_empty() { act = "status" }
+        let p0 = first_positional(rest)
+        let act = flag_opt_val(rest, "--action", "") ?? (if !p0.is_empty() { p0 } else { "status" })
         let cmd = flag_opt_val(rest, "--command", "") ?? nth_positional(rest, 1u64)
-        let params = "{\"action\":\"${json_escape_str(act)}\",\"command\":\"${json_escape_str(cmd)}\"}"
-        return .Some(dispatch_or_ipc(mut client, g, "fleet", params)?)
+        let user_opt: Option<str> = match flag_opt_val(rest, "--user", "") {
+            .Some(u) => .Some(u),
+            .None => flag_opt_val(rest, "--user-id", ""),
+        }
+        let relay_url = flag_opt_val(rest, "--relay-url", "") ?? (flag_opt_val(rest, "--relay", "") ?? "")
+        let peer_id = flag_opt_val(rest, "--peer-id", "") ?? (flag_opt_val(rest, "--peer", "") ?? "")
+        let label = flag_opt_val(rest, "--label", "") ?? ""
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"command\":")
+        std.json.push_str(mut out, cmd)
+        if user_opt is .Some(us) {
+            let uid = parse_i64_or(us, -1i64)
+            if uid >= 0i64 {
+                out.push_str(",\"user_id\":")
+                out.push_str("${uid}")
+            }
+        }
+        if !relay_url.is_empty() { out.push_str(",\"relay_url\":"); std.json.push_str(mut out, relay_url) }
+        if !peer_id.is_empty() { out.push_str(",\"peer_id\":"); std.json.push_str(mut out, peer_id) }
+        if !label.is_empty() { out.push_str(",\"label\":"); std.json.push_str(mut out, label) }
+        out.push_byte('}')
+        return .Some(dispatch_or_ipc(mut client, g, "fleet", out.into_str_lossy())?)
     }
 
     // Visual VLM & DAG: assert-visual, query-visual, ground-visual / ai-act, vision-dag
@@ -1387,7 +2158,7 @@ pub fn dispatch_extended_cli(
         if act.is_empty() { act = "status" }
         let ser = flag_opt_val(rest, "--target", "") ?? (g.serial ?? nth_positional(rest, 1u64))
         let reason = flag_opt_val(rest, "--reason", "") ?? ""
-        return .Some(aa_core.quarantine_json(g.runtime_dir, act, ser, reason, false)?)
+        return .Some(aa_core.quarantine_json(eff_rt, act, ser, reason, false)?)
     }
     if subcmd == "say" || subcmd == "steering" {
         let p0 = first_positional(rest)
@@ -1397,7 +2168,7 @@ pub fn dispatch_extended_cli(
             if p0.is_empty() { "peek" } else { p0.clone() }
         }
         let msg = flag_opt_val(rest, "--message", "") ?? (if act == "push" && subcmd == "say" { p0.clone() } else { nth_positional(rest, 1u64) })
-        return .Some(aa_core.steering_json(g.runtime_dir, act, msg, false)?)
+        return .Some(aa_core.steering_json(eff_rt, act, msg, false)?)
     }
     if subcmd == "push-approval" || subcmd == "push-approvals" {
         let act = first_positional(rest)
@@ -1406,7 +2177,7 @@ pub fn dispatch_extended_cli(
         let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
         let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
         let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
-        return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+        return .Some(aa_core.push_approval_dispatch_json(eff_rt, act, req_id, secret, token, summary, false)?)
     }
     if subcmd == "approvals" {
         let p0 = first_positional(rest)
@@ -1417,7 +2188,7 @@ pub fn dispatch_extended_cli(
             let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
             let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
             let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
-            return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+            return .Some(aa_core.push_approval_dispatch_json(eff_rt, act, req_id, secret, token, summary, false)?)
         }
         let act = if p0.is_empty() { "status" } else { p0 }
         let use_push = flag_has(rest, "--push", "")
@@ -1429,11 +2200,11 @@ pub fn dispatch_extended_cli(
             let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
             let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
             let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
-            return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+            return .Some(aa_core.push_approval_dispatch_json(eff_rt, act, req_id, secret, token, summary, false)?)
         }
         let req_id = flag_opt_val(rest, "--id", "") ?? nth_positional(rest, 1u64)
         let reason = flag_opt_val(rest, "--reason", "") ?? ""
-        return .Some(aa_core.approvals_json(g.runtime_dir, act, req_id, reason, false)?)
+        return .Some(aa_core.approvals_json(eff_rt, act, req_id, reason, false)?)
     }
 
     // PR #17 & v0.11.0 Trajectory engine CLI: `trajectory status|list|stats|export|prune|flywheel|enable|disable`

@@ -1281,3 +1281,95 @@ test "30 MCP 2025-11-25 elicitation builders capability gating and OPERATOR_ONLY
     assert fb.contains("\"fallback\":true")
     assert fb.contains("\"recommended_tool\":\"android_wait_auth\"")
 }
+
+test "31 Wave B4 bench corpus 116 tasks, persistent repl closure, icons siglip2_backend, and glimpse/webview routing" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-b4-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        // 1. android_bench with {"suite":"corpus"} returns 116 tasks, compact single-line JSON
+        let .Some(b1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_bench\",\"arguments\":{\"suite\":\"corpus\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(b1)
+        assert b1.contains("\"isError\":false")
+        assert b1.contains("total_tasks")
+        assert b1.contains("116")
+        assert b1.contains("all_verified")
+
+        // 2. android_bench with {"suite":"corpus","category":"settings"}
+        let .Some(b2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_bench\",\"arguments\":{\"suite\":\"corpus\",\"category\":\"settings\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(b2)
+        assert b2.contains("\"isError\":false")
+        assert b2.contains("all_verified")
+
+        // 3. android_repl persistent closure across 2 turns on the same session_id
+        let .Some(r1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"mcp-b4-closure\",\"reset\":true,\"code\":\"function makeAdder(n) { return function(x) { return x + n; }; } globalThis.add10 = makeAdder(10); add10(5)\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r1)
+        assert r1.contains("\"isError\":false")
+        assert r1.contains("15")
+
+        let .Some(r2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"mcp-b4-closure\",\"code\":\"add10(32)\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r2)
+        assert r2.contains("\"isError\":false")
+        assert r2.contains("42")
+
+        // 4. android_icons returns siglip2_backend metadata
+        let .Some(ic) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_icons\",\"arguments\":{}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ic)
+        assert ic.contains("\"isError\":false")
+        assert ic.contains("siglip2_backend")
+
+        // 5. android_observe with glimpse & webview_cdp params
+        let .Some(gl) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"android_observe\",\"arguments\":{\"glimpse\":{\"x\":540,\"y\":800,\"width\":200,\"height\":200}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(gl)
+        assert gl.contains("\"isError\":false")
+
+        let .Some(wv) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"android_observe\",\"arguments\":{\"webview_cdp\":{\"action\":\"discover\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(wv)
+        assert wv.contains("\"isError\":false")
+
+        // 6. Direct RPC routes for siglip, bench_corpus, security_binding, and fleet
+        let .Some(sg) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"android_siglip\",\"arguments\":{}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(sg)
+        assert sg.contains("\"isError\":false")
+        assert sg.contains("permissive_license")
+
+        let .Some(bc) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"android_bench_corpus\",\"arguments\":{}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(bc)
+        assert bc.contains("\"isError\":false")
+        assert bc.contains("116")
+
+        let .Some(sb) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"android_security_binding\",\"arguments\":{\"action\":\"sign\",\"session_key\":\"mcp-b4-sec\",\"secret_key\":\"example-test-placeholder\",\"bound_package\":\"com.android.settings\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(sb)
+        assert sb.contains("\"isError\":false")
+        assert sb.contains("binding")
+        assert sb.contains("hmac_hex")
+
+        let .Some(fl) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"android_fleet\",\"arguments\":{\"action\":\"profiles\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(fl)
+        assert fl.contains("\"isError\":false")
+    }
+}

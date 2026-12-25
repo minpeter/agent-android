@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -387,7 +388,8 @@ static const char *k_sdk_bootstrap_js =
     "};\n"
     "globalThis.android = __sdk;\n"
     "globalThis.phone = __sdk;\n"
-    "globalThis.console = { log: (...xs) => __aa_log(...xs), info: (...xs) => __aa_log(...xs), warn: (...xs) => __aa_log(...xs), error: (...xs) => __aa_log(...xs) };\n";
+    "globalThis.console = { log: (...xs) => __aa_log(...xs), info: (...xs) => __aa_log(...xs), warn: (...xs) => __aa_log(...xs), error: (...xs) => __aa_log(...xs) };\n"
+    "if (typeof globalThis.__state !== 'object' || globalThis.__state === null) globalThis.__state = {};\n";
 
 /* =========================================================================
  * Public C-FFI exports
@@ -570,6 +572,423 @@ int32_t aa_qjs_eval(
     JS_FreeRuntime(rt);
     free(st.logs_json.data);
 
+    int32_t written = write_out_buf(&res, out, out_len);
+    free(res.data);
+    return written;
+}
+
+/* =========================================================================
+ * Persistent QuickJS-NG REPL Sessions (process-resident, mutex-protected)
+ * ========================================================================= */
+
+#define MAX_QJS_SESSIONS 32
+
+typedef struct {
+    int in_use;
+    char session_id[128];
+    JSRuntime *rt;
+    JSContext *ctx;
+    AaQjsState state;
+    int allow_control;
+    uint64_t eval_count;
+    uint64_t created_ms;
+    uint64_t last_used_ms;
+} AaQjsSession;
+
+static pthread_mutex_t g_qjs_sessions_mu = PTHREAD_MUTEX_INITIALIZER;
+static AaQjsSession g_qjs_sessions[MAX_QJS_SESSIONS];
+
+static void qjs_session_destroy_slot(AaQjsSession *sess) {
+    if (!sess || !sess->in_use) return;
+    if (sess->ctx) {
+        JS_FreeContext(sess->ctx);
+        sess->ctx = NULL;
+    }
+    if (sess->rt) {
+        JS_FreeRuntime(sess->rt);
+        sess->rt = NULL;
+    }
+    free(sess->state.logs_json.data);
+    memset(sess, 0, sizeof(*sess));
+}
+
+static int qjs_session_find_locked(const char *sid) {
+    for (int i = 0; i < MAX_QJS_SESSIONS; i++) {
+        if (g_qjs_sessions[i].in_use && strcmp(g_qjs_sessions[i].session_id, sid) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int qjs_session_alloc_slot_locked(void) {
+    int lru_idx = 0;
+    uint64_t lru_ms = UINT64_MAX;
+    for (int i = 0; i < MAX_QJS_SESSIONS; i++) {
+        if (!g_qjs_sessions[i].in_use) return i;
+        if (g_qjs_sessions[i].last_used_ms < lru_ms) {
+            lru_ms = g_qjs_sessions[i].last_used_ms;
+            lru_idx = i;
+        }
+    }
+    qjs_session_destroy_slot(&g_qjs_sessions[lru_idx]);
+    return lru_idx;
+}
+
+static int qjs_session_init_slot_locked(
+    AaQjsSession *sess,
+    const char *sid,
+    int allow_control,
+    uint64_t max_mem_bytes,
+    uint64_t max_stack_bytes
+) {
+    memset(sess, 0, sizeof(*sess));
+    snprintf(sess->session_id, sizeof(sess->session_id), "%s", sid);
+
+    JSRuntime *rt = JS_NewRuntime();
+    if (!rt) return -2;
+
+    if (max_mem_bytes == 0) max_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    if (max_stack_bytes == 0) max_stack_bytes = 256ULL * 1024ULL;
+    JS_SetMemoryLimit(rt, (size_t)max_mem_bytes);
+    JS_SetMaxStackSize(rt, (size_t)max_stack_bytes);
+    JS_SetInterruptHandler(rt, aa_qjs_interrupt, &sess->state);
+
+    JSContext *ctx = JS_NewContext(rt);
+    if (!ctx) {
+        JS_FreeRuntime(rt);
+        return -3;
+    }
+    JS_SetContextOpaque(ctx, &sess->state);
+
+    JSValue global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "__aa_rpc", JS_NewCFunction(ctx, js_aa_rpc, "__aa_rpc", 2));
+    JS_SetPropertyStr(ctx, global, "__aa_log", JS_NewCFunction(ctx, js_aa_log, "__aa_log", 1));
+    JS_SetPropertyStr(ctx, global, "__aa_sleep", JS_NewCFunction(ctx, js_aa_sleep, "__aa_sleep", 1));
+    JS_SetPropertyStr(ctx, global, "args", JS_NewObject(ctx));
+    JS_SetPropertyStr(ctx, global, "__state", JS_NewObject(ctx));
+    JS_FreeValue(ctx, global);
+
+    JSValue boot = JS_Eval(ctx, k_sdk_bootstrap_js, strlen(k_sdk_bootstrap_js), "<sdk>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(boot)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        JS_FreeValue(ctx, boot);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return -4;
+    }
+    JS_FreeValue(ctx, boot);
+
+    uint64_t now = now_monotonic_ms();
+    sess->in_use = 1;
+    sess->rt = rt;
+    sess->ctx = ctx;
+    sess->allow_control = allow_control ? 1 : 0;
+    sess->state.allow_control = sess->allow_control;
+    sess->eval_count = 0;
+    sess->created_ms = now;
+    sess->last_used_ms = now;
+    return 0;
+}
+
+static void qjs_session_set_args(JSContext *ctx, const uint8_t *args_json, size_t args_len) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue args_val = JS_UNDEFINED;
+    if (args_json && args_len > 0) {
+        char *abuf = (char *)malloc(args_len + 1);
+        if (abuf) {
+            memcpy(abuf, args_json, args_len);
+            abuf[args_len] = '\0';
+            args_val = JS_ParseJSON(ctx, abuf, args_len, "<args>");
+            free(abuf);
+        }
+    }
+    if (JS_IsException(args_val) || JS_IsUndefined(args_val)) {
+        JSValue exc = JS_GetException(ctx);
+        JS_FreeValue(ctx, exc);
+        args_val = JS_NewObject(ctx);
+    }
+    JS_SetPropertyStr(ctx, global, "args", args_val);
+    JS_FreeValue(ctx, global);
+}
+
+static void qjs_session_drain_pending_jobs(AaQjsSession *sess) {
+    if (!sess || !sess->rt) return;
+    int saved_allow = sess->state.allow_control;
+    uint32_t saved_max_calls = sess->state.max_host_calls;
+    uint32_t saved_calls = sess->state.host_calls;
+    /* Block any host RPCs while draining rejected microtasks */
+    sess->state.allow_control = 0;
+    sess->state.max_host_calls = 1;
+    sess->state.host_calls = 1;
+
+    int guard = 0;
+    while (JS_IsJobPending(sess->rt) && guard < 128) {
+        JSContext *jctx = NULL;
+        int jrc = JS_ExecutePendingJob(sess->rt, &jctx);
+        if (jrc < 0 && jctx) {
+            JSValue jexc = JS_GetException(jctx);
+            JS_FreeValue(jctx, jexc);
+        }
+        if (jrc == 0) break;
+        guard++;
+    }
+
+    sess->state.allow_control = saved_allow;
+    sess->state.max_host_calls = saved_max_calls;
+    sess->state.host_calls = saved_calls;
+}
+
+int32_t aa_qjs_session_eval(
+    const uint8_t *session_id, size_t sid_len,
+    const uint8_t *code, size_t code_len,
+    const uint8_t *args_json, size_t args_len,
+    const uint8_t *ipc_sock, size_t ipc_sock_len,
+    uint32_t allow_control,
+    uint64_t max_mem_bytes,
+    uint64_t max_stack_bytes,
+    uint64_t max_cpu_ms,
+    uint32_t max_host_calls,
+    uint32_t reset,
+    uint8_t *out, size_t out_len
+) {
+    if (!session_id || sid_len == 0 || sid_len >= sizeof(((AaQjsSession *)0)->session_id)) return -1;
+    if (!out || out_len < 64) return -1;
+    if (code_len > 0 && !code) return -1;
+
+    char sid[128];
+    memcpy(sid, session_id, sid_len);
+    sid[sid_len] = '\0';
+
+    if (max_mem_bytes == 0) max_mem_bytes = 16ULL * 1024ULL * 1024ULL;
+    if (max_stack_bytes == 0) max_stack_bytes = 256ULL * 1024ULL;
+    if (max_cpu_ms == 0) max_cpu_ms = 15000ULL;
+    if (max_host_calls == 0) max_host_calls = 128U;
+
+    pthread_mutex_lock(&g_qjs_sessions_mu);
+
+    int idx = qjs_session_find_locked(sid);
+    AaQjsSession *sess = NULL;
+
+    if (reset != 0) {
+        if (idx >= 0) {
+            qjs_session_destroy_slot(&g_qjs_sessions[idx]);
+        } else {
+            idx = qjs_session_alloc_slot_locked();
+        }
+        int init_rc = qjs_session_init_slot_locked(
+            &g_qjs_sessions[idx], sid, allow_control ? 1 : 0, max_mem_bytes, max_stack_bytes
+        );
+        if (init_rc != 0) {
+            pthread_mutex_unlock(&g_qjs_sessions_mu);
+            return init_rc;
+        }
+        sess = &g_qjs_sessions[idx];
+
+        if (code_len == 0) {
+            QjsBuf res = {0};
+            qbuf_push_str(&res, "{\"ok\":true,\"session_id\":");
+            qbuf_push_json_str(&res, sess->session_id);
+            qbuf_push_str(&res, ",\"reset\":true,\"eval_count\":0,\"value\":null,\"logs\":[],\"host_calls\":0,\"elapsed_ms\":0,\"allow_control\":");
+            qbuf_push_str(&res, sess->allow_control ? "true}" : "false}");
+            pthread_mutex_unlock(&g_qjs_sessions_mu);
+            int32_t written = write_out_buf(&res, out, out_len);
+            free(res.data);
+            return written;
+        }
+    } else if (idx < 0) {
+        idx = qjs_session_alloc_slot_locked();
+        int init_rc = qjs_session_init_slot_locked(
+            &g_qjs_sessions[idx], sid, allow_control ? 1 : 0, max_mem_bytes, max_stack_bytes
+        );
+        if (init_rc != 0) {
+            pthread_mutex_unlock(&g_qjs_sessions_mu);
+            return init_rc;
+        }
+        sess = &g_qjs_sessions[idx];
+    } else {
+        sess = &g_qjs_sessions[idx];
+        /* Monotonic read-only clamping: once read-only, never re-escalate */
+        sess->allow_control = (sess->allow_control && allow_control) ? 1 : 0;
+        JS_SetMemoryLimit(sess->rt, (size_t)max_mem_bytes);
+        JS_SetMaxStackSize(sess->rt, (size_t)max_stack_bytes);
+    }
+
+    /* Update stack top for cross-call/cross-thread safety */
+    JS_UpdateStackTop(sess->rt);
+
+    /* Reset per-turn execution state while preserving JS heap */
+    sess->state.ipc_sock[0] = '\0';
+    if (ipc_sock && ipc_sock_len > 0 && ipc_sock_len < sizeof(sess->state.ipc_sock)) {
+        memcpy(sess->state.ipc_sock, ipc_sock, ipc_sock_len);
+        sess->state.ipc_sock[ipc_sock_len] = '\0';
+    }
+    sess->state.allow_control = sess->allow_control;
+    sess->state.start_ms = now_monotonic_ms();
+    sess->state.max_cpu_ms = max_cpu_ms;
+    sess->state.host_calls = 0;
+    sess->state.max_host_calls = max_host_calls;
+    sess->state.budget_exceeded = 0;
+    sess->state.policy_err_code[0] = '\0';
+    sess->state.policy_err_msg[0] = '\0';
+    sess->state.logs_json.len = 0;
+    if (sess->state.logs_json.data) sess->state.logs_json.data[0] = '\0';
+    sess->state.log_count = 0;
+    sess->last_used_ms = sess->state.start_ms;
+
+    qjs_session_set_args(sess->ctx, args_json, args_len);
+
+    char *src = (char *)malloc(code_len + 1);
+    if (!src) {
+        pthread_mutex_unlock(&g_qjs_sessions_mu);
+        return -5;
+    }
+    if (code_len > 0) memcpy(src, code, code_len);
+    src[code_len] = '\0';
+
+    JSValue val = JS_Eval(sess->ctx, src, code_len, "<repl>", JS_EVAL_TYPE_GLOBAL);
+    free(src);
+
+    uint64_t elapsed_ms = now_monotonic_ms() - sess->state.start_ms;
+    QjsBuf res = {0};
+
+    if (JS_IsException(val)) {
+        JSValue exc = JS_GetException(sess->ctx);
+        const char *emsg = JS_ToCString(sess->ctx, exc);
+        const char *code_str = "SCRIPT_ERROR";
+        const char *msg_str = emsg ? emsg : "QuickJS exception";
+        if (sess->state.policy_err_code[0] != '\0') {
+            code_str = sess->state.policy_err_code;
+            msg_str = sess->state.policy_err_msg;
+        } else if (sess->state.budget_exceeded) {
+            code_str = "SCRIPT_BUDGET_EXCEEDED";
+            msg_str = "Script exceeded CPU/wall-clock or host-call budget.";
+        }
+        qbuf_push_str(&res, "{\"ok\":false,\"session_id\":");
+        qbuf_push_json_str(&res, sess->session_id);
+        qbuf_push_str(&res, ",\"persistent\":true,\"code\":");
+        qbuf_push_json_str(&res, code_str);
+        qbuf_push_str(&res, ",\"message\":");
+        qbuf_push_json_str(&res, msg_str);
+        qbuf_push_str(&res, ",\"logs\":[");
+        if (sess->state.logs_json.data) {
+            qbuf_push(&res, sess->state.logs_json.data, sess->state.logs_json.len);
+        }
+        char tail[192];
+        snprintf(tail, sizeof(tail), "],\"host_calls\":%u,\"elapsed_ms\":%llu,\"eval_count\":%llu,\"allow_control\":%s}",
+                 (unsigned)sess->state.host_calls,
+                 (unsigned long long)elapsed_ms,
+                 (unsigned long long)sess->eval_count,
+                 sess->allow_control ? "true" : "false");
+        qbuf_push_str(&res, tail);
+        if (emsg) JS_FreeCString(sess->ctx, emsg);
+        JS_FreeValue(sess->ctx, exc);
+        JS_FreeValue(sess->ctx, val);
+        if (JS_IsJobPending(sess->rt)) {
+            qjs_session_drain_pending_jobs(sess);
+        }
+    } else if (JS_IsPromise(val) || JS_IsJobPending(sess->rt)) {
+        JS_FreeValue(sess->ctx, val);
+        qjs_session_drain_pending_jobs(sess);
+        qbuf_push_str(&res, "{\"ok\":false,\"session_id\":");
+        qbuf_push_json_str(&res, sess->session_id);
+        qbuf_push_str(&res, ",\"persistent\":true,\"code\":\"SCRIPT_ASYNC_UNSUPPORTED\",\"message\":\"QuickJS Code Mode scripts are synchronous; Promise results and async jobs are not supported.\",\"logs\":[");
+        if (sess->state.logs_json.data) {
+            qbuf_push(&res, sess->state.logs_json.data, sess->state.logs_json.len);
+        }
+        char tail[192];
+        snprintf(tail, sizeof(tail), "],\"host_calls\":%u,\"elapsed_ms\":%llu,\"eval_count\":%llu,\"allow_control\":%s}",
+                 (unsigned)sess->state.host_calls,
+                 (unsigned long long)elapsed_ms,
+                 (unsigned long long)sess->eval_count,
+                 sess->allow_control ? "true" : "false");
+        qbuf_push_str(&res, tail);
+    } else {
+        sess->eval_count++;
+        char head[128];
+        qbuf_push_str(&res, "{\"ok\":true,\"session_id\":");
+        qbuf_push_json_str(&res, sess->session_id);
+        snprintf(head, sizeof(head), ",\"persistent\":true,\"eval_count\":%llu,\"value\":",
+                 (unsigned long long)sess->eval_count);
+        qbuf_push_str(&res, head);
+        if (JS_IsUndefined(val)) {
+            qbuf_push_str(&res, "null");
+        } else {
+            JSValue jv = JS_JSONStringify(sess->ctx, val, JS_UNDEFINED, JS_UNDEFINED);
+            if (JS_IsException(jv) || JS_IsUndefined(jv)) {
+                JSValue exc = JS_GetException(sess->ctx);
+                JS_FreeValue(sess->ctx, exc);
+                const char *s = JS_ToCString(sess->ctx, val);
+                qbuf_push_json_str(&res, s ? s : "");
+                if (s) JS_FreeCString(sess->ctx, s);
+            } else {
+                const char *s = JS_ToCString(sess->ctx, jv);
+                qbuf_push_str(&res, s ? s : "null");
+                if (s) JS_FreeCString(sess->ctx, s);
+            }
+            JS_FreeValue(sess->ctx, jv);
+        }
+        qbuf_push_str(&res, ",\"logs\":[");
+        if (sess->state.logs_json.data) {
+            qbuf_push(&res, sess->state.logs_json.data, sess->state.logs_json.len);
+        }
+        char tail[160];
+        snprintf(tail, sizeof(tail), "],\"host_calls\":%u,\"elapsed_ms\":%llu,\"allow_control\":%s}",
+                 (unsigned)sess->state.host_calls,
+                 (unsigned long long)elapsed_ms,
+                 sess->allow_control ? "true" : "false");
+        qbuf_push_str(&res, tail);
+        JS_FreeValue(sess->ctx, val);
+    }
+
+    sess->last_used_ms = now_monotonic_ms();
+    pthread_mutex_unlock(&g_qjs_sessions_mu);
+
+    int32_t written = write_out_buf(&res, out, out_len);
+    free(res.data);
+    return written;
+}
+
+int32_t aa_qjs_session_reset(const uint8_t *session_id, size_t sid_len) {
+    if (!session_id || sid_len == 0 || sid_len >= sizeof(((AaQjsSession *)0)->session_id)) return 0;
+    char sid[128];
+    memcpy(sid, session_id, sid_len);
+    sid[sid_len] = '\0';
+
+    pthread_mutex_lock(&g_qjs_sessions_mu);
+    int idx = qjs_session_find_locked(sid);
+    int existed = 0;
+    if (idx >= 0) {
+        qjs_session_destroy_slot(&g_qjs_sessions[idx]);
+        existed = 1;
+    }
+    pthread_mutex_unlock(&g_qjs_sessions_mu);
+    return existed;
+}
+
+int32_t aa_qjs_session_list_json(uint8_t *out, size_t out_len) {
+    if (!out || out_len < 4) return -1;
+    QjsBuf res = {0};
+    qbuf_push(&res, "[", 1);
+
+    pthread_mutex_lock(&g_qjs_sessions_mu);
+    int emitted = 0;
+    for (int i = 0; i < MAX_QJS_SESSIONS; i++) {
+        if (!g_qjs_sessions[i].in_use) continue;
+        if (emitted > 0) qbuf_push(&res, ",", 1);
+        qbuf_push_str(&res, "{\"session_id\":");
+        qbuf_push_json_str(&res, g_qjs_sessions[i].session_id);
+        char meta[128];
+        snprintf(meta, sizeof(meta), ",\"eval_count\":%llu,\"allow_control\":%s,\"persistent\":true}",
+                 (unsigned long long)g_qjs_sessions[i].eval_count,
+                 g_qjs_sessions[i].allow_control ? "true" : "false");
+        qbuf_push_str(&res, meta);
+        emitted++;
+    }
+    pthread_mutex_unlock(&g_qjs_sessions_mu);
+
+    qbuf_push(&res, "]", 1);
     int32_t written = write_out_buf(&res, out, out_len);
     free(res.data);
     return written;

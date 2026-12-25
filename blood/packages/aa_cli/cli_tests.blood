@@ -255,9 +255,9 @@ test "cli v0.11.0 completions, upgrade, share HTML, sticky repl --js, trajectory
             assert of.contains("share")
         }
 
-        // 2. upgrade --check (offline-safe, zero mutation)
+        // 2. upgrade --check --mock (offline-safe, zero network/mutation)
         provide { std.sys.Stdio.Capture } {
-            let cu = run_cli(["upgrade", "--check"])
+            let cu = run_cli(["upgrade", "--check", "--mock"])
             assert cu == 0u8
             let ou = std.sys.Stdio.Capture.stdout_text()?
             assert ou.contains("\"ok\":true")
@@ -334,6 +334,151 @@ test "cli v0.11.0 completions, upgrade, share HTML, sticky repl --js, trajectory
             let opa2 = std.sys.Stdio.Capture.stdout_text()?
             assert opa2.contains("\"ok\":true")
             assert opa2.contains("\"decision\":\"approved\"")
+        }
+    }
+}
+
+test "cli wave b4 upgrade helpers, isolated /tmp atomic install, per-serial isolation, and extended subcommands" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-b4-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. parse_sha256sums_entry: two-space, binary '*' mode, missing entry, invalid/short hex
+        let h_linux = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let h_arm = "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+        let sums = "# SHA256SUMS\n${h_linux}  agent-android-v0.12.0-linux-x86_64.tar.gz\n${h_arm} *agent-android-v0.12.0-linux-arm64.tar.gz\ndeadbeef  agent-android-v0.12.0-short-hex.tar.gz\n"
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-linux-x86_64.tar.gz") == .Some(h_linux)
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-linux-arm64.tar.gz") == .Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-missing.tar.gz").is_none()
+        assert parse_sha256sums_entry(sums, "agent-android-v0.12.0-short-hex.tar.gz").is_none()
+
+        // 2. verify_archive_sha256: real OpenSSL SHA-256 match and tampered mismatch
+        let payload: [u8] = "agent-android-wave-b4-archive-payload"
+        let expected_digest = aa_ffi.sha256_hex(payload)?
+        assert verify_archive_sha256(payload, expected_digest)
+        let tampered: [u8] = "agent-android-wave-b4-archive-TAMPERED"
+        assert !verify_archive_sha256(tampered, expected_digest)
+        assert !verify_archive_sha256(payload, "not-a-valid-hex")
+
+        // 3. parse_github_release_tag
+        assert parse_github_release_tag("{\"id\":1,\"tag_name\":\"v0.12.0\",\"draft\":false}") == .Some("v0.12.0")
+        assert parse_github_release_tag("{\"id\":1,\"name\":\"no-tag\"}").is_none()
+        assert parse_github_release_tag("not-json").is_none()
+
+        // 4. atomic_install_binary against isolated /tmp/... temp dir (NEVER touches ~/.local/bin)
+        let src_bin = "${dir}/src-agent-android"
+        let install_dest = "${dir}/bin-install"
+        let bin_bytes: [u8] = "#!/bin/sh\necho v1\n"
+        let bin_vec = std.bytes.Bytes.with_capacity(bin_bytes.len)
+        bin_vec.push_bytes(bin_bytes)
+        std.sys.Fs.write(src_bin, bin_vec.into_vec())?
+
+        let installed_path = atomic_install_binary(src_bin, install_dest, "agent-android")?
+        assert installed_path == "${install_dest}/agent-android"
+        let read_back = std.sys.Fs.read_text(installed_path)?
+        assert read_back == "#!/bin/sh\necho v1\n"
+        let st = std.sys.Fs.stat(installed_path)?
+        assert (st.mode & 73u16) != 0u16
+        let staging_exists = try { std.sys.Fs.exists("${install_dest}/agent-android.new")? } catch { _ => false }
+        assert !staging_exists
+
+        // Overwrite existing binary atomically
+        let src_bin2 = "${dir}/src-agent-android-v2"
+        let bin_bytes2: [u8] = "#!/bin/sh\necho v2\n"
+        let bin_vec2 = std.bytes.Bytes.with_capacity(bin_bytes2.len)
+        bin_vec2.push_bytes(bin_bytes2)
+        std.sys.Fs.write(src_bin2, bin_vec2.into_vec())?
+        let installed_path2 = atomic_install_binary(src_bin2, install_dest, "agent-android")?
+        assert std.sys.Fs.read_text(installed_path2)? == "#!/bin/sh\necho v2\n"
+
+        // Reject path-traversal binary name
+        let bad_name_rejected = try {
+            let _ = atomic_install_binary(src_bin, install_dest, "../escape")?
+            false
+        } catch {
+            ce => ce.code == "INVALID_PARAMS",
+        }
+        assert bad_name_rejected
+
+        // 5. handle_upgrade_cmd(["--check", "--mock"]) directly (zero network)
+        let mock_up = handle_upgrade_cmd(["--check", "--mock"])?
+        assert mock_up.contains("\"ok\":true")
+        assert mock_up.contains("\"mock\":true")
+        assert mock_up.contains("\"check_only\":true")
+        assert mock_up.contains("\"upgraded\":false")
+        assert mock_up.contains("\"current\":\"0.11.0\"")
+
+        // 6. CLI dispatch for bench --corpus [--category], glimpse, webview, siglip, fleet, security-binding
+        provide { std.sys.Stdio.Capture } {
+            let c_corp = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "bench", "--corpus"])
+            assert c_corp == 0u8
+            let o_corp = std.sys.Stdio.Capture.stdout_text()?
+            assert o_corp.contains("\"total_tasks\":116")
+            assert o_corp.contains("\"all_verified\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_cat = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "bench", "--corpus", "--category", "settings"])
+            assert c_cat == 0u8
+            let o_cat = std.sys.Stdio.Capture.stdout_text()?
+            assert o_cat.contains("\"total_tasks\":10")
+            assert o_cat.contains("\"category\":\"settings\"")
+            assert o_cat.contains("\"all_verified\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_gl = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "glimpse", "--x", "540", "--y", "800", "--width", "200", "--height", "200"])
+            assert c_gl == 0u8
+            let o_gl = std.sys.Stdio.Capture.stdout_text()?
+            assert o_gl.contains("\"ok\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_wv = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "webview", "--action", "discover"])
+            assert c_wv == 0u8
+            let o_wv = std.sys.Stdio.Capture.stdout_text()?
+            assert o_wv.contains("\"ok\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_sg = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "siglip"])
+            assert c_sg == 0u8
+            let o_sg = std.sys.Stdio.Capture.stdout_text()?
+            assert o_sg.contains("\"ok\":true")
+            assert o_sg.contains("\"permissive_license\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_fl = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "fleet", "profiles"])
+            assert c_fl == 0u8
+            let o_fl = std.sys.Stdio.Capture.stdout_text()?
+            assert o_fl.contains("\"ok\":true")
+            assert o_fl.contains("\"profiles\":")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_sb = run_cli([
+                "--mock", "--no-daemon", "--runtime-dir", dir.clone(),
+                "security-binding", "sign",
+                "--session-key", "cli-b4-sec",
+                "--secret-key", "example-test-placeholder",
+                "--bound-package", "com.android.settings",
+            ])
+            assert c_sb == 0u8
+            let o_sb = std.sys.Stdio.Capture.stdout_text()?
+            assert o_sb.contains("\"ok\":true")
+            assert o_sb.contains("\"binding\":")
+            assert o_sb.contains("\"hmac_hex\":")
+        }
+
+        // 7. Per-serial runtime dir & lock isolation (serial A lock does not block serial B)
+        let iso_rt = "${dir}/per-serial-rt"
+        provide { std.sys.Stdio.Capture } {
+            let c_a = run_cli(["--mock", "--no-daemon", "--runtime-dir", iso_rt.clone(), "--serial", "emulator-5554", "lock", "acquire", "--reason", "serial A lock"])
+            assert c_a == 0u8
+            let o_a = std.sys.Stdio.Capture.stdout_text()?
+            assert o_a.contains("\"acquired\":true")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let c_b = run_cli(["--mock", "--no-daemon", "--runtime-dir", iso_rt.clone(), "--serial", "emulator-5556", "lock", "status"])
+            assert c_b == 0u8
+            let o_b = std.sys.Stdio.Capture.stdout_text()?
+            assert o_b.contains("\"held\":false")
         }
     }
 }
