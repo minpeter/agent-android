@@ -24,8 +24,9 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_android_core::approval::{ApprovalBroker, ApprovalDecisionKind, PasskeyAssertion};
 use agent_android_core::{AndroidClient, DEFAULT_BLOCKED_PACKAGE_PREFIXES};
@@ -764,6 +765,8 @@ pub struct MirrorConfig {
     pub jpeg_quality: u8,
     /// Max concurrent connections.
     pub max_connections: usize,
+    /// Optional attached trajectory directory for the Studio trajectory step scrubber.
+    pub trajectory_dir: Option<PathBuf>,
 }
 
 impl Default for MirrorConfig {
@@ -777,9 +780,12 @@ impl Default for MirrorConfig {
             max_dim: 960,
             jpeg_quality: 60,
             max_connections: 16,
+            trajectory_dir: None,
         }
     }
 }
+
+const MAX_STUDIO_FEED_ITEMS: usize = 64;
 
 struct Shared {
     client: Arc<AndroidClient>,
@@ -794,6 +800,29 @@ struct Shared {
     /// Optional encoded-video source for `/ws/video` (`None` = JPEG snapshot transport only).
     video_bridge: Option<Arc<dyn VideoStreamBridge>>,
     viewers: ViewerCounters,
+    /// Operator-toggled fail-closed Privacy Curtain (can engage curtain manually, never override
+    /// automatic FLAG_SECURE / keyguard / paused / estop / sensitive-app triggers).
+    manual_curtain: Mutex<bool>,
+    /// Bounded live Studio action feed (newest items last).
+    action_feed: Mutex<VecDeque<Value>>,
+}
+
+fn push_feed_event(shared: &Shared, kind: &str, summary: impl Into<String>, detail: Value) {
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(mut feed) = shared.action_feed.lock() {
+        if feed.len() >= MAX_STUDIO_FEED_ITEMS {
+            feed.pop_front();
+        }
+        feed.push_back(json!({
+            "ts_ms": ts_ms,
+            "kind": kind,
+            "summary": summary.into(),
+            "detail": detail,
+        }));
+    }
 }
 
 /// Handle to a running mirror server.
@@ -865,7 +894,15 @@ pub async fn start_mirror_with_video(
         shutdown: shutdown_rx.clone(),
         video_bridge,
         viewers: ViewerCounters::default(),
+        manual_curtain: Mutex::new(false),
+        action_feed: Mutex::new(VecDeque::with_capacity(MAX_STUDIO_FEED_ITEMS)),
     });
+    push_feed_event(
+        &shared,
+        "studio_started",
+        "Local Studio started (loopback-only)",
+        json!({ "port": addr.port(), "read_only": !shared.client.policy().allow_control }),
+    );
     let conn_slots = Arc::new(Semaphore::new(max_conn));
     let mut stop = shutdown_rx;
     let join = tokio::spawn(async move {
@@ -1034,11 +1071,14 @@ async fn route(req: &Request, shared: &Shared) -> Response {
         }
         ("/api/status", "GET") => {
             let (curtain, _) = gate_status(shared).await;
+            let manual_curtain = shared.manual_curtain.lock().map(|g| *g).unwrap_or(false);
             let mut body = json!({
                 "ok": true,
                 "curtain": curtain.to_frame_json(),
+                "manual_curtain": manual_curtain,
                 "paused": shared.client.policy().is_paused(),
                 "read_only": !shared.client.policy().allow_control,
+                "trajectory_attached": shared.cfg.trajectory_dir.is_some(),
             });
             if let (Some(dst), Some(src)) =
                 (body.as_object_mut(), video_status_json(shared).as_object())
@@ -1048,6 +1088,193 @@ async fn route(req: &Request, shared: &Shared) -> Response {
                 }
             }
             Response::json(200, body)
+        }
+        ("/api/lock", "GET") => {
+            let serial = shared.client.configured_serial();
+            let lock_status = shared
+                .client
+                .control_lock_for_serial(serial)
+                .status(None)
+                .ok()
+                .flatten();
+            let paused = shared.client.policy().is_paused();
+            let estop_active = shared
+                .client
+                .estop_status()
+                .ok()
+                .and_then(|v| v.get("active").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let manual_curtain = shared.manual_curtain.lock().map(|g| *g).unwrap_or(false);
+            Response::json(
+                200,
+                json!({
+                    "ok": true,
+                    "lock": lock_status,
+                    "paused": paused,
+                    "estop_active": estop_active,
+                    "read_only": !shared.client.policy().allow_control,
+                    "manual_curtain": manual_curtain,
+                    "serial": serial,
+                }),
+            )
+        }
+        ("/api/elements", "GET") => {
+            let (curtain, _) = gate_status(shared).await;
+            if curtain.active {
+                return Response::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "curtain_active": true,
+                        "reason": curtain.reason,
+                        "elements": [],
+                        "width": 0,
+                        "height": 0,
+                    }),
+                );
+            }
+            match shared
+                .client
+                .read(None, false, false, false, false, Some(250), None)
+                .await
+            {
+                Ok(read_val) => {
+                    let payload = normalize_studio_elements(&read_val);
+                    Response::json(200, payload)
+                }
+                Err(err) => Response::json(
+                    200,
+                    json!({
+                        "ok": false,
+                        "curtain_active": false,
+                        "error": err.code(),
+                        "message": err.to_string(),
+                        "elements": [],
+                    }),
+                ),
+            }
+        }
+        ("/api/curtain", "POST") => {
+            let requested = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("active").and_then(Value::as_bool));
+            let manual_state = {
+                let mut g = shared
+                    .manual_curtain
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let next = requested.unwrap_or(!*g);
+                *g = next;
+                next
+            };
+            push_feed_event(
+                shared,
+                "privacy_curtain",
+                if manual_state {
+                    "Privacy Curtain engaged by operator"
+                } else {
+                    "Manual Privacy Curtain released (automatic fail-closed guards remain active)"
+                },
+                json!({ "manual_curtain": manual_state }),
+            );
+            let (curtain, _) = gate_status(shared).await;
+            Response::json(
+                200,
+                json!({
+                    "ok": true,
+                    "manual_curtain": manual_state,
+                    "curtain": curtain.to_frame_json(),
+                }),
+            )
+        }
+        ("/api/feed", "GET") => {
+            let events: Vec<Value> = shared
+                .action_feed
+                .lock()
+                .map(|g| g.iter().cloned().collect())
+                .unwrap_or_default();
+            let steering = shared.client.steering_peek().ok().unwrap_or(Value::Null);
+            let pending_approvals = shared.approval_broker.list_pending().len();
+            Response::json(
+                200,
+                json!({
+                    "ok": true,
+                    "events": events,
+                    "steering": steering,
+                    "pending_approvals": pending_approvals,
+                }),
+            )
+        }
+        ("/api/trajectories", "GET") => {
+            let Some(ref traj_dir) = shared.cfg.trajectory_dir else {
+                return Response::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "attached": false,
+                        "sessions": [],
+                    }),
+                );
+            };
+            match agent_android_core::list_trajectory_sessions(traj_dir) {
+                Ok(sessions) => Response::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "attached": true,
+                        "sessions": sessions,
+                    }),
+                ),
+                Err(err) => Response::error(400, err.code(), &err.to_string()),
+            }
+        }
+        ("/api/trajectories/steps", "GET") => {
+            let Some(ref traj_dir) = shared.cfg.trajectory_dir else {
+                return Response::json(
+                    200,
+                    json!({
+                        "ok": true,
+                        "attached": false,
+                        "steps": [],
+                    }),
+                );
+            };
+            let Some(raw_session) = req
+                .query_param("session")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Response::error(
+                    400,
+                    "INVALID_PARAMS",
+                    "query parameter `session` is required",
+                );
+            };
+            if !is_safe_session_id(raw_session) {
+                return Response::error(
+                    400,
+                    "UNSAFE_PATH",
+                    "invalid trajectory session identifier",
+                );
+            }
+            let session_dir = match agent_android_core::resolve_session_dir(
+                Some(traj_dir.as_path()),
+                Some(raw_session),
+            ) {
+                Ok(d) => d,
+                Err(err) => return Response::error(404, err.code(), &err.to_string()),
+            };
+            let steps = load_studio_trajectory_steps(&session_dir);
+            Response::json(
+                200,
+                json!({
+                    "ok": true,
+                    "attached": true,
+                    "session": raw_session,
+                    "step_count": steps.len(),
+                    "steps": steps,
+                }),
+            )
         }
         ("/api/frame", "GET") => match capture_gated_frame(shared).await {
             FrameOutcome::Frame { bytes, mime } => Response {
@@ -1063,6 +1290,12 @@ async fn route(req: &Request, shared: &Shared) -> Response {
         },
         ("/api/takeover", "POST") => {
             let res = shared.client.pause(Some(PAUSE_REASON.to_string()));
+            push_feed_event(
+                shared,
+                "takeover",
+                "Human Take Over activated (AI control paused)",
+                json!({ "paused": true }),
+            );
             Response::json(
                 200,
                 json!({
@@ -1086,14 +1319,22 @@ async fn route(req: &Request, shared: &Shared) -> Response {
                 return Response::error(400, "INVALID_PARAMS", "`text` string is required");
             };
             match shared.client.steering_push(text, "serve-mirror") {
-                Ok(res) => Response::json(
-                    200,
-                    json!({
-                        "ok": true,
-                        "outcome": "done",
-                        "result": res,
-                    }),
-                ),
+                Ok(res) => {
+                    push_feed_event(
+                        shared,
+                        "steer",
+                        format!("Steering queued ({} chars)", text.chars().count()),
+                        json!({ "source": "serve-mirror" }),
+                    );
+                    Response::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "outcome": "done",
+                            "result": res,
+                        }),
+                    )
+                }
                 Err(err) => Response::error(400, err.code(), &err.to_string()),
             }
         }
@@ -1110,20 +1351,28 @@ async fn route(req: &Request, shared: &Shared) -> Response {
                 .unwrap_or_else(|| "live-mirror estop".to_string());
             match shared
                 .client
-                .estop_trigger(Some(reason), "serve-mirror", None)
+                .estop_trigger(Some(reason.clone()), "serve-mirror", None)
                 .await
             {
-                Ok(res) => Response::json(
-                    200,
-                    json!({
-                        "ok": true,
-                        "outcome": "done",
-                        "paused": true,
-                        "estop_active": true,
-                        "result": res,
-                        "clear": "operator-only: run `agent-android estop --clear` in a local terminal",
-                    }),
-                ),
+                Ok(res) => {
+                    push_feed_event(
+                        shared,
+                        "estop",
+                        format!("Emergency Stop triggered: {reason}"),
+                        json!({ "estop_active": true }),
+                    );
+                    Response::json(
+                        200,
+                        json!({
+                            "ok": true,
+                            "outcome": "done",
+                            "paused": true,
+                            "estop_active": true,
+                            "result": res,
+                            "clear": "operator-only: run `agent-android estop --clear` in a local terminal",
+                        }),
+                    )
+                }
                 Err(err) => Response::error(500, err.code(), &err.to_string()),
             }
         }
@@ -1251,6 +1500,12 @@ async fn route(req: &Request, shared: &Shared) -> Response {
             | "/api/approvals/decide"
             | "/api/frame"
             | "/api/status"
+            | "/api/lock"
+            | "/api/elements"
+            | "/api/curtain"
+            | "/api/feed"
+            | "/api/trajectories"
+            | "/api/trajectories/steps"
             | "/"
             | "/index.html",
             _,
@@ -1313,6 +1568,9 @@ async fn gate_status(shared: &Shared) -> (PrivacyCurtainState, Value) {
                 {
                     curtain.active = true;
                     curtain.reason = Some("sensitive_app_visible".to_string());
+                } else if shared.manual_curtain.lock().map(|g| *g).unwrap_or(false) {
+                    curtain.active = true;
+                    curtain.reason = Some("manual_curtain".to_string());
                 }
             }
             (curtain, status)
@@ -1322,6 +1580,209 @@ async fn gate_status(shared: &Shared) -> (PrivacyCurtainState, Value) {
             Value::Null,
         ),
     }
+}
+
+fn is_safe_session_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn normalize_studio_elements(read_val: &Value) -> Value {
+    let width = read_val
+        .get("screen_width")
+        .or_else(|| read_val.get("width"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let height = read_val
+        .get("screen_height")
+        .or_else(|| read_val.get("height"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let raw_elements = read_val
+        .get("elements")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut max_x = width;
+    let mut max_y = height;
+    let mut elements = Vec::with_capacity(raw_elements.len());
+
+    for (idx, el) in raw_elements.iter().enumerate() {
+        let ref_id = el
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("@e{}", idx + 1));
+        let text = el
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let content_desc = el
+            .get("content_desc")
+            .or_else(|| el.get("desc"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let resource_id = el
+            .get("resource_id")
+            .or_else(|| el.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let role = el
+            .get("role")
+            .or_else(|| el.get("class"))
+            .and_then(Value::as_str)
+            .unwrap_or("node")
+            .to_string();
+        let clickable = el
+            .get("clickable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let source = el
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("ax")
+            .to_string();
+
+        let bounds = extract_studio_bounds(el);
+        let Some([x1, y1, x2, y2]) = bounds else {
+            continue;
+        };
+        if x2 <= x1 || y2 <= y1 {
+            continue;
+        }
+        max_x = max_x.max(x2 as u64);
+        max_y = max_y.max(y2 as u64);
+        let cx = (x1 + x2) / 2;
+        let cy = (y1 + y2) / 2;
+
+        let selector = if !resource_id.is_empty() {
+            format!("id={resource_id}")
+        } else if !text.is_empty() {
+            format!("text={text}")
+        } else if !content_desc.is_empty() {
+            format!("desc={content_desc}")
+        } else {
+            ref_id.clone()
+        };
+        let cli_tap = format!("agent-android tap {ref_id}");
+
+        elements.push(json!({
+            "ref": ref_id,
+            "role": role,
+            "text": text,
+            "content_desc": content_desc,
+            "resource_id": resource_id,
+            "clickable": clickable,
+            "source": source,
+            "bounds": [x1, y1, x2, y2],
+            "center": [cx, cy],
+            "selector": selector,
+            "cli_tap": cli_tap,
+        }));
+    }
+
+    json!({
+        "ok": true,
+        "curtain_active": false,
+        "width": if width > 0 { width } else { max_x.max(1080) },
+        "height": if height > 0 { height } else { max_y.max(2400) },
+        "count": elements.len(),
+        "elements": elements,
+    })
+}
+
+fn extract_studio_bounds(el: &Value) -> Option<[i64; 4]> {
+    if let Some(arr) = el.get("bounds").and_then(Value::as_array)
+        && arr.len() == 4
+    {
+        return Some([
+            arr[0].as_i64()?,
+            arr[1].as_i64()?,
+            arr[2].as_i64()?,
+            arr[3].as_i64()?,
+        ]);
+    }
+    if let Some(obj) = el.get("bounds").and_then(Value::as_object) {
+        let x1 = obj
+            .get("left")
+            .or_else(|| obj.get("x1"))
+            .or_else(|| obj.get("x"))
+            .and_then(Value::as_i64)?;
+        let y1 = obj
+            .get("top")
+            .or_else(|| obj.get("y1"))
+            .or_else(|| obj.get("y"))
+            .and_then(Value::as_i64)?;
+        let x2 = obj
+            .get("right")
+            .or_else(|| obj.get("x2"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                obj.get("width")
+                    .or_else(|| obj.get("w"))
+                    .and_then(Value::as_i64)
+                    .map(|w| x1 + w)
+            })?;
+        let y2 = obj
+            .get("bottom")
+            .or_else(|| obj.get("y2"))
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                obj.get("height")
+                    .or_else(|| obj.get("h"))
+                    .and_then(Value::as_i64)
+                    .map(|h| y1 + h)
+            })?;
+        return Some([x1, y1, x2, y2]);
+    }
+    if let (Some(x), Some(y), Some(w), Some(h)) = (
+        el.get("x").and_then(Value::as_i64),
+        el.get("y").and_then(Value::as_i64),
+        el.get("w")
+            .or_else(|| el.get("width"))
+            .and_then(Value::as_i64),
+        el.get("h")
+            .or_else(|| el.get("height"))
+            .and_then(Value::as_i64),
+    ) {
+        return Some([x, y, x + w, y + h]);
+    }
+    None
+}
+
+fn load_studio_trajectory_steps(session_dir: &std::path::Path) -> Vec<Value> {
+    let steps_path = session_dir.join("steps.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&steps_path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(500)
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let v: Value = serde_json::from_str(line).ok()?;
+            Some(json!({
+                "index": idx,
+                "step_id": v.get("step_id").cloned().unwrap_or_else(|| json!(idx + 1)),
+                "timestamp": v.get("timestamp_utc").or_else(|| v.get("ts")).cloned().unwrap_or(Value::Null),
+                "tool": v.get("tool").or_else(|| v.get("command")).cloned().unwrap_or_else(|| json!("step")),
+                "outcome": v.get("outcome").cloned().unwrap_or_else(|| json!("unknown")),
+                "latency_ms": v.get("latency_ms").or_else(|| v.get("duration_ms")).cloned().unwrap_or(Value::Null),
+                "foreground_package": v.get("foreground_package").cloned().unwrap_or(Value::Null),
+                "error_code": v.get("error_code").cloned().unwrap_or(Value::Null),
+                "summary": v.get("summary").or_else(|| v.get("action")).cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect()
 }
 
 async fn capture_gated_frame(shared: &Shared) -> FrameOutcome {
@@ -2456,18 +2917,18 @@ async fn video_session(
 // Viewer
 // ---------------------------------------------------------------------------------------------
 
-/// Self-contained dark-mode viewer (no external resources).
+/// Self-contained dark-mode Studio viewer (no external resources).
 pub const VIEWER_HTML: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>agent-android live mirror</title>
+<title>agent-android studio</title>
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
-body{margin:0;background:#0b0d10;color:#d7dce2;font:14px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
-header{display:flex;align-items:center;flex-wrap:wrap;gap:10px;padding:8px 14px;background:#12161b;border-bottom:1px solid #222a33}
-header h1{font-size:14px;margin:0;font-weight:600;flex:1;min-width:160px}
+body{margin:0;background:#0b0d10;color:#d7dce2;font:13px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;height:100vh}
+header{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 14px;background:#12161b;border-bottom:1px solid #222a33}
+header h1{font-size:14px;margin:0;font-weight:600;min-width:150px}
 #pill{padding:2px 10px;border-radius:999px;background:#1d2630;font-size:12px}
 #pill.live{background:#12351f;color:#7ee2a0}
 #pill.curtain{background:#3a2a12;color:#ffc46b}
@@ -2475,19 +2936,36 @@ header h1{font-size:14px;margin:0;font-weight:600;flex:1;min-width:160px}
 #stream-badge{padding:2px 10px;border-radius:999px;background:#18202a;border:1px solid #2b3644;color:#cbd5e1;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 #stream-badge.webcodecs{background:#122a3a;border-color:#1e4d6b;color:#7dd3fc}
 #stream-badge.jpeg{background:#1d2430;border-color:#2e3847;color:#cbd5e1}
+#lock-banner{display:flex;align-items:center;gap:10px;padding:5px 14px;background:#10151c;border-bottom:1px solid #1e2733;font-size:12px;color:#94a3b8}
+#lock-banner.held{background:#172231;color:#bae6fd}
+#lock-banner.paused{background:#2d1218;color:#fecaca}
+#lock-banner .lock-meta{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toolbar-spacer{flex:1}
 .steer{display:flex;align-items:center;gap:6px}
-.steer input{background:#0b0d10;color:#e2e8f0;border:1px solid #2d3748;border-radius:6px;padding:6px 10px;font-size:12px;width:210px}
-button{background:#c0392b;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-weight:600;cursor:pointer}
+.steer input{background:#0b0d10;color:#e2e8f0;border:1px solid #2d3748;border-radius:6px;padding:6px 10px;font-size:12px;width:200px}
+button{background:#c0392b;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;font-weight:600;cursor:pointer}
 button.secondary{background:#2563eb}
+button.ghost{background:#1e2631;border:1px solid #334155;color:#cbd5e1}
+button.ghost.active{background:#1d4ed8;border-color:#3b82f6;color:#fff}
+button.curtain-btn{background:#3a2a12;border:1px solid #854d0e;color:#fde68a}
+button.curtain-btn.active{background:#b45309;color:#fff}
 button.estop{background:#991b1b;border:1px solid #ef4444}
 button:disabled{background:#3a3f45;color:#8a9199;border-color:transparent;cursor:default}
-main{flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden}
+.workspace{flex:1;display:flex;min-height:0;overflow:hidden}
+main{flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#080a0d}
+#stage{position:relative;display:inline-flex;align-items:center;justify-content:center;max-width:100%;max-height:100%}
 #video-canvas{max-width:100%;max-height:100%;object-fit:contain;background:#000;display:none}
 #screen{max-width:100%;max-height:100%;object-fit:contain;background:#000;display:none}
-#curtain{position:absolute;inset:0;background:#0b0d10;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px}
-#curtain .big{font-size:20px;font-weight:700;margin-bottom:8px}
+#som-overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;display:none}
+#som-overlay.active{display:block;pointer-events:auto}
+#som-overlay rect{fill:rgba(56,189,248,0.08);stroke:rgba(56,189,248,0.75);stroke-width:2;cursor:pointer}
+#som-overlay rect:hover,#som-overlay rect.selected{fill:rgba(56,189,248,0.24);stroke:#fbbf24;stroke-width:3}
+#som-overlay text{fill:#f8fafc;font:700 22px ui-monospace,monospace;pointer-events:none;paint-order:stroke;stroke:#0f172a;stroke-width:4px}
+#hover-tip{position:absolute;left:12px;bottom:12px;max-width:420px;background:rgba(15,23,42,0.92);border:1px solid #334155;border-radius:6px;padding:6px 10px;font-size:11px;color:#e2e8f0;pointer-events:none;display:none;z-index:12}
+#curtain{position:absolute;inset:0;background:#0b0d10;display:none;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;z-index:15}
+#curtain .big{font-size:20px;font-weight:700;margin-bottom:8px;color:#fde68a}
 #curtain .small{color:#8a9199;max-width:460px}
-#approvals{position:absolute;top:12px;right:12px;width:320px;max-width:calc(100% - 24px);display:none;flex-direction:column;gap:8px;z-index:10}
+#approvals{position:absolute;top:12px;right:12px;width:310px;max-width:calc(100% - 24px);display:none;flex-direction:column;gap:8px;z-index:20}
 .approval-card{background:#151b23;border:1px solid #303a46;border-radius:8px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.45)}
 .approval-card .ap-title{font-weight:600;font-size:13px;margin-bottom:4px;color:#f3f4f6}
 .approval-card .ap-meta{font-size:11px;color:#9ca3af;margin-bottom:8px;word-break:break-all}
@@ -2495,14 +2973,35 @@ main{flex:1;position:relative;display:flex;align-items:center;justify-content:ce
 .approval-card .ap-actions button{flex:1;padding:5px 10px;font-size:12px}
 button.approve{background:#16a34a}
 button.deny{background:#dc2626}
+#studio-sidebar{width:320px;max-width:38vw;background:#10141a;border-left:1px solid #222a33;display:flex;flex-direction:column;min-height:0}
+.panel{padding:10px 12px;border-bottom:1px solid #1e2733}
+.panel h2{margin:0 0 8px 0;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#94a3b8}
+#inspector-meta{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:#cbd5e1;white-space:pre-wrap;word-break:break-word;margin-bottom:8px}
+.copy-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.copy-grid button{padding:5px 8px;font-size:11px}
+.feed-panel{flex:1;display:flex;flex-direction:column;min-height:0}
+#action-feed{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:6px;font-size:11px}
+.feed-item{background:#151b23;border:1px solid #222a33;border-radius:6px;padding:6px 8px}
+.feed-item .f-kind{font-weight:700;color:#7dd3fc;margin-right:6px}
+.feed-item .f-ts{color:#64748b;float:right;font-variant-numeric:tabular-nums}
+#trajectory-bar{display:none;align-items:center;gap:10px;padding:8px 14px;background:#11161d;border-top:1px solid #222a33;font-size:12px}
+#trajectory-bar.attached{display:flex}
+#traj-session{background:#0b0d10;color:#e2e8f0;border:1px solid #2d3748;border-radius:6px;padding:4px 8px;font-size:12px}
+#traj-scrubber{flex:1}
+#traj-detail{max-width:340px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#cbd5e1;font-family:ui-monospace,monospace;font-size:11px}
 footer{padding:6px 14px;background:#12161b;border-top:1px solid #222a33;color:#8a9199;font-size:12px;display:flex;gap:16px}
 #msg{flex:1}
+@media (max-width:900px){#studio-sidebar{display:none}}
 </style></head>
 <body>
 <header>
-<h1>agent-android live mirror</h1>
+<h1>agent-android studio</h1>
 <span id="pill">connecting</span>
 <span id="stream-badge" class="jpeg" title="Transport / Codec / FPS / Decode Latency">jpeg · JPEG · 0.0 fps · -- ms</span>
+<button id="som-toggle" class="ghost" type="button">AX/SoM Overlay</button>
+<button id="som-refresh" class="ghost" type="button" title="Refresh AX/SoM overlay">Refresh UI</button>
+<button id="curtain-toggle" class="curtain-btn" type="button">Privacy Curtain: OFF</button>
+<span class="toolbar-spacer"></span>
 <form class="steer" id="steer-form">
 <input id="steer-input" type="text" maxlength="512" placeholder="Steer agent (e.g. wait for OTP)..." aria-label="Steer Agent">
 <button id="steer-send" class="secondary" type="submit">Steer Agent</button>
@@ -2510,12 +3009,43 @@ footer{padding:6px 14px;background:#12161b;border-top:1px solid #222a33;color:#8
 <button id="takeover" type="button">Take Over</button>
 <button id="estop" class="estop" type="button">Emergency Stop</button>
 </header>
+<div id="lock-banner" role="status"><span class="lock-meta" id="lock-meta">Control Lock: checking...</span></div>
+<div class="workspace">
 <main>
+<div id="stage">
 <canvas id="video-canvas" aria-label="device screen video"></canvas>
 <img id="screen" alt="device screen">
+<svg id="som-overlay" aria-label="AX and SoM element overlay"></svg>
+</div>
+<div id="hover-tip"></div>
 <div id="curtain"><div class="big">Privacy curtain engaged</div><div class="small" id="curtain-reason"></div></div>
 <aside id="approvals" aria-label="Pending Approvals"></aside>
 </main>
+<aside id="studio-sidebar" aria-label="Studio Inspector">
+<section class="panel" id="inspector">
+<h2>Element Inspector (Click Overlay)</h2>
+<div id="inspector-meta">Enable AX/SoM Overlay and click any element to copy @eN ref, selector, or coordinates.</div>
+<div class="copy-grid">
+<button id="copy-ref" class="ghost" type="button" disabled>Copy @eN</button>
+<button id="copy-selector" class="ghost" type="button" disabled>Copy Selector</button>
+<button id="copy-coords" class="ghost" type="button" disabled>Copy (x, y)</button>
+<button id="copy-cli" class="ghost" type="button" disabled>Copy CLI Tap</button>
+</div>
+</section>
+<section class="panel feed-panel">
+<h2>Live Action Feed</h2>
+<div id="action-feed"></div>
+</section>
+</aside>
+</div>
+<section id="trajectory-bar" aria-label="Trajectory Step Scrubber">
+<strong>Trajectory</strong>
+<select id="traj-session"></select>
+<button id="traj-prev" class="ghost" type="button">Prev</button>
+<input id="traj-scrubber" type="range" min="0" max="0" value="0">
+<button id="traj-next" class="ghost" type="button">Next</button>
+<span id="traj-detail">No steps loaded</span>
+</section>
 <footer><span id="msg">Read-only view. Taking over or Emergency Stop pauses AI control; only you can resume or clear from a local terminal (agent-android resume / estop --clear).</span><span id="stats"></span></footer>
 <script>
 (function(){
@@ -2533,11 +3063,173 @@ img=document.getElementById("screen"),
 curtain=document.getElementById("curtain"),reason=document.getElementById("curtain-reason"),
 msg=document.getElementById("msg"),stats=document.getElementById("stats"),btn=document.getElementById("takeover"),
 estopBtn=document.getElementById("estop"),steerForm=document.getElementById("steer-form"),
-steerInput=document.getElementById("steer-input"),approvalsEl=document.getElementById("approvals");
+steerInput=document.getElementById("steer-input"),approvalsEl=document.getElementById("approvals"),
+lockBanner=document.getElementById("lock-banner"),lockMeta=document.getElementById("lock-meta"),
+somToggle=document.getElementById("som-toggle"),somRefresh=document.getElementById("som-refresh"),
+somSvg=document.getElementById("som-overlay"),hoverTip=document.getElementById("hover-tip"),
+curtainToggle=document.getElementById("curtain-toggle"),
+inspectorMeta=document.getElementById("inspector-meta"),
+copyRefBtn=document.getElementById("copy-ref"),copySelBtn=document.getElementById("copy-selector"),
+copyCoordsBtn=document.getElementById("copy-coords"),copyCliBtn=document.getElementById("copy-cli"),
+actionFeedEl=document.getElementById("action-feed"),
+trajBar=document.getElementById("trajectory-bar"),trajSession=document.getElementById("traj-session"),
+trajScrubber=document.getElementById("traj-scrubber"),trajPrev=document.getElementById("traj-prev"),
+trajNext=document.getElementById("traj-next"),trajDetail=document.getElementById("traj-detail");
 var frames=0,lastUrl=null,ws=null,videoWs=null,pollTimer=null,paused=false;
 var transportMode="jpeg",activeCodecLabel="JPEG",lastLatencyMs=null,frameStamps=[];
 var decoder=null,decoderConfigured=false,needKeyframe=true,lastConfigPayload=null,pendingKeyframe=null;
 var jpegFallbackActive=false,decodeStarts=new Map();
+var somEnabled=false,manualCurtain=false,selectedElement=null,trajSteps=[];
+function authHeaders(extra){
+  var h={Authorization:"Bearer "+token};
+  if(extra){Object.keys(extra).forEach(function(k){h[k]=extra[k];});}
+  return h;
+}
+function copyText(label,val){
+  if(!val){return;}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(val).then(function(){msg.textContent="Copied "+label+": "+val;}).catch(function(){msg.textContent=label+": "+val;});
+  }else{
+    msg.textContent=label+": "+val;
+  }
+}
+function updateInspector(el){
+  selectedElement=el;
+  var dis=!el;
+  copyRefBtn.disabled=dis;copySelBtn.disabled=dis;copyCoordsBtn.disabled=dis;copyCliBtn.disabled=dis;
+  if(!el){
+    inspectorMeta.textContent="Enable AX/SoM Overlay and click any element to copy @eN ref, selector, or coordinates.";
+    return;
+  }
+  inspectorMeta.textContent=
+    el.ref+" ("+(el.role||"node")+")\n"+
+    "selector: "+(el.selector||el.ref)+"\n"+
+    "text: "+(el.text||el.content_desc||"—")+"\n"+
+    "id: "+(el.resource_id||"—")+"\n"+
+    "center: ("+el.center[0]+", "+el.center[1]+") bounds: ["+el.bounds.join(", ")+"]";
+}
+function clearSomOverlay(){
+  somSvg.textContent="";
+  hoverTip.style.display="none";
+}
+function renderSomOverlay(data){
+  clearSomOverlay();
+  if(!somEnabled||!data||data.curtain_active||!data.elements||!data.elements.length){return;}
+  var w=data.width||1080,h=data.height||2400;
+  somSvg.setAttribute("viewBox","0 0 "+w+" "+h);
+  var ns=somSvg.namespaceURI;
+  data.elements.forEach(function(el){
+    if(!el.bounds||el.bounds.length!==4){return;}
+    var x1=el.bounds[0],y1=el.bounds[1],x2=el.bounds[2],y2=el.bounds[3];
+    var rect=document.createElementNS(ns,"rect");
+    rect.setAttribute("x",String(x1));
+    rect.setAttribute("y",String(y1));
+    rect.setAttribute("width",String(Math.max(1,x2-x1)));
+    rect.setAttribute("height",String(Math.max(1,y2-y1)));
+    rect.addEventListener("mouseenter",function(){
+      hoverTip.style.display="block";
+      hoverTip.textContent=el.ref+" · "+(el.role||"node")+" · "+(el.text||el.content_desc||el.resource_id||"")+" ("+el.center[0]+","+el.center[1]+")";
+    });
+    rect.addEventListener("mouseleave",function(){hoverTip.style.display="none";});
+    rect.addEventListener("click",function(ev){
+      ev.stopPropagation();
+      somSvg.querySelectorAll("rect.selected").forEach(function(r){r.classList.remove("selected");});
+      rect.classList.add("selected");
+      updateInspector(el);
+      copyText("ref",el.ref);
+    });
+    somSvg.appendChild(rect);
+    var lbl=document.createElementNS(ns,"text");
+    lbl.setAttribute("x",String(x1+4));
+    lbl.setAttribute("y",String(Math.min(y2-4,y1+22)));
+    lbl.textContent=el.ref;
+    somSvg.appendChild(lbl);
+  });
+}
+function refreshElements(){
+  if(!somEnabled){clearSomOverlay();return;}
+  fetch("/api/elements",{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.curtain_active){clearSomOverlay();return;}
+    if(o&&o.ok){renderSomOverlay(o);}
+  }).catch(function(){});
+}
+function updateCurtainToggleUi(active){
+  manualCurtain=!!active;
+  curtainToggle.className="curtain-btn"+(manualCurtain?" active":"");
+  curtainToggle.textContent="Privacy Curtain: "+(manualCurtain?"ON":"OFF");
+}
+function refreshLock(){
+  fetch("/api/lock",{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+    if(!o||!o.ok){return;}
+    updateCurtainToggleUi(o.manual_curtain);
+    var mode=o.read_only?"read-only":"control-enabled";
+    if(o.estop_active){
+      lockBanner.className="paused";
+      lockMeta.textContent="EMERGENCY STOP ACTIVE · "+mode+" · Clear locally: agent-android estop --clear";
+    }else if(o.paused){
+      lockBanner.className="paused";
+      lockMeta.textContent="HUMAN TAKE-OVER (PAUSED) · "+mode+" · Unlock locally: agent-android resume";
+    }else if(o.lock){
+      lockBanner.className="held";
+      var holder=o.lock.owner||o.lock.holder||"active-lease";
+      var why=o.lock.reason?(" · "+o.lock.reason):"";
+      var ep=(o.lock.control_epoch!==undefined)?(" · epoch #"+o.lock.control_epoch):"";
+      lockMeta.textContent="Control Lock held by "+holder+why+ep+" · "+mode;
+    }else{
+      lockBanner.className="";
+      lockMeta.textContent="Control Lock: unlocked · "+mode+(o.serial?(" · "+o.serial):"");
+    }
+  }).catch(function(){});
+}
+function refreshFeed(){
+  fetch("/api/feed",{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+    if(!o||!o.ok){return;}
+    actionFeedEl.textContent="";
+    (o.events||[]).slice().reverse().forEach(function(ev){
+      var row=document.createElement("div");row.className="feed-item";
+      var kind=document.createElement("span");kind.className="f-kind";kind.textContent=ev.kind||"event";
+      var ts=document.createElement("span");ts.className="f-ts";ts.textContent=ev.ts_ms?new Date(ev.ts_ms).toLocaleTimeString():"";
+      var body=document.createElement("div");body.textContent=ev.summary||"";
+      row.appendChild(ts);row.appendChild(kind);row.appendChild(body);
+      actionFeedEl.appendChild(row);
+    });
+  }).catch(function(){});
+}
+function renderTrajStep(idx){
+  if(!trajSteps.length){trajDetail.textContent="No steps recorded";return;}
+  var clamped=Math.max(0,Math.min(trajSteps.length-1,idx));
+  trajScrubber.value=String(clamped);
+  var s=trajSteps[clamped];
+  trajDetail.textContent="#"+(clamped+1)+"/"+trajSteps.length+" "+(s.tool||"step")+" ["+(s.outcome||"unknown")+"]"+(s.latency_ms!==null&&s.latency_ms!==undefined?(" "+s.latency_ms+"ms"):"");
+}
+function loadTrajSteps(sessionId){
+  if(!sessionId){trajSteps=[];trajScrubber.max="0";renderTrajStep(0);return;}
+  fetch("/api/trajectories/steps?session="+encodeURIComponent(sessionId),{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+    trajSteps=(o&&o.ok&&o.steps)?o.steps:[];
+    trajScrubber.max=String(Math.max(0,trajSteps.length-1));
+    renderTrajStep(trajSteps.length?trajSteps.length-1:0);
+  }).catch(function(){});
+}
+function refreshTrajectories(){
+  fetch("/api/trajectories",{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+    if(!o||!o.ok||!o.attached){trajBar.className="";return;}
+    trajBar.className="attached";
+    var sessions=o.sessions||[];
+    var prev=trajSession.value;
+    trajSession.textContent="";
+    sessions.forEach(function(s){
+      var id=s.session_id||s.id||"";
+      if(!id){return;}
+      var opt=document.createElement("option");
+      opt.value=id;opt.textContent=id+(s.step_count!==undefined?(" ("+s.step_count+" steps)"):"");
+      trajSession.appendChild(opt);
+    });
+    if(prev&&Array.prototype.some.call(trajSession.options,function(x){return x.value===prev;})){
+      trajSession.value=prev;
+    }
+    if(trajSession.value){loadTrajSteps(trajSession.value);}
+  }).catch(function(){});
+}
 function updateBadge(){
   var now=performance.now();
   while(frameStamps.length&&now-frameStamps[0]>2000){frameStamps.shift();}
@@ -2619,8 +3311,8 @@ function concatBytes(a,b){
   return out;
 }
 function decideApproval(id,approved){
-  fetch("/api/approvals/decide",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({id:id,approved:approved,decided_by:"human_operator"})}).then(function(r){return r.json();}).then(function(o){
-    if(o&&o.ok){msg.textContent="Approval "+(approved?"approved":"denied")+": "+id;refreshApprovals();}
+  fetch("/api/approvals/decide",{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:JSON.stringify({id:id,approved:approved,decided_by:"human_operator"})}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.ok){msg.textContent="Approval "+(approved?"approved":"denied")+": "+id;refreshApprovals();refreshFeed();}
     else{msg.textContent="Approval decision failed: "+((o&&o.message)||"unknown error");}
   }).catch(function(){msg.textContent="Approval decision request failed.";});
 }
@@ -2642,7 +3334,7 @@ function renderApprovals(list){
   });
 }
 function refreshApprovals(){
-  fetch("/api/approvals",{headers:{Authorization:"Bearer "+token},cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
+  fetch("/api/approvals",{headers:authHeaders(),cache:"no-store"}).then(function(r){return r.json();}).then(function(o){
     if(o&&o.ok){renderApprovals(o.pending||[]);}
   }).catch(function(){});
 }
@@ -2650,7 +3342,7 @@ function setPill(t,c){pill.textContent=t;pill.className=c||"";}
 function showCurtain(c){
   if(lastUrl){URL.revokeObjectURL(lastUrl);lastUrl=null;}
   img.removeAttribute("src");img.style.display="none";
-  closeDecoder();clearCanvas();
+  closeDecoder();clearCanvas();clearSomOverlay();
   curtain.style.display="flex";
   var r=(c&&c.reason)?String(c.reason).replace(/_/g," "):"protected screen";
   reason.textContent="Hidden: "+r+". Pixels are never mirrored for sensitive screens.";
@@ -2681,7 +3373,7 @@ function startPolling(){
   transportMode="jpeg";activeCodecLabel="JPEG";updateBadge();
   setPill("polling","");
   pollTimer=setInterval(function(){
-    fetch("/api/frame",{headers:{Authorization:"Bearer "+token},cache:"no-store"}).then(function(r){
+    fetch("/api/frame",{headers:authHeaders(),cache:"no-store"}).then(function(r){
       var ct=r.headers.get("content-type")||"";
       if(ct.indexOf("image/")===0){return r.blob().then(showFrame);}
       return r.json().then(handleJson);
@@ -2837,17 +3529,44 @@ function connect(){
     fallbackToJpeg();
   }
 }
+somToggle.addEventListener("click",function(){
+  somEnabled=!somEnabled;
+  somToggle.className="ghost"+(somEnabled?" active":"");
+  somSvg.classList.toggle("active",somEnabled);
+  if(somEnabled){refreshElements();}else{clearSomOverlay();}
+});
+somRefresh.addEventListener("click",function(){
+  if(!somEnabled){somEnabled=true;somToggle.className="ghost active";somSvg.classList.add("active");}
+  refreshElements();
+});
+curtainToggle.addEventListener("click",function(){
+  fetch("/api/curtain",{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:JSON.stringify({active:!manualCurtain})}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.ok){
+      updateCurtainToggleUi(o.manual_curtain);
+      if(o.curtain&&o.curtain.active){showCurtain(o.curtain);}
+      refreshLock();refreshFeed();
+    }
+  }).catch(function(){});
+});
+copyRefBtn.addEventListener("click",function(){if(selectedElement){copyText("ref",selectedElement.ref);}});
+copySelBtn.addEventListener("click",function(){if(selectedElement){copyText("selector",selectedElement.selector);}});
+copyCoordsBtn.addEventListener("click",function(){if(selectedElement){copyText("coords",selectedElement.center[0]+","+selectedElement.center[1]);}});
+copyCliBtn.addEventListener("click",function(){if(selectedElement){copyText("cli",selectedElement.cli_tap);}});
+trajSession.addEventListener("change",function(){loadTrajSteps(trajSession.value);});
+trajScrubber.addEventListener("input",function(){renderTrajStep(Number(trajScrubber.value)||0);});
+trajPrev.addEventListener("click",function(){renderTrajStep((Number(trajScrubber.value)||0)-1);});
+trajNext.addEventListener("click",function(){renderTrajStep((Number(trajScrubber.value)||0)+1);});
 btn.addEventListener("click",function(){
   btn.disabled=true;
-  fetch("/api/takeover",{method:"POST",headers:{Authorization:"Bearer "+token}}).then(function(r){return r.json();}).then(function(o){
-    if(o&&o.ok){paused=true;setPill("paused (you)","paused");msg.textContent="AI control paused. Resume only from your local terminal: agent-android resume";}
+  fetch("/api/takeover",{method:"POST",headers:authHeaders()}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.ok){paused=true;setPill("paused (you)","paused");msg.textContent="AI control paused. Resume only from your local terminal: agent-android resume";refreshLock();refreshFeed();}
     else{btn.disabled=false;msg.textContent="Take over failed: "+((o&&o.message)||"unknown error");}
   }).catch(function(){btn.disabled=false;msg.textContent="Take over request failed.";});
 });
 estopBtn.addEventListener("click",function(){
   estopBtn.disabled=true;
-  fetch("/api/estop",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({reason:"live-mirror estop"})}).then(function(r){return r.json();}).then(function(o){
-    if(o&&o.ok){paused=true;setPill("paused (you)","paused");msg.textContent="EMERGENCY STOP triggered. Clear only from your local terminal: agent-android estop --clear";}
+  fetch("/api/estop",{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:JSON.stringify({reason:"live-mirror estop"})}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.ok){paused=true;setPill("paused (you)","paused");msg.textContent="EMERGENCY STOP triggered. Clear only from your local terminal: agent-android estop --clear";refreshLock();refreshFeed();}
     else{estopBtn.disabled=false;msg.textContent="Emergency Stop failed: "+((o&&o.message)||"unknown error");}
   }).catch(function(){estopBtn.disabled=false;msg.textContent="Emergency Stop request failed.";});
 });
@@ -2855,14 +3574,19 @@ steerForm.addEventListener("submit",function(ev){
   ev.preventDefault();
   var text=(steerInput.value||"").trim();
   if(!text)return;
-  fetch("/api/say",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},body:JSON.stringify({text:text})}).then(function(r){return r.json();}).then(function(o){
-    if(o&&o.ok){steerInput.value="";msg.textContent="Steering guidance queued for next agent step.";}
+  fetch("/api/say",{method:"POST",headers:authHeaders({"Content-Type":"application/json"}),body:JSON.stringify({text:text})}).then(function(r){return r.json();}).then(function(o){
+    if(o&&o.ok){steerInput.value="";msg.textContent="Steering guidance queued for next agent step.";refreshFeed();}
     else{msg.textContent="Steer failed: "+((o&&o.message)||"unknown error");}
   }).catch(function(){msg.textContent="Steer request failed.";});
 });
 connect();
+refreshLock();
 refreshApprovals();
+refreshFeed();
+refreshTrajectories();
+setInterval(refreshLock,2000);
 setInterval(refreshApprovals,2000);
+setInterval(refreshFeed,2500);
 })();
 </script>
 </body></html>
@@ -4483,5 +5207,143 @@ mod tests {
         }
 
         h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn studio_endpoints_cover_lock_elements_curtain_toggle_feed_and_trajectories() {
+        let traj_tmp = tempfile::tempdir().unwrap();
+        let sess_dir = traj_tmp.path().join("sess-demo-001");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::write(
+            sess_dir.join("manifest.json"),
+            json!({
+                "schema_version": 1,
+                "session_id": "sess-demo-001",
+                "started_at_utc": "2026-01-01T00:00:00Z",
+                "device": { "serial": "mock-serial" },
+                "lock": { "owner": "cli:demo", "control_epoch": 1 },
+                "summary": { "step_count": 2 }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            sess_dir.join("steps.jsonl"),
+            concat!(
+                "{\"step_id\":1,\"tool\":\"observe\",\"outcome\":\"done\",\"latency_ms\":42,\"foreground_package\":\"com.android.settings\"}\n",
+                "{\"step_id\":2,\"tool\":\"tap\",\"outcome\":\"done\",\"latency_ms\":18,\"summary\":\"Tap @e1\"}\n"
+            ),
+        )
+        .unwrap();
+
+        let cfg = MirrorConfig {
+            trajectory_dir: Some(traj_tmp.path().to_path_buf()),
+            ..MirrorConfig::default()
+        };
+        let h = harness_with(cfg).await;
+
+        // 1. Viewer HTML contains Studio landmarks while remaining self-contained & hardened.
+        let html_resp = raw_request(&h, "GET", &format!("/?token={}", h.handle.token()), &[]).await;
+        assert_eq!(html_resp.status, 200);
+        let html = html_resp.text();
+        for needle in [
+            "som-overlay",
+            "lock-banner",
+            "curtain-toggle",
+            "action-feed",
+            "traj-scrubber",
+            "/api/lock",
+            "/api/elements",
+            "/api/curtain",
+            "/api/feed",
+            "/api/trajectories",
+        ] {
+            assert!(html.contains(needle), "missing Studio UI element {needle}");
+        }
+
+        // 2. /api/lock reports read-only & lock state.
+        let lock_v = raw_request(&h, "GET", "/api/lock", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(lock_v["ok"], true);
+        assert_eq!(lock_v["read_only"], true);
+        assert_eq!(lock_v["manual_curtain"], false);
+
+        // 3. /api/elements returns normalized AX elements when clean.
+        let el_v = raw_request(&h, "GET", "/api/elements", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(el_v["ok"], true);
+        assert_eq!(el_v["curtain_active"], false);
+        assert!(el_v["elements"].is_array());
+
+        // 4. POST /api/curtain engages fail-closed manual Privacy Curtain, blanking frames & elements.
+        let mut s = TcpStream::connect(h.handle.local_addr()).await.unwrap();
+        let body = json!({ "active": true }).to_string();
+        let req = format!(
+            "POST /api/curtain HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            h.handle.local_addr(),
+            h.handle.token(),
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.unwrap();
+        let resp_s = String::from_utf8_lossy(&resp);
+        assert!(resp_s.starts_with("HTTP/1.1 200"), "{resp_s}");
+        let (_, json_body) = resp_s.split_once("\r\n\r\n").unwrap();
+        let toggle_v: Value = serde_json::from_str(json_body).unwrap();
+        assert_eq!(toggle_v["manual_curtain"], true);
+        assert_eq!(toggle_v["curtain"]["active"], true);
+        assert_eq!(toggle_v["curtain"]["reason"], "manual_curtain");
+
+        let curtained_el = raw_request(&h, "GET", "/api/elements", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(curtained_el["curtain_active"], true);
+        assert_eq!(curtained_el["elements"], json!([]));
+
+        let curtained_frame = raw_request(&h, "GET", "/api/frame", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(curtained_frame["type"], "curtain");
+        assert_eq!(curtained_frame["active"], true);
+
+        // 5. /api/feed records studio startup + curtain toggle events.
+        let feed_v = raw_request(&h, "GET", "/api/feed", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(feed_v["ok"], true);
+        assert!(feed_v["events"].as_array().unwrap().len() >= 2);
+
+        // 6. /api/trajectories and /api/trajectories/steps serve attached sessions & reject traversal.
+        let traj_v = raw_request(&h, "GET", "/api/trajectories", &[bearer(&h)])
+            .await
+            .json();
+        assert_eq!(traj_v["ok"], true);
+        assert_eq!(traj_v["attached"], true);
+        let steps_v = raw_request(
+            &h,
+            "GET",
+            "/api/trajectories/steps?session=sess-demo-001",
+            &[bearer(&h)],
+        )
+        .await
+        .json();
+        assert_eq!(steps_v["ok"], true);
+        assert_eq!(steps_v["step_count"], 2);
+        assert_eq!(steps_v["steps"][0]["tool"], "observe");
+
+        let bad_traj = raw_request(
+            &h,
+            "GET",
+            "/api/trajectories/steps?session=../etc",
+            &[bearer(&h)],
+        )
+        .await;
+        assert_eq!(bad_traj.status, 400);
+        assert_eq!(bad_traj.json()["error"], "UNSAFE_PATH");
+
+        h.handle.shutdown().await;
     }
 }

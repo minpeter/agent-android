@@ -549,6 +549,93 @@ fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1
 }
 
+fn rect_overlap_area(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> i64 {
+    let ix0 = a.0.max(b.0);
+    let iy0 = a.1.max(b.1);
+    let ix1 = a.2.min(b.2);
+    let iy1 = a.3.min(b.3);
+    if ix1 >= ix0 && iy1 >= iy0 {
+        i64::from(ix1 - ix0 + 1) * i64::from(iy1 - iy0 + 1)
+    } else {
+        0
+    }
+}
+
+/// Default sibling-box occlusion fraction threshold (`20%`, matching `agent-iphone-vision` parity).
+pub const SOM_COVERS_OTHER_THRESHOLD: f64 = 0.20;
+
+/// Adaptive SoM v2 badge numbering style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SomBadgeStyle {
+    /// Legacy 4-digit zero-padded tags (`0001..00NN`) — default for backward compatibility.
+    #[default]
+    ZeroPadded4,
+    /// Adaptive SoM v2 compact `1..N` numeric tags (cuts badge area by 55–75%).
+    Compact,
+}
+
+/// Adaptive SoM v2 element filtering mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SomFilterMode {
+    /// Render badges for all on-screen elements (default for backward compatibility).
+    #[default]
+    All,
+    /// Render badges only for interactive controls/icons, omitting static text/containers
+    /// (preserves original `@eN` numbering without renumbering).
+    InteractiveOnly,
+}
+
+/// Placement & occlusion metadata for a single rendered Set-of-Mark badge.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SomBadgePlacement {
+    pub element_ref: String,
+    pub index: usize,
+    pub tag: String,
+    pub badge_rect: BBox,
+    /// `true` when the final placed badge overlaps at least one sibling element's bounding box
+    /// by `>= SOM_COVERS_OTHER_THRESHOLD` (20% of the badge area).
+    pub covers_other: bool,
+    /// Refs of sibling elements occluded by this badge (`>= 20%` badge area overlap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occluded_refs: Vec<String>,
+    /// Maximum overlap fraction of this badge against any sibling element box (`0.0..=1.0`).
+    pub overlap_ratio: f64,
+}
+
+/// Check whether candidate badge rect `cand` occludes any sibling box in `boxes` (excluding
+/// `own_idx`) by at least `threshold` fraction of the badge area.
+///
+/// Returns `(covers_other, occluded_indices, max_overlap_ratio)`.
+pub fn badge_covers_other(
+    cand: (i32, i32, i32, i32),
+    own_idx: usize,
+    boxes: &[BBox],
+    threshold: f64,
+) -> (bool, Vec<usize>, f64) {
+    let cand_area =
+        (i64::from((cand.2 - cand.0 + 1).max(1)) * i64::from((cand.3 - cand.1 + 1).max(1))) as f64;
+    let mut occluded = Vec::new();
+    let mut max_ratio = 0.0f64;
+    for (idx, b) in boxes.iter().enumerate() {
+        if idx == own_idx || b.width <= 0 || b.height <= 0 {
+            continue;
+        }
+        let inter = rect_overlap_area(cand, (b.x, b.y, b.x2(), b.y2())) as f64;
+        if inter > 0.0 {
+            let ratio = (inter / cand_area).min(1.0);
+            if ratio > max_ratio {
+                max_ratio = ratio;
+            }
+            if ratio >= threshold {
+                occluded.push(idx);
+            }
+        }
+    }
+    (!occluded.is_empty(), occluded, max_ratio)
+}
+
 /// Paint order for SoM boxes: indices sorted by `bounds.area()` descending (stable for ties) so
 /// large containers are drawn first and small controls stay visible on top.
 pub fn som_paint_order(boxes: &[BBox]) -> Vec<usize> {
@@ -578,11 +665,19 @@ pub fn badge_candidates(b: &BBox, badge_w: i32, badge_h: i32) -> [(i32, i32); 5]
 ///   logical-to-physical factor (never below `1`).
 /// * `cull_offscreen` — drop elements whose (scaled) box lies entirely outside the viewport
 ///   (default `true`).
+/// * `badge_style` — [`SomBadgeStyle::ZeroPadded4`] (`0001`, default) or
+///   [`SomBadgeStyle::Compact`] (`1..N`).
+/// * `filter_mode` — [`SomFilterMode::All`] (default) or [`SomFilterMode::InteractiveOnly`].
+/// * `avoid_box_occlusion` — avoid placing badges over sibling boxes (`covers_other >= 20%`,
+///   default `true`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SomOptions {
     pub logical_size: Option<(u32, u32)>,
     pub base_stroke: i32,
     pub cull_offscreen: bool,
+    pub badge_style: SomBadgeStyle,
+    pub filter_mode: SomFilterMode,
+    pub avoid_box_occlusion: bool,
 }
 
 impl Default for SomOptions {
@@ -591,6 +686,22 @@ impl Default for SomOptions {
             logical_size: None,
             base_stroke: 2,
             cull_offscreen: true,
+            badge_style: SomBadgeStyle::ZeroPadded4,
+            filter_mode: SomFilterMode::All,
+            avoid_box_occlusion: true,
+        }
+    }
+}
+
+impl SomOptions {
+    /// Adaptive SoM v2 preset: compact `1..N` badges, `InteractiveOnly` filtering, and
+    /// `covers_other` sibling-box occlusion avoidance.
+    pub fn adaptive_v2() -> Self {
+        Self {
+            badge_style: SomBadgeStyle::Compact,
+            filter_mode: SomFilterMode::InteractiveOnly,
+            avoid_box_occlusion: true,
+            ..Self::default()
         }
     }
 }
@@ -631,13 +742,23 @@ pub fn draw_som_markup(png_bytes: &[u8], elements: &[UiElement]) -> VisionResult
 
 /// Paint Set-of-Mark boxes and badges directly onto an in-memory [`RgbaImage`] (zero PNG decode/encode).
 ///
-/// Switches/toggles render emerald (`#108A48`) `000N ON` or slate (`#475569`) `000N OFF` badges
-/// with left/right gutter preference so the toggle thumb remains unobstructed.
+/// Switches/toggles render emerald (`#108A48`) `ON` or slate (`#475569`) `OFF` badges with
+/// left/right gutter preference so the toggle thumb remains unobstructed.
 pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], options: SomOptions) {
+    let _ = draw_som_markup_on_image_with_report(img, elements, options);
+}
+
+/// Paint Set-of-Mark boxes and badges onto `img` and return per-badge [`SomBadgePlacement`]
+/// metadata including `covers_other` occlusion status and occluded sibling refs.
+pub fn draw_som_markup_on_image_with_report(
+    img: &mut RgbaImage,
+    elements: &[UiElement],
+    options: SomOptions,
+) -> Vec<SomBadgePlacement> {
     let (iw, ih) = (img.width(), img.height());
     let fonts = load_som_fonts();
     let badge_font_px = ((iw as f32 / 1080.0) * 18.0).clamp(13.0, 24.0);
-    let badge_w = (badge_font_px * 3.1).round() as i32;
+    let legacy_badge_w = (badge_font_px * 3.1).round() as i32;
     let badge_h = (badge_font_px * 1.45).round() as i32;
 
     let (sx, sy) = match options.logical_size {
@@ -648,10 +769,15 @@ pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], opt
     };
     let stroke = ((f64::from(options.base_stroke.max(1)) * (sx + sy) / 2.0).round() as i32).max(1);
 
-    // (badge number, physical bounds, optional switch state); culled, then painted largest-first.
-    let items: Vec<(usize, BBox, Option<bool>)> = elements
+    // (element_ref, badge number, physical bounds, optional switch state); filtered & culled,
+    // preserving original `@eN` numbering, then painted largest-first.
+    let raw_items: Vec<(String, usize, BBox, Option<bool>)> = elements
         .iter()
         .enumerate()
+        .filter(|(_, el)| match options.filter_mode {
+            SomFilterMode::All => true,
+            SomFilterMode::InteractiveOnly => crate::widgets::is_interactive_element(el),
+        })
         .map(|(idx, el)| {
             let num = el
                 .element_ref
@@ -663,27 +789,58 @@ pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], opt
             } else {
                 scale_bbox(el.bounds, sx, sy)
             };
-            (num, b, switch_badge_state(el))
+            let eref = if el.element_ref.is_empty() {
+                format!("@e{num}")
+            } else {
+                el.element_ref.clone()
+            };
+            (eref, num, b, switch_badge_state(el))
         })
-        .filter(|(_, b, _)| !options.cull_offscreen || !is_offscreen(b, iw, ih))
+        .filter(|(_, _, b, _)| !options.cull_offscreen || !is_offscreen(b, iw, ih))
         .collect();
-    let order = som_paint_order(&items.iter().map(|(_, b, _)| *b).collect::<Vec<_>>());
-    let items: Vec<(usize, BBox, Option<bool>)> = order.into_iter().map(|i| items[i]).collect();
+    let order = som_paint_order(&raw_items.iter().map(|(_, _, b, _)| *b).collect::<Vec<_>>());
+    let items: Vec<(String, usize, BBox, Option<bool>)> =
+        order.into_iter().map(|i| raw_items[i].clone()).collect();
+    let all_boxes: Vec<BBox> = items.iter().map(|(_, _, b, _)| *b).collect();
 
     let mut placed: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(items.len());
-    for (num, b, sw_state) in items {
+    let mut report: Vec<SomBadgePlacement> = Vec::with_capacity(items.len());
+
+    for (own_idx, (eref, num, b, sw_state)) in items.iter().enumerate() {
+        let num_str = match options.badge_style {
+            SomBadgeStyle::ZeroPadded4 => format!("{num:04}"),
+            SomBadgeStyle::Compact => format!("{num}"),
+        };
         let (tag, cur_w, badge_bg, stroke_color) = match sw_state {
             Some(true) => {
-                let tag = format!("{num:04} ON");
+                let tag = format!("{num_str} ON");
                 let w = (badge_font_px * (tag.len() as f32 * 0.68 + 0.6)).round() as i32;
-                (tag, w.max(badge_w), SOM_SWITCH_ON, SOM_SWITCH_ON)
+                let min_w = if options.badge_style == SomBadgeStyle::Compact {
+                    (badge_font_px * 1.4).round() as i32
+                } else {
+                    legacy_badge_w
+                };
+                (tag, w.max(min_w), SOM_SWITCH_ON, SOM_SWITCH_ON)
             }
             Some(false) => {
-                let tag = format!("{num:04} OFF");
+                let tag = format!("{num_str} OFF");
                 let w = (badge_font_px * (tag.len() as f32 * 0.68 + 0.6)).round() as i32;
-                (tag, w.max(badge_w), SOM_SWITCH_OFF, SOM_SWITCH_OFF)
+                let min_w = if options.badge_style == SomBadgeStyle::Compact {
+                    (badge_font_px * 1.4).round() as i32
+                } else {
+                    legacy_badge_w
+                };
+                (tag, w.max(min_w), SOM_SWITCH_OFF, SOM_SWITCH_OFF)
             }
-            None => (format!("{num:04}"), badge_w, SOM_COBALT, SOM_COBALT_LINE),
+            None => {
+                let w = match options.badge_style {
+                    SomBadgeStyle::ZeroPadded4 => legacy_badge_w,
+                    SomBadgeStyle::Compact => {
+                        (badge_font_px * (num_str.len() as f32 * 0.66 + 0.55)).round() as i32
+                    }
+                };
+                (num_str, w.max(16), SOM_COBALT, SOM_COBALT_LINE)
+            }
         };
         stroke_rect(img, b.x, b.y, b.x2(), b.y2(), stroke, stroke_color);
 
@@ -698,17 +855,62 @@ pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], opt
                 cand_anchors.push((b.x2() + 3, cy_mid));
             }
         }
-        cand_anchors.extend_from_slice(&badge_candidates(&b, cur_w, badge_h));
+        cand_anchors.extend_from_slice(&badge_candidates(b, cur_w, badge_h));
 
-        let mut rect =
-            clamp_label_rect(cand_anchors[0].0, cand_anchors[0].1, cur_w, badge_h, iw, ih);
-        for cand in cand_anchors {
+        let mut chosen: Option<(i32, i32, i32, i32)> = None;
+        for cand in &cand_anchors {
             let cand_rect = clamp_label_rect(cand.0, cand.1, cur_w, badge_h, iw, ih);
-            if !placed.iter().any(|p| rects_overlap(*p, cand_rect)) {
-                rect = cand_rect;
-                break;
+            if placed.iter().any(|p| rects_overlap(*p, cand_rect)) {
+                continue;
             }
+            if options.avoid_box_occlusion
+                && badge_covers_other(cand_rect, own_idx, &all_boxes, SOM_COVERS_OTHER_THRESHOLD).0
+            {
+                continue;
+            }
+            chosen = Some(cand_rect);
+            break;
         }
+
+        // Fallback: first non-badge-overlapping slot (even if touching a sibling box), or
+        // minimum total overlap area on dense grids.
+        let rect = chosen.unwrap_or_else(|| {
+            let mut best_rect =
+                clamp_label_rect(cand_anchors[0].0, cand_anchors[0].1, cur_w, badge_h, iw, ih);
+            let mut best_score = i64::MAX;
+            for cand in &cand_anchors {
+                let cand_rect = clamp_label_rect(cand.0, cand.1, cur_w, badge_h, iw, ih);
+                let badge_ov: i64 = placed
+                    .iter()
+                    .map(|p| rect_overlap_area(*p, cand_rect))
+                    .sum();
+                let box_ov: i64 = if options.avoid_box_occlusion {
+                    all_boxes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != own_idx)
+                        .map(|(_, ob)| rect_overlap_area((ob.x, ob.y, ob.x2(), ob.y2()), cand_rect))
+                        .sum()
+                } else {
+                    0
+                };
+                // Prioritize avoiding badge-on-badge collisions first, then sibling box occlusion.
+                let score = badge_ov.saturating_mul(16).saturating_add(box_ov);
+                if score < best_score {
+                    best_score = score;
+                    best_rect = cand_rect;
+                }
+            }
+            best_rect
+        });
+
+        let (covers_other, occluded_indices, overlap_ratio) =
+            badge_covers_other(rect, own_idx, &all_boxes, SOM_COVERS_OTHER_THRESHOLD);
+        let occluded_refs: Vec<String> = occluded_indices
+            .into_iter()
+            .map(|i| items[i].0.clone())
+            .collect();
+
         placed.push(rect);
         fill_rect(img, rect.0, rect.1, rect.2, rect.3, badge_bg);
         draw_text_with_fonts(
@@ -720,7 +922,19 @@ pub fn draw_som_markup_on_image(img: &mut RgbaImage, elements: &[UiElement], opt
             badge_font_px,
             SOM_WHITE,
         );
+
+        report.push(SomBadgePlacement {
+            element_ref: eref.clone(),
+            index: *num,
+            tag,
+            badge_rect: BBox::new(rect.0, rect.1, rect.2 - rect.0 + 1, rect.3 - rect.1 + 1),
+            covers_other,
+            occluded_refs,
+            overlap_ratio: (overlap_ratio * 10_000.0).round() / 10_000.0,
+        });
     }
+
+    report
 }
 
 /// Set-of-Mark renderer with viewport culling, logical-to-physical rescaling and
@@ -1458,5 +1672,59 @@ mod tests {
         assert_eq!(elems[1].label, "Wi-Fi [ON]");
         assert_eq!(elems[1].bounds, sw_bounds);
         assert_eq!(elems[1].center, sw_bounds.center());
+    }
+
+    #[test]
+    fn adaptive_som_v2_compact_tags_interactive_filter_and_covers_other() {
+        let mut rgba = RgbaImage::from_pixel(400, 400, Rgba([245, 245, 245, 255]));
+        let static_text = UiElement {
+            element_ref: "@e1".into(),
+            label: "Heading".into(),
+            role: "text".into(),
+            source: "ax".into(),
+            bounds: BBox::new(20, 20, 200, 30),
+            center: (120, 35),
+            clickable: false,
+            enabled: true,
+            ..Default::default()
+        };
+        let btn_top = elem(2, 60, 80, 120, 40);
+        let btn_below = elem(3, 60, 122, 120, 40); // directly below btn_top; above-top-left collides with btn_top!
+
+        let report = draw_som_markup_on_image_with_report(
+            &mut rgba,
+            &[static_text, btn_top, btn_below],
+            SomOptions::adaptive_v2(),
+        );
+        // InteractiveOnly skips static @e1 while preserving @e2 and @e3 numbering!
+        assert_eq!(report.len(), 2);
+        let p2 = report.iter().find(|p| p.element_ref == "@e2").unwrap();
+        let p3 = report.iter().find(|p| p.element_ref == "@e3").unwrap();
+        assert_eq!(p2.tag, "2");
+        assert_eq!(p3.tag, "3");
+        // Compact single-digit badge is narrower than legacy 4-digit badge.
+        assert!(p2.badge_rect.width < 32);
+        // `covers_other` steers @e3's badge away from @e2's box!
+        assert!(
+            !p3.covers_other,
+            "expected @e3 to avoid occluding @e2: {p3:?}"
+        );
+
+        // Tightly nested box surrounded by a large sibling triggers covers_other metadata.
+        let mut rgba_dense = RgbaImage::from_pixel(200, 200, Rgba([245, 245, 245, 255]));
+        let outer = elem(1, 0, 0, 200, 200);
+        let inner = elem(2, 80, 80, 40, 40);
+        let dense_report = draw_som_markup_on_image_with_report(
+            &mut rgba_dense,
+            &[outer, inner],
+            SomOptions::adaptive_v2(),
+        );
+        let p_inner = dense_report
+            .iter()
+            .find(|p| p.element_ref == "@e2")
+            .unwrap();
+        assert!(p_inner.covers_other);
+        assert!(p_inner.occluded_refs.contains(&"@e1".to_string()));
+        assert!(p_inner.overlap_ratio >= SOM_COVERS_OTHER_THRESHOLD);
     }
 }

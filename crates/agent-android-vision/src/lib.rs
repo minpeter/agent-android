@@ -14,6 +14,7 @@ pub mod diff;
 pub mod error;
 pub mod feature_match;
 pub mod fusion;
+pub mod glimpse;
 pub mod guards;
 pub mod icon_cls;
 pub mod icon_heur;
@@ -24,7 +25,9 @@ pub mod onnx_vision;
 pub mod ort_runtime;
 pub mod quality;
 pub mod redact;
+pub mod siglip;
 pub mod som;
+pub mod widgets;
 pub mod wireframe;
 
 pub use budget::{
@@ -50,6 +53,12 @@ pub use feature_match::{
 };
 pub use fusion::{
     enrich_vision_elements_with_ax, fuse_text_and_icons, is_counter_badge, row_anchor_ys,
+};
+pub use glimpse::{
+    DEFAULT_GLIMPSE_PADDING_PX, DEFAULT_GLIMPSE_POINT_HALF_EXTENT_PX, DEFAULT_GLIMPSE_ZOOM,
+    GlimpseElement, GlimpseOptions, GlimpseResult, GlimpseTarget, GlimpseTransform,
+    MAX_GLIMPSE_DIM, MAX_GLIMPSE_ZOOM, MIN_GLIMPSE_ZOOM, filter_elements_in_crop,
+    render_glimpse_from_image, render_glimpse_png, resolve_glimpse_crop,
 };
 pub use guards::{
     BANNER_DISMISS_FROM_NORM, BANNER_DISMISS_TO_NORM, BANNER_GUARD_MAX_Y_RATIO,
@@ -138,16 +147,33 @@ pub use ort_runtime::{
 pub use ort_runtime::{cached_ort_session, cached_ort_session_for_hw};
 pub use quality::{AxQuality, AxTreeQuality, assess_ax_tree_quality};
 pub use redact::mask_png_regions;
+pub use siglip::{
+    CANONICAL_MOBILE_ICON_PROMPTS, IconPromptEntry, SIGLIP2_APPROX_SIZE_MIB,
+    SIGLIP2_DEFAULT_MIN_MARGIN, SIGLIP2_DEFAULT_MIN_SIM, SIGLIP2_EMBED_DIM, SIGLIP2_ENCODER_ID,
+    SIGLIP2_INPUT_SIZE, SIGLIP2_LICENSE, SIGLIP2_MEAN, SIGLIP2_MODEL_ID,
+    SIGLIP2_PROTOTYPES_FILENAME, SIGLIP2_REJECT_PREFIX, SIGLIP2_STD, SIGLIP2_VISION_INT8_FILENAME,
+    SiglipIconMatcher, SiglipMatch, SiglipModelSpec, SiglipRuntimeStatus, SiglipVisionEmbedder,
+    classify_icon_offline_fallback, classify_icons_siglip2, cosine_similarity,
+    is_permissive_siglip_license, siglip2_crop_to_nchw, siglip2_int8_model_spec,
+    siglip2_models_ready, siglip2_status,
+};
 pub use som::{
     DEFAULT_INLINE_IMAGE_FORMAT, DEFAULT_INLINE_IMAGE_MAX_DIM, DEFAULT_INLINE_IMAGE_QUALITY,
-    InlineImageBlock, MAX_INLINE_IMAGE_MAX_DIM, RegionCrop, SOM_COBALT, SOM_SWITCH_OFF,
-    SOM_SWITCH_ON, SomOptions, annotate_switch_states, badge_candidates, clamp_label_rect,
+    InlineImageBlock, MAX_INLINE_IMAGE_MAX_DIM, RegionCrop, SOM_COBALT, SOM_COVERS_OTHER_THRESHOLD,
+    SOM_SWITCH_OFF, SOM_SWITCH_ON, SomBadgePlacement, SomBadgeStyle, SomFilterMode, SomOptions,
+    annotate_switch_states, badge_candidates, badge_covers_other, clamp_label_rect,
     classify_switch_state_rgb, draw_coordinate_grid, draw_coordinate_grid_on_image,
-    draw_som_markup, draw_som_markup_on_image, draw_som_markup_with_options,
-    encode_dynamic_inline_image, encode_dynamic_inline_image_bytes, encode_inline_image,
-    encode_inline_image_bytes, encode_inline_image_sized, encode_rgb24_inline_image_bytes,
-    is_offscreen, load_som_fonts, scale_bbox, som_paint_order, strip_switch_state_suffix,
-    transform_dynamic_image, transform_png,
+    draw_som_markup, draw_som_markup_on_image, draw_som_markup_on_image_with_report,
+    draw_som_markup_with_options, encode_dynamic_inline_image, encode_dynamic_inline_image_bytes,
+    encode_inline_image, encode_inline_image_bytes, encode_inline_image_sized,
+    encode_rgb24_inline_image_bytes, is_offscreen, load_som_fonts, scale_bbox, som_paint_order,
+    strip_switch_state_suffix, transform_dynamic_image, transform_png,
+};
+pub use widgets::{
+    DEFAULT_MAX_SNAP_RADIUS_PX, DEFAULT_SPATIAL_CONSENSUS_RADIUS_PX, PointSnapResult,
+    SoftKeyboardDetection, SpinnerMotionRegion, SpinnerMotionReport, WidgetKind,
+    WidgetStateEnrichment, detect_soft_keyboard, detect_spinner_motion, detect_widget_states,
+    is_interactive_element, snap_point_to_element, spatial_kernel_consensus,
 };
 pub use wireframe::{
     DEFAULT_WIREFRAME_BANNER, GLYPH_HEIGHT, GLYPH_WIDTH, PRIVATE_PLACEHOLDER, UNKNOWN_GLYPH, glyph,

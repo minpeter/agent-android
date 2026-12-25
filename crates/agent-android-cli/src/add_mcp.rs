@@ -1,8 +1,8 @@
 //! `add-mcp`: safe, idempotent multi-client MCP installer.
 //!
 //! Registers (or removes) the `agent-android` MCP server in the configuration files of popular
-//! MCP clients (Claude Code, Claude Desktop, Cursor, Codex, Antigravity) without disturbing any
-//! other setting:
+//! MCP clients (Claude Code, Claude Desktop, Cursor, Codex, Antigravity, OpenClaw) without
+//! disturbing any other setting:
 //!
 //! * JSON clients: the existing document is parsed (never blindly overwritten), only
 //!   `mcpServers["agent-android"]` is upserted/removed, every other key and sibling server is
@@ -43,6 +43,8 @@ pub enum McpClient {
     Codex,
     /// Antigravity (`~/.gemini/antigravity/mcp_config.json`).
     Antigravity,
+    /// OpenClaw (`~/.openclaw/openclaw.json`).
+    OpenClaw,
 }
 
 /// Serialization format of a client's configuration file.
@@ -53,12 +55,13 @@ pub enum ConfigFormat {
 }
 
 impl McpClient {
-    pub const ALL: [McpClient; 5] = [
+    pub const ALL: [McpClient; 6] = [
         McpClient::Claude,
         McpClient::ClaudeDesktop,
         McpClient::Cursor,
         McpClient::Codex,
         McpClient::Antigravity,
+        McpClient::OpenClaw,
     ];
 
     /// Parse a user-supplied client name (case-insensitive, `_`/`-` agnostic).
@@ -70,11 +73,34 @@ impl McpClient {
             "cursor" => Ok(Self::Cursor),
             "codex" => Ok(Self::Codex),
             "antigravity" | "agy" => Ok(Self::Antigravity),
+            "openclaw" => Ok(Self::OpenClaw),
             other => bail!(
-                "unknown MCP client '{other}' (expected one of: {})",
+                "unknown MCP client '{other}' (expected one of: {}, all)",
                 Self::ALL.map(Self::as_str).join(", ")
             ),
         }
+    }
+
+    /// Parse a single client, a comma-separated list, or `"all"`.
+    pub fn parse_list(raw: &str) -> Result<Vec<Self>> {
+        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+        if norm == "all" {
+            return Ok(Self::ALL.to_vec());
+        }
+        let mut out = Vec::new();
+        for part in norm.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let target = Self::parse(part)?;
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        if out.is_empty() {
+            bail!(
+                "MCP client must specify at least one target (expected one of: {}, all)",
+                Self::ALL.map(Self::as_str).join(", ")
+            );
+        }
+        Ok(out)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -84,6 +110,7 @@ impl McpClient {
             Self::Cursor => "cursor",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::OpenClaw => "openclaw",
         }
     }
 
@@ -110,6 +137,7 @@ impl McpClient {
                 .join(".gemini")
                 .join("antigravity")
                 .join("mcp_config.json"),
+            Self::OpenClaw => home.join(".openclaw").join("openclaw.json"),
         }
     }
 }
@@ -152,6 +180,10 @@ pub struct AddMcpOptions {
     pub dry_run: bool,
     /// Remove only the `agent-android` entry.
     pub remove: bool,
+    /// Optional Streamable HTTP MCP endpoint URL (`http://` or `https://`); registers HTTP mode instead of stdio.
+    pub http_url: Option<String>,
+    /// Optional Bearer authorization header value when `http_url` is set.
+    pub bearer_token: Option<String>,
 }
 
 impl AddMcpOptions {
@@ -166,6 +198,8 @@ impl AddMcpOptions {
             profile: None,
             dry_run: false,
             remove: false,
+            http_url: None,
+            bearer_token: None,
         }
     }
 }
@@ -236,11 +270,61 @@ pub fn build_server_entry(binary: &str, allow_control: bool, profile: &str) -> V
     })
 }
 
+/// Validate a Streamable HTTP MCP URL and normalize its `/mcp` suffix.
+pub fn validate_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| {
+            anyhow!("invalid --http URL {raw:?}: must start with http:// or https://")
+        })?;
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid --http URL {raw:?}: must not contain whitespace or control characters");
+    }
+    let host_part = rest.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with(':') {
+        bail!("invalid --http URL {raw:?}: missing host");
+    }
+    if trimmed.ends_with("/mcp") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{}/mcp", trimmed.trim_end_matches('/')))
+    }
+}
+
+/// Build the JSON `mcpServers["agent-android"]` entry for stdio or Streamable HTTP mode.
+pub fn build_server_entry_checked(
+    opts: &AddMcpOptions,
+    binary: &str,
+    profile: &str,
+) -> Result<Value> {
+    if let Some(ref raw_url) = opts.http_url {
+        let endpoint = validate_http_url(raw_url)?;
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String("http".into()));
+        obj.insert("url".into(), Value::String(endpoint));
+        if let Some(tok) = opts
+            .bearer_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert(
+                "headers".into(),
+                json!({ "Authorization": format!("Bearer {tok}") }),
+            );
+        }
+        return Ok(Value::Object(obj));
+    }
+    Ok(build_server_entry(binary, opts.allow_control, profile))
+}
+
 /// Install or remove the `agent-android` MCP server for one client.
 pub fn add_mcp(opts: &AddMcpOptions) -> Result<AddMcpResult> {
     let profile = normalize_profile(opts.profile.as_deref())?;
     let binary = opts.binary_path.clone().unwrap_or_else(resolve_mcp_binary);
-    if binary.trim().is_empty() {
+    if opts.http_url.is_none() && binary.trim().is_empty() {
         bail!("MCP binary path must not be empty");
     }
     let path = match &opts.config_path {
@@ -262,7 +346,12 @@ pub fn add_mcp(opts: &AddMcpOptions) -> Result<AddMcpResult> {
         opts.client.format()
     };
 
-    let entry = build_server_entry(&binary, opts.allow_control, profile);
+    let normalized_http_url = opts
+        .http_url
+        .as_deref()
+        .map(validate_http_url)
+        .transpose()?;
+    let entry = build_server_entry_checked(opts, &binary, profile)?;
     let existing = read_existing(&path)?;
 
     let (new_text, existed, preview) = match (format, opts.remove) {
@@ -275,32 +364,44 @@ pub fn add_mcp(opts: &AddMcpOptions) -> Result<AddMcpResult> {
             (text, existed, entry.clone())
         }
         (ConfigFormat::Toml, false) => {
-            let (text, existed) = upsert_codex_toml(
-                existing.as_deref().unwrap_or(""),
-                &binary,
-                &build_server_args(opts.allow_control, profile),
-            )?;
-            (
-                Some(text),
-                existed,
-                Value::String(render_codex_table(
-                    &binary,
-                    &build_server_args(opts.allow_control, profile),
-                    "\n",
-                )),
-            )
+            if let Some(ref endpoint) = normalized_http_url {
+                let (text, existed) = upsert_codex_toml_http(
+                    existing.as_deref().unwrap_or(""),
+                    endpoint,
+                    opts.bearer_token.as_deref(),
+                )?;
+                (
+                    Some(text),
+                    existed,
+                    Value::String(render_codex_http_table(
+                        endpoint,
+                        opts.bearer_token.as_deref(),
+                        "\n",
+                    )),
+                )
+            } else {
+                let args = build_server_args(opts.allow_control, profile);
+                let (text, existed) =
+                    upsert_codex_toml(existing.as_deref().unwrap_or(""), &binary, &args)?;
+                (
+                    Some(text),
+                    existed,
+                    Value::String(render_codex_table(&binary, &args, "\n")),
+                )
+            }
         }
         (ConfigFormat::Toml, true) => {
             let (text, existed) = remove_codex_toml(existing.as_deref().unwrap_or(""))?;
-            (
-                text,
-                existed,
-                Value::String(render_codex_table(
+            let preview_str = if let Some(ref endpoint) = normalized_http_url {
+                render_codex_http_table(endpoint, opts.bearer_token.as_deref(), "\n")
+            } else {
+                render_codex_table(
                     &binary,
                     &build_server_args(opts.allow_control, profile),
                     "\n",
-                )),
-            )
+                )
+            };
+            (text, existed, Value::String(preview_str))
         }
     };
 
@@ -330,6 +431,20 @@ pub fn add_mcp(opts: &AddMcpOptions) -> Result<AddMcpResult> {
         preview,
         would_action: opts.dry_run.then(|| real_action.to_string()),
     })
+}
+
+/// Install or remove the `agent-android` MCP server across multiple client targets (e.g. `all`).
+pub fn add_mcp_many(clients: &[McpClient], base: &AddMcpOptions) -> Result<Vec<AddMcpResult>> {
+    if clients.len() > 1 && base.config_path.is_some() {
+        bail!("--config-path cannot be combined with multiple MCP clients");
+    }
+    let mut results = Vec::with_capacity(clients.len());
+    for &client in clients {
+        let mut per = base.clone();
+        per.client = client;
+        results.push(add_mcp(&per)?);
+    }
+    Ok(results)
 }
 
 fn is_toml_path(path: &Path) -> bool {
@@ -639,6 +754,25 @@ pub fn render_codex_table(binary: &str, args: &[String], eol: &str) -> String {
     )
 }
 
+fn codex_http_lines(url: &str, bearer_token: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("url = {}", toml_escape(url))];
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        let auth = format!("Bearer {tok}");
+        lines.push(format!(
+            "http_headers = {{ Authorization = {} }}",
+            toml_escape(&auth)
+        ));
+    }
+    lines
+}
+
+/// Render a full `[mcp_servers.agent-android]` table for Streamable HTTP mode.
+pub fn render_codex_http_table(url: &str, bearer_token: Option<&str>, eol: &str) -> String {
+    let mut lines = vec![format!("[mcp_servers.{SERVER_NAME}]")];
+    lines.extend(codex_http_lines(url, bearer_token));
+    format!("{}{eol}", lines.join(eol))
+}
+
 fn is_server_path(path: &[String]) -> bool {
     path.len() >= 2 && path[0] == "mcp_servers" && path[1] == SERVER_NAME
 }
@@ -691,13 +825,24 @@ fn join_lines(lines: &[String], eol: &str, trailing_newline: bool) -> String {
 
 /// Upsert `[mcp_servers.agent-android]` in a Codex `config.toml`. Returns `(new_text, existed)`.
 pub fn upsert_codex_toml(existing: &str, binary: &str, args: &[String]) -> Result<(String, bool)> {
+    upsert_codex_toml_owned_lines(existing, &[command_line(binary), args_line(args)])
+}
+
+/// Upsert `[mcp_servers.agent-android]` for Streamable HTTP mode in a Codex `config.toml`.
+pub fn upsert_codex_toml_http(
+    existing: &str,
+    url: &str,
+    bearer_token: Option<&str>,
+) -> Result<(String, bool)> {
+    let lines = codex_http_lines(url, bearer_token);
+    upsert_codex_toml_owned_lines(existing, &lines)
+}
+
+fn upsert_codex_toml_owned_lines(existing: &str, owned_lines: &[String]) -> Result<(String, bool)> {
     let eol = detect_eol(existing);
     let lines: Vec<&str> = existing.lines().collect();
     let stmts = split_statements(&lines);
     check_codex_layout(&stmts)?;
-
-    let new_cmd = command_line(binary);
-    let new_args = args_line(args);
 
     // Locate the main table header.
     let header_pos = stmts.iter().position(|s| {
@@ -712,8 +857,9 @@ pub fn upsert_codex_toml(existing: &str, binary: &str, args: &[String]) -> Resul
             for l in &lines[..stmts[pos].end] {
                 out.push((*l).to_string());
             }
-            out.push(new_cmd);
-            out.push(new_args);
+            for owned_line in owned_lines {
+                out.push(owned_line.clone());
+            }
             // Table body: keep everything except our owned keys.
             let mut i = pos + 1;
             while i < stmts.len() {
@@ -721,7 +867,15 @@ pub fn upsert_codex_toml(existing: &str, binary: &str, args: &[String]) -> Resul
                 if matches!(s.kind, StmtKind::Header { .. }) {
                     break;
                 }
-                let owned = matches!(&s.kind, StmtKind::KeyValue { key } if key.len() == 1 && (key[0] == "command" || key[0] == "args"));
+                let owned = matches!(
+                    &s.kind,
+                    StmtKind::KeyValue { key }
+                        if key.len() == 1
+                            && matches!(
+                                key[0].as_str(),
+                                "command" | "args" | "url" | "http_headers"
+                            )
+                );
                 if !owned {
                     for l in &lines[s.start..s.end] {
                         out.push((*l).to_string());
@@ -744,8 +898,9 @@ pub fn upsert_codex_toml(existing: &str, binary: &str, args: &[String]) -> Resul
                 out.push(String::new());
             }
             out.push(format!("[mcp_servers.{SERVER_NAME}]"));
-            out.push(new_cmd);
-            out.push(new_args);
+            for owned_line in owned_lines {
+                out.push(owned_line.clone());
+            }
         }
     }
     Ok((join_lines(&out, eol, true), existed))
@@ -1339,5 +1494,107 @@ list = [
         }
         assert_eq!(v["client"], "cursor");
         assert_eq!(v["action"], "dry_run");
+    }
+
+    #[test]
+    fn openclaw_and_parse_list_support_all_six_clients_and_aliases() {
+        let all = McpClient::parse_list("all").unwrap();
+        assert_eq!(all, McpClient::ALL.to_vec());
+        assert_eq!(
+            McpClient::parse_list("claude,claude-code,claude-desktop,openclaw").unwrap(),
+            vec![
+                McpClient::Claude,
+                McpClient::ClaudeDesktop,
+                McpClient::OpenClaw,
+            ]
+        );
+        assert_eq!(
+            McpClient::parse_list("cursor,agy,codex").unwrap(),
+            vec![McpClient::Cursor, McpClient::Antigravity, McpClient::Codex]
+        );
+        assert!(McpClient::parse_list("").is_err());
+        assert!(McpClient::parse_list("unknown-client").is_err());
+
+        let home = Path::new("/h");
+        assert_eq!(
+            McpClient::OpenClaw.default_config_path(home, None),
+            Path::new("/h/.openclaw/openclaw.json")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let res = add_mcp(&opts(McpClient::OpenClaw, dir.path())).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.client, "openclaw");
+        assert_eq!(res.action, "added");
+        let doc = read_json(&res.config_path);
+        assert_eq!(
+            doc["mcpServers"]["agent-android"]["command"],
+            "/opt/agent-android-mcp"
+        );
+    }
+
+    #[test]
+    fn http_mode_upserts_json_and_codex_toml_and_validates_urls() {
+        assert_eq!(
+            validate_http_url("http://127.0.0.1:8765").unwrap(),
+            "http://127.0.0.1:8765/mcp"
+        );
+        assert_eq!(
+            validate_http_url("https://bridge.example.test/mcp").unwrap(),
+            "https://bridge.example.test/mcp"
+        );
+        assert!(validate_http_url("ftp://127.0.0.1:8765").is_err());
+        assert!(validate_http_url("http://:8765").is_err());
+        assert!(validate_http_url("http://127.0.0.1:8765/mcp bad").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut json_opts = opts(McpClient::Claude, dir.path());
+        json_opts.http_url = Some("http://127.0.0.1:8765".into());
+        json_opts.bearer_token = Some("example-test-placeholder".into());
+        let json_res = add_mcp(&json_opts).unwrap();
+        assert_eq!(json_res.action, "added");
+        let doc = read_json(&json_res.config_path);
+        assert_eq!(doc["mcpServers"]["agent-android"]["type"], "http");
+        assert_eq!(
+            doc["mcpServers"]["agent-android"]["url"],
+            "http://127.0.0.1:8765/mcp"
+        );
+        assert_eq!(
+            doc["mcpServers"]["agent-android"]["headers"]["Authorization"],
+            "Bearer example-test-placeholder"
+        );
+
+        let codex_path = dir.path().join("config.toml");
+        fs::write(
+            &codex_path,
+            "# keep comment\n[mcp_servers.agent-android]\ncommand = \"old\"\nargs = []\nstartup_timeout_sec = 45\n",
+        )
+        .unwrap();
+        let mut codex_opts = opts(McpClient::Codex, dir.path());
+        codex_opts.config_path = Some(codex_path.clone());
+        codex_opts.http_url = Some("http://127.0.0.1:8765".into());
+        codex_opts.bearer_token = Some("example-test-placeholder".into());
+        let codex_res = add_mcp(&codex_opts).unwrap();
+        assert_eq!(codex_res.action, "updated");
+        let text = fs::read_to_string(&codex_path).unwrap();
+        assert!(text.contains("# keep comment"));
+        assert!(text.contains("startup_timeout_sec = 45"));
+        assert!(text.contains("url = \"http://127.0.0.1:8765/mcp\""));
+        assert!(text.contains("Authorization = \"Bearer example-test-placeholder\""));
+        assert!(!text.contains("command = \"old\""));
+    }
+
+    #[test]
+    fn add_mcp_many_registers_multiple_clients_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = opts(McpClient::Claude, dir.path());
+        base.profile = Some("compact".into());
+        let targets = McpClient::parse_list("claude,cursor,codex,openclaw").unwrap();
+        let results = add_mcp_many(&targets, &base).unwrap();
+        assert_eq!(results.len(), 4);
+        assert!(dir.path().join(".claude.json").is_file());
+        assert!(dir.path().join(".cursor/mcp.json").is_file());
+        assert!(dir.path().join(".codex/config.toml").is_file());
+        assert!(dir.path().join(".openclaw/openclaw.json").is_file());
     }
 }

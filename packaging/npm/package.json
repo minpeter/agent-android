@@ -1,0 +1,36 @@
+{
+  "name": "agent-android",
+  "version": "0.10.12",
+  "description": "Thin npm launcher for pure-Rust agent-android CLI and agent-android-mcp MCP server.",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/minpeter/agent-android.git"
+  },
+  "homepage": "https://github.com/minpeter/agent-android",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "agent-android": "bin/agent-android.js",
+    "agent-android-mcp": "bin/agent-android.js"
+  },
+  "files": [
+    "bin/agent-android.js"
+  ],
+  "optionalDependencies": {
+    "@agent-android/cli-darwin-arm64": "0.10.12",
+    "@agent-android/cli-linux-x64-gnu": "0.10.12",
+    "@agent-android/cli-linux-arm64-gnu": "0.10.12",
+    "@agent-android/cli-win32-x64-msvc": "0.10.12",
+    "@agent-android/cli-win32-arm64-msvc": "0.10.12"
+  },
+  "keywords": [
+    "android",
+    "adb",
+    "mcp",
+    "automation",
+    "scrcpy",
+    "ai-agent"
+  ]
+}

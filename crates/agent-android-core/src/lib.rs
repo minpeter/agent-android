@@ -24,6 +24,7 @@ pub mod journal;
 pub mod ner;
 pub mod policy;
 pub mod privacy;
+pub mod push_approval;
 pub mod qa_harness;
 pub mod quarantine;
 pub mod ref_stabilizer;
@@ -43,7 +44,13 @@ pub mod whisper_pool;
 
 pub use agent_android_protocol::LogcatFilter;
 pub use agent_android_vision::{
-    InlineImageBlock, RegionCrop, VisionModelTier, vision_models_for_tier,
+    CANONICAL_MOBILE_ICON_PROMPTS, GlimpseElement, GlimpseOptions, GlimpseResult, GlimpseTarget,
+    GlimpseTransform, InlineImageBlock, PointSnapResult, RegionCrop, SiglipIconMatcher,
+    SiglipMatch, SiglipModelSpec, SiglipRuntimeStatus, SiglipVisionEmbedder, SoftKeyboardDetection,
+    SomBadgePlacement, SomBadgeStyle, SomFilterMode, SpinnerMotionRegion, SpinnerMotionReport,
+    VisionModelTier, WidgetKind, WidgetStateEnrichment, classify_icons_siglip2,
+    detect_soft_keyboard, detect_spinner_motion, detect_widget_states, render_glimpse_png,
+    siglip2_int8_model_spec, siglip2_status, snap_point_to_element, vision_models_for_tier,
 };
 pub use anti_self_approval::{
     ACTIVE_AGENT_PIDS_FILENAME, AGENT_ANCESTOR_PATTERNS, AGENT_ENV_MARKERS,
@@ -59,11 +66,12 @@ pub use anti_self_approval::{
     walk_ancestor_table,
 };
 pub use approval::{
-    APPROVALS_FILENAME, ApprovalBinding, ApprovalBroker, ApprovalCard, ApprovalCardStatus,
-    ApprovalDecisionKind, ApprovalOutcome, ApprovalReceipt, DEFAULT_APPROVAL_TTL_SECS,
+    APPROVAL_DISABLE_KEYCHAIN_SEAL_ENV, APPROVAL_HMAC_KEY_FILENAME, APPROVALS_FILENAME,
+    ApprovalBinding, ApprovalBroker, ApprovalCard, ApprovalCardStatus, ApprovalDecisionKind,
+    ApprovalOutcome, ApprovalReceipt, DEFAULT_APPROVAL_TTL_SECS,
     DEFAULT_PASSKEY_CHALLENGE_TTL_SECS, Es256SignatureVerifier, FailClosedEs256Verifier,
-    P256Es256Verifier, PasskeyAssertion, PasskeyChallenge, PasskeyCredential,
-    PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
+    MAX_CARD_APPROVE_GRANT_TTL_SECS, P256Es256Verifier, PasskeyAssertion, PasskeyChallenge,
+    PasskeyCredential, PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
     verify_webauthn_es256_assertion,
 };
 pub use ax_diff::{AxTreeDiff, DiffMode, diff_ax_dsl_snapshots};
@@ -179,6 +187,13 @@ pub use privacy::{
     iban_valid, is_credential_context, korean_rrn_valid, luhn_valid, normalize_for_matching,
     privacy_mode_env_enabled, redact_ax_nodes, redact_elements_and_collect_bounds, redact_text,
     redact_toasts,
+};
+pub use push_approval::{
+    APPROVE_MIRROR_TOKEN_ENV, APPROVE_PUBLIC_URL_ENV, DEFAULT_PUSH_TIMEOUT_SECS,
+    PUSH_DEVICE_KEY_ENV, PUSH_PROVIDER_ENV, PUSH_TOKEN_ENV, PUSH_URL_ENV, PushApprovalConfig,
+    PushApprovalNotifier, PushHttpRequest, PushHttpResponse, PushHttpTransport, PushProviderKind,
+    RustlsPushHttpTransport, compute_webhook_hmac_sha256, sanitize_push_text,
+    verify_webhook_hmac_sha256,
 };
 pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};

@@ -33,6 +33,21 @@ pub struct McpToolDefinition {
     /// that cannot run as a long-lived task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<McpToolExecution>,
+    /// SEP-1865 MCP Apps metadata (`_meta.ui.resourceUri`) linking visual tools to `ui://agent-android/live-mirror`.
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
+}
+
+/// Optional SEP-1865 `_meta.ui` attachment for visual tools (`observe`, `canvas`).
+pub fn tool_ui_meta(suffix: &str) -> Option<Value> {
+    match suffix {
+        "observe" | "canvas" => Some(serde_json::json!({
+            "ui": {
+                "resourceUri": crate::resources::LIVE_MIRROR_RESOURCE_URI,
+            }
+        })),
+        _ => None,
+    }
 }
 
 /// MCP 2025-11-25 `Tool.execution` (task-augmented execution negotiation).
@@ -1672,6 +1687,7 @@ pub fn push_compiled_tool(
         input_schema: wire_schema,
         annotations,
         execution,
+        meta: None,
     });
     true
 }
@@ -1699,7 +1715,7 @@ pub fn build_compiled_tool_catalog(
     let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
         let name = format!("{prefix}{suffix}");
         let (title, annotations) = tool_metadata(suffix);
-        let _ = push_compiled_tool(
+        if push_compiled_tool(
             &mut catalog,
             name,
             Some(title.to_string()),
@@ -1710,7 +1726,10 @@ pub fn build_compiled_tool_catalog(
                 task_support: "optional".to_string(),
             }),
             profile,
-        );
+        ) && let Some(tool) = catalog.tools.last_mut()
+        {
+            tool.meta = tool_ui_meta(suffix);
+        }
     };
 
     push_tool(
@@ -1975,7 +1994,7 @@ pub fn build_compiled_compact_tool_catalog(
     let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
         let name = format!("{prefix}{suffix}");
         let (title, annotations) = tool_metadata(suffix);
-        let _ = push_compiled_tool(
+        if push_compiled_tool(
             &mut catalog,
             name,
             Some(title.to_string()),
@@ -1986,7 +2005,10 @@ pub fn build_compiled_compact_tool_catalog(
                 task_support: "optional".to_string(),
             }),
             profile,
-        );
+        ) && let Some(tool) = catalog.tools.last_mut()
+        {
+            tool.meta = tool_ui_meta(suffix);
+        }
     };
 
     push_tool(
@@ -2745,6 +2767,24 @@ fn is_sensitive_field_name(name: &str) -> bool {
             .any(|w| lower.replace(['_', '-'], "").contains(w))
 }
 
+/// Return `true` when `action` names a local-terminal-only `OPERATOR_ONLY` control that
+/// must never be delegated through MCP elicitation.
+pub fn is_operator_only_action(action: &str) -> bool {
+    let lower = action.trim().to_ascii_lowercase();
+    let stripped = lower
+        .strip_prefix("android_")
+        .or_else(|| lower.strip_prefix("phone_"))
+        .unwrap_or(&lower);
+    matches!(
+        stripped,
+        "resume"
+            | "estop_clear"
+            | "estop_clear_local"
+            | "quarantine_clear"
+            | "quarantine_clear_local"
+    )
+}
+
 impl ElicitationSchema {
     /// The canonical risky-action confirmation form: required boolean `confirm` + optional note.
     pub fn confirmation() -> Self {
@@ -2763,6 +2803,81 @@ impl ElicitationSchema {
                     name: "note".into(),
                     title: Some("Note".into()),
                     description: Some("Optional comment for the audit log".into()),
+                    required: false,
+                    kind: ElicitationFieldKind::String {
+                        min_length: None,
+                        max_length: Some(280),
+                    },
+                },
+            ],
+        }
+    }
+
+    /// Non-sensitive `ask_human` elicitation form (either enum choices or free-text answer).
+    pub fn ask_human(prompt_label: Option<&str>, choices: Option<Vec<String>>) -> Self {
+        let desc = prompt_label
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Provide human guidance for the Android automation step")
+            .to_string();
+        let primary = match choices {
+            Some(values) if !values.is_empty() => ElicitationField {
+                name: "choice".into(),
+                title: Some("Selection".into()),
+                description: Some(desc),
+                required: true,
+                kind: ElicitationFieldKind::Enum { values },
+            },
+            _ => ElicitationField {
+                name: "answer".into(),
+                title: Some("Answer".into()),
+                description: Some(desc),
+                required: true,
+                kind: ElicitationFieldKind::String {
+                    min_length: Some(1),
+                    max_length: Some(500),
+                },
+            },
+        };
+        Self {
+            fields: vec![
+                primary,
+                ElicitationField {
+                    name: "note".into(),
+                    title: Some("Additional Note".into()),
+                    description: Some("Optional non-sensitive context".into()),
+                    required: false,
+                    kind: ElicitationFieldKind::String {
+                        min_length: None,
+                        max_length: Some(280),
+                    },
+                },
+            ],
+        }
+    }
+
+    /// High-risk action approval confirmation form (`confirm` default `false` + optional `reason`).
+    pub fn high_risk_approval(action_summary: &str) -> Self {
+        let summary = if action_summary.trim().is_empty() {
+            "Approve this high-risk Android action?"
+        } else {
+            action_summary.trim()
+        };
+        Self {
+            fields: vec![
+                ElicitationField {
+                    name: "confirm".into(),
+                    title: Some("Approve High-Risk Action".into()),
+                    description: Some(summary.to_string()),
+                    required: true,
+                    kind: ElicitationFieldKind::Boolean {
+                        default: Some(false),
+                    },
+                },
+                ElicitationField {
+                    name: "reason".into(),
+                    title: Some("Reason".into()),
+                    description: Some("Optional audit reason for approval or rejection".into()),
                     required: false,
                     kind: ElicitationFieldKind::String {
                         min_length: None,
@@ -2953,6 +3068,77 @@ pub fn build_elicitation_complete_notification(elicitation_id: &str) -> Value {
     })
 }
 
+/// Build a form-mode `elicitation/create` request for `ask_human`.
+pub fn build_ask_human_elicitation_request(
+    id: Value,
+    question: &str,
+    choices: Option<Vec<String>>,
+    caps: ClientElicitationCaps,
+) -> Result<Value, ElicitationError> {
+    let schema = ElicitationSchema::ask_human(Some(question), choices);
+    build_form_elicitation_request(id, question, &schema, caps)
+}
+
+/// Build a URL-mode `elicitation/create` request for out-of-band authentication handoff.
+pub fn build_auth_handoff_elicitation_request(
+    id: Value,
+    message: &str,
+    handoff_url: &str,
+    elicitation_id: &str,
+    caps: ClientElicitationCaps,
+) -> Result<Value, ElicitationError> {
+    build_url_elicitation_request(id, message, handoff_url, elicitation_id, caps)
+}
+
+/// Build a form-mode `elicitation/create` request for high-risk action approval.
+/// Refuses `OPERATOR_ONLY` controls (`resume`, `estop_clear`, `quarantine_clear`).
+pub fn build_high_risk_approval_elicitation_request(
+    id: Value,
+    action_name: &str,
+    summary: &str,
+    caps: ClientElicitationCaps,
+) -> Result<Value, ElicitationError> {
+    if is_operator_only_action(action_name) {
+        return Err(ElicitationError::InvalidSchema(
+            "OPERATOR_ONLY actions cannot be approved via MCP elicitation".into(),
+        ));
+    }
+    let schema = ElicitationSchema::high_risk_approval(summary);
+    build_form_elicitation_request(id, summary, &schema, caps)
+}
+
+/// Build a structured graceful-fallback payload when the connected MCP client does not
+/// advertise elicitation support (or declines the needed mode).
+pub fn build_elicitation_fallback(
+    kind: &str,
+    message: &str,
+    url: Option<&str>,
+    schema: Option<&ElicitationSchema>,
+    reason: &str,
+) -> Value {
+    let recommended_tool = match kind {
+        "auth_handoff" => "android_wait_auth",
+        "high_risk_approval" => "android_pause",
+        _ => "android_pause",
+    };
+    let mut payload = serde_json::json!({
+        "ok": false,
+        "elicitation_supported": false,
+        "fallback": true,
+        "kind": kind,
+        "reason": reason,
+        "message": message,
+        "recommended_tool": recommended_tool,
+    });
+    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["handoff_url"] = Value::String(u.to_string());
+    }
+    if let Some(s) = schema {
+        payload["requestedSchema"] = s.to_json();
+    }
+    payload
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ElicitationOutcome {
     Accepted(Map<String, Value>),
@@ -2964,6 +3150,18 @@ impl ElicitationOutcome {
     /// `true` only for an accepted form whose boolean `confirm` field is `true`.
     pub fn is_confirmed(&self) -> bool {
         matches!(self, Self::Accepted(c) if c.get("confirm").and_then(Value::as_bool) == Some(true))
+    }
+
+    /// Return the primary string value (`choice` or `answer`) from an accepted `ask_human` form.
+    pub fn selected_value(&self) -> Option<String> {
+        match self {
+            Self::Accepted(c) => c
+                .get("choice")
+                .or_else(|| c.get("answer"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            _ => None,
+        }
     }
 }
 
@@ -3283,5 +3481,95 @@ mod task_elicitation_tests {
             ),
             Err(ElicitationError::Unsupported("url"))
         );
+    }
+
+    #[test]
+    fn sep_1865_tool_meta_and_wave3_elicitation_helpers() {
+        let defs = build_tool_definitions_for_profile("android_", true, SchemaProfile::default());
+        let observe = defs.iter().find(|t| t.name == "android_observe").unwrap();
+        let canvas = defs.iter().find(|t| t.name == "android_canvas").unwrap();
+        let status = defs.iter().find(|t| t.name == "android_status").unwrap();
+        assert_eq!(
+            serde_json::to_value(observe).unwrap()["_meta"]["ui"]["resourceUri"],
+            crate::resources::LIVE_MIRROR_RESOURCE_URI
+        );
+        assert_eq!(
+            serde_json::to_value(canvas).unwrap()["_meta"]["ui"]["resourceUri"],
+            crate::resources::LIVE_MIRROR_RESOURCE_URI
+        );
+        assert!(serde_json::to_value(status).unwrap().get("_meta").is_none());
+
+        let compact =
+            build_compact_tool_definitions_for_profile("android_", true, SchemaProfile::default());
+        let compact_obs = compact
+            .iter()
+            .find(|t| t.name == "android_observe")
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(compact_obs).unwrap()["_meta"]["ui"]["resourceUri"],
+            crate::resources::LIVE_MIRROR_RESOURCE_URI
+        );
+
+        let caps = ClientElicitationCaps {
+            form: true,
+            url: true,
+        };
+        let ask_req = build_ask_human_elicitation_request(
+            json!("ask-1"),
+            "Which account should I pick?",
+            Some(vec!["Personal".into(), "Work".into()]),
+            caps,
+        )
+        .expect("ask_human request");
+        assert_eq!(ask_req["params"]["mode"], "form");
+        let ask_schema = ElicitationSchema::ask_human(
+            Some("Which account?"),
+            Some(vec!["Personal".into(), "Work".into()]),
+        );
+        let parsed_ask = parse_elicitation_result(
+            Some(&ask_schema),
+            &json!({"action": "accept", "content": {"choice": "Work"}}),
+        )
+        .expect("parsed ask");
+        assert_eq!(parsed_ask.selected_value().as_deref(), Some("Work"));
+
+        let auth_req = build_auth_handoff_elicitation_request(
+            json!("auth-1"),
+            "Complete sign-in on device",
+            "https://accounts.example.com/verify",
+            "el-auth-1",
+            caps,
+        )
+        .expect("auth handoff request");
+        assert_eq!(auth_req["params"]["mode"], "url");
+
+        let approval_req = build_high_risk_approval_elicitation_request(
+            json!("appr-1"),
+            "factory_reset",
+            "Confirm irreversible action?",
+            caps,
+        )
+        .expect("high-risk approval request");
+        assert_eq!(approval_req["params"]["mode"], "form");
+        assert!(
+            build_high_risk_approval_elicitation_request(
+                json!("appr-2"),
+                "android_resume",
+                "Try resuming",
+                caps,
+            )
+            .is_err()
+        );
+        assert!(is_operator_only_action("estop_clear"));
+
+        let fb = build_elicitation_fallback(
+            "auth_handoff",
+            "Complete authentication on device",
+            Some("https://accounts.example.com/verify"),
+            None,
+            "client lacks url elicitation",
+        );
+        assert_eq!(fb["fallback"], true);
+        assert_eq!(fb["recommended_tool"], "android_wait_auth");
     }
 }

@@ -119,23 +119,26 @@ use agent_android_protocol::{
     find_in_path, find_scrcpy_server_jar, resolve_or_cache_scrcpy_server_jar,
 };
 use agent_android_vision::{
-    AxQuality, BBox, DEFAULT_WIREFRAME_BANNER, DEFAULT_YOLO_IOU_THRESHOLD, FeatureMatchOptions,
+    AxQuality, BBox, DEFAULT_MAX_SNAP_RADIUS_PX, DEFAULT_WIREFRAME_BANNER,
+    DEFAULT_YOLO_IOU_THRESHOLD, FeatureMatchOptions, GlimpseOptions, GlimpseTarget,
     ICON_CLS_EMBED_DIM, ICON_CLS_PROTOTYPES_FILENAME, ImageBudgetConfig, InlineImageBlock,
-    PRIVATE_PLACEHOLDER, PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, RawOcrBox,
-    SomOptions, TemplateMatchOptions, UiElement, VISION_MODEL_MANIFEST, VisionDag, VisionModelTier,
-    VisionRawSnapshot, active_execution_provider, annotate_switch_states, appearance_from_luma,
+    PRIVATE_PLACEHOLDER, PROTOTYPE_ENCODER_DINOV2, PROTOTYPE_ENCODER_PROCEDURAL, PointSnapResult,
+    RawOcrBox, SomOptions, SpinnerMotionReport, TemplateMatchOptions, UiElement,
+    VISION_MODEL_MANIFEST, VisionDag, VisionModelTier, VisionRawSnapshot, WidgetStateEnrichment,
+    active_execution_provider, annotate_switch_states, appearance_from_luma,
     assess_ax_tree_quality, build_procedural_prototype_crops, check_installed_models,
-    classify_remaining_icons, detect_aether_ui_raw_only_rgb,
-    detect_onnx_icons_from_rgb_routed_with_raw, detect_onnx_icons_routed,
-    diff_elements_ignoring_chrome, draw_coordinate_grid_on_image, draw_som_markup_on_image,
-    embed_prototype_crops, encode_dynamic_inline_image, encode_inline_image_bytes,
-    encode_inline_image_sized, encode_rgb24_inline_image_bytes, enforce_image_budget,
-    enrich_vision_elements_with_ax, execute_vision_dag, filter_symbol_soup_ocr_elements,
-    find_tesseract_bin, frame_diff_ratio, fuse_text_and_icons, is_blank_screenshot,
-    label_unlabeled_ax_icons, mask_png_regions, match_color_regions_png, match_feature_png,
-    match_features_multi_png, match_template_png_with_options, match_templates_batch_png,
-    onnx_compiled, onnx_model_available, ort_runtime_available, parse_rgb_spec,
-    render_ax_wireframe_png, resolve_model_dir, run_ocr_cached,
+    classify_icons_siglip2, classify_remaining_icons, detect_aether_ui_raw_only_rgb,
+    detect_onnx_icons_from_rgb_routed_with_raw, detect_onnx_icons_routed, detect_soft_keyboard,
+    detect_spinner_motion, detect_widget_states, diff_elements_ignoring_chrome,
+    draw_coordinate_grid_on_image, draw_som_markup_on_image, embed_prototype_crops,
+    encode_dynamic_inline_image, encode_inline_image_bytes, encode_inline_image_sized,
+    encode_rgb24_inline_image_bytes, enforce_image_budget, enrich_vision_elements_with_ax,
+    execute_vision_dag, filter_symbol_soup_ocr_elements, find_tesseract_bin, frame_diff_ratio,
+    fuse_text_and_icons, is_blank_screenshot, label_unlabeled_ax_icons, mask_png_regions,
+    match_color_regions_png, match_feature_png, match_features_multi_png,
+    match_template_png_with_options, match_templates_batch_png, onnx_compiled,
+    onnx_model_available, ort_runtime_available, parse_rgb_spec, render_ax_wireframe_png,
+    render_glimpse_png, resolve_model_dir, run_ocr_cached, siglip2_status, snap_point_to_element,
     structural_skeleton_equal_ignoring_chrome, transform_dynamic_image, verify_installed_model,
     vision_capabilities, vision_models_for_tier, write_prototypes_json_with_encoder,
 };
@@ -396,6 +399,10 @@ impl AndroidClient {
             ("scrcpy_live_stream_ready", scrcpy_live_stream_ready),
             ("ime_safe_korean_typing", true),
             ("cobalt_som_badges", true),
+            ("adaptive_som_v2", true),
+            ("glimpse_zoom_crop", true),
+            ("siglip2_int8_icon_semantics", true),
+            ("fast_widget_keyboard_spinner_detectors", true),
             ("hybrid_ax_vision_fusion", true),
             ("onnx_vision_ready", onnx_vision_ready),
             ("pure_rust_template_color_matcher", true),
@@ -450,6 +457,7 @@ impl AndroidClient {
             },
             "transports": backend_caps,
             "vision": vision_capabilities(),
+            "siglip2": siglip2_status(None),
             "helper_dex_sha256": embedded_helper_dex_sha256(),
             "features": Value::Object(features),
         })
@@ -3013,7 +3021,13 @@ impl AndroidClient {
                                         })
                                         .collect();
                                     let labeled =
-                                        label_unlabeled_ax_icons(rgb_img, &mut candidates);
+                                        label_unlabeled_ax_icons(rgb_img, &mut candidates)
+                                            + classify_icons_siglip2(
+                                                rgb_img,
+                                                &mut candidates,
+                                                None,
+                                                None,
+                                            );
                                     if labeled > 0 {
                                         for (pos, &orig_idx) in icon_indices.iter().enumerate() {
                                             if !candidates[pos].label.trim().is_empty() {
@@ -3293,6 +3307,7 @@ impl AndroidClient {
                                 if let Some(ref rgb_img) = rgb_opt {
                                     annotate_switch_states(rgb_img, &mut fused);
                                     classify_remaining_icons(rgb_img, &mut fused, None);
+                                    let _ = classify_icons_siglip2(rgb_img, &mut fused, None, None);
                                 }
                                 scale_elements_between(&mut fused, cap_w, cap_h, disp_w, disp_h);
                                 fused
@@ -3522,6 +3537,34 @@ impl AndroidClient {
                 }
             }
         }
+
+        // Fast <1ms Vision v2 detectors: soft-keyboard fusion (IME + AX key grid + visual
+        // periodicity) and visual widget state enrichment (checkbox/radio/switch/slider/disabled/badge).
+        let ime_rect = ime_bounds.map(|b| [b.x, b.y, b.width, b.height]);
+        let soft_keyboard =
+            detect_soft_keyboard(cached_rgb.as_ref(), &elements, ime_rect, disp_w, disp_h);
+        let widget_states: Vec<WidgetStateEnrichment> = if let Some(ref rgb_img) = cached_rgb {
+            if rgb_img.width() == disp_w && rgb_img.height() == disp_h {
+                detect_widget_states(rgb_img, &mut elements)
+            } else {
+                let mut scaled_elems = elements.clone();
+                scale_elements_between(
+                    &mut scaled_elems,
+                    disp_w,
+                    disp_h,
+                    rgb_img.width(),
+                    rgb_img.height(),
+                );
+                let states = detect_widget_states(rgb_img, &mut scaled_elems);
+                for (dst, src) in elements.iter_mut().zip(scaled_elems.iter()) {
+                    dst.checked = src.checked;
+                    dst.enabled = src.enabled;
+                }
+                states
+            }
+        } else {
+            Vec::new()
+        };
 
         // Coordinated Privacy Mode: redact PII in elements, raw AX nodes, AND toasts, and mask
         // ALL flagged / password / structural-credential bounding boxes on the screenshot BEFORE
@@ -4320,6 +4363,8 @@ impl AndroidClient {
             "elements": returned_elements,
             "toasts": toasts,
             "ime_bounds": ime_bounds,
+            "keyboard_visible": soft_keyboard.visible,
+            "keyboard_detection": soft_keyboard,
             "image_path": saved_path.as_ref().map(|p| p.display().to_string()),
             "point_coords": opts.point_coords,
             "coord_space": if opts.point_coords { "point" } else { "pixel" },
@@ -4388,6 +4433,9 @@ impl AndroidClient {
         if let Some(dlg) = perm_dialog {
             payload["permission_dialog"] = dlg;
         }
+        if !widget_states.is_empty() {
+            payload["widget_states"] = serde_json::to_value(&widget_states)?;
+        }
         if opts.include_base64 && !final_png.is_empty() {
             let budgeted = enforce_image_budget(&final_png, &budget_cfg)?;
             payload["image_base64"] = Value::String(B64.encode(&budgeted.bytes));
@@ -4401,6 +4449,203 @@ impl AndroidClient {
         }
 
         Ok((payload, inline_block))
+    }
+
+    /// Native-resolution crop-and-zoom ("Glimpse") around a bbox, screen point, or `@eN` ref.
+    ///
+    /// Captures a native-resolution PNG (strictly refusing `FLAG_SECURE` and blocked sensitive
+    /// packages with zero bypasses), crops with configurable padding & zoom capped at `<=1920px`,
+    /// filters intersecting elements, and returns exact crop-to-screen transform metadata plus an
+    /// inline image block.
+    pub async fn glimpse(
+        &self,
+        opts: &GlimpseOptions,
+        serial: Option<&str>,
+        display_id: Option<u32>,
+    ) -> CoreResult<(Value, InlineImageBlock)> {
+        let target_serial = self.eff_serial(serial);
+        let capture = self
+            .backend
+            .capture_screen_with_options(
+                target_serial,
+                false,
+                display_id,
+                Some(Duration::from_secs(10)),
+                None,
+            )
+            .await?;
+
+        if capture.capture_blocked || capture.flag_secure {
+            return Err(CoreError::policy(
+                "FLAG_SECURE_BLOCKED",
+                "Cannot capture glimpse of FLAG_SECURE window; screen capture is blocked.",
+            ));
+        }
+        if capture
+            .foreground_package
+            .as_deref()
+            .is_some_and(|p| self.policy.is_sensitive_package(p))
+        {
+            return Err(CoreError::policy(
+                "BLOCKED_SENSITIVE_APP",
+                "Refusing glimpse on sensitive/blocked foreground package.",
+            ));
+        }
+        if capture.png_bytes.is_empty() {
+            return Err(CoreError::coded(
+                "CAPTURE_EMPTY",
+                "Screen capture returned empty bytes for glimpse.",
+            ));
+        }
+
+        let disp_w = if capture.geometry.width > 0 {
+            capture.geometry.width
+        } else {
+            capture.width
+        };
+        let disp_h = if capture.geometry.height > 0 {
+            capture.geometry.height
+        } else {
+            capture.height
+        };
+
+        let mut elements: Vec<UiElement> = {
+            let guard = self.last_obs.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|o| o.elements.clone())
+                .unwrap_or_default()
+        };
+        let needs_fresh_ax = elements.is_empty()
+            || matches!(&opts.target, GlimpseTarget::ElementRef { element_ref } if !elements.iter().any(|e| {
+                let norm_r = element_ref.trim().trim_start_matches('@');
+                let norm_e = e.element_ref.trim().trim_start_matches('@');
+                norm_e.eq_ignore_ascii_case(norm_r)
+            }));
+        if needs_fresh_ax {
+            if let Ok((ax, _)) = self
+                .backend
+                .dump_ax_tree(
+                    target_serial,
+                    false,
+                    false,
+                    display_id,
+                    Some(Duration::from_secs(10)),
+                )
+                .await
+            {
+                let ax_src = ax.source.clone();
+                elements = ax
+                    .nodes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, n)| ax_node_to_ui_element(i, n, &ax_src))
+                    .collect();
+            }
+        }
+
+        // Apply privacy redaction & region masking before cropping when privacy mode is active.
+        let mut png_bytes = capture.png_bytes;
+        let privacy_active = privacy_mode_env_enabled();
+        if privacy_active && !elements.is_empty() {
+            let mut store = self.pseudonyms.lock().unwrap();
+            let flagged = redact_elements_and_collect_bounds(
+                &mut elements,
+                RedactionMode::Irreversible,
+                Some(&mut *store),
+            );
+            if !flagged.is_empty() {
+                let scaled_masks: Vec<BBox> = flagged
+                    .iter()
+                    .map(|&b| scale_bbox_between(b, disp_w, disp_h, capture.width, capture.height))
+                    .collect();
+                png_bytes = mask_png_regions(&png_bytes, &scaled_masks)?;
+            }
+        }
+
+        // Scale elements into capture pixel space for rendering if capture differs from display.
+        let mut render_elements = elements;
+        if capture.width != disp_w || capture.height != disp_h {
+            scale_elements_between(
+                &mut render_elements,
+                disp_w,
+                disp_h,
+                capture.width,
+                capture.height,
+            );
+        }
+
+        let opts_owned = opts.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            render_glimpse_png(&png_bytes, &render_elements, &opts_owned)
+        })
+        .await
+        .map_err(|e| {
+            CoreError::coded(
+                "GLIMPSE_WORKER_FAILED",
+                format!("Glimpse worker failed: {e}"),
+            )
+        })??;
+
+        let inline_block = InlineImageBlock {
+            block_type: "image".to_string(),
+            mime_type: result.mime_type.clone(),
+            data: B64.encode(&result.image_bytes),
+        };
+        let payload = json!({
+            "ok": true,
+            "outcome": Outcome::Done.as_str(),
+            "foreground_package": capture.foreground_package,
+            "display_width": disp_w,
+            "display_height": disp_h,
+            "capture_width": capture.width,
+            "capture_height": capture.height,
+            "coord_space": result.transform.coord_space,
+            "transform": result.transform,
+            "resolved_target_bbox": result.resolved_target_bbox,
+            "crop_width": result.transform.crop_width,
+            "crop_height": result.transform.crop_height,
+            "output_width": result.transform.output_width,
+            "output_height": result.transform.output_height,
+            "mime_type": result.mime_type,
+            "element_count": result.elements.len(),
+            "elements": result.elements,
+            "privacy_redacted": privacy_active,
+        });
+        Ok((payload, inline_block))
+    }
+
+    /// Snap a raw `(x, y)` coordinate to the best interactive UI element in the latest cached
+    /// observation using `<1ms` DVB-Fovea spatial consensus.
+    pub fn snap_point(&self, x: i32, y: i32, max_radius_px: Option<f64>) -> PointSnapResult {
+        let elements = {
+            let guard = self.last_obs.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|o| o.elements.clone())
+                .unwrap_or_default()
+        };
+        snap_point_to_element(
+            x,
+            y,
+            &elements,
+            max_radius_px.unwrap_or(DEFAULT_MAX_SNAP_RADIUS_PX),
+        )
+    }
+
+    /// Compare two consecutive PNG screenshots to detect localized indeterminate loading
+    /// spinners / shimmer regions in `<1ms` while ignoring full-screen scrolls.
+    pub fn detect_spinner_between_pngs(
+        prev_png: &[u8],
+        curr_png: &[u8],
+    ) -> CoreResult<SpinnerMotionReport> {
+        let prev = image::load_from_memory(prev_png)
+            .map_err(|e| CoreError::coded("IMAGE_DECODE_FAILED", format!("prev PNG decode: {e}")))?
+            .to_rgb8();
+        let curr = image::load_from_memory(curr_png)
+            .map_err(|e| CoreError::coded("IMAGE_DECODE_FAILED", format!("curr PNG decode: {e}")))?
+            .to_rgb8();
+        Ok(detect_spinner_motion(&prev, &curr))
     }
 
     /// Generate a secret-redacted `0600` diagnostic JSON bundle inside runtime dir.
@@ -6899,5 +7144,87 @@ mod thumbnail_tests {
             "expected non-zero diff additions/removals: {:?}",
             obs2["diff"]
         );
+    }
+
+    #[tokio::test]
+    async fn glimpse_crops_element_ref_and_exposes_transform_and_vision_v2_capabilities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockAndroidBackend::new());
+        let client = AndroidClient::with_backend(
+            mock,
+            None,
+            false,
+            false,
+            false,
+            None,
+            tmp.path().join("rt"),
+        );
+
+        let caps = client.capabilities().await;
+        assert_eq!(caps["features"]["glimpse_zoom_crop"], true);
+        assert_eq!(caps["features"]["siglip2_int8_icon_semantics"], true);
+        assert_eq!(caps["features"]["adaptive_som_v2"], true);
+        assert_eq!(
+            caps["features"]["fast_widget_keyboard_spinner_detectors"],
+            true
+        );
+        assert_eq!(caps["siglip2"]["license"], "Apache-2.0");
+
+        let (obs, _) = client.observe(&ObserveOptions::default()).await.unwrap();
+        assert!(obs.get("keyboard_visible").is_some());
+        assert!(obs.get("keyboard_detection").is_some());
+        let interactive = obs["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["clickable"].as_bool().unwrap_or(false))
+            .min_by_key(|e| {
+                e["bounds"]["width"].as_i64().unwrap_or(0)
+                    * e["bounds"]["height"].as_i64().unwrap_or(0)
+            })
+            .expect("at least one interactive mock element");
+        let target_ref = interactive["ref"].as_str().unwrap().to_string();
+        let target_cx = interactive["center"][0].as_i64().unwrap() as i32;
+        let target_cy = interactive["center"][1].as_i64().unwrap() as i32;
+
+        // Point snap hits the observed smallest-area interactive element cleanly.
+        let snap = client.snap_point(target_cx + 3, target_cy + 2, Some(80.0));
+        assert!(snap.snapped);
+        assert_eq!(snap.element_ref.as_deref(), Some(target_ref.as_str()));
+
+        // Glimpse on the element ref produces an encoded crop with exact transform metadata.
+        let mut opts = GlimpseOptions::around_ref(target_ref);
+        opts.zoom = 2.0;
+        let (glimpse_val, img_block) = client.glimpse(&opts, None, None).await.unwrap();
+        assert_eq!(glimpse_val["ok"], true);
+        assert!(glimpse_val["output_width"].as_u64().unwrap() <= 1920);
+        assert!(glimpse_val["output_height"].as_u64().unwrap() <= 1920);
+        assert!(glimpse_val["transform"]["scale"].as_f64().unwrap() > 0.0);
+        assert!(!img_block.data.is_empty());
+        assert_eq!(img_block.mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn detect_spinner_between_pngs_detects_localized_churn() {
+        let mut a = image::RgbImage::from_pixel(320, 320, image::Rgb([245, 245, 245]));
+        let mut b = a.clone();
+        for y in 128..192 {
+            for x in 128..192 {
+                a.put_pixel(x, y, image::Rgb([30, 120, 230]));
+                b.put_pixel(x, y, image::Rgb([230, 60, 40]));
+            }
+        }
+        let mut pa = Vec::new();
+        let mut pb = Vec::new();
+        image::DynamicImage::ImageRgb8(a)
+            .write_to(&mut std::io::Cursor::new(&mut pa), image::ImageFormat::Png)
+            .unwrap();
+        image::DynamicImage::ImageRgb8(b)
+            .write_to(&mut std::io::Cursor::new(&mut pb), image::ImageFormat::Png)
+            .unwrap();
+
+        let report = AndroidClient::detect_spinner_between_pngs(&pa, &pb).unwrap();
+        assert!(report.loading_detected);
+        assert_eq!(report.regions.len(), 1);
     }
 }
