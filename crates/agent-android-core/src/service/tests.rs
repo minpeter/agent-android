@@ -5878,3 +5878,286 @@ async fn aether_trajectory_v1_emits_clean_screenshot_sync_flag_secure_fail_close
     assert!(fb["resolved_point_px"].is_array());
     assert!(fb["screen_changed"].is_boolean());
 }
+
+#[tokio::test]
+async fn per_serial_isolation_and_shared_for_script_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockAndroidBackend::new());
+    let base = AndroidClient::with_backend(
+        mock,
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    );
+
+    let dev_a = base.for_serial("USB:SER-A");
+    let dev_b = base.for_serial("USB:SER-B");
+
+    // Distinct per-serial control lock directories under <runtime_dir>/devices/<sanitized>/device-control.
+    assert_ne!(
+        dev_a.control_lock.directory(),
+        dev_b.control_lock.directory()
+    );
+    assert!(
+        dev_a
+            .control_lock
+            .directory()
+            .starts_with(tmp.path().join("devices"))
+    );
+
+    // Concurrent lock acquisition on different serials succeeds without single-lock contention.
+    let lock_a = dev_a
+        .control_lock_op(
+            "acquire",
+            Some("sess-a"),
+            Some("agent-a"),
+            Some("a"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    let lock_b = dev_b
+        .control_lock_op(
+            "acquire",
+            Some("sess-b"),
+            Some("agent-b"),
+            Some("b"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(lock_a.ok);
+    assert!(lock_a.control_lock.as_ref().is_some_and(|l| l.mine));
+    assert!(lock_b.ok);
+    assert!(lock_b.control_lock.as_ref().is_some_and(|l| l.mine));
+
+    // Per-serial observe state (`obs_seq`, `last_obs`) is completely isolated between serials.
+    let (obs_a1, _) = dev_a.observe(&ObserveOptions::default()).await.unwrap();
+    let (obs_a2, _) = dev_a.observe(&ObserveOptions::default()).await.unwrap();
+    assert_eq!(obs_a1["refs_generation"], 1);
+    assert_eq!(obs_a2["refs_generation"], 2);
+    assert_eq!(dev_b.obs_seq.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(dev_b.last_obs.lock().unwrap().is_none());
+
+    // `shared_for_script(Some(false))` shares `Arc`-backed `obs_seq`/`last_obs` and monotonically clamps read-only.
+    let script_a = dev_a.shared_for_script(Some(false));
+    let (obs_s, _) = script_a.observe(&ObserveOptions::default()).await.unwrap();
+    assert_eq!(obs_s["refs_generation"], 3);
+    assert_eq!(dev_a.obs_seq.load(std::sync::atomic::Ordering::SeqCst), 3);
+    let err = script_a
+        .act(&AndroidAction {
+            action: "tap".into(),
+            x: Some(100.0),
+            y: Some(100.0),
+            session_key: Some("sess-a".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "CONTROL_DISABLED");
+
+    // `for_canvas_device` reuses the same per-serial shared state for that serial.
+    let canvas_a = base.for_canvas_device("USB:SER-A");
+    assert_eq!(
+        canvas_a.obs_seq.load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
+    assert_eq!(
+        canvas_a.control_lock.directory(),
+        dev_a.control_lock.directory()
+    );
+
+    // Daemon RPC calls with explicit `serial` route through isolated per-serial state & locks.
+    let rpc_locked = RpcDispatcher::dispatch(&base, "observe", json!({ "serial": "USB:SER-B" }))
+        .await
+        .unwrap_err();
+    assert_eq!(rpc_locked.code(), "CONTROL_LOCKED");
+    assert!(rpc_locked.to_string().contains("agent-b"));
+
+    let rpc_obs_b = RpcDispatcher::dispatch(
+        &base,
+        "observe",
+        json!({ "serial": "USB:SER-B", "session_key": "sess-b" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rpc_obs_b["refs_generation"], 1);
+    assert_eq!(dev_a.obs_seq.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(dev_b.obs_seq.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn fill_secret_enforces_operator_bindings_and_scrubs_ephemeral_echoes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let placeholder_val = "example-test-placeholder-9876";
+
+    let provider = InMemorySecretProvider::new();
+    provider.insert("demo_token", placeholder_val).unwrap();
+    let provider: Arc<dyn crate::secrets::SecretProvider> = Arc::new(provider);
+
+    let mut strict_policy = crate::secrets::SecretBindingsPolicy::new();
+    strict_policy.insert_rule(crate::secrets::SecretBindingRule {
+        alias: "demo_token".into(),
+        allowed_packages: vec!["com.android.settings".into()],
+        require_secure_field: true,
+    });
+
+    let client = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    )
+    .with_secret_provider(Arc::clone(&provider))
+    .with_secret_bindings(strict_policy);
+
+    let lock1 = client
+        .control_lock_op(
+            "acquire",
+            Some("sess-sec"),
+            Some("qa"),
+            Some("fill_secret test"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(lock1.ok);
+
+    let (target_ref, obs_id) = observe_search_ref(&client).await;
+
+    // 1. Agent attempting to widen allowed_packages outside operator binding fails closed.
+    let err_pkg = client
+        .fill_secret(FillSecretRequest {
+            alias: "demo_token".into(),
+            target_ref: Some(target_ref.clone()),
+            observation_id: Some(obs_id.clone()),
+            allowed_packages: vec!["com.other.untrusted".into()],
+            session_key: Some("sess-sec".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_pkg.code(), "SECRET_SCOPE_DENIED");
+
+    // 2. Non-password Search textfield is blocked when operator binding requires a secure field.
+    let err_target = client
+        .fill_secret(FillSecretRequest {
+            alias: "demo_token".into(),
+            target_ref: Some(target_ref),
+            observation_id: Some(obs_id),
+            allowed_packages: vec!["com.android.settings".into()],
+            session_key: Some("sess-sec".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_target.code(), "INSECURE_SECRET_TARGET");
+
+    // 3. When operator binding explicitly permits the target field, fill_secret succeeds AND
+    //    registers the resolved secret in EphemeralSecretScrubber so subsequent RPC payloads
+    //    scrub any echo back to `[REDACTED:EPHEMERAL_SECRET]`.
+    let tmp_ok = tempfile::tempdir().unwrap();
+    let mut relaxed_policy = crate::secrets::SecretBindingsPolicy::new();
+    relaxed_policy.insert_rule(crate::secrets::SecretBindingRule {
+        alias: "demo_token".into(),
+        allowed_packages: vec!["com.android.settings".into()],
+        require_secure_field: false,
+    });
+    let client_ok = AndroidClient::with_backend(
+        Arc::new(MockAndroidBackend::new()),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp_ok.path().to_path_buf(),
+    )
+    .with_secret_provider(provider)
+    .with_secret_bindings(relaxed_policy);
+
+    let lock2 = client_ok
+        .control_lock_op(
+            "acquire",
+            Some("sess-sec-ok"),
+            Some("qa"),
+            Some("fill_secret ok test"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(lock2.ok);
+
+    let (target_ref2, obs_id2) = observe_search_ref(&client_ok).await;
+    let res = client_ok
+        .fill_secret(FillSecretRequest {
+            alias: "demo_token".into(),
+            target_ref: Some(target_ref2),
+            observation_id: Some(obs_id2),
+            allowed_packages: vec!["com.android.settings".into()],
+            session_key: Some("sess-sec-ok".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(!res.to_string().contains(placeholder_val));
+
+    let mut leaked = json!({
+        "ax_text": format!("typed={placeholder_val}"),
+        "nested": [placeholder_val],
+    });
+    client_ok.scrub_ephemeral_value(&mut leaked);
+    assert!(!leaked.to_string().contains(placeholder_val));
+    assert!(
+        leaked["ax_text"]
+            .as_str()
+            .unwrap()
+            .contains(crate::security_binding::EPHEMERAL_SECRET_REDACTED_MARKER)
+    );
+}
+
+#[tokio::test]
+async fn doctor_and_wait_auth_rpc_return_diagnostics_and_inline_observation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+
+    let doc = RpcDispatcher::dispatch(&client, "doctor", json!({ "include_device": true }))
+        .await
+        .unwrap();
+    assert!(doc.get("usb_access").is_some());
+    assert!(doc.get("adb_path_audit").is_some());
+    assert!(doc.get("oem_diagnostics").is_some());
+    assert!(doc["checks"]["usb_access_ok"].is_boolean());
+    assert!(doc["checks"]["adb_path_collision"].is_boolean());
+
+    let auth = RpcDispatcher::dispatch(
+        &client,
+        "wait_auth",
+        json!({
+            "timeout": 1.0,
+            "interval": 0.02,
+            "settle": 0.04,
+            "visual_fallback": false
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(auth["ok"], true);
+    assert_eq!(auth["inputs_released"], true);
+    assert!(
+        auth["resume_token"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("res_"))
+    );
+    assert!(auth["observation"].is_object());
+}

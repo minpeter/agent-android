@@ -2907,6 +2907,38 @@ fn enrich_daemon_rpc_params(
     }
 }
 
+/// Canonicalize a caller-supplied CLI file path against the caller's current working directory
+/// BEFORE forwarding it over daemon IPC (because the long-lived daemon process may have a
+/// completely different CWD such as `/`). Lexically resolves `.` and `..` so non-existent output
+/// paths canonicalize cleanly without requiring the file to exist yet.
+fn resolve_cli_path_against_cwd(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Some(normalized.display().to_string())
+}
+
 fn cli_to_daemon_rpc(
     cli: &Cli,
     session_key: Option<&str>,
@@ -2955,7 +2987,7 @@ fn cli_to_daemon_rpc_inner(
             };
             let opts = ObserveOptions {
                 serial: cli.serial.clone(),
-                output_path: a.output.clone(),
+                output_path: resolve_cli_path_against_cwd(a.output.as_deref()),
                 elements_mode: Some(a.elements.clone()),
                 ocr_lang: Some(a.ocr_lang.clone()),
                 max_dim: a.max_dim,
@@ -2994,7 +3026,8 @@ fn cli_to_daemon_rpc_inner(
             budget_ms,
             max_dim,
         } => {
-            let out_path = output.clone().or_else(|| output_pos.clone());
+            let out_path =
+                resolve_cli_path_against_cwd(output.as_deref().or(output_pos.as_deref()));
             if *fast {
                 Some(Ok((
                     "screenshot_fast",
@@ -3087,26 +3120,33 @@ fn cli_to_daemon_rpc_inner(
             order_by,
             result_index,
             display_id,
-        } => Some(Ok((
-            "find_visual",
-            json!({
-                "serial": cli.serial,
-                "template_path": template,
-                "template_paths": template_paths,
-                "color_rgb": color,
-                "method": method,
-                "tolerance": tolerance,
-                "min_score": min_score,
-                "max_matches": max_matches,
-                "multi": multi,
-                "green_mask": green_mask,
-                "scale_ref_width": scale_ref_width,
-                "homography": homography,
-                "order_by": order_by,
-                "result_index": result_index,
-                "display_id": display_id,
-            }),
-        ))),
+        } => {
+            let resolved_template = resolve_cli_path_against_cwd(template.as_deref());
+            let resolved_template_paths: Vec<String> = template_paths
+                .iter()
+                .filter_map(|p| resolve_cli_path_against_cwd(Some(p)))
+                .collect();
+            Some(Ok((
+                "find_visual",
+                json!({
+                    "serial": cli.serial,
+                    "template_path": resolved_template,
+                    "template_paths": resolved_template_paths,
+                    "color_rgb": color,
+                    "method": method,
+                    "tolerance": tolerance,
+                    "min_score": min_score,
+                    "max_matches": max_matches,
+                    "multi": multi,
+                    "green_mask": green_mask,
+                    "scale_ref_width": scale_ref_width,
+                    "homography": homography,
+                    "order_by": order_by,
+                    "result_index": result_index,
+                    "display_id": display_id,
+                }),
+            )))
+        }
         Commands::DisplayPower {
             state,
             display_id,
@@ -3159,15 +3199,19 @@ fn cli_to_daemon_rpc_inner(
             remote_path,
             local_path,
             overwrite,
-        } => Some(Ok((
-            "pull",
-            json!({
-                "remote_path": remote_path,
-                "local_path": local_path.display().to_string(),
-                "serial": cli.serial,
-                "overwrite": overwrite,
-            }),
-        ))),
+        } => {
+            let lp_str = local_path.display().to_string();
+            let resolved_local = resolve_cli_path_against_cwd(Some(&lp_str)).unwrap_or(lp_str);
+            Some(Ok((
+                "pull",
+                json!({
+                    "remote_path": remote_path,
+                    "local_path": resolved_local,
+                    "serial": cli.serial,
+                    "overwrite": overwrite,
+                }),
+            )))
+        }
         Commands::Push {
             local_path,
             remote_path,
@@ -3175,7 +3219,7 @@ fn cli_to_daemon_rpc_inner(
         } => Some(Ok((
             "push",
             json!({
-                "local_path": local_path,
+                "local_path": resolve_cli_path_against_cwd(Some(local_path)).unwrap_or_else(|| local_path.clone()),
                 "remote_path": remote_path,
                 "serial": cli.serial,
                 "control_epoch": control_epoch,
@@ -3900,6 +3944,7 @@ fn cli_to_daemon_rpc_inner(
             "control_lock",
             json!({
                 "operation": operation,
+                "serial": cli.serial,
                 "session_key": sk,
                 "owner": owner,
                 "reason": reason,
@@ -3970,7 +4015,7 @@ fn cli_to_daemon_rpc_inner(
                 "after": after,
                 "max": max,
                 "tail": tail,
-                "output_path": output,
+                "output_path": resolve_cli_path_against_cwd(output.as_deref()),
             }),
         ))),
         Commands::Record {
@@ -3983,7 +4028,7 @@ fn cli_to_daemon_rpc_inner(
             json!({
                 "action": action,
                 "serial": cli.serial,
-                "output_path": output,
+                "output_path": resolve_cli_path_against_cwd(output.as_deref()),
                 "max_seconds": max_seconds,
                 "control_epoch": control_epoch,
                 "session_key": sk,
@@ -3997,17 +4042,21 @@ fn cli_to_daemon_rpc_inner(
             timeline,
             timeline_out,
             otel_out,
-        } => Some(Ok((
-            "diagnose",
-            json!({
-                "include_device": device,
-                "output_path": output,
-                "html_output_path": diagnose_html_path(cli, *html, html_out.as_deref()),
-                "timeline_output_path": diagnose_timeline_path(cli, *timeline, timeline_out.as_deref()),
-                "otel_output_path": otel_out,
-                "serial": cli.serial,
-            }),
-        ))),
+        } => {
+            let html_path = diagnose_html_path(cli, *html, html_out.as_deref());
+            let timeline_path = diagnose_timeline_path(cli, *timeline, timeline_out.as_deref());
+            Some(Ok((
+                "diagnose",
+                json!({
+                    "include_device": device,
+                    "output_path": resolve_cli_path_against_cwd(output.as_deref()),
+                    "html_output_path": resolve_cli_path_against_cwd(html_path.as_deref()),
+                    "timeline_output_path": resolve_cli_path_against_cwd(timeline_path.as_deref()),
+                    "otel_output_path": resolve_cli_path_against_cwd(otel_out.as_deref()),
+                    "serial": cli.serial,
+                }),
+            )))
+        }
         Commands::AssertVisual { prompt, allow_vlm } => Some(Ok((
             "visual_assert",
             json!({
@@ -4729,7 +4778,7 @@ async fn dispatch_command(
 ) -> CoreResult<Value> {
     let serial = cli.serial.as_deref();
     match &cli.command {
-        Commands::Doctor { device } => client.doctor(*device, serial).await,
+        Commands::Doctor { device } => client.doctor_with_diagnostics(*device, serial).await,
         Commands::Capabilities => Ok(client.capabilities().await),
         Commands::Devices { mdns } => client.devices(*mdns).await,
         Commands::Status => client.status(serial, session_key).await,
@@ -9449,6 +9498,34 @@ mod tests {
                 .status(Some(&sess_a.session_key))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn cli_to_daemon_rpc_canonicalizes_relative_output_paths_against_caller_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+
+        let obs_cli = parse_cli(["agent-android", "observe", "--output", "out/shot.png"]).unwrap();
+        let (method, params) = cli_to_daemon_rpc(&obs_cli, None).unwrap().unwrap();
+        assert_eq!(method, "observe");
+        assert_eq!(
+            params["output_path"].as_str().unwrap(),
+            cwd.join("out/shot.png").display().to_string()
+        );
+
+        let shot_cli = parse_cli(["agent-android", "screenshot", "./sub/../screen.png"]).unwrap();
+        let (method2, params2) = cli_to_daemon_rpc(&shot_cli, None).unwrap().unwrap();
+        assert_eq!(method2, "observe");
+        assert_eq!(
+            params2["output_path"].as_str().unwrap(),
+            cwd.join("screen.png").display().to_string()
+        );
+
+        let abs_cli = parse_cli(["agent-android", "screenshot", "/tmp/already_abs.png"]).unwrap();
+        let (_, params3) = cli_to_daemon_rpc(&abs_cli, None).unwrap().unwrap();
+        assert_eq!(
+            params3["output_path"].as_str().unwrap(),
+            "/tmp/already_abs.png"
         );
     }
 }

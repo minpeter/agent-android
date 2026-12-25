@@ -41,6 +41,19 @@ impl RpcDispatcher for AndroidClient {
         mut params: Value,
         peer: Option<crate::ipc::PeerCredentials>,
     ) -> CoreResult<Value> {
+        // Partition daemon RPC calls by explicit `serial` so concurrent multi-device sessions
+        // operate on isolated per-serial `control_lock`, `last_obs`, `obs_seq`, `ref_stabilizer`,
+        // `logcat`, `recorder`, and `taint` state.
+        if let Some(req_serial) = params
+            .get("serial")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && self.serial.as_deref() != Some(req_serial)
+        {
+            let scoped = self.for_serial(req_serial);
+            return Box::pin(scoped.dispatch_with_peer(method, params, peer)).await;
+        }
         let mcp_meta = crate::trajectory::take_mcp_meta(&mut params);
         let process_bound = params
             .as_object_mut()
@@ -162,7 +175,7 @@ impl RpcDispatcher for AndroidClient {
                 started_at,
             ))
         });
-        let result = if let Some(ref cm) = call_meta {
+        let mut result = if let Some(ref cm) = call_meta {
             crate::trajectory::TRAJECTORY_CALL_META
                 .scope(
                     Arc::clone(cm),
@@ -175,6 +188,9 @@ impl RpcDispatcher for AndroidClient {
                 .scope(ctx, Box::pin(self.dispatch_inner(m, params, owner_process)))
                 .await
         };
+        if let Ok(ref mut val) = result {
+            self.scrub_ephemeral_value(val);
+        }
 
         let rolled_back = if let Err(ref err) = result {
             self.maybe_rollback_auto_acquire(&admit, session_key.as_deref(), err)
@@ -269,7 +285,7 @@ impl AndroidClient {
             }
             "capabilities" => Ok(self.capabilities().await),
             "doctor" => {
-                self.doctor(
+                self.doctor_with_diagnostics(
                     params
                         .get("device_checks")
                         .or_else(|| params.get("include_device"))
@@ -469,8 +485,17 @@ impl AndroidClient {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                let script_client =
-                    self.shared_for_script(if read_only { Some(false) } else { None });
+                let script_serial = params
+                    .get("serial")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let script_client = match script_serial {
+                    Some(s) if Some(s) != self.serial.as_deref() => self
+                        .for_serial(s)
+                        .shared_for_script(if read_only { Some(false) } else { None }),
+                    _ => self.shared_for_script(if read_only { Some(false) } else { None }),
+                };
                 let pause_flag = Arc::new(std::sync::atomic::AtomicBool::new(
                     script_client.policy().is_paused(),
                 ));
@@ -762,14 +787,24 @@ impl AndroidClient {
                 let opts: WaitAuthOptions = if params.is_null() {
                     WaitAuthOptions::default()
                 } else {
-                    serde_json::from_value(params).map_err(|err| {
+                    serde_json::from_value(params.clone()).map_err(|err| {
                         CoreError::coded(
                             "INVALID_PARAMS",
                             format!("Invalid wait_auth parameters: {err}"),
                         )
                     })?
                 };
-                self.wait_auth(&opts).await
+                let visual: WaitAuthVisualOptions = if params.is_null() {
+                    WaitAuthVisualOptions::default()
+                } else {
+                    serde_json::from_value(params).map_err(|err| {
+                        CoreError::coded(
+                            "INVALID_PARAMS",
+                            format!("Invalid wait_auth visual parameters: {err}"),
+                        )
+                    })?
+                };
+                self.wait_auth_with_visual(&opts, &visual).await
             }
             "wait_ready" => {
                 let opts: WaitReadyOptions = if params.is_null() {
@@ -877,11 +912,12 @@ impl AndroidClient {
                     .get("operation")
                     .and_then(Value::as_str)
                     .unwrap_or("status");
+                let lock_serial = params.get("serial").and_then(Value::as_str);
                 if op.eq_ignore_ascii_case("wait") {
                     let opts: WaitLockOptions = if params.is_null() {
                         WaitLockOptions::default()
                     } else {
-                        serde_json::from_value(params).map_err(|err| {
+                        serde_json::from_value(params.clone()).map_err(|err| {
                             CoreError::coded(
                                 "INVALID_PARAMS",
                                 format!("Invalid control_lock wait parameters: {err}"),
@@ -889,13 +925,18 @@ impl AndroidClient {
                         })?
                     };
                     Ok(serde_json::to_value(
-                        self.wait_control_lock_with_process(&opts, owner_process)
-                            .await?,
+                        self.wait_control_lock_for_serial_with_process(
+                            &opts,
+                            lock_serial,
+                            owner_process,
+                        )
+                        .await?,
                     )?)
                 } else {
                     let resp = self
-                        .control_lock_op_with_process(
+                        .control_lock_op_for_serial_with_process(
                             op,
+                            lock_serial,
                             sk,
                             params.get("owner").and_then(Value::as_str),
                             params.get("reason").and_then(Value::as_str),
