@@ -1,0 +1,1075 @@
+/// Exact-lead and rare-pair SIMD scanning plus `find_all_dfa_into` for
+/// `pkg/regex/match/find.blood`.
+namespace regex
+
+/// Fast exact equality of `d[cand..cand + lit.len]` against `lit` using overlapping `u64`/`u32`
+/// loads for `lit.len <= 16` (avoiding a `memcmp` call on every candidate match).
+@inline
+@overflow(wrap)
+priv fn lead_exact_eq(d: [u8], cand: u64, lit: [u8]) -> bool
+    requires cand <= d.len && d.len - cand >= lit.len
+{
+    let n: u64 = lit.len
+    if n >= 8u64 {
+        if std.bytes.load_u64_le(d, cand) != std.bytes.load_u64_le(lit, 0) { return false }
+        if n <= 16u64 {
+            return std.bytes.load_u64_le(d, cand + n - 8u64) == std.bytes.load_u64_le(lit, n - 8u64)
+        }
+        return std.bytes.eq(d[cand + 8u64..cand + n], lit[8u64..n])
+    }
+    if n >= 4u64 {
+        return std.bytes.load_u32_le(d, cand) == std.bytes.load_u32_le(lit, 0)
+            && std.bytes.load_u32_le(d, cand + n - 4u64) == std.bytes.load_u32_le(lit, n - 4u64)
+    }
+    let k: u64 = 0
+    while k < n {
+        if d[cand + k] != lit[k] { return false }
+        k = k + 1
+    }
+    true
+}
+
+/// Earliest occurrence of `lit` (`lit.len >= 2`) at or after `from` in `d`, probing the rarest byte
+/// `b1 = lit[o1]` via `std.bytes.find_byte` and verifying `b2 = lit[o2]` before `lead_exact_eq`.
+/// Falls back to `std.bytes.find` once `false_hits` reaches 32 so adversarial haystacks dense in
+/// `b1` never degenerate.
+@inline
+@overflow(wrap)
+priv fn lead_exact_find_rare(
+    d: [u8], from: u64, lit: [u8], o1: u64, b1: u8, o2: u64, b2: u8, mut false_hits: u64,
+) -> u64
+    requires from <= d.len && lit.len >= 2 && o1 < lit.len && o2 < lit.len
+{
+    let n: u64 = lit.len
+    if d.len - from < n { return d.len }
+    if false_hits >= 32u64 {
+        let hit: u64 = std.bytes.find(d, from, d.len, lit)
+        if hit < d.len { false_hits = false_hits >> 1u64 }
+        return hit
+    }
+    let lim: u64 = d.len - (n - o1) + 1u64
+    let at: u64 = from
+    while at + o1 < lim {
+        let hit: u64 = std.bytes.find_byte(d, at + o1, lim, b1)
+        if hit >= lim { return d.len }
+        let cand: u64 = hit - o1
+        if d[cand + o2] == b2 && lead_exact_eq(d, cand, lit) {
+            if false_hits > 0u64 { false_hits = false_hits >> 1u64 }
+            return cand
+        }
+        false_hits = false_hits + 1u64
+        at = cand + 1u64
+        if false_hits >= 32u64 {
+            let fb: u64 = std.bytes.find(d, at, d.len, lit)
+            if fb < d.len { false_hits = false_hits >> 1u64 }
+            return fb
+        }
+    }
+    d.len
+}
+
+@derive(Copy)
+priv struct LeadPrestep { priv st: u32, priv e: u32, priv bail: bool }
+
+@overflow(wrap)
+priv fn lead_prestep_state(m: Matcher, trans: [u32], tmask: u64, shift: u32, lit: [u8], init_st: u32) -> LeadPrestep {
+    let st: u32 = (init_st << shift) & STATE_MASK
+    let last_e: u32 = 0u32
+    let k: u64 = 0u64
+    while k < lit.len {
+        let lb: u8 = lit[k]
+        if lb >= 128u8 { return LeadPrestep { st: 0u32, e: 0u32, bail: true } }
+        let e: u32 = trans[(st.to_u64() + m.alphabet.ascii[lb.to_u64()].to_u64()) & tmask]
+        if e == 0u32 { return LeadPrestep { st: 0u32, e: 0u32, bail: false } }
+        if k + 1u64 < lit.len && e >= PURE_MATCH_BIT { return LeadPrestep { st: 0u32, e: 0u32, bail: true } }
+        last_e = e
+        st = e & STATE_MASK
+        k = k + 1u64
+    }
+    LeadPrestep { st, e: last_e, bail: false }
+}
+
+@derive(Copy)
+priv struct LeadExactStep { priv status: u8, priv next: u64 }
+
+/// Verify one exact-lead candidate with the pre-stepped post-prefix DFA state and either emit its
+/// leftmost-longest span (`status = 1`), report no match and advance by one byte (`status = 0`,
+/// `next = cand + 1`), or bail out to resume at the candidate (`status = 2`, `next = cand`) when
+/// speculative scanning exceeds the 256-byte budget. The flat DFA is leftmost-longest regardless
+/// of alternative order; ordered leftmost-first lives in Pike.
+@inline(always)
+@overflow(wrap)
+priv fn lead_exact_step(
+    m: Matcher, d: [u8], cand: u64, lit_len: u64, has_w: bool,
+    ps1: LeadPrestep, ps2: LeadPrestep, shift: u32, trans: [u32], accepts: [u64],
+    tmask: u64, amask: u64, mut out: buf<Span>,
+) -> LeadExactStep {
+    let use_w: bool = has_w && cand > 0u64 && match_prev_word_bytes(m, d, cand)
+    let st: u32 = if use_w { ps2.st } else { ps1.st }
+    if st == 0u32 {
+        return LeadExactStep { status: 0u8, next: cand + 1u64 }
+    }
+    let le: u32 = if use_w { ps2.e } else { ps1.e }
+    let p: u64 = cand + lit_len
+    let best: Option<u64> = if (le & PURE_MATCH_BIT) != 0u32 {
+        .Some(p)
+    } else if le >= PURE_MATCH_BIT {
+        let lidx: u64 = (st >> shift).to_u64() & amask
+        if match_accept(m, accepts[lidx], lidx, false, d, p) { .Some(p) } else { .None }
+    } else {
+        .None
+    }
+    let spec_base: u64 = p
+    while p < d.len {
+        let b: u8 = d[p]
+        if b < 128u8 {
+            let e: u32 = trans[(st.to_u64() + m.alphabet.ascii[b.to_u64()].to_u64()) & tmask]
+            if e == 0u32 { break }
+            p = p + 1u64
+            if e < PURE_MATCH_BIT {
+                st = e
+                if p - spec_base >= 256u64 { return LeadExactStep { status: 2u8, next: cand } }
+                continue
+            }
+            st = e & STATE_MASK
+            if (e & PURE_MATCH_BIT) != 0u32 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p) {
+                best = .Some(p)
+                spec_base = p
+            } else if p - spec_base >= 256u64 {
+                return LeadExactStep { status: 2u8, next: cand }
+            }
+        } else {
+            let ws: WideStep = match_wide_step(m, d, p)
+            if ws.width == 0u64 { break }
+            let e: u32 = trans[(st.to_u64() + ws.cls) & tmask]
+            if e == 0u32 { break }
+            st = e & STATE_MASK; p = p + ws.width
+            if e >= PURE_MATCH_BIT && ((e & PURE_MATCH_BIT) != 0u32 || match_accept(m, accepts[(st >> shift).to_u64() & amask], (st >> shift).to_u64(), false, d, p)) {
+                best = .Some(p)
+                spec_base = p
+            } else if p - spec_base >= 256u64 {
+                return LeadExactStep { status: 2u8, next: cand }
+            }
+        }
+    }
+    if best is .Some(hi) {
+        out.push(Span { lo: cand, hi })
+        return LeadExactStep { status: 1u8, next: hi }
+    }
+    LeadExactStep { status: 0u8, next: cand + 1u64 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lead_exact_drain_hits(
+    m: Matcher, d: [u8], lit: [u8], lit_len: u64, has_w: bool, o2: u64, b2: u8,
+    ps1: LeadPrestep, ps2: LeadPrestep, shift: u32, trans: [u32], accepts: [u64],
+    tmask: u64, amask: u64, base: u64, hits_in: u64, mut min_start: u64, mut out: buf<Span>,
+) -> Option<u64> {
+    let hits: u64 = hits_in
+    while hits != 0u64 {
+        let cand: u64 = base + hits.trailing_zeros()
+        hits = hits.clear_lowest()
+        if cand < min_start { continue }
+        if d[cand + o2] == b2 && lead_exact_eq(d, cand, lit) {
+            let stp: LeadExactStep = lead_exact_step(m, d, cand, lit_len, has_w, ps1, ps2, shift, trans, accepts, tmask, amask, mut out)
+            if stp.status == 2u8 { return .Some(cand) }
+            min_start = stp.next
+        }
+    }
+    .None
+}
+
+/// Fused `find_all` for an unanchored flat-DFA `Matcher` with a mandatory exact ASCII prefix
+/// `m.prog.lead_lit` (`len >= 2`), including word-boundary patterns (`word_start == 2`, keeping
+/// separate pre-stepped post-prefix states for non-word- and word-preceded positions).
+/// Hoists the rarest-byte SIMD slices and `u8x32` splats once across the whole haystack and
+/// verifies each exact-lead hit inline.
+/// Returns `d.len + 1` when complete, or a candidate offset to resume in `search_at` whenever
+/// speculative scanning advances 256 bytes past the most recent accepting endpoint (or
+/// post-prefix start) without committing a new acceptance.
+@overflow(wrap)
+priv fn find_all_lead_exact_into(m: Matcher, d: [u8], o1: u64, b1: u8, o2: u64, b2: u8, mut out: buf<Span>) -> u64 {
+    let lit: [u8] = m.prog.lead_lit
+    let lit_len: u64 = lit.len
+    let need: u64 = if m.prog.min_bytes > lit_len { m.prog.min_bytes } else { lit_len }
+    if lit_len < 2u64 || d.len < need { return d.len + 1u64 }
+    if o1 >= lit_len || o2 >= lit_len { return 0u64 }
+    let trans: [u32] = m.fwd.trans.slice(0, m.fwd.trans.len())
+    let accepts: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len())
+    let tmask: u64 = trans.len - 1u64
+    let amask: u64 = accepts.len - 1u64
+    if trans.len == 0u64 || accepts.len < 2u64 || (trans.len & tmask) != 0u64 || (accepts.len & amask) != 0u64 { return 0u64 }
+    let has_w: bool = m.word_start != 1u64
+    if has_w && (m.word_start != 2u64 || accepts.len < 3u64) { return 0u64 }
+    if accepts[1u64 & amask] != 0u64 || (has_w && accepts[2u64 & amask] != 0u64) { return 0u64 }
+    let shift: u32 = m.fwd.shift.to_u32() & 31u32
+    let ps1: LeadPrestep = lead_prestep_state(m, trans, tmask, shift, lit, 1u32)
+    if ps1.bail { return 0u64 }
+    let ps2: LeadPrestep = if has_w { lead_prestep_state(m, trans, tmask, shift, lit, 2u32) } else { ps1 }
+    if ps2.bail { return 0u64 }
+    if ps1.st == 0u32 && (!has_w || ps2.st == 0u32) { return 0u64 }
+    let at: u64 = 0u64
+    let min_start: u64 = 0u64
+    let stop: u64 = d.len - need
+    let starts: u64 = stop + 1u64
+    let false_hits: u64 = 0u64
+    if starts >= 64u64 {
+        let s1: [u8] = d[o1..o1 + starts]
+        let s2: [u8] = d[o2..o2 + starts]
+        if s1.len == starts && s2.len == starts {
+            let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+            let vb2: simd<u8, 32> = std.simd.u8x32.splat(b2)
+            if starts >= 128u64 {
+                let lim128: u64 = starts - 128u64
+                while at <= lim128 {
+                    let c0 = std.simd.u8x32.load(s1, at) == vb1
+                    let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                    let c2 = std.simd.u8x32.load(s1, at + 64u64) == vb1
+                    let c3 = std.simd.u8x32.load(s1, at + 96u64) == vb1
+                    if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
+                        let ha: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                            | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64() << 32u64)
+                        if ha != 0u64 {
+                            if lead_exact_drain_hits(m, d, lit, lit_len, has_w, o2, b2, ps1, ps2, shift, trans, accepts, tmask, amask, at, ha, mut min_start, mut out) is .Some(bail) { return bail }
+                        }
+                        if min_start < at + 128u64 {
+                            let hb: u64 = (c2 & (std.simd.u8x32.load(s2, at + 64u64) == vb2)).bitmask().to_u64()
+                                | ((c3 & (std.simd.u8x32.load(s2, at + 96u64) == vb2)).bitmask().to_u64() << 32u64)
+                            if hb != 0u64 {
+                                if lead_exact_drain_hits(m, d, lit, lit_len, has_w, o2, b2, ps1, ps2, shift, trans, accepts, tmask, amask, at + 64u64, hb, mut min_start, mut out) is .Some(bail) { return bail }
+                            }
+                        }
+                        if min_start > at + 128u64 { at = min_start - 128u64 }
+                    }
+                    at = at + 128u64
+                }
+            }
+            if at + 64u64 <= starts {
+                let c0 = std.simd.u8x32.load(s1, at) == vb1
+                let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                if (c0 | c1).bitmask() != 0u32 {
+                    let h0: u64 = if c0.bitmask() != 0u32 {
+                        (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                    } else { 0u64 }
+                    let h1: u64 = if c1.bitmask() != 0u32 {
+                        (c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64()
+                    } else { 0u64 }
+                    let h: u64 = h0 | (h1 << 32u64)
+                    if h != 0u64 {
+                        if lead_exact_drain_hits(m, d, lit, lit_len, has_w, o2, b2, ps1, ps2, shift, trans, accepts, tmask, amask, at, h, mut min_start, mut out) is .Some(bail) { return bail }
+                    }
+                }
+                at = if min_start > at + 64u64 { min_start } else { at + 64u64 }
+            }
+        }
+    }
+    let tail: u64 = if min_start > at { min_start } else { at }
+    while tail <= stop {
+        let cand: u64 = lead_exact_find_rare(d, tail, lit, o1, b1, o2, b2, mut false_hits)
+        if cand > stop { return d.len + 1u64 }
+        let stp: LeadExactStep = lead_exact_step(m, d, cand, lit_len, has_w, ps1, ps2, shift, trans, accepts, tmask, amask, mut out)
+        if stp.status == 2u8 { return cand }
+        tail = stp.next
+    }
+    d.len + 1u64
+}
+
+@cold
+@overflow(wrap)
+priv fn exact_first_in_mask(d: [u8], lit: [u8], base: u64, hits_in: u64) -> u64
+    requires base <= d.len && lit.len >= 2
+{
+    let n: u64 = lit.len
+    let h: u64 = hits_in
+    while h != 0u64 {
+        let cand: u64 = base + h.trailing_zeros()
+        if cand <= d.len - n && lead_exact_eq(d, cand, lit) { return cand }
+        h = h.clear_lowest()
+    }
+    d.len
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn exact_drain_hits(d: [u8], lit: [u8], base: u64, hits_in: u64, mut min_start: u64, mut out: buf<Span>)
+    requires base <= d.len && lit.len >= 2
+{
+    let n: u64 = lit.len
+    let hits: u64 = hits_in
+    while hits != 0u64 {
+        let cand: u64 = base + hits.trailing_zeros()
+        if cand >= min_start && cand <= d.len - n && lead_exact_eq(d, cand, lit) {
+            out.push(Span { lo: cand, hi: cand + n })
+            min_start = cand + n
+        }
+        hits = hits.clear_lowest()
+    }
+}
+
+/// Earliest occurrence of exact literal `lit` (`lit.len >= 2`) at or after `from`, scanning the
+/// rarest byte `b1` at 128 B/iter with hoisted `u8x32` vectors and ANDing with `b2` only on
+/// non-zero chunks (eliminating per-hit `find_byte` calls and dense-`b1` false-positive stalls).
+@overflow(wrap)
+priv fn find_exact_rare_simd(d: [u8], from: u64, lit: [u8], o1: u64, b1: u8, o2: u64, b2: u8) -> u64
+    requires from <= d.len && lit.len >= 2 && o1 < lit.len && o2 < lit.len
+{
+    let n: u64 = lit.len
+    if d.len - from < n { return d.len }
+    let starts: u64 = d.len - from - n + 1u64
+    let at: u64 = 0u64
+    if starts >= 64u64 {
+        let s1: [u8] = d[from + o1..from + o1 + starts]
+        let s2: [u8] = d[from + o2..from + o2 + starts]
+        if s1.len == starts && s2.len == starts {
+            let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+            let vb2: simd<u8, 32> = std.simd.u8x32.splat(b2)
+            if starts >= 128u64 {
+                let lim128: u64 = starts - 128u64
+                while at <= lim128 {
+                    let c0 = std.simd.u8x32.load(s1, at) == vb1
+                    let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                    let c2 = std.simd.u8x32.load(s1, at + 64u64) == vb1
+                    let c3 = std.simd.u8x32.load(s1, at + 96u64) == vb1
+                    if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
+                        let ha: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                            | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64() << 32u64)
+                        if ha != 0u64 {
+                            let hit: u64 = exact_first_in_mask(d, lit, from + at, ha)
+                            if hit < d.len { return hit }
+                        }
+                        let hb: u64 = (c2 & (std.simd.u8x32.load(s2, at + 64u64) == vb2)).bitmask().to_u64()
+                            | ((c3 & (std.simd.u8x32.load(s2, at + 96u64) == vb2)).bitmask().to_u64() << 32u64)
+                        if hb != 0u64 {
+                            let hit: u64 = exact_first_in_mask(d, lit, from + at + 64u64, hb)
+                            if hit < d.len { return hit }
+                        }
+                    }
+                    at = at + 128u64
+                }
+            }
+            if at >= starts { return d.len }
+            if starts - at >= 64u64 {
+                let c0 = std.simd.u8x32.load(s1, at) == vb1
+                let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                if (c0 | c1).bitmask() != 0u32 {
+                    let h: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                        | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64() << 32u64)
+                    if h != 0u64 {
+                        let hit: u64 = exact_first_in_mask(d, lit, from + at, h)
+                        if hit < d.len { return hit }
+                    }
+                }
+                at = at + 64u64
+                if at >= starts { return d.len }
+            }
+            if starts - at > 0u64 {
+                let base32: u64 = starts - 32u64
+                if starts - at > 32u64 {
+                    let c0 = std.simd.u8x32.load(s1, at) == vb1
+                    if c0.bitmask() != 0u32 {
+                        let h: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                        if h != 0u64 {
+                            let hit: u64 = exact_first_in_mask(d, lit, from + at, h)
+                            if hit < d.len { return hit }
+                        }
+                    }
+                }
+                let ct = std.simd.u8x32.load(s1, base32) == vb1
+                if ct.bitmask() != 0u32 {
+                    let h: u64 = (ct & (std.simd.u8x32.load(s2, base32) == vb2)).bitmask().to_u64()
+                    if h != 0u64 {
+                        let hit: u64 = exact_first_in_mask(d, lit, from + base32, h)
+                        if hit < d.len { return hit }
+                    }
+                }
+                return d.len
+            }
+        }
+    }
+    let fh: u64 = 0u64
+    lead_exact_find_rare(d, from + at, lit, o1, b1, o2, b2, mut fh)
+}
+
+/// Fused 128 B/iter SIMD `find_all` for an exact literal `lit` (`lit.len >= 2`): scans the rarest
+/// byte `b1` with hoisted `u8x32` vectors and ANDs with `b2` only on non-zero chunks.
+@overflow(wrap)
+priv fn find_all_exact_rare_into(d: [u8], lit: [u8], o1: u64, b1: u8, o2: u64, b2: u8, mut out: buf<Span>)
+    requires lit.len >= 2 && lit.len <= d.len && o1 < lit.len && o2 < lit.len
+{
+    let n: u64 = lit.len
+    let starts: u64 = d.len - n + 1u64
+    let stop: u64 = d.len - n
+    let at: u64 = 0u64
+    let min_start: u64 = 0u64
+    if starts >= 64u64 {
+        let s1: [u8] = d[o1..o1 + starts]
+        let s2: [u8] = d[o2..o2 + starts]
+        if s1.len == starts && s2.len == starts {
+            let vb1: simd<u8, 32> = std.simd.u8x32.splat(b1)
+            let vb2: simd<u8, 32> = std.simd.u8x32.splat(b2)
+            if starts >= 128u64 {
+                let lim128: u64 = starts - 128u64
+                while at <= lim128 {
+                    let c0 = std.simd.u8x32.load(s1, at) == vb1
+                    let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                    let c2 = std.simd.u8x32.load(s1, at + 64u64) == vb1
+                    let c3 = std.simd.u8x32.load(s1, at + 96u64) == vb1
+                    if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
+                        let ha: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                            | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64() << 32u64)
+                        if ha != 0u64 { exact_drain_hits(d, lit, at, ha, mut min_start, mut out) }
+                        if min_start < at + 128u64 {
+                            let hb: u64 = (c2 & (std.simd.u8x32.load(s2, at + 64u64) == vb2)).bitmask().to_u64()
+                                | ((c3 & (std.simd.u8x32.load(s2, at + 96u64) == vb2)).bitmask().to_u64() << 32u64)
+                            if hb != 0u64 { exact_drain_hits(d, lit, at + 64u64, hb, mut min_start, mut out) }
+                        }
+                        if min_start > at + 128u64 { at = min_start - 128u64 }
+                    }
+                    at = at + 128u64
+                }
+            }
+            if at >= starts { return }
+            if starts - at >= 64u64 {
+                let c0 = std.simd.u8x32.load(s1, at) == vb1
+                let c1 = std.simd.u8x32.load(s1, at + 32u64) == vb1
+                if (c0 | c1).bitmask() != 0u32 {
+                    let h: u64 = (c0 & (std.simd.u8x32.load(s2, at) == vb2)).bitmask().to_u64()
+                        | ((c1 & (std.simd.u8x32.load(s2, at + 32u64) == vb2)).bitmask().to_u64() << 32u64)
+                    if h != 0u64 { exact_drain_hits(d, lit, at, h, mut min_start, mut out) }
+                }
+                at = at + 64u64
+                if at >= starts { return }
+            }
+        }
+    }
+    let tail: u64 = if min_start > at { min_start } else { at }
+    let false_hits: u64 = 0u64
+    while tail <= stop {
+        let hit: u64 = lead_exact_find_rare(d, tail, lit, o1, b1, o2, b2, mut false_hits)
+        if hit > stop { break }
+        out.push(Span { lo: hit, hi: hit + n })
+        tail = hit + n
+    }
+}
+priv const ASCII_NIB_HI: [u8; 32] = [
+    1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+];
+
+@inline @overflow(wrap)
+priv fn ascii_nib_add(mut lo: [u8; 32], b: u8) {
+    if b >= 128u8 { return }
+    let idx: u64 = (b & 15u8).to_u64(); let bit: u8 = 1u8 << (b >> 4u8)
+    lo[idx] = lo[idx] | bit; lo[idx + 16u64] = lo[idx + 16u64] | bit
+}
+
+@inline @overflow(wrap)
+priv fn ascii_nib_hit(lo: [u8; 32], b: u8) -> bool {
+    b < 128u8 && (lo[(b & 15u8).to_u64()] & (1u8 << (b >> 4u8))) != 0u8
+}
+
+/// First offset `>= from` matching exact ASCII nibble set `lo` or `>= 128`, or `d.len`.
+@overflow(wrap)
+priv fn skip_idle_nib_wide(d: [u8], from: u64, lo: [u8; 32]) -> u64 requires from <= d.len {
+    let p: u64 = from
+    if d.len - p >= 32u64 {
+        let lv: simd<u8, 32> = std.simd.u8x32.from_array(lo); let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI)
+        let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8)
+        let z: simd<u8, 32> = std.simd.u8x32.splat(0u8); let wb: simd<u8, 32> = std.simd.u8x32.splat(128u8)
+        while d.len - p >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, p)
+            let pm: u32 = (((lv.swizzle(v & m0f) & hv.swizzle(v >> sh4)) | (v & wb)) != z).bitmask()
+            if pm != 0u32 { return p + pm.to_u64().trailing_zeros() }
+            p += 32u64
+        }
+    }
+    while p < d.len && d[p] < 128u8 && !ascii_nib_hit(lo, d[p]) { p += 1u64 }
+    p
+}
+
+/// Exact SIMD 32-byte bitmask scanner for unanchored ASCII `[A][B]*` runs of length in `min_run..=max_run`.
+/// Returns `d.len + 1` on completion, or the open start (or offset) on a byte `>= 128` when `hi_bail`.
+/// Inlined so pure-ASCII callers constant-fold `from == 0`, `max_run == MAX`, and `hi_bail == false`.
+@inline(always)
+@overflow(wrap)
+priv fn find_all_ascii_run_range_into(
+    d: [u8], from: u64, lo_a: [u8; 32], lo_b: [u8; 32], same_ab: bool, min_run: u64, max_run: u64, hi_bail: bool, mut out: buf<Span>,
+) -> u64 requires from <= d.len && min_run >= 1u64 {
+    let open: u64 = std.u64.MAX; let at: u64 = from
+    if d.len - at >= 32u64 {
+        let la: simd<u8, 32> = std.simd.u8x32.from_array(lo_a); let lb: simd<u8, 32> = std.simd.u8x32.from_array(lo_b)
+        let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI); let wb: simd<u8, 32> = std.simd.u8x32.splat(128u8)
+        let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8); let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+        let lim32: u64 = d.len - 32u64
+        while at <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, at)
+            if hi_bail && ((v & wb) != z).bitmask() != 0u32 { return if open != std.u64.MAX { open } else { at } }
+            let ln: simd<u8, 32> = v & m0f; let hb: simd<u8, 32> = hv.swizzle(v >> sh4)
+            let ma: u64 = ((la.swizzle(ln) & hb) != z).bitmask().to_u64()
+            let mb: u64 = if same_ab { ma } else { ((lb.swizzle(ln) & hb) != z).bitmask().to_u64() }
+            let not_b: u64 = (~mb) & 0xffff_ffffu64
+            if open != std.u64.MAX {
+                if not_b == 0u64 { at += 32u64; continue }
+                let end: u64 = not_b.trailing_zeros(); let rlen: u64 = at + end - open
+                if rlen >= min_run && rlen <= max_run { out.push(Span { lo: open, hi: at + end }) }
+                open = std.u64.MAX; ma = ma & (0xffff_ffffu64 << end)
+            }
+            while ma != 0u64 {
+                let tz: u64 = ma.trailing_zeros(); let tail_nb: u64 = not_b & (0xffff_ffffu64 << (tz + 1u64))
+                if tail_nb == 0u64 { open = at + tz; break }
+                let end: u64 = tail_nb.trailing_zeros(); let rlen: u64 = end - tz
+                if rlen >= min_run && rlen <= max_run { out.push(Span { lo: at + tz, hi: at + end }) }
+                ma = ma & (0xffff_ffffu64 << end)
+            }
+            at += 32u64
+        }
+    }
+    while at < d.len {
+        let b: u8 = d[at]
+        if hi_bail && b >= 128u8 { return if open != std.u64.MAX { open } else { at } }
+        let in_a: bool = ascii_nib_hit(lo_a, b); let in_b: bool = if same_ab { in_a } else { ascii_nib_hit(lo_b, b) }
+        if open != std.u64.MAX {
+            if !in_b {
+                let rlen: u64 = at - open
+                if rlen >= min_run && rlen <= max_run { out.push(Span { lo: open, hi: at }) }
+                open = if in_a { at } else { std.u64.MAX }
+            }
+        } else if in_a { open = at }
+        at += 1u64
+    }
+    if open != std.u64.MAX && d.len - open >= min_run && d.len - open <= max_run { out.push(Span { lo: open, hi: d.len }) }
+    d.len + 1u64
+}
+
+/// Exact SIMD 32-byte bitmask scanner for unanchored pure-ASCII `[A][B]*` runs of length `>= min_run`.
+@overflow(wrap)
+priv fn find_all_ascii_run_masks_into(d: [u8], lo_a: [u8; 32], lo_b: [u8; 32], same_ab: bool, min_run: u64, mut out: buf<Span>)
+    requires d.len >= 32u64 && min_run >= 1u64
+{ let _ = find_all_ascii_run_range_into(d, 0u64, lo_a, lo_b, same_ab, min_run, std.u64.MAX, false, mut out) }
+
+/// Drive `find_all_ascii_run_range_into` across ASCII chunks, using `search_at` across UTF-8; returns
+/// `d.len + 1` or a resume offset after repeated short bails when `can_direct` (so direct DFA finishes).
+@overflow(wrap)
+priv fn run_ascii_simd_into(
+    m: Matcher, d: [u8], lo_a: [u8; 32], lo_b: [u8; 32], same_ab: bool, min_run: u64, max_run: u64,
+    hi_bail: bool, can_direct: bool, byte_step: bool, mut out: buf<Span>,
+) -> u64 requires d.len >= 32u64 && min_run >= 1u64 {
+    if !hi_bail && max_run == std.u64.MAX { find_all_ascii_run_masks_into(d, lo_a, lo_b, same_ab, min_run, mut out); return d.len + 1u64 }
+    let at: u64 = 0u64; let simd_after: u64 = 0u64; let bails: u64 = 0u64
+    while at < d.len {
+        let nxt: u64 = find_all_ascii_run_range_into(d, at, lo_a, lo_b, same_ab, min_run, max_run, hi_bail, mut out)
+        if nxt > d.len { return nxt }
+        if nxt - at < 64u64 { bails += 1u64; if can_direct && bails >= 2u64 { return nxt }; simd_after = nxt + 128u64 } else { bails = 0u64 }
+        at = nxt
+        while at < d.len {
+            let .Some(sp) = search_at(m, d, at, byte_step) else { return d.len + 1u64 }
+            out.push(sp); at = sp.hi
+            if at >= simd_after && at < d.len && d[at] < 128u8 && !ascii_nib_hit(lo_a, d[at])
+                && (same_ab || !ascii_nib_hit(lo_b, d[at])) && d.len - at > 64u64 { at += 1u64; break }
+        }
+    }
+    d.len + 1u64
+}
+
+/// Verify `f_dtrans[st*256..]` matches `lo` -> `wt` (and `DDEAD_ENTRY` elsewhere) for `st` in `s0..s1`.
+@overflow(wrap)
+priv fn ascii_run_chain_ok(f_dtrans: [u16], lo: [u8; 32], s0: u64, s1: u64, first_acc: u64, acc_tag: u16, e_last: u16) -> bool requires s1 <= 64u64 && f_dtrans.len >= s1 * 256u64 {
+    for st: u64 in s0..s1 {
+        let wt: u16 = if st + 1u64 < s1 { ((st + 1u64) << 8u64).to_u16() | (if st + 1u64 >= first_acc { acc_tag } else { 0u16 }) } else { e_last }
+        for b: u64 in 0..128 { if f_dtrans[st * 256u64 + b] != (if ascii_nib_hit(lo, b.to_u8()) { wt } else { DDEAD_ENTRY }) { return false } }
+    }
+    true
+}
+
+/// Exact SIMD 32-byte scanner for unanchored ASCII/Unicode runs (`[A][B]*`, `[A][B]+`, `[A]{min,}`,
+/// `\b\w{min,max}\b`, `\b\w{min,}\b`). Returns `d.len + 1`, a resume offset, or `0` if ineligible.
+@overflow(wrap)
+priv fn try_find_all_ascii_run_into(m: Matcher, d: [u8], f_dtrans: [u16], can_direct: bool, byte_step: bool, mut out: buf<Span>) -> u64 {
+    let ns: u64 = m.accepts.len()
+    if d.len < 32u64 || ns < 3u64 || ns > DIRECT_MAX_STATES || m.ill_prev_word || m.wrap_word || m.has_uni_nwb
+        || f_dtrans.len < ns * 256u64 || m.next.len() < ns * m.stride || m.accepts.get(1) != 0u64 || inv_allows(m.inv, 1u64) { return 0u64 }
+    let lo_a: [u8; 32] = [0u8; 32]; let lo_b: [u8; 32] = [0u8; 32]
+    if m.word_mask != 0u64 {
+        if m.word_start != 2u64 || ns < 4u64 || m.accepts.get(2) != 0u64 || inv_allows(m.inv, 2u64) { return 0u64 }
+        let all: u64 = if m.stride + 1u64 >= 64u64 { std.u64.MAX } else { (1u64 << (m.stride + 1u64)) - 1u64 }
+        let want_acc: u64 = all ^ (m.word_mask & all); let first_acc: u64 = 0u64
+        for st: u64 in 3..ns {
+            let acc: u64 = m.accepts.get(st)
+            if first_acc == 0u64 { if acc == 0u64 { continue }; first_acc = st }
+            if acc != want_acc { return 0u64 }
+        }
+        if first_acc == 0u64 { return 0u64 }
+        let any: bool = false; let sample: u64 = 0u64; let w3: u16 = 0x0300u16 | (if first_acc == 3u64 { 0x8000u16 } else { 0u16 })
+        for b: u64 in 0..128 {
+            let is_w: bool = ((m.word_mask >> m.alphabet.ascii[b].to_u64()) & 1u64) != 0u64
+            if f_dtrans[512u64 + b] != DDEAD_ENTRY || f_dtrans[256u64 + b] != (if is_w { w3 } else { DDEAD_ENTRY }) { return 0u64 }
+            if is_w { ascii_nib_add(mut lo_a, b.to_u8()); any = true; sample = b }
+        }
+        if !any { return 0u64 }
+        let e_last: u16 = f_dtrans[(ns - 1u64) * 256u64 + sample]
+        if (e_last != DDEAD_ENTRY && e_last != (0x8000u16 | ((ns - 1u64) << 8u64).to_u16())) || !ascii_run_chain_ok(f_dtrans, lo_a, 3u64, ns, first_acc, 0x8000u16, e_last) { return 0u64 }
+        return run_ascii_simd_into(m, d, lo_a, lo_a, true, first_acc - 2u64, if e_last == DDEAD_ENTRY { ns - 3u64 } else { std.u64.MAX }, true, can_direct, byte_step, mut out)
+    }
+    if m.word_start != 1u64 { return 0u64 }
+    for st: u64 in 2..(ns - 1u64) { if m.accepts.get(st) != 0u64 || inv_allows(m.inv, st) { return 0u64 } }
+    let hi_bail: bool = m.alphabet.pages.len() != 0u64 || m.alphabet.cells.len() != 1u64
+    if !hi_bail {
+        let wc: u64 = m.alphabet.cells.get(0).to_u64()
+        if wc < m.stride { for st: u64 in 1..ns { if m.next.get(st * m.stride + wc) != 0u16 { hi_bail = true; break } } }
+    }
+    let same_ab: bool = true; let want_a: u16 = if ns == 3u64 { 0xc200u16 } else { 0x0200u16 }
+    if ns <= 4u64 {
+        let want_b: u16 = if ns == 3u64 { 0xc200u16 } else { 0xc300u16 }
+        for b: u64 in 0..128 {
+            let ea: u16 = f_dtrans[256u64 + b]; let eb: u16 = f_dtrans[512u64 + b]
+            if (ea != DDEAD_ENTRY && ea != want_a) || (eb != DDEAD_ENTRY && eb != want_b) || (ns == 4u64 && f_dtrans[768u64 + b] != eb) { return 0u64 }
+            if (ea == want_a) != (eb == want_b) { same_ab = false }
+            if ea == want_a { ascii_nib_add(mut lo_a, b.to_u8()) }
+            if eb == want_b { ascii_nib_add(mut lo_b, b.to_u8()) }
+        }
+    } else {
+        for b: u64 in 0..128 {
+            let ea: u16 = f_dtrans[256u64 + b]
+            if ea != DDEAD_ENTRY && ea != want_a { return 0u64 }
+            if ea == want_a { ascii_nib_add(mut lo_a, b.to_u8()) }
+        }
+        if !ascii_run_chain_ok(f_dtrans, lo_a, 2u64, ns, ns - 1u64, 0xc000u16, 0xc000u16 | ((ns - 1u64) << 8u64).to_u16()) { return 0u64 }
+        lo_b = lo_a
+    }
+    run_ascii_simd_into(m, d, lo_a, lo_b, same_ab, ns - 2u64, std.u64.MAX, hi_bail, can_direct, byte_step, mut out)
+}
+
+/// Forward longest-match step over `f_dtrans` from `cand`; emits into `out` and returns next `at`, or `MAX` on bail.
+@inline(always)
+@overflow(wrap)
+priv fn fwd_direct_step_cand(m: Matcher, d: [u8], f_dtrans: [u16], f_acc: [u64], f_dmask: u64, f_amask: u64, has_w: bool, cand: u64, mut out: buf<Span>) -> u64 {
+    let dst: u64 = if has_w && cand > 0u64 && match_prev_word_bytes(m, d, cand) { 512u64 } else { 256u64 }
+    let dp: u64 = cand; let best: u64 = std.u64.MAX; let spec_base: u64 = cand
+    while dp < d.len {
+        let fe: u32 = f_dtrans[(dst + d[dp].to_u64()) & f_dmask].to_u32()
+        if fe < DPURE_MATCH_BIT { dst = fe.to_u64(); dp = dp + 1u64; if dp - spec_base >= DEAD_CK_TRIGGER { return std.u64.MAX }; continue }
+        if fe >= DDEAD_U32 {
+            if fe == DDEAD_U32 { break }
+            let wr: FwdWideRes = match_fwd_direct_wide(m, d, dp, dst >> 8u64)
+            if wr.e == 0u32 { break }
+            dst = wr.st; dp = wr.i
+            if wr.e >= PURE_MATCH_BIT && ((wr.e & PURE_MATCH_BIT) != 0u32 || match_accept(m, f_acc[(dst >> 8u64) & f_amask], dst >> 8u64, false, d, dp)) { best = dp; spec_base = dp }
+            else if dp - spec_base >= DEAD_CK_TRIGGER { return std.u64.MAX }
+            continue
+        }
+        dst = (fe & DSTATE_MASK).to_u64(); dp = dp + 1u64
+        if (fe & DPURE_MATCH_BIT) != 0u32 || match_accept(m, f_acc[(dst >> 8u64) & f_amask], dst >> 8u64, false, d, dp) { best = dp; spec_base = dp }
+        else if dp - spec_base >= DEAD_CK_TRIGGER { return std.u64.MAX }
+    }
+    if best != std.u64.MAX && best > cand { out.push(Span { lo: cand, hi: best }); best } else { cand + 1u64 }
+}
+
+/// Cached single-byte (or ASCII-folded single-letter) lead for `find_all_lead_byte_into`.
+@derive(Copy)
+priv enum SingleLead {
+    None,
+    Empty,
+    Exact { byte: u8 },
+    Fold { lower: u8 },
+}
+
+/// Precompute the single-byte lead for a compiled `Matcher` so `find_all` skips rescanning 128 `fwd.direct` entries.
+priv fn match_single_lead(
+    alphabet: Alphabet, fwd: Dfa, accepts: buf<u64>, inv: buf<u64>, next: buf<u16>,
+    stride: u64, word_start: u64, has_uni_nwb: bool,
+) -> SingleLead {
+    if accepts.len() < 2u64 || accepts.get(1) != 0u64 || inv_allows(inv, 1u64) { return .None }
+    if alphabet.pages.len() != 0u64 || alphabet.cells.len() != 1u64 || has_uni_nwb { return .None }
+    let has_w: bool = word_start != 1u64
+    if has_w && (word_start != 2u64 || accepts.len() < 3u64 || accepts.get(2) != 0u64 || inv_allows(inv, 2u64)) { return .None }
+    let f_dtrans: [u16] = fwd.direct.slice(0, fwd.direct.len())
+    let f_acc: [u64] = fwd.accepts.slice(0, fwd.accepts.len())
+    if f_dtrans.len < (if has_w { 768u64 } else { 512u64 }) || f_acc.len < 2u64 { return .None }
+    let f_dmask: u64 = f_dtrans.len - 1u64
+    let f_amask: u64 = f_acc.len - 1u64
+    if !un_direct_ok(f_dtrans, f_acc, f_dmask, f_amask, if has_w { 3u64 } else { 2u64 }) { return .None }
+    let wc: u64 = alphabet.cells.get(0).to_u64()
+    if wc < stride && (next.get(stride + wc) != 0u16 || (has_w && next.get(2u64 * stride + wc) != 0u16)) { return .None }
+    let cnt: u64 = 0u64
+    let b0: u8 = 0u8
+    let b1: u8 = 0u8
+    for b: u64 in 0..128 {
+        if f_dtrans[256u64 + b] != DDEAD_ENTRY || (has_w && f_dtrans[512u64 + b] != DDEAD_ENTRY) {
+            if cnt == 0u64 { b0 = b.to_u8() } else if cnt == 1u64 { b1 = b.to_u8() } else { return .None }
+            cnt += 1u64
+        }
+    }
+    if cnt == 0u64 { return .Empty }
+    if cnt == 1u64 { return .Exact { byte: b0 } }
+    let fold: bool = (b0 ^ b1) == 32u8 && (b0 | 32u8) >= 'a' && (b0 | 32u8) <= 'z'
+    if fold { .Fold { lower: b0 | 32u8 } } else { .None }
+}
+
+/// Fused single-byte (or ASCII-folded single-letter) lead `find_all` using `m.fwd.direct` directly (bail at `cand == 0` returns `0`: safe, nothing emitted yet).
+@overflow(wrap)
+priv fn find_all_lead_byte_into(m: Matcher, d: [u8], mut out: buf<Span>) -> u64 {
+    let (needle, fold): (u8, bool) = match m.single_lead {
+        .None => return 0u64,
+        .Empty => return d.len + 1u64,
+        .Exact { byte } => (byte, false),
+        .Fold { lower } => (lower, true),
+    }
+    let has_w: bool = m.word_start != 1u64
+    let f_dtrans: [u16] = m.fwd.direct.slice(0, m.fwd.direct.len()); let f_acc: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len())
+    let f_dmask: u64 = f_dtrans.len - 1u64; let f_amask: u64 = f_acc.len - 1u64
+    if !un_direct_ok(f_dtrans, f_acc, f_dmask, f_amask, if has_w { 3u64 } else { 2u64 }) { return 0u64 }
+    let at: u64 = 0u64; let need: u64 = m.prog.min_bytes
+    while at < d.len && d.len - at >= need {
+        let cand: u64 = pf_scan_byte(d, at, d.len, needle, fold)
+        if cand >= d.len || d.len - cand < need { break }
+        let nxt: u64 = fwd_direct_step_cand(m, d, f_dtrans, f_acc, f_dmask, f_amask, has_w, cand, mut out)
+        if nxt == std.u64.MAX { return cand }; at = nxt
+    }
+    d.len + 1u64
+}
+
+/// Fused `LeadSkip.Fold { full: false }` `find_all` verifying each candidate via `m.fwd.direct`.
+@overflow(wrap)
+priv fn find_all_lead_fold_into(m: Matcher, d: [u8], o1: u64, c1: u8, m1: u8, o2: u64, c2: u8, m2: u8, fmask: u64, mut out: buf<Span>) -> u64 {
+    let has_w: bool = m.word_start != 1u64
+    let f_dtrans: [u16] = m.fwd.direct.slice(0, m.fwd.direct.len()); let f_acc: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len())
+    let f_dmask: u64 = f_dtrans.len - 1u64; let f_amask: u64 = f_acc.len - 1u64
+    if !un_direct_ok(f_dtrans, f_acc, f_dmask, f_amask, if has_w { 3u64 } else { 2u64 }) || f_acc[1] != 0u64 || (has_w && f_acc[2] != 0u64) { return 0u64 }
+    let lit: [u8] = m.prog.lead_lit; let need: u64 = m.prog.min_bytes; let at: u64 = 0u64
+    while at < d.len && d.len - at >= need {
+        let cand: u64 = lead_fold_next(d, at, lit, o1, c1, m1, o2, c2, m2, fmask)
+        if cand >= d.len || d.len - cand < need { break }
+        let nxt: u64 = fwd_direct_step_cand(m, d, f_dtrans, f_acc, f_dmask, f_amask, has_w, cand, mut out)
+        if nxt == std.u64.MAX { return cand }; at = nxt
+    }
+    d.len + 1u64
+}
+
+/// Fused `find_all` when both `m.un.direct` and `m.fwd.direct` are built and `m.prog.min_bytes >= 1`.
+/// Hoists both direct transition tables and accept masks once across `d` (plain, `SkipKind.Range`, or
+/// `InnerSkip`), avoiding per-match dispatch through `search_fast_cached` / `str_fwd_longest_cached`.
+/// Returns `d.len + 1` on completion, or a resume offset on speculative dead tail >= `DEAD_CK_TRIGGER`.
+@overflow(wrap)
+priv fn find_all_direct_into(m: Matcher, d: [u8], start_at: u64, mut out: buf<Span>) -> u64 {
+    let use_inner: bool = !(m.inner is .None) && inner_ready(m.inner, d, start_at)
+    let r_lo: u8 = 0u8; let r_span: u8 = 0u8; let mode: u8 = 0u8
+    if use_inner {
+        mode = 2u8
+    } else if m.lead is .None {
+        match m.skip {
+            SkipKind.None => { mode = 0u8 },
+            SkipKind.Range { lo, span } => { mode = 1u8; r_lo = lo; r_span = span },
+            _ => return start_at,
+        }
+    } else {
+        return start_at
+    }
+    let u_dtrans: [u16] = m.un.direct.slice(0, m.un.direct.len())
+    let u_acc: [u64] = m.un.accepts.slice(0, m.un.accepts.len())
+    let f_dtrans: [u16] = m.fwd.direct.slice(0, m.fwd.direct.len())
+    let f_acc: [u64] = m.fwd.accepts.slice(0, m.fwd.accepts.len())
+    let u_dmask: u64 = u_dtrans.len - 1u64; let u_amask: u64 = u_acc.len - 1u64
+    let f_dmask: u64 = f_dtrans.len - 1u64; let f_amask: u64 = f_acc.len - 1u64
+    let two_starts: bool = m.word_mask != 0u64 && u_acc.len > 2u64
+    let has_w: bool = m.word_start != 1u64
+    if !un_direct_ok(u_dtrans, u_acc, u_dmask, u_amask, if two_starts { 3u64 } else { 2u64 }) { return start_at }
+    if !un_direct_ok(f_dtrans, f_acc, f_dmask, f_amask, if has_w { 3u64 } else { 2u64 }) { return start_at }
+    if has_w && m.word_start != 2u64 { return start_at }
+    if u_acc[1] != 0u64 || (two_starts && u_acc[2] != 0u64) || f_acc[1] != 0u64 || (has_w && f_acc[2] != 0u64) { return start_at }
+    let idle_lim: u64 = if two_starts { 512u64 } else { 256u64 }
+    let idle_lo: [u8; 32] = [0u8; 32]
+    if mode == 0u8 && !two_starts && d.len >= 64u64 {
+        let esc: u64 = 0u64
+        for b: u64 in 0..128 { if u_dtrans[(256u64 + b) & u_dmask] != 256u16 { ascii_nib_add(mut idle_lo, b.to_u8()); esc += 1u64 } }
+        if esc <= 40u64 { mode = 3u8 }
+    }
+    let min_b: u64 = if mode == 2u8 { inner_min_before(m.inner) } else { 0u64 }
+    let scan_lim: u64 = 0u64
+    let at: u64 = start_at
+    while at < d.len {
+        let s: u64 = un_init_direct(m, d, at, two_starts) << 8u64
+        let win_lo: u64 = at
+        let i: u64 = at
+        let found_win: u64 = std.u64.MAX
+        while i < d.len {
+            if s <= idle_lim {
+                if mode == 1u8 && (d[i] - r_lo) > r_span {
+                    let hit: u64 = un_range_hit(d, i, r_lo, r_span)
+                    if hit >= d.len { return d.len + 1u64 }
+                    un_jump_direct(m, d, hit, two_starts, mut s, mut i, mut win_lo)
+                } else if mode == 2u8 && i >= scan_lim {
+                    let hit: u64 = inner_find_hit(m.inner, d, i)
+                    if hit >= d.len { return d.len + 1u64 }
+                    scan_lim = if hit < min_b { 0u64 } else if hit - min_b < d.len { hit - min_b + 1u64 } else { d.len }
+                    let floor: u64 = inner_start_floor(m.inner, d, i, hit)
+                    if floor > i { un_jump_direct(m, d, floor, two_starts, mut s, mut i, mut win_lo) }
+                } else if mode == 3u8 && d[i] < 128u8 && !ascii_nib_hit(idle_lo, d[i]) {
+                    let p: u64 = skip_idle_nib_wide(d, i + 1u64, idle_lo)
+                    if p >= d.len { return d.len + 1u64 }
+                    i = p; win_lo = p
+                }
+            }
+            let e: u32 = u_dtrans[(s + d[i].to_u64()) & u_dmask].to_u32()
+            if e < DPURE_MATCH_BIT {
+                s = e.to_u64(); i = i + 1u64
+                if s <= idle_lim { win_lo = i }
+                continue
+            }
+            if e >= DDEAD_U32 {
+                if e == DDEAD_U32 { return d.len + 1u64 }
+                match match_un_direct_wide(m, d, i, s >> 8u64, win_lo, two_starts, u_acc) {
+                    .Matched(pos) => { found_win = pos; break },
+                    .Dead => return d.len + 1u64,
+                    .Cont { s: ns, i: ni, win_lo: nw } => { s = ns; i = ni; win_lo = nw; continue },
+                }
+            }
+            s = (e & DSTATE_MASK).to_u64(); i = i + 1u64
+            if s <= idle_lim { win_lo = i }
+            let idx: u64 = s >> 8u64
+            if (e & DPURE_MATCH_BIT) != 0u32 || match_accept(m, u_acc[idx & u_amask], idx, true, d, i) {
+                found_win = win_lo; break
+            }
+        }
+        if found_win == std.u64.MAX { return d.len + 1u64 }
+        let dst: u64 = if has_w && found_win > 0u64 && match_prev_word_bytes(m, d, found_win) { 512u64 } else { 256u64 }
+        let dp: u64 = found_win
+        let best: u64 = std.u64.MAX
+        let spec_base: u64 = found_win
+        while dp < d.len {
+            let fe: u32 = f_dtrans[(dst + d[dp].to_u64()) & f_dmask].to_u32()
+            if fe < DPURE_MATCH_BIT {
+                dst = fe.to_u64(); dp = dp + 1u64
+                if dp - spec_base >= DEAD_CK_TRIGGER { return found_win }
+                continue
+            }
+            if fe >= DDEAD_U32 {
+                if fe == DDEAD_U32 { break }
+                let wr: FwdWideRes = match_fwd_direct_wide(m, d, dp, dst >> 8u64)
+                if wr.e == 0u32 { break }
+                dst = wr.st; dp = wr.i
+                if wr.e >= PURE_MATCH_BIT && ((wr.e & PURE_MATCH_BIT) != 0u32 || match_accept(m, f_acc[(dst >> 8u64) & f_amask], dst >> 8u64, false, d, dp)) {
+                    best = dp; spec_base = dp
+                } else if dp - spec_base >= DEAD_CK_TRIGGER { return found_win }
+                continue
+            }
+            dst = (fe & DSTATE_MASK).to_u64(); dp = dp + 1u64
+            if (fe & DPURE_MATCH_BIT) != 0u32 || match_accept(m, f_acc[(dst >> 8u64) & f_amask], dst >> 8u64, false, d, dp) {
+                best = dp; spec_base = dp
+            } else if dp - spec_base >= DEAD_CK_TRIGGER { return found_win }
+        }
+        if best == std.u64.MAX || best <= found_win { return found_win }
+        out.push(Span { lo: found_win, hi: best })
+        at = best
+    }
+    d.len + 1u64
+}
+
+priv fn find_all_dfa_into(m: Matcher, d: [u8], byte_step: bool, mut out: buf<Span>) {
+    if d.len < m.prog.min_bytes { return }
+    if !m.anchored && !m.use_pike && d.len >= 32u64 {
+        if m.prog.run is .Some(CountedRun { atom, min, max, lazy: false, .. }) && min >= 1u64 && max == std.u64.MAX {
+            let ok_run: bool = false; let hi_bail: bool = false; let lo_a: [u8; 32] = [0u8; 32]
+            match atom {
+                .Bytes(set) => {
+                    ok_run = true
+                    for b: u64 in 128..256 { if set.contains(b.to_u8()) { ok_run = false; break } }
+                    if ok_run { for b: u64 in 0..128 { if set.contains(b.to_u8()) { ascii_nib_add(mut lo_a, b.to_u8()) } } }
+                },
+                .Scalars { ascii, .. } => { ok_run = true; hi_bail = true; for b: u64 in 0..128 { if ascii.contains(b.to_u8()) { ascii_nib_add(mut lo_a, b.to_u8()) } } },
+                _ => (),
+            }
+            if ok_run { let _ = run_ascii_simd_into(m, d, lo_a, lo_a, true, min, std.u64.MAX, hi_bail, false, byte_step, mut out); return }
+        }
+    }
+    if m.teddy_full {
+        if m.teddy is .Some(td) {
+            teddy_find_all_spans_into(td, d, true, mut out)
+            return
+        }
+    }
+    let resume_at: u64 = 0u64
+    if !m.anchored && !m.teddy_full && !m.has_uni_nwb && (m.prog.run is .None)
+        && m.fwd.trans.len() > 0u64 && m.fwd.accepts.len() >= 2u64
+    {
+        if m.teddy is .Some(td) {
+            resume_at = teddy_find_all_pf_into(m, td, d, mut out)
+            if resume_at > d.len { return }
+        }
+    }
+    // A forward DFA can outlive its unanchored table (matching `search_forward_only` and
+    // `bytes_search_fwd64`); reuse `m.prog.lead` when `un` overflowed and start states do not accept.
+    let eff_lead: LeadSkip = if !(m.lead is .None) {
+        m.lead
+    } else if !m.anchored && !m.use_pike && m.un.trans.len() == 0u64 && m.fwd.trans.len() > 0u64
+        && m.fwd.accepts.len() > 1u64 && m.fwd.accepts.get(1) == 0u64
+        && (m.word_start != 2u64 || (m.fwd.accepts.len() > 2u64 && m.fwd.accepts.get(2) == 0u64))
+        && ((m.prog.lead is LeadSkip.Exact { full: false, .. }) || (m.prog.lead is LeadSkip.Fold { full: false, .. }))
+    {
+        m.prog.lead
+    } else {
+        LeadSkip.None
+    }
+    match eff_lead {
+        LeadSkip.Exact { full: true, o1, c1, o2, c2 } => {
+            let lit: [u8] = m.prog.lead_lit
+            let n: u64 = lit.len
+            if n == 0u64 || n > d.len { return }
+            let at: u64 = 0u64
+            let stop: u64 = d.len - n
+            if n == 1u64 {
+                let b0: u8 = lit[0]
+                while at <= stop {
+                    let hit: u64 = std.bytes.find_byte(d, at, d.len, b0)
+                    if hit > stop { break }
+                    out.push(Span { lo: hit, hi: hit + 1u64 })
+                    at = hit + 1u64
+                }
+            } else if o1 < n && o2 < n {
+                if d.len - n + 1u64 >= 64u64 {
+                    find_all_exact_rare_into(d, lit, o1, c1, o2, c2, mut out)
+                } else {
+                    let false_hits: u64 = 0u64
+                    while at <= stop {
+                        let hit: u64 = lead_exact_find_rare(d, at, lit, o1, c1, o2, c2, mut false_hits)
+                        if hit > stop { break }
+                        out.push(Span { lo: hit, hi: hit + n })
+                        at = hit + n
+                    }
+                }
+            } else {
+                while at <= stop {
+                    let hit: u64 = std.bytes.find(d, at, d.len, lit)
+                    if hit > stop { break }
+                    out.push(Span { lo: hit, hi: hit + n })
+                    at = hit + n
+                }
+            }
+            return
+        },
+        LeadSkip.Exact { full: false, o1, c1, o2, c2 } => {
+            if resume_at == 0u64 && !m.anchored && !m.has_uni_nwb
+                && (m.word_start == 1u64 || (m.word_start == 2u64 && m.fwd.accepts.len() >= 3u64))
+                && m.prog.run is .None && m.teddy is .None
+                && m.fwd.trans.len() > 0u64 && m.fwd.accepts.len() >= 2u64 && m.prog.lead_lit.len >= 2u64 && d.len >= m.prog.lead_lit.len
+            {
+                resume_at = find_all_lead_exact_into(m, d, o1, c1, o2, c2, mut out)
+                if resume_at > d.len { return }
+            }
+        },
+        LeadSkip.Fold { full: false, o1, c1, m1, o2, c2, m2, fmask } => {
+            if resume_at == 0u64 && !m.anchored && !m.use_pike && !m.has_uni_nwb
+                && (m.word_start == 1u64 || (m.word_start == 2u64 && m.fwd.accepts.len() >= 3u64))
+                && (m.prog.run is .None) && (m.teddy is .None) && (m.wide is .None) && m.prog.min_bytes >= 1u64 && m.fwd.direct.len() >= 512u64
+            { resume_at = find_all_lead_fold_into(m, d, o1, c1, m1, o2, c2, m2, fmask, mut out); if resume_at > d.len { return } }
+        },
+        LeadSkip.Fold { full: true, o1, c1, m1, o2, c2, m2, fmask } => {
+            let lit: [u8] = m.prog.lead_lit
+            let n: u64 = lit.len
+            let at: u64 = 0
+            while at <= d.len {
+                let hit: u64 = lead_fold_next(d, at, lit, o1, c1, m1, o2, c2, m2, fmask)
+                if hit >= d.len { break }
+                out.push(Span { lo: hit, hi: hit + n })
+                at = hit + n
+            }
+            return
+        },
+        _ => (),
+    }
+    if resume_at == 0u64 && !m.anchored && !m.use_pike && !m.teddy_full
+        && (m.teddy is .None) && (m.prog.run is .None) && (m.wide is .None) && m.prog.min_bytes >= 1u64 && m.fwd.direct.len() >= 512u64
+    {
+        let has_un: bool = m.un.direct.len() >= 512u64; let lead_bailed: bool = false
+        if eff_lead is .None {
+            let can_dir: bool = has_un && ((m.skip is .None) || (m.skip is .Range { .. }))
+            if (m.inner is .None) && d.len >= 32u64 {
+                resume_at = try_find_all_ascii_run_into(m, d, m.fwd.direct.slice(0, m.fwd.direct.len()), can_dir, byte_step, mut out)
+                if resume_at > d.len { return }
+            }
+            if resume_at == 0u64 && !(m.single_lead is .None) {
+                // Bailing at cand == 0 returns 0: safe (nothing emitted before 0), at most one redundant 512 B check in find_all_direct_into.
+                resume_at = find_all_lead_byte_into(m, d, mut out)
+                if resume_at > d.len { return }; lead_bailed = resume_at > 0u64
+            }
+        }
+        if has_un && !lead_bailed { resume_at = find_all_direct_into(m, d, resume_at, mut out); if resume_at > d.len { return } }
+    }
+    if resume_at == 0u64 && !m.anchored && !m.use_pike && !m.teddy_full
+        && (m.teddy is .None) && (m.prog.run is .None) && (m.wide is .None)
+        && (m.lead is .None) && (m.inner is .None) && m.un.trans.len() == 0u64 && m.accepts.len() > 64u64
+    { find_all_slow_into(m, d, byte_step, mut out); return }
+    let can_cache_dead: bool = !m.anchored && !m.use_pike && !m.teddy_full
+        && (m.prog.run is .None) && (m.wide is .None)
+        && m.fwd.trans.len() > 0u64 && m.un.trans.len() > 0u64 && d.len >= DEAD_CK_TRIGGER
+    let empty_ck: [u64] = []
+    let at: u64 = resume_at
+    let last_end: Option<u64> = .None
+    while at <= d.len {
+        let saw_dead: bool = false
+        let found: Option<Span> = if can_cache_dead {
+            let start: u64 = if (byte_step && !m.alphabet.raw_ill) || m.prog.byte_mode { at } else { align_utf8_ceil(d, at) }
+            if d.len - start < m.prog.min_bytes {
+                .None
+            } else {
+                search_fast_cached(m, d, start, empty_ck, DEAD_CK_MIN_SHIFT, mut saw_dead)
+            }
+        } else {
+            search_at(m, d, at, byte_step)
+        }
+        match found {
+            .Some(sp) => {
+                if sp.lo == sp.hi && last_end == .Some(sp.hi) {
+                    at = pike_step_empty_mode(d, sp.lo, byte_step || m.prog.byte_mode)
+                } else {
+                    out.push(sp)
+                    last_end = .Some(sp.hi)
+                    at = pike_advance_mode(d, sp, byte_step || m.prog.byte_mode)
+                }
+                if saw_dead && at <= d.len && d.len - at >= m.prog.min_bytes {
+                    find_all_dfa_cached_tail(m, d, byte_step, at, last_end, sp.lo, sp.hi, mut out)
+                    return
+                }
+            },
+            .None => break,
+        }
+    }
+}
+
+/// Cold continuation of `find_all_dfa_into` entered only after a speculative dead tail reaches
+/// `DEAD_CK_TRIGGER` bytes. Holds the 8 KiB packed checkpoint table strictly on this cold frame
+/// so normal callers keep small frames and `find_all_bytes_into` performs zero heap allocations.
+@cold
+priv fn find_all_dfa_cached_tail(
+    m: Matcher, d: [u8], byte_step: bool, start_at: u64, start_last_end: Option<u64>,
+    first_lo: u64, first_best: u64, mut out: buf<Span>,
+) {
+    let ck_shift: u32 = DEAD_CK_MIN_SHIFT
+    while d.len > 0u64 && ((d.len - 1u64) >> ck_shift.to_u64()) >= DEAD_CK_SLOTS && ck_shift < DEAD_CK_MAX_SHIFT {
+        ck_shift = ck_shift + 1u32
+    }
+    let dead_ck: [u64; 1024] = [0u64; 1024]
+    dead_tail_record(m, d, first_lo, first_best, ck_shift, mut dead_ck)
+    let at: u64 = start_at
+    let last_end: Option<u64> = start_last_end
+    while at <= d.len {
+        let start: u64 = if (byte_step && !m.alphabet.raw_ill) || m.prog.byte_mode { at } else { align_utf8_ceil(d, at) }
+        if d.len - start < m.prog.min_bytes { break }
+        let saw_dead: bool = false
+        match search_fast_cached(m, d, start, dead_ck, ck_shift, mut saw_dead) {
+            .Some(sp) => {
+                if sp.lo == sp.hi && last_end == .Some(sp.hi) {
+                    at = pike_step_empty_mode(d, sp.lo, byte_step || m.prog.byte_mode)
+                } else {
+                    out.push(sp)
+                    last_end = .Some(sp.hi)
+                    at = pike_advance_mode(d, sp, byte_step || m.prog.byte_mode)
+                }
+                if saw_dead && at <= d.len && d.len - at >= m.prog.min_bytes {
+                    dead_tail_record(m, d, sp.lo, sp.hi, ck_shift, mut dead_ck)
+                }
+            },
+            .None => break,
+        }
+    }
+}

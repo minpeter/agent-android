@@ -1,0 +1,507 @@
+/// Pure-Blood RGBA canvas renderer for Electric Cobalt `#3A5CFF` Set-of-Mark (SoM) overlays,
+/// translucent coordinate grids, 5x7 bitmap font drawing, and privacy-preserving AX wireframes.
+namespace aa_vision;
+
+/// Editorial Electric Cobalt Set-of-Mark palette (`#3A5CFF`).
+pub const SOM_COBALT_R: u8 = 0x3Au8
+pub const SOM_COBALT_G: u8 = 0x5Cu8
+pub const SOM_COBALT_B: u8 = 0xFFu8
+pub const SOM_COBALT: [u8; 4] = [0x3Au8, 0x5Cu8, 0xFFu8, 0xFFu8]
+/// Emerald green badge palette for ON switches (`#108A48`).
+pub const SOM_SWITCH_ON: [u8; 4] = [16u8, 138u8, 72u8, 255u8]
+/// Slate badge palette for OFF switches (`#475569`).
+pub const SOM_SWITCH_OFF: [u8; 4] = [71u8, 85u8, 105u8, 255u8]
+pub const SOM_WHITE: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+
+pub const DEFAULT_WIREFRAME_BANNER: str = "AX WIREFRAME - CAPTURE BLOCKED"
+pub const PRIVATE_PLACEHOLDER: str = "[PRIVATE]"
+
+priv const WF_BG: [u8; 4] = [14u8, 16u8, 22u8, 255u8]
+priv const WF_BANNER_BG: [u8; 4] = [0x3Au8, 0x5Cu8, 0xFFu8, 255u8]
+priv const WF_BANNER_FG: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+priv const WF_OUTLINE: [u8; 4] = [110u8, 190u8, 150u8, 255u8]
+priv const WF_TEXT: [u8; 4] = [215u8, 225u8, 235u8, 255u8]
+priv const WF_WARN_OUTLINE: [u8; 4] = [255u8, 90u8, 40u8, 255u8]
+priv const WF_WARN_FILL: [u8; 4] = [56u8, 22u8, 12u8, 255u8]
+priv const WF_WARN_TEXT: [u8; 4] = [255u8, 170u8, 120u8, 255u8]
+
+@derive(Copy, Eq, Show)
+pub struct SomOptions {
+    max_dim: u32 = 0,
+    draw_labels: bool = true,
+    draw_grid: bool = false,
+    grid_step: u32 = 100,
+}
+
+/// Alpha-blend a single RGBA pixel onto an RGBA8 canvas.
+pub fn blend_pixel(mut pixels: [u8], w: u32, h: u32, x: i64, y: i64, color: [u8; 4]) {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() {
+        return
+    }
+    let a = color[3]
+    if a == 0u8 {
+        return
+    }
+    let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    if a == 255u8 {
+        pixels[idx] = color[0]
+        pixels[idx + 1] = color[1]
+        pixels[idx + 2] = color[2]
+        pixels[idx + 3] = 255u8
+        return
+    }
+    let au = a.to_u32()
+    let inv = 255u32 - au
+    pixels[idx] = ((color[0].to_u32() * au + pixels[idx].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 1] = ((color[1].to_u32() * au + pixels[idx + 1].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 2] = ((color[2].to_u32() * au + pixels[idx + 2].to_u32() * inv + 127u32) / 255u32).to_u8()
+    pixels[idx + 3] = 255u8
+}
+
+/// Fill an axis-aligned rectangle `[x, x + rw) x [y, y + rh)` on an RGBA8 canvas.
+pub fn fill_rect(mut pixels: [u8], w: u32, h: u32, x: i64, y: i64, rw: i64, rh: i64, color: [u8; 4]) {
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    let x0 = std.num.max<i64>(0i64, x)
+    let y0 = std.num.max<i64>(0i64, y)
+    let x1 = std.num.min<i64>(w.to_i64(), x + rw)
+    let y1 = std.num.min<i64>(h.to_i64(), y + rh)
+    let py = y0
+    while py < y1 {
+        let px = x0
+        while px < x1 {
+            blend_pixel(mut pixels, w, h, px, py, color)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Stroke the outline of `[x, x + rw) x [y, y + rh)` with line thickness `thickness`.
+pub fn stroke_rect(mut pixels: [u8], w: u32, h: u32, x: i64, y: i64, rw: i64, rh: i64, thickness: i64, color: [u8; 4]) {
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    let t = if thickness < 1 { 1i64 } else { thickness }
+    fill_rect(mut pixels, w, h, x, y, rw, t, color)
+    fill_rect(mut pixels, w, h, x, y + rh - t, rw, t, color)
+    fill_rect(mut pixels, w, h, x, y, t, rh, color)
+    fill_rect(mut pixels, w, h, x + rw - t, y, t, rh, color)
+}
+
+/// 5x7 bitmap glyph rows (top to bottom; bit 4 is leftmost pixel).
+/// Lowercase ASCII maps to uppercase; supports `0-9`, `A-Z`, and common punctuation.
+pub fn glyph_5x7(raw: u8) -> [u8; 7] {
+    let c = if raw >= 97u8 && raw <= 122u8 { raw - 32u8 } else { raw }
+    match c {
+        32u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],       // ' '
+        48u8 => [14u8, 17u8, 19u8, 21u8, 25u8, 17u8, 14u8], // '0'
+        49u8 => [4u8, 12u8, 4u8, 4u8, 4u8, 4u8, 14u8],      // '1'
+        50u8 => [14u8, 17u8, 1u8, 2u8, 4u8, 8u8, 31u8],     // '2'
+        51u8 => [30u8, 1u8, 1u8, 14u8, 1u8, 1u8, 30u8],     // '3'
+        52u8 => [2u8, 6u8, 10u8, 18u8, 31u8, 2u8, 2u8],     // '4'
+        53u8 => [31u8, 16u8, 30u8, 1u8, 1u8, 17u8, 14u8],   // '5'
+        54u8 => [6u8, 8u8, 16u8, 30u8, 17u8, 17u8, 14u8],   // '6'
+        55u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 8u8, 8u8],       // '7'
+        56u8 => [14u8, 17u8, 17u8, 14u8, 17u8, 17u8, 14u8], // '8'
+        57u8 => [14u8, 17u8, 17u8, 15u8, 1u8, 2u8, 12u8],   // '9'
+        65u8 => [14u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8], // 'A'
+        66u8 => [30u8, 17u8, 17u8, 30u8, 17u8, 17u8, 30u8], // 'B'
+        67u8 => [14u8, 17u8, 16u8, 16u8, 16u8, 17u8, 14u8], // 'C'
+        68u8 => [30u8, 17u8, 17u8, 17u8, 17u8, 17u8, 30u8], // 'D'
+        69u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 31u8], // 'E'
+        70u8 => [31u8, 16u8, 16u8, 30u8, 16u8, 16u8, 16u8], // 'F'
+        71u8 => [14u8, 17u8, 16u8, 23u8, 17u8, 17u8, 15u8], // 'G'
+        72u8 => [17u8, 17u8, 17u8, 31u8, 17u8, 17u8, 17u8], // 'H'
+        73u8 => [14u8, 4u8, 4u8, 4u8, 4u8, 4u8, 14u8],      // 'I'
+        74u8 => [7u8, 2u8, 2u8, 2u8, 2u8, 18u8, 12u8],      // 'J'
+        75u8 => [17u8, 18u8, 20u8, 24u8, 20u8, 18u8, 17u8], // 'K'
+        76u8 => [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 31u8], // 'L'
+        77u8 => [17u8, 27u8, 21u8, 21u8, 17u8, 17u8, 17u8], // 'M'
+        78u8 => [17u8, 25u8, 21u8, 19u8, 17u8, 17u8, 17u8], // 'N'
+        79u8 => [14u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8], // 'O'
+        80u8 => [30u8, 17u8, 17u8, 30u8, 16u8, 16u8, 16u8], // 'P'
+        81u8 => [14u8, 17u8, 17u8, 17u8, 21u8, 18u8, 13u8], // 'Q'
+        82u8 => [30u8, 17u8, 17u8, 30u8, 20u8, 18u8, 17u8], // 'R'
+        83u8 => [15u8, 16u8, 16u8, 14u8, 1u8, 1u8, 30u8],   // 'S'
+        84u8 => [31u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8],       // 'T'
+        85u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 17u8, 14u8], // 'U'
+        86u8 => [17u8, 17u8, 17u8, 17u8, 17u8, 10u8, 4u8],  // 'V'
+        87u8 => [17u8, 17u8, 17u8, 21u8, 21u8, 27u8, 17u8], // 'W'
+        88u8 => [17u8, 17u8, 10u8, 4u8, 10u8, 17u8, 17u8],  // 'X'
+        89u8 => [17u8, 17u8, 10u8, 4u8, 4u8, 4u8, 4u8],     // 'Y'
+        90u8 => [31u8, 1u8, 2u8, 4u8, 8u8, 16u8, 31u8],     // 'Z'
+        64u8 => [14u8, 17u8, 23u8, 21u8, 23u8, 16u8, 14u8], // '@'
+        91u8 => [14u8, 8u8, 8u8, 8u8, 8u8, 8u8, 14u8],      // '['
+        93u8 => [14u8, 2u8, 2u8, 2u8, 2u8, 2u8, 14u8],      // ']'
+        58u8 => [0u8, 4u8, 4u8, 0u8, 4u8, 4u8, 0u8],        // ':'
+        45u8 => [0u8, 0u8, 0u8, 31u8, 0u8, 0u8, 0u8],       // '-'
+        95u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 31u8],       // '_'
+        46u8 => [0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 12u8],      // '.'
+        47u8 => [1u8, 2u8, 2u8, 4u8, 8u8, 8u8, 16u8],       // '/'
+        63u8 => [14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8],      // '?'
+        33u8 => [4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 4u8],        // '!'
+        43u8 => [0u8, 4u8, 4u8, 31u8, 4u8, 4u8, 0u8],       // '+'
+        35u8 => [10u8, 31u8, 10u8, 10u8, 31u8, 10u8, 0u8],  // '#'
+        40u8 => [2u8, 4u8, 8u8, 8u8, 8u8, 4u8, 2u8],        // '('
+        41u8 => [8u8, 4u8, 2u8, 2u8, 2u8, 4u8, 8u8],        // ')'
+        44u8 => [0u8, 0u8, 0u8, 0u8, 4u8, 4u8, 8u8],        // ','
+        _ => [14u8, 17u8, 1u8, 2u8, 4u8, 0u8, 4u8],         // '?' fallback
+    }
+}
+
+/// Draw a single 5x7 character at `(x, y)` with integer scale `scale`.
+pub fn draw_5x7_char(mut pixels: [u8], w: u32, h: u32, x: i64, y: i64, ch: u8, scale: u32, color: [u8; 4]) {
+    let s = if scale < 1 { 1i64 } else { scale.to_i64() }
+    let rows = glyph_5x7(ch)
+    for row in 0u64..7u64 {
+        let bits = rows[row]
+        for col in 0u64..5u64 {
+            let mask = 1u8 << (4u64 - col).to_u8()
+            if (bits & mask) != 0u8 {
+                fill_rect(
+                    mut pixels,
+                    w,
+                    h,
+                    x + col.to_i64() * s,
+                    y + row.to_i64() * s,
+                    s,
+                    s,
+                    color,
+                )
+            }
+        }
+    }
+}
+
+/// Draw an ASCII string using the 5x7 bitmap font (6px advance per glyph * scale).
+pub fn draw_5x7_text(mut pixels: [u8], w: u32, h: u32, x: i64, y: i64, text: str, scale: u32, color: [u8; 4]) {
+    let s = if scale < 1 { 1i64 } else { scale.to_i64() }
+    let advance = 6i64 * s
+    let cx = x
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b < 128u8 {
+            draw_5x7_char(mut pixels, w, h, cx, y, b, scale, color)
+            cx += advance
+        } else if (b & 0xC0u8) != 0x80u8 {
+            // Non-ASCII leading UTF-8 byte rendered as '?'
+            draw_5x7_char(mut pixels, w, h, cx, y, 63u8, scale, color)
+            cx += advance
+        }
+    }
+}
+
+priv fn draw_grid_on_canvas(mut pixels: [u8], w: u32, h: u32, step_px: u32) {
+    if step_px == 0 {
+        return
+    }
+    let line_color: [u8; 4] = [0x3Au8, 0x5Cu8, 0xFFu8, 128u8]
+    let label_bg: [u8; 4] = [14u8, 16u8, 22u8, 192u8]
+    let step = step_px.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+
+    let x = step
+    while x < wi {
+        fill_rect(mut pixels, w, h, x, 0i64, 1i64, hi, line_color)
+        let lbl = "${x}"
+        let tw = lbl.len().to_i64() * 6 + 4
+        fill_rect(mut pixels, w, h, x + 2, 2i64, tw, 11i64, label_bg)
+        draw_5x7_text(mut pixels, w, h, x + 4, 4i64, lbl, 1u32, SOM_WHITE)
+        x += step
+    }
+    let y = step
+    while y < hi {
+        fill_rect(mut pixels, w, h, 0i64, y, wi, 1i64, line_color)
+        let lbl = "${y}"
+        let tw = lbl.len().to_i64() * 6 + 4
+        fill_rect(mut pixels, w, h, 2i64, y + 2, tw, 11i64, label_bg)
+        draw_5x7_text(mut pixels, w, h, 4i64, y + 4, lbl, 1u32, SOM_WHITE)
+        y += step
+    }
+}
+
+priv fn is_switch_role(role: str) -> bool {
+    let lower = ascii_lower(role)
+    lower == "switch" || lower == "checkbox" || lower == "toggle" || lower.contains("switch")
+}
+
+/// Draw Cobalt `#3A5CFF` Set-of-Mark outlines and numbered badges (`@e1`..) onto a PNG.
+pub fn draw_som_markup(png_bytes: [u8], elements: [UiElement], opts: SomOptions) -> Vec<u8> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let decoded = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "draw_som_markup decode")
+    }
+    let orig_w = decoded.w
+    let orig_h = decoded.h
+    let longest = std.num.max<u32>(orig_w, orig_h)
+
+    let canvas = if opts.max_dim > 0 && longest > opts.max_dim {
+        let scale = opts.max_dim.to_f64() / longest.to_f64()
+        let nw = std.num.max<u32>(1u32, (orig_w.to_f64() * scale).round().to_u32())
+        let nh = std.num.max<u32>(1u32, (orig_h.to_f64() * scale).round().to_u32())
+        try { image.resample(decoded, nw, nh, .Bilinear)? } catch {
+            err => fail map_image_error(err, "draw_som_markup resample")
+        }
+    } else {
+        move decoded
+    }
+
+    let cw = canvas.w
+    let ch = canvas.h
+    let sx = cw.to_f64() / std.num.max<u32>(1u32, orig_w).to_f64()
+    let sy = ch.to_f64() / std.num.max<u32>(1u32, orig_h).to_f64()
+
+    let pix = canvas.pixels.slice_mut(0u64, canvas.pixels.len())
+    if opts.draw_grid && opts.grid_step > 0 {
+        draw_grid_on_canvas(mut pix, cw, ch, opts.grid_step)
+    }
+
+    for idx in 0u64..elements.len() {
+        let el = elements[idx]
+        if el.bounds.width <= 0 || el.bounds.height <= 0 {
+            continue
+        }
+        let bx = (el.bounds.x.to_f64() * sx).round().to_i64()
+        let by = (el.bounds.y.to_f64() * sy).round().to_i64()
+        let bw = std.num.max<i64>(1i64, (el.bounds.width.to_f64() * sx).round().to_i64())
+        let bh = std.num.max<i64>(1i64, (el.bounds.height.to_f64() * sy).round().to_i64())
+
+        let badge_color = if is_switch_role(el.role) {
+            if el.checked { SOM_SWITCH_ON } else { SOM_SWITCH_OFF }
+        } else {
+            SOM_COBALT
+        }
+        stroke_rect(mut pix, cw, ch, bx, by, bw, bh, 2i64, badge_color)
+
+        if opts.draw_labels {
+            let tag = if !el.ref_id.trim().is_empty() {
+                el.ref_id.trim()
+            } else {
+                "@e${idx + 1}"
+            }
+            let badge_w = tag.len().to_i64() * 6 + 6
+            let badge_h: i64 = 11
+            let lx = std.num.clamp<i64>(bx, 0i64, std.num.max<i64>(0i64, cw.to_i64() - badge_w))
+            let ly = std.num.clamp<i64>(by, 0i64, std.num.max<i64>(0i64, ch.to_i64() - badge_h))
+            fill_rect(mut pix, cw, ch, lx, ly, badge_w, badge_h, badge_color)
+            draw_5x7_text(mut pix, cw, ch, lx + 3, ly + 2, tag, 1u32, SOM_WHITE)
+        }
+    }
+
+    try { image.png_encode(canvas)? } catch {
+        err => fail map_image_error(err, "draw_som_markup encode")
+    }
+}
+
+/// Overlay a translucent pixel coordinate grid with `step_px` spacing onto a PNG.
+pub fn draw_coordinate_grid(png_bytes: [u8], step_px: u32) -> Vec<u8> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if step_px == 0 {
+        fail VisionError.InvalidInput { msg: "grid step_px must be > 0" }
+    }
+    let canvas = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "draw_coordinate_grid decode")
+    }
+    let pix = canvas.pixels.slice_mut(0u64, canvas.pixels.len())
+    draw_grid_on_canvas(mut pix, canvas.w, canvas.h, step_px)
+    try { image.png_encode(canvas)? } catch {
+        err => fail map_image_error(err, "draw_coordinate_grid encode")
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn has_sensitive_word(s: str) -> bool {
+    // Split on non-alphanumeric and camelCase boundaries, lowercasing each token.
+    let buf = std.bytes.Bytes.new()
+    let prev_lower = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let alnum = is_ascii_alnum_byte(b)
+        if !alnum {
+            if buf.len() > 0 {
+                let tok = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+                if tok == "pin" || tok == "otp" || tok == "passcode" || tok == "pwd" || tok == "passwd" {
+                    return true
+                }
+                buf.clear()
+            }
+            prev_lower = false
+        } else {
+            if is_upper && prev_lower && buf.len() > 0 {
+                let tok = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+                if tok == "pin" || tok == "otp" || tok == "passcode" || tok == "pwd" || tok == "passwd" {
+                    return true
+                }
+                buf.clear()
+            }
+            buf.push_byte(if is_upper { b + 32u8 } else { b })
+            prev_lower = is_lower
+        }
+    }
+    if buf.len() > 0 {
+        let tok = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+        if tok == "pin" || tok == "otp" || tok == "passcode" || tok == "pwd" || tok == "passwd" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_is_sensitive(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let lower = ascii_lower(s)
+    if lower.contains("[redacted")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("passcode")
+        || lower.contains("pwd")
+        || lower.contains("secure")
+        || lower.contains("비밀번호")
+        || lower.contains("비번")
+        || lower.contains("인증번호")
+        || lower.contains("암호")
+    {
+        return true
+    }
+    has_sensitive_word(s)
+}
+
+/// Returns `true` when an element represents password/PIN/OTP/secure credential content
+/// that must be masked as `[PRIVATE]` in wireframe renders.
+pub fn is_sensitive_wireframe_element(el: UiElement) -> bool {
+    el.password
+        || field_is_sensitive(el.label)
+        || field_is_sensitive(el.role)
+        || field_is_sensitive(el.resource_id)
+        || field_is_sensitive(el.text)
+        || field_is_sensitive(el.content_desc)
+}
+
+@derive(Copy)
+priv struct IndexedArea {
+    idx: u64,
+    area: i64,
+}
+
+/// Synthesize a crisp outline-only AX wireframe PNG with bounding boxes, labels, top banner,
+/// and strict `[PRIVATE]` masking for sensitive/password elements.
+pub fn render_ax_wireframe_png(width: u32, height: u32, elements: [UiElement], banner: str) -> Vec<u8> fails { VisionError } {
+    if width == 0 || height == 0 {
+        fail VisionError.InvalidInput { msg: "wireframe canvas dimensions must be > 0" }
+    }
+    let npix = width.to_u64() * height.to_u64()
+    if npix > 64 * 1024 * 1024 {
+        fail VisionError.InvalidInput { msg: "wireframe canvas too large" }
+    }
+
+    let pixels: Vec<u8> = Vec.filled(npix * 4, 0u8)
+    let pix = pixels.slice_mut(0u64, pixels.len())
+    fill_rect(mut pix, width, height, 0i64, 0i64, width.to_i64(), height.to_i64(), WF_BG)
+
+    // Draw larger containers first so smaller interactive elements remain visible on top.
+    let order: Vec<IndexedArea> = Vec.with_capacity(elements.len())
+    for i in 0u64..elements.len() {
+        order.push(IndexedArea { idx: i, area: elements[i].bounds.area() })
+    }
+    order.sort_by({ (a: IndexedArea, b: IndexedArea) -> std.Ordering =>
+        if a.area > b.area { .Less }
+        else if a.area < b.area { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    })
+
+    for item in order {
+        let el = elements[item.idx]
+        if el.bounds.width <= 0 || el.bounds.height <= 0 {
+            continue
+        }
+        let x0 = std.num.clamp<i64>(el.bounds.x, 0i64, width.to_i64())
+        let y0 = std.num.clamp<i64>(el.bounds.y, 0i64, height.to_i64())
+        let x1 = std.num.clamp<i64>(el.bounds.x + el.bounds.width, 0i64, width.to_i64())
+        let y1 = std.num.clamp<i64>(el.bounds.y + el.bounds.height, 0i64, height.to_i64())
+        let rw = x1 - x0
+        let rh = y1 - y0
+        if rw <= 0 || rh <= 0 {
+            continue
+        }
+
+        let sensitive = is_sensitive_wireframe_element(el)
+        let ref_part = el.ref_id.trim()
+        if sensitive {
+            fill_rect(mut pix, width, height, x0, y0, rw, rh, WF_WARN_FILL)
+            stroke_rect(mut pix, width, height, x0, y0, rw, rh, 2i64, WF_WARN_OUTLINE)
+            let caption = if ref_part.is_empty() {
+                PRIVATE_PLACEHOLDER
+            } else {
+                "${ref_part} ${PRIVATE_PLACEHOLDER}"
+            }
+            if rw >= 12 && rh >= 11 {
+                draw_5x7_text(mut pix, width, height, x0 + 4, y0 + 4, caption, 1u32, WF_WARN_TEXT)
+            }
+        } else {
+            stroke_rect(mut pix, width, height, x0, y0, rw, rh, 2i64, WF_OUTLINE)
+            let lbl = effective_label(el)
+            let caption = if !ref_part.is_empty() && !lbl.is_empty() {
+                "${ref_part} ${lbl}"
+            } else if !ref_part.is_empty() {
+                ref_part
+            } else {
+                lbl
+            }
+            if !caption.is_empty() && rw >= 12 && rh >= 11 {
+                let max_chars = ((rw - 8) / 6).to_u64()
+                let clipped = if caption.len() > max_chars && max_chars > 0 {
+                    let b = std.bytes.Bytes.with_capacity(max_chars)
+                    for k in 0u64..max_chars {
+                        b.push_byte(caption.byte(k))
+                    }
+                    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+                } else {
+                    caption
+                }
+                draw_5x7_text(mut pix, width, height, x0 + 4, y0 + 4, clipped, 1u32, WF_TEXT)
+            }
+        }
+    }
+
+    // Draw top banner last so it is never obscured.
+    let banner_text = if banner.trim().is_empty() { DEFAULT_WIREFRAME_BANNER } else { banner.trim() }
+    let banner_h = std.num.min<i64>(20i64, height.to_i64())
+    fill_rect(mut pix, width, height, 0i64, 0i64, width.to_i64(), banner_h, WF_BANNER_BG)
+    if banner_h >= 9 {
+        draw_5x7_text(mut pix, width, height, 6i64, (banner_h - 7) / 2, banner_text, 1u32, WF_BANNER_FG)
+    }
+
+    let canvas = image.Image { w: width, h: height, pixels: move pixels }
+    try { image.png_encode(canvas)? } catch {
+        err => fail map_image_error(err, "render_ax_wireframe_png encode")
+    }
+}

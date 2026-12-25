@@ -1,0 +1,406 @@
+/// Comment-preserving TOML 1.0 / 1.1 editing (`--set` and `--del`).
+/// Every mutation operates on exact byte spans of the validated CST so untouched lines,
+/// whitespace, line endings (`\n` vs `\r\n`), and inline or standalone comments remain
+/// byte-for-byte identical, and every output is re-validated against the requested TOML spec.
+namespace toml;
+
+/// Error raised when applying comment-preserving TOML edits.
+@derive(std.Eq, std.Show)
+pub enum EditError {
+    Parse { error: Error },
+    NotFound { path: str },
+    Conflict { path: str, msg: str },
+}
+
+/// One comment-preserving edit operation.
+pub enum EditOp {
+    Set { path: str, raw_value: str, as_string: bool },
+    Del { path: str, if_exists: bool },
+}
+
+@derive(Copy)
+priv struct ByteRange {
+    priv start: u64,
+    priv end: u64,
+}
+
+priv fn eol_bytes(crlf: bool) -> [u8] {
+    if crlf { b"\r\n" } else { b"\n" }
+}
+
+priv fn splice_one(src: [u8], start: u64, end: u64, repl: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len + repl.len)
+    if start > 0 { out.push_bytes(src[0..start]) }
+    if repl.len > 0 { out.push_bytes(repl) }
+    if end < src.len { out.push_bytes(src[end..src.len]) }
+    out
+}
+
+priv fn delete_ranges(src: [u8], move ranges: Vec<ByteRange>) -> std.bytes.Bytes {
+    if ranges.len() == 0 {
+        let out = std.bytes.Bytes.with_capacity(src.len)
+        out.push_bytes(src)
+        return out
+    }
+    ranges.sort_by({ (a: ByteRange, b: ByteRange) -> std.Ordering =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
+        else { .Equal }
+    })
+    let merged: Vec<ByteRange> = []
+    for r in ranges {
+        if r.start >= r.end { continue }
+        if merged.len() > 0 {
+            let last: u64 = merged.len() - 1
+            if r.start <= merged[last].end {
+                if r.end > merged[last].end { merged[last].end = r.end }
+                continue
+            }
+        }
+        merged.push(r)
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len)
+    let pos: u64 = 0u64
+    for r in merged {
+        if r.start > pos { out.push_bytes(src[pos..r.start]) }
+        pos = r.end
+    }
+    if pos < src.len { out.push_bytes(src[pos..src.len]) }
+    out
+}
+
+/// Synthetic document prefix used to validate a standalone value with the full grammar.
+priv const PROBE_PREFIX: str = "_ = "
+
+/// Validate a standalone TOML value snippet under `spec` and return its trimmed bytes.
+priv fn prepare_value_bytes(raw_value: str, as_string: bool, spec: Spec) -> std.bytes.Bytes fails { EditError } {
+    if as_string {
+        let out = std.bytes.Bytes.with_capacity(raw_value.len + 2)
+        write_toml_basic_str(mut out, raw_value)
+        return out
+    }
+    let b: [u8] = raw_value
+    let start: u64 = 0u64
+    let end: u64 = b.len
+    while start < end && (b[start] == ' ' || b[start] == '\t') { start += 1 }
+    while end > start && (b[end - 1] == ' ' || b[end - 1] == '\t') { end -= 1 }
+    if start >= end {
+        fail EditError.Parse(err_at(b, 0, "expected a TOML value"))
+    }
+    let trimmed: [u8] = b[start..end]
+    // Every error below is rebuilt against the caller's untrimmed bytes `b`, so offset, line and
+    // col point at the input as written (leading whitespace, multi-byte UTF-8 and CRLF included).
+    // Verify via full document grammar (catches invalid UTF-8, lone CR, invalid escapes, calendar/range, etc.)
+    let probe = std.bytes.Bytes.with_capacity(trimmed.len() + PROBE_PREFIX.len())
+    probe.push_str(PROBE_PREFIX)
+    probe.push_bytes(trimmed)
+    try { check_bytes_with(probe.view_of(), spec)? } catch {
+        e => {
+            // `check_bytes_with` already reports raw (CRLF-preserving) probe offsets; drop the
+            // synthetic `_ = ` prefix and shift past the trimmed leading whitespace.
+            let in_trimmed: u64 = if e.offset >= PROBE_PREFIX.len() { e.offset - PROBE_PREFIX.len() } else { 0u64 }
+            fail EditError.Parse(err_at(b, start + in_trimmed, e.msg))
+        },
+    }
+    // Also ensure it is strictly ONE value with no trailing comment or extra statements.
+    let has_cr: bool = std.bytes.find_byte(trimmed, 0, trimmed.len, '\r') < trimmed.len
+    let norm: std.bytes.Bytes = if has_cr { normalize(trimmed) } else { std.bytes.Bytes.new() }
+    let nb: [u8] = if has_cr { norm.view_of() } else { trimmed }
+    // `nb` may be CRLF-normalized: map offsets back onto `trimmed`, then past the leading whitespace.
+    let p = Parser { at: 0, mode: .Check, spec }
+    try { let _ = parser_value(mut p, nb, 0)? } catch {
+        e => {
+            let off: u64 = if has_cr { raw_offset(trimmed, e.offset) } else { e.offset }
+            fail EditError.Parse(err_at(b, start + off, e.msg))
+        },
+    }
+    parser_skip_ws(mut p, nb)
+    if p.at != nb.len() {
+        let off: u64 = if has_cr { raw_offset(trimmed, p.at) } else { p.at }
+        fail EditError.Parse(err_at(b, start + off, "unexpected trailing content after TOML value"))
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len)
+    out.push_bytes(trimmed)
+    out
+}
+
+// ── Path / section matching helpers ─────────────────────────────────────────────────────────
+
+priv fn aot_total_count(doc: CstDoc, addr_prefix: [AddrPart], key: str) -> Option<u64> {
+    match find_aot_count_with_tail(doc.aot_counts.view_of(), doc.aot_slots, addr_prefix, key) {
+        .Some(ci) => .Some(doc.aot_counts[ci].count),
+        .None => .None,
+    }
+}
+
+/// Match a `PathSeg` against an array of length `len`, distinguishing explicit `[i]` vs dotted key.
+priv fn seg_as_array_index(seg: PathSeg, len: u64, path: str) -> u64 fails { EditError } {
+    match seg {
+        .Index(idx) => match resolve_array_index(idx, len) {
+            .Some(u) => u,
+            .None => fail EditError.Conflict { path: path.clone(), msg: "array index $idx out of bounds (length $len)" },
+        },
+        .Key(k) => match array_index(k) {
+            .Some(u) => if u < len { u } else {
+                fail EditError.Conflict { path: path.clone(), msg: "array index $u out of bounds (length $len)" }
+            },
+            .None => fail EditError.Conflict { path: path.clone(), msg: "cannot index array with non-integer key '$k'" },
+        },
+    }
+}
+
+/// Non-failing version for `--del` (misses return `.None` -> `NotFound`).
+priv fn try_seg_as_array_index(seg: PathSeg, len: u64) -> Option<u64> {
+    match seg {
+        .Index(idx) => resolve_array_index(idx, len),
+        .Key(k) => match array_index(k) {
+            .Some(u) => if u < len { .Some(u) } else { .None },
+            .None => .None,
+        },
+    }
+}
+
+/// Matches `addr` against leading segments of `segs`, returning the count of consumed segments.
+/// When `allow_short` is true, exhausting `segs` before `addr` ends returns `.Some(pi)`.
+priv fn addr_match_prefix(doc: CstDoc, addr: [AddrPart], segs: [PathSeg], allow_short: bool) -> Option<u64> {
+    let pi: u64 = 0u64
+    for ai in 0..addr.len {
+        if pi >= segs.len { return if allow_short { .Some(pi) } else { .None } }
+        let .Key(k) = segs[pi] else { return .None }
+        if k != addr[ai].key { return .None }
+        pi += 1
+        if addr[ai].aot_index is .Some(want_idx) {
+            if pi >= segs.len { return if allow_short { .Some(pi) } else { .None } }
+            let total: u64 = aot_total_count(doc, addr[0..ai], addr[ai].key) ?? 0u64
+            let .Some(got) = try_seg_as_array_index(segs[pi], total) else { return .None }
+            if got != want_idx { return .None }
+            pi += 1
+        }
+    }
+    .Some(pi)
+}
+
+/// How many leading `segs` match section `addr` completely (or `.None` if `addr` diverges).
+priv fn match_section_addr(doc: CstDoc, addr: [AddrPart], segs: [PathSeg]) -> Option<u64> {
+    addr_match_prefix(doc, addr, segs, false)
+}
+
+/// True if section `addr` equals OR lies strictly beneath `segs` (e.g. `[server.tls]` under `server`,
+/// or `[[items]]` / `[items.meta]` under `items` or `items[0]`).
+priv fn section_under_target(doc: CstDoc, addr: [AddrPart], segs: [PathSeg]) -> bool {
+    addr.len != 0 && match addr_match_prefix(doc, addr, segs, true) {
+        .Some(pi) => pi == segs.len,
+        .None => false,
+    }
+}
+
+priv fn keys_match_prefix(keys: [KeySegment], segs: [PathSeg]) -> bool {
+    if keys.len > segs.len { return false }
+    for i in 0..keys.len {
+        let .Key(name) = segs[i] else { return false }
+        if keys[i].name != name { return false }
+    }
+    true
+}
+
+priv fn segs_match_key_prefix(segs: [PathSeg], keys: [KeySegment]) -> bool {
+    if segs.len > keys.len { return false }
+    for i in 0..segs.len {
+        let .Key(name) = segs[i] else { return false }
+        if keys[i].name != name { return false }
+    }
+    true
+}
+
+// ── Line-level helpers for surgical edits ───────────────────────────────────────────────────
+
+/// Apply a sequence of comment-preserving edits to TOML bytes under `spec`.
+/// Single-op and trailing single-op replacements use the zero-CST fast path when eligible;
+/// multi-op batches parse the CST once, accumulate strictly separated splices into one pass,
+/// and re-validate once on flush, falling back to sequential replay on conflicts or validation errors
+/// so output bytes and error ordering stay identical to per-op execution.
+pub fn edit_bytes_with(bytes: [u8], ops: [EditOp], spec: Spec) -> std.bytes.Bytes fails { EditError } {
+    let has_cr: bool = try { check_bytes_with_cr(bytes, spec)? } catch { e => fail EditError.Parse(e) }
+    if !has_cr && ops.len() >= 1u64 {
+        if try_fast_replace_batch(bytes, ops, spec)? is .Some(fast) { return fast }
+    }
+    if ops.len() <= 1u64 {
+        return apply_sequential(bytes, ops, spec, has_cr)?
+    }
+    let has_owned: bool = false
+    let owned = std.bytes.Bytes.new()
+    let batch = edit_batch_new()
+    let doc_opt: Option<CstDoc> = .None
+    let batch_start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = ops.len()
+    while i < n {
+        let has_pending: bool = batch.splices.len() > 0u64
+        if doc_opt is .None {
+            if !has_pending && i + 1u64 == n {
+                let step: OpStep = if has_owned {
+                    apply_single_op_immediate(owned.view_of(), ops[i], spec, has_cr)?
+                } else {
+                    apply_single_op_immediate(bytes, ops[i], spec, has_cr)?
+                }
+                if step is .Applied(next) {
+                    let _ = try { check_bytes_with_cr(next.view_of(), spec)? } catch { e => fail EditError.Parse(e) }
+                    return next
+                }
+                break
+            }
+            let parsed: CstDoc = if has_owned {
+                try { parse_cst_bytes_validated(owned.view_of(), spec, true, has_cr)? } catch { e => fail EditError.Parse(e) }
+            } else {
+                try { parse_cst_bytes_validated(bytes, spec, true, has_cr)? } catch { e => fail EditError.Parse(e) }
+            }
+            doc_opt = .Some(move parsed)
+        }
+        let mode: ApplyMode = if has_pending {
+            .Batch
+        } else if i + 1u64 < n {
+            .BatchFresh
+        } else {
+            .Immediate
+        }
+        let outcome: BatchAction = match doc_opt {
+            .Some(doc) => if has_owned {
+                plan_and_enqueue(owned.view_of(), doc, mut batch, has_cr, ops[i], spec, mode)?
+            } else {
+                plan_and_enqueue(bytes, doc, mut batch, has_cr, ops[i], spec, mode)?
+            },
+            .None => .FlushAndRetry,
+        }
+        match outcome {
+            .Enqueued => {
+                if !has_pending && batch.splices.len() == 0u64 { batch_start = i + 1u64 }
+                i += 1u64
+            },
+            .Applied(next) => {
+                has_cr = try { check_bytes_with_cr(next.view_of(), spec)? } catch { e => fail EditError.Parse(e) }
+                owned = move next
+                has_owned = true
+                doc_opt = .None
+                batch_start = i + 1u64
+                i += 1u64
+            },
+            .FlushAndRetry => {
+                let flushed: FlushResult = if has_owned {
+                    flush_or_replay(owned.view_of(), mut batch, ops[batch_start..n], spec, has_cr)?
+                } else {
+                    flush_or_replay(bytes, mut batch, ops[batch_start..n], spec, has_cr)?
+                }
+                match flushed {
+                    .Ready { bytes: next, has_cr: next_cr } => {
+                        has_cr = next_cr
+                        owned = move next
+                        has_owned = true
+                        edit_batch_clear(mut batch)
+                        doc_opt = .None
+                        batch_start = i
+                    },
+                    .Replayed(replayed) => return replayed,
+                }
+            },
+        }
+    }
+    if batch.splices.len() > 0u64 {
+        let flushed: FlushResult = if has_owned {
+            flush_or_replay(owned.view_of(), mut batch, ops[batch_start..n], spec, has_cr)?
+        } else {
+            flush_or_replay(bytes, mut batch, ops[batch_start..n], spec, has_cr)?
+        }
+        return match flushed {
+            .Ready { bytes: next, .. } => next,
+            .Replayed(replayed) => replayed,
+        }
+    }
+    if has_owned { return owned }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    out.push_bytes(bytes)
+    out
+}
+
+/// Apply a sequence of comment-preserving edits to a TOML string under `spec`.
+pub fn edit_with(text: str, ops: [EditOp], spec: Spec) -> str fails { EditError } {
+    let out: std.bytes.Bytes = edit_bytes_with(text, ops, spec)?
+    try { decode_bytes_owned(move out)? } catch { e => fail EditError.Parse(e) }
+}
+
+/// Apply a sequence of comment-preserving edits under TOML 1.1.
+pub fn edit(text: str, ops: [EditOp]) -> str fails { EditError } {
+    edit_with(text, ops, .V1_1)?
+}
+
+/// Set `path` to TOML value literal `raw_value` under `spec`, preserving comments and formatting.
+pub fn set_value_with(text: str, path: str, raw_value: str, spec: Spec) -> str fails { EditError } {
+    let ops: Vec<EditOp> = [.Set { path: path.clone(), raw_value: raw_value.clone(), as_string: false }]
+    edit_with(text, ops.view_of(), spec)?
+}
+
+/// Set `path` to TOML value literal `raw_value` under TOML 1.1.
+pub fn set_value(text: str, path: str, raw_value: str) -> str fails { EditError } {
+    set_value_with(text, path, raw_value, .V1_1)?
+}
+
+/// Set `path` to raw string `text_val` (automatically TOML-quoted) under `spec`.
+pub fn set_string_with(text: str, path: str, text_val: str, spec: Spec) -> str fails { EditError } {
+    let ops: Vec<EditOp> = [.Set { path: path.clone(), raw_value: text_val.clone(), as_string: true }]
+    edit_with(text, ops.view_of(), spec)?
+}
+
+/// Delete `path` under `spec`, preserving comments on other entries.
+pub fn delete_path_with(text: str, path: str, if_exists: bool, spec: Spec) -> str fails { EditError } {
+    let ops: Vec<EditOp> = [.Del { path: path.clone(), if_exists }]
+    edit_with(text, ops.view_of(), spec)?
+}
+
+/// Delete `path` under TOML 1.1 (fails with `EditError.NotFound` if missing).
+pub fn delete_path(text: str, path: str) -> str fails { EditError } {
+    delete_path_with(text, path, false, .V1_1)?
+}
+
+/// Split a `PATH=VALUE` CLI assignment using the TOML path parser so quoted keys containing `=`
+/// (such as `"a=b"=1`) are split at the exact assignment `=` after the path.
+pub fn split_assignment_with(expr: str, spec: Spec) -> (str, str) fails { Error } {
+    let p = Parser { spec }
+    let bytes: [u8] = expr
+    let path_end: u64 = 0u64
+    let seg_count: u64 = 0u64
+    loop {
+        parser_skip_ws(mut p, expr)
+        if p.at + 1 < bytes.len && bytes[p.at] == '+' && is_digit(bytes[p.at + 1]) {
+            p.at += 1
+            while p.at < bytes.len && is_digit(bytes[p.at]) { p.at += 1 }
+        } else {
+            let _ = parser_key_part(mut p, expr)?
+        }
+        seg_count += 1u64
+        if seg_count > MAX_DEPTH + 1 { fail parser_bad(p, expr, "path is too deep") }
+        path_end = p.at
+        loop {
+            parser_skip_ws(mut p, expr)
+            if p.at < bytes.len && bytes[p.at] == '[' {
+                let _ = parse_bracket_index(mut p, expr)?
+                seg_count += 1u64
+                if seg_count > MAX_DEPTH + 1 { fail parser_bad(p, expr, "path is too deep") }
+                path_end = p.at
+                continue
+            }
+            break
+        }
+        if p.at < bytes.len && bytes[p.at] == '.' {
+            p.at += 1
+            continue
+        }
+        break
+    }
+    if p.at >= bytes.len || bytes[p.at] != '=' {
+        fail parser_bad(p, expr, "expected '=' between path and value (PATH=VALUE)")
+    }
+    let path_str: str = expr[0..path_end].clone()
+    let val_str: str = expr[p.at + 1..bytes.len].clone()
+    (path_str, val_str)
+}

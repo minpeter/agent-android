@@ -1,0 +1,492 @@
+/// PCRE AST and parser helpers (brace quantifiers, captures, `PcreAst`, `PcreRefCheck`,
+/// `\Q..\E` quoting, backslash escapes, and backreference validation) for `pkg/regex/pcre.blood`.
+namespace regex
+
+/// Whether `text[at..]` has PCRE2 `{m}`, `{m,}`, `{m,n}`, or `{,n}` quantifier syntax.
+priv fn pcre_is_brace_quant_syntax(text: str, at: u64) -> bool {
+    let k: u64 = at + 1
+    let d0: u64 = k
+    while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 }
+    let has_min: bool = k > d0
+    let has_comma: bool = false
+    let has_max: bool = false
+    if k < text.len && text.byte(k) == ',' {
+        has_comma = true
+        k += 1
+        let m0: u64 = k
+        while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 }
+        has_max = k > m0
+    }
+    k < text.len && text.byte(k) == '}' && (has_min || (has_comma && has_max))
+}
+
+/// Parse a PCRE2 `{m}`, `{m,}`, `{m,n}`, or `{,n}` quantifier already checked by `pcre_is_brace_quant_syntax`.
+priv fn pcre_parse_bounds(mut p: Parser, mut min: u64, mut max: u64) fails { Refused } {
+    let from: u64 = p.at
+    p.at += 1
+    let low: u64 = p.at
+    let m: u64 = pat_decimal(mut p)?
+    let has_min: bool = p.at > low
+    if has_min && m > PCRE_MAX_REPEAT {
+        fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+    }
+    if pat_peek(mut p) == '}' {
+        min = m
+        max = m
+        p.at += 1
+    } else {
+        p.at += 1
+        min = if has_min { m } else { 0 }
+        max = std.u64.MAX
+        if pat_peek(mut p) != '}' {
+            max = pat_decimal(mut p)?
+            if max > PCRE_MAX_REPEAT {
+                fail Refused { from, to: p.at + 1, why: "number too big in {} quantifier" }
+            }
+        }
+        p.at += 1
+        if max < min {
+            fail Refused { from, to: p.at, why: "a repetition bound ends before it starts" }
+        }
+    }
+}
+
+/// Skip `(?x)` whitespace/comments and empty `\Q\E` / stray `\E` markers before a quantifier.
+priv fn pcre_skip_ws_and_empty_quotes(mut p: Parser) {
+    loop {
+        pat_skip_ws(mut p)
+        if p.at + 1 < p.text.len && p.text.byte(p.at) == '\\' {
+            let nb: u8 = p.text.byte(p.at + 1)
+            if nb == 'E' {
+                p.at += 2
+                continue
+            }
+            if nb == 'Q' && p.at + 3 < p.text.len && p.text.byte(p.at + 2) == '\\' && p.text.byte(p.at + 3) == 'E' {
+                p.at += 4
+                continue
+            }
+            if nb == 'Q' && p.at + 2 == p.text.len {
+                p.at += 2
+                continue
+            }
+        }
+        break
+    }
+}
+
+/// Reserve or reuse a 1-based capture slot in PCRE mode (handling `(?|...)` branch resets).
+priv fn pcre_alloc_capture(mut p: Parser, mut ast: PcreAst, open: u64, move name: str) -> u32 fails { Refused } {
+    if p.captures >= pat_max_captures(p.budget) {
+        fail Refused { from: open, to: open + 1, why: "too many capture groups" }
+    }
+    let slot0: u64 = p.captures
+    p.captures += 1
+    let idx: u32 = p.captures.to_u32()
+    if name.len > 0 {
+        match ast.cap_alias_map.get_cloned(name) {
+            .Some(prev_idx) => {
+                if prev_idx != idx {
+                    fail Refused { from: open, to: p.at, why: "duplicate capture group name" }
+                }
+            },
+            .None => {
+                ast.cap_alias_map.insert(name.clone(), idx)
+                ast.cap_aliases.push(PcreCapAlias { name: name.clone(), idx })
+            },
+        }
+    }
+    if slot0 < p.capture_names.len() {
+        if name.len > 0 && p.capture_names.get(slot0).len == 0 {
+            p.capture_names.set(slot0, move name)
+        }
+    } else {
+        p.capture_names.push(move name)
+    }
+    if slot0 >= ast.group_bodies.len() {
+        ast.group_bodies.push(.None)
+    }
+    idx
+}
+
+/// Deferred backreference check resolved after all capture groups are parsed.
+priv struct PcreRefCheck {
+    priv node: u64,
+    priv idx: u32,
+    priv name: str,
+    priv from: u64,
+    priv to: u64,
+}
+
+/// The shared Part arena plus PCRE-only reference, capture and lookbehind metadata.
+/// The parser transfers its arena here before resolving references and lowering.
+priv struct PcreAst {
+    priv nodes: buf<Part>,
+    priv refs: Vec<PcreRefCheck>,
+    priv cap_aliases: Vec<PcreCapAlias>,
+    priv cap_alias_map: Map<str, u32>,
+    priv group_bodies: Vec<Option<u64>>,
+    priv look_top_alts: Vec<u64>,
+    priv look_top_alt_set: std.Set<u64>,
+    /// `\X` nodes parsed inside a `(?-u)` scope, which read raw bytes rather than UTF-8
+    /// clusters; a later `(?u)` in the same pattern must not turn them back.
+    priv raw_graphemes: Vec<u64>,
+    priv raw_grapheme_set: std.Set<u64>,
+    priv has_icase_u_backref: bool,
+    priv has_reset_start: bool,
+    priv has_start_search: bool,
+}
+
+priv fn pcre_ast_new() -> PcreAst {
+    PcreAst {
+        nodes: std.buf.new<Part>(),
+        refs: Vec.new(),
+        cap_aliases: Vec.new(),
+        cap_alias_map: Map.new(),
+        group_bodies: Vec.new(),
+        look_top_alts: Vec.new(),
+        look_top_alt_set: std.Set.new(),
+        raw_graphemes: Vec.new(),
+        raw_grapheme_set: std.Set.new(),
+        has_icase_u_backref: false,
+        has_reset_start: false,
+        has_start_search: false,
+    }
+}
+
+priv fn pcre_is_look_top_alt(ast: PcreAst, node_id: u64) -> bool {
+    if ast.look_top_alt_set.len() > 0u64 {
+        return ast.look_top_alt_set.contains(node_id)
+    }
+    for i in 0..ast.look_top_alts.len() {
+        if ast.look_top_alts[i] == node_id { return true }
+    }
+    false
+}
+
+/// Whether the `\X` at `node_id` was parsed inside a `(?-u)` scope, so it steps one raw byte
+/// (except a CR LF pair) instead of one UAX #29 cluster.
+priv fn pcre_is_raw_grapheme(ast: PcreAst, node_id: u64) -> bool {
+    if ast.raw_grapheme_set.len() > 0u64 {
+        return ast.raw_grapheme_set.contains(node_id)
+    }
+    for i in 0..ast.raw_graphemes.len() {
+        if ast.raw_graphemes[i] == node_id { return true }
+    }
+    false
+}
+
+/// Branch resets can assign more than one body to a slot. Width analysis must see every arm.
+priv fn pcre_record_body(mut p: Parser, mut ast: PcreAst, slot: u64, body: u64) fails { Refused } {
+    if ast.group_bodies[slot] is .Some(prev) {
+        let kids = std.buf.one<u64>(prev)
+        kids.push(body)
+        ast.group_bodies[slot] = .Some(pat_checked_part(mut p, Part.Choice(kids), p.at)?)
+    } else {
+        ast.group_bodies[slot] = .Some(body)
+    }
+}
+
+/// Only the last quoted scalar can take a trailing quantifier.
+priv fn pcre_quote(mut p: Parser, u: Unicode, mut frame: Frame) fails { Refused } {
+    let qb = p.text.byte(p.at + 1)
+    p.at = p.at + 2
+    if qb == 'E' { return }
+    let last: Option<u64> = .None
+    while p.at < p.text.len {
+        if p.text.byte(p.at) == '\\' && p.at + 1 < p.text.len && p.text.byte(p.at + 1) == 'E' {
+            p.at = p.at + 2
+            break
+        }
+        if last is .Some(prev) { pat_push_item(mut frame, prev) }
+        let from = p.at
+        let c = p.text.scalar_at(from).to_u64()
+        p.at = p.at + std.text.scalar_len(p.text.byte(from))
+        let s = pat_folded(mut p, pat_one(c), u)?
+        last = .Some(pat_symbol(mut p, move s, from)?)
+    }
+    if last is .Some(id) {
+        let part = pat_quantified(mut p, id, 0, mut frame.repeat_depth)?
+        pat_push_item(mut frame, part)
+    }
+}
+
+priv fn pcre_in_lookaround(stack: buf<Frame>, cur_kind: FrameKind) -> bool {
+    if cur_kind is .Look { .. } { return true }
+    for i in 0..stack.len() {
+        if stack.get(i).kind is .Look { .. } { return true }
+    }
+    false
+}
+
+/// Refuse one more group open when it would nest past `PCRE_MAX_DEPTH` (249 opens succeed, 250 refused).
+priv fn pcre_check_nest(stack_len: u64, open: u64) fails { Refused } {
+    if stack_len + 1 >= PCRE_MAX_DEPTH {
+        fail Refused { from: open, to: open + 1, why: "parentheses are too deeply nested" }
+    }
+}
+
+/// Emit a `Backref` node for group `idx` (a named group when `name` is non-empty) and register the
+/// reference check that resolves the name and rejects a number past the pattern's capture count.
+priv fn pcre_push_ref(
+    mut p: Parser,
+    mut ast: PcreAst,
+    idx: u32,
+    move name: str,
+    from: u64,
+) -> u64 fails { Refused } {
+    let fl = p.flags
+    let to = p.at
+    if fl.icase && fl.unicode { ast.has_icase_u_backref = true }
+    let nid: u64 = pat_checked_part(mut p, Part.Backref { idx, icase: fl.icase, unicode: fl.unicode }, from)?
+    ast.refs.push(PcreRefCheck { node: nid, idx, name: move name, from, to })
+    nid
+}
+
+/// The one-symbol part an octal escape names: the raw byte `0x80..=0xFF` in `(?-u)` byte mode
+/// (its `PAT_RAW_BASE` virtual code), else the scalar it spells. A value past `0xFF` under
+/// `(?-u)` is refused exactly as `\1`..`\9` refuse one, so `\400` cannot become U+0100 there.
+priv fn pcre_octal_part(mut p: Parser, u: Unicode, v: u64, from: u64) -> u64 fails { Refused } {
+    if !p.flags.unicode && v > 0xFF {
+        fail Refused { from, to: p.at, why: "octal escape value is greater than 0xFF" }
+    }
+    let c: u64 = if pat_runtime_bytes(p) && v >= 128 { PAT_RAW_BASE + (v - 128) } else { v }
+    let s: Set = pat_folded(mut p, pat_one(c), u)?
+    let sid: u64 = pat_set(mut p, move s)?
+    return pat_checked_part(mut p, Part.Sym { set: sid }, from)?
+}
+
+/// Parse `\A`, `\z`, `\Z`, `\b`, `\B`, backreferences (`\1..\9`, `\10`..`\99`, `\g<..>`,
+/// `\g{..}`, `\g'..'`, `\k<name>`), octal escapes (`\0dd`, `\ddd`), or delegate to `pat_escape`.
+priv fn pcre_parse_backslash(
+    mut p: Parser,
+    u: Unicode,
+    mut ast: PcreAst,
+    from: u64,
+    in_look: bool,
+) -> u64 fails { Refused } {
+    if p.at + 1 < p.text.len {
+        let nb: u8 = p.text.byte(p.at + 1)
+        if nb == 'A' {
+            p.at += 2
+            return pat_checked_part(mut p, Part.AtStart, from)?
+        }
+        if nb == 'z' {
+            p.at += 2
+            return pat_checked_part(mut p, Part.AtEnd, from)?
+        }
+        if nb == 'Z' {
+            p.at += 2
+            return pat_checked_part(mut p, Part.EndTextOptNl { crlf: p.flags.crlf }, from)?
+        }
+        if nb == 'G' {
+            p.at += 2
+            ast.has_start_search = true
+            return pat_checked_part(mut p, Part.StartSearch, from)?
+        }
+        if nb == 'X' {
+            p.at += 2
+            // `\X` reads raw bytes exactly where its own `(?-u)` scope holds, so record that
+            // mode on the node: the flags at lowering time belong to the end of the pattern.
+            let nid: u64 = pat_checked_part(mut p, Part.Grapheme, from)?
+            if !p.flags.unicode {
+                ast.raw_graphemes.push(nid)
+                if ast.raw_grapheme_set.len() > 0u64 {
+                    let _ = ast.raw_grapheme_set.insert(nid)
+                } else if ast.raw_graphemes.len() > 16u64 {
+                    for g in 0..ast.raw_graphemes.len() { let _ = ast.raw_grapheme_set.insert(ast.raw_graphemes[g]) }
+                }
+            }
+            return nid
+        }
+        if nb == 'R' {
+            p.at += 2
+            let cr_id: u64 = pat_set(mut p, pat_one(13))?
+            let lf_id: u64 = pat_set(mut p, pat_one(10))?
+            let vs_id: u64 = pat_set(mut p, pat_pcre_vspace(p.flags.unicode))?
+            let cr_n: u64 = pat_checked_part(mut p, Part.Sym { set: cr_id }, from)?
+            let lf_n: u64 = pat_checked_part(mut p, Part.Sym { set: lf_id }, from)?
+            let seq_k = std.buf.new<u64>()
+            seq_k.push(cr_n)
+            seq_k.push(lf_n)
+            let crlf_n: u64 = pat_checked_part(mut p, Part.Series { kids: move seq_k }, from)?
+            let vs_n: u64 = pat_checked_part(mut p, Part.Sym { set: vs_id }, from)?
+            let alt_k = std.buf.new<u64>()
+            alt_k.push(crlf_n)
+            alt_k.push(vs_n)
+            let alt_n: u64 = pat_checked_part(mut p, Part.Choice { kids: move alt_k }, from)?
+            return pat_checked_part(mut p, Part.Atomic { body: alt_n }, from)?
+        }
+        if nb == 'K' {
+            if in_look {
+                fail Refused { from, to: p.at + 2, why: "\\K is not allowed in lookarounds" }
+            }
+            p.at += 2
+            ast.has_reset_start = true
+            return pat_checked_part(mut p, Part.ResetStart, from)?
+        }
+        if nb == 'b' || nb == 'B' {
+            p.at += 2
+            let ws: Set = pat_word(mut p, u)?
+            let sid: u64 = pat_set(mut p, move ws)?
+            let kind: WordBoundKind = if nb == 'B' { .NotBoundary } else { .Boundary }
+            return pat_checked_part(mut p, Part.WordBound { set: sid, kind }, from)?
+        }
+        if nb == '0' {
+            // `\0`, `\0d`, `\0dd`: a NUL followed by at most two octal digits (`\0123` is `\012` + `3`).
+            let (next, v) = pcre_octal(p.text, p.at + 1)
+            p.at = next
+            return pcre_octal_part(mut p, u, v, from)?
+        }
+        if nb >= '1' && nb <= '9' {
+            // PCRE2 reads every following digit as one decimal number. It is a backreference when it is
+            // `\1`..`\9`, when its first digit is `8`/`9`, or when that many groups are already open;
+            // otherwise the escape is octal and takes at most three digits (`\123456789` is `\123` + `456789`).
+            let k: u64 = p.at + 1
+            let n: u64 = 0
+            let over: bool = false
+            while k < p.text.len && p.text.byte(k) >= '0' && p.text.byte(k) <= '9' {
+                let d: u64 = (p.text.byte(k) - '0').to_u64()
+                if n > 65535 || n * 10 + d > 65535 { over = true } else { n = n * 10 + d }
+                k += 1
+            }
+            if n < 10 || nb >= '8' || (!over && n <= p.captures) {
+                if over {
+                    fail Refused { from, to: k, why: "subpattern number is too big" }
+                }
+                p.at = k
+                return pcre_push_ref(mut p, mut ast, n.to_u32(), "", from)?
+            }
+            let (next, v) = pcre_octal(p.text, p.at + 1)
+            p.at = next
+            return pcre_octal_part(mut p, u, v, from)?
+        }
+        if nb == 'g' && p.at + 2 < p.text.len {
+            // `\g` backreferences: `\g10`, `\g{10}`, `\g-1`, `\g{-1}`, `\g+1`, `\g{+1}`,
+            // `\g{name}`. `\g<...>` and `\g'...'` are PCRE2 subroutine calls, not backreferences,
+            // so refuse them explicitly rather than miscompiling them as backreferences.
+            let g0: u8 = p.text.byte(p.at + 2)
+            if g0 == '<' || g0 == '\'' {
+                fail Refused { from, to: p.at + 3, why: "subroutine calls (`\\g<...>` / `\\g'...'`) are not supported" }
+            }
+            if (g0 >= '0' && g0 <= '9') || g0 == '+' || g0 == '-' || g0 == '{' {
+                p.at += 2
+                let gb: u8 = p.text.byte(p.at)
+                let delim: u8 = 0u8
+                if gb == '{' {
+                    delim = gb
+                    p.at += 1
+                }
+                let close: u8 = if delim == '{' { '}' } else { 0u8 }
+                let signed: bool = false
+                let neg: bool = false
+                let digits: bool = false
+                if p.at < p.text.len {
+                    let sb: u8 = p.text.byte(p.at)
+                    if sb == '+' || sb == '-' {
+                        signed = true
+                        neg = sb == '-'
+                        p.at += 1
+                    } else if sb >= '0' && sb <= '9' {
+                        digits = true
+                    }
+                }
+                if digits || signed {
+                    let num_at: u64 = p.at
+                    let num: u64 = 0
+                    let over: bool = false
+                    while p.at < p.text.len && p.text.byte(p.at) >= '0' && p.text.byte(p.at) <= '9' {
+                        let d: u64 = (p.text.byte(p.at) - '0').to_u64()
+                        if num > 65535 || num * 10 + d > 65535 { over = true } else { num = num * 10 + d }
+                        p.at += 1
+                    }
+                    if p.at == num_at {
+                        fail Refused { from, to: p.at, why: "a `\\g` backreference needs a group number or name" }
+                    }
+                    if over {
+                        fail Refused { from, to: p.at, why: "subpattern number is too big" }
+                    }
+                    if delim != 0u8 {
+                        if pat_peek(mut p) != close {
+                            fail Refused { from, to: p.at, why: "a `\\g` backreference needs a closing delimiter" }
+                        }
+                        p.at += 1
+                    }
+                    if num == 0 {
+                        fail Refused { from, to: p.at, why: "a `\\g` backreference needs a nonzero group number" }
+                    }
+                    let idx: u64 = num
+                    if signed {
+                        if neg {
+                            if num > p.captures {
+                                fail Refused { from, to: p.at, why: "backreference to non-existent capture group" }
+                            }
+                            idx = p.captures + 1 - num
+                        } else {
+                            idx = p.captures + num
+                        }
+                    }
+                    if idx == 0 || idx > 65535 {
+                        fail Refused { from, to: p.at, why: "a `\\g` backreference needs a nonzero group number" }
+                    }
+                    return pcre_push_ref(mut p, mut ast, idx.to_u32(), "", from)?
+                }
+                if delim == 0u8 {
+                    fail Refused { from, to: p.at, why: "a `\\g` backreference needs a group number or name" }
+                }
+                let nstart: u64 = p.at
+                while pat_peek(mut p) != close && pat_peek(mut p) != PAT_END { p.at += 1 }
+                if pat_peek(mut p) != close || p.at == nstart {
+                    fail Refused { from, to: p.at, why: "a `\\g` backreference needs a group number or name" }
+                }
+                let name: str = p.text[nstart..p.at].clone()
+                p.at += 1
+                return pcre_push_ref(mut p, mut ast, 0u32, move name, from)?
+            }
+        }
+        if nb == 'k' && p.at + 2 < p.text.len {
+            let delim: u8 = p.text.byte(p.at + 2)
+            if delim == '<' || delim == '\'' || delim == '{' {
+                let close: u8 = if delim == '<' { '>' } else if delim == '{' { '}' } else { '\'' }
+                p.at += 3
+                let nstart: u64 = p.at
+                while pat_peek(mut p) != close && pat_peek(mut p) != PAT_END { p.at += 1 }
+                if pat_peek(mut p) != close || p.at == nstart {
+                    fail Refused { from, to: p.at, why: "named backreference needs `\\k<name>` or `\\k'name'`" }
+                }
+                let name: str = p.text[nstart..p.at].clone()
+                p.at += 1
+                return pcre_push_ref(mut p, mut ast, 0, move name, from)?
+            }
+        }
+    }
+    let item: ClassItem = pat_escape(mut p, u, true)?
+    pat_symbol(mut p, move item.set, from)?
+}
+
+/// Resolve named backreferences and reject references to non-existent capture groups.
+priv fn pcre_validate_refs(p: Parser, mut ast: PcreAst) fails { Refused } {
+    for i in 0..ast.refs.len() {
+        let from: u64 = ast.refs[i].from
+        let to: u64 = ast.refs[i].to
+        let node_id: u64 = ast.refs[i].node
+        let idx: u64 = ast.refs[i].idx.to_u64()
+        if idx == 0 {
+            let found: u64 = match ast.cap_alias_map.get_cloned(ast.refs[i].name) {
+                .Some(v) => v.to_u64(),
+                .None => 0u64,
+            }
+            if found == 0 {
+                fail Refused { from, to, why: "backreference to unknown capture group name" }
+            }
+            idx = found
+            match ast.nodes.get(node_id) {
+                .Backref { icase, unicode, .. } => {
+                    ast.nodes.set(node_id, Part.Backref { idx: idx.to_u32(), icase, unicode })
+                },
+                _ => (),
+            }
+        } else if idx > p.captures {
+            fail Refused { from, to, why: "backreference to non-existent capture group" }
+        }
+    }
+}

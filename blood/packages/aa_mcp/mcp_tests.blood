@@ -1,0 +1,732 @@
+/// Comprehensive unit and live integration tests for `aa_mcp`.
+namespace aa_mcp;
+
+priv fn assert_single_line_json(s: str) {
+    assert !s.contains("\n")
+    assert !s.contains("\r")
+    let doc_ok = try {
+        let _ = std.json.Doc.parse(s)?
+        true
+    } catch {
+        _ => false,
+    }
+    assert doc_ok
+}
+
+priv fn make_test_server(allow_control: bool, rt: str, daemon_ep: Option<str>) -> McpServer {
+    let client = aa_core.AndroidClient.mock(allow_control, false, false, .None, rt)
+    McpServer.new(
+        move client,
+        "android_",
+        .Full,
+        .StrictMcp,
+        [],
+        daemon_ep,
+        .Auto,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. Tool catalog & schema profile parity (tests 1-5)
+// ---------------------------------------------------------------------------
+
+test "01 full catalog has exact 41 tools and excludes operator-only tools" {
+    let tools = build_tool_catalog("android_", .Full, .StrictMcp, [])
+    assert tools.len() == 41u64
+    let violations = validate_catalog(tools.view_of(), .StrictMcp)
+    assert violations.is_empty()
+
+    let ro_count: u64 = 0u64
+    for t in tools {
+        assert t.name.starts_with("android_")
+        assert t.suffix != "resume"
+        assert t.suffix != "estop_clear"
+        assert t.suffix != "quarantine_clear"
+        assert_single_line_json(t.to_json_str())
+        if t.annotations.read_only_hint {
+            ro_count += 1u64
+        }
+    }
+    assert ro_count == 21u64
+}
+
+test "02 compact catalog has exact 5 tools" {
+    let tools = build_tool_catalog("android_", .Compact, .StrictMcp, [])
+    assert tools.len() == 5u64
+    assert tools[0].suffix == "status"
+    assert tools[1].suffix == "observe"
+    assert tools[2].suffix == "act"
+    assert tools[3].suffix == "wait"
+    assert tools[4].suffix == "script"
+    assert validate_catalog(tools.view_of(), .StrictMcp).is_empty()
+}
+
+test "03 all 6 schema profiles parse roundtrip and pass validate_catalog" {
+    let profiles: [SchemaProfile; 6] = [
+        .StrictMcp,
+        .OpenAi,
+        .Anthropic,
+        .Gemini,
+        .DeepSeek,
+        .OpenApi,
+    ]
+    for p in profiles {
+        let name = p.as_str()
+        assert SchemaProfile.parse(name) == .Some(p)
+        let catalog = build_tool_catalog("android_", .Full, p, [])
+        assert catalog.len() == 41u64
+        let v = validate_catalog(catalog.view_of(), p)
+        assert v.is_empty()
+    }
+    assert SchemaProfile.parse("claude") == .Some(.Anthropic)
+    assert SchemaProfile.parse("unknown-profile").is_none()
+    assert ToolProfile.parse("full") == .Some(.Full)
+    assert ToolProfile.parse("COMPACT") == .Some(.Compact)
+    assert ToolProfile.parse("nope").is_none()
+}
+
+test "04 tool filter and required fields match Rust schemas" {
+    let filtered = build_tool_catalog("phone_", .Full, .StrictMcp, ["push", "phone_act", "eval"])
+    assert filtered.len() == 3u64
+    assert filtered[0].name == "phone_push"
+    assert filtered[0].input_schema_json.contains("\"required\":[\"local_path\",\"remote_path\"]")
+    assert filtered[1].name == "phone_act"
+    assert filtered[1].input_schema_json.contains("\"required\":[\"action\"]")
+    assert filtered[2].name == "phone_eval"
+    assert filtered[2].input_schema_json.contains("\"required\":[\"spec\"]")
+
+    let full = build_tool_catalog("android_", .Full, .StrictMcp, [])
+    let rendered = render_print_tools_json(full.view_of(), .StrictMcp, .Full)
+    assert_single_line_json(rendered)
+    assert rendered.contains("\"ok\":true")
+    assert rendered.contains("\"tool_count\":41")
+    assert rendered.contains("\"schema_profile\":\"strict_mcp\"")
+    assert rendered.contains("\"tool_profile\":\"full\"")
+}
+
+test "05 validate_catalog flags forbidden operator-only tool injection" {
+    let bad: Vec<McpToolDefinition> = [
+        McpToolDefinition {
+            suffix: "resume",
+            name: "android_resume",
+            title: "Resume",
+            description: "Forbidden tool",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+            annotations: McpToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+    ]
+    let v = validate_catalog(bad.view_of(), .StrictMcp)
+    assert !v.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Protocol negotiation & MCP lifecycle (tests 6-9)
+// ---------------------------------------------------------------------------
+
+test "06 protocol version negotiation echoes supported versions and defaults to 2025-11-25" {
+    assert negotiate_protocol_version(.Some("2025-11-25")) == "2025-11-25"
+    assert negotiate_protocol_version(.Some("2025-06-18")) == "2025-06-18"
+    assert negotiate_protocol_version(.Some("2025-03-26")) == "2025-03-26"
+    assert negotiate_protocol_version(.Some("2024-11-05")) == "2024-11-05"
+    assert negotiate_protocol_version(.Some("1999-01-01")) == "2025-11-25"
+    assert negotiate_protocol_version(.None) == "2025-11-25"
+}
+
+test "07 initialize notifications/initialized ping and tools/list compact single-line" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-init-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        let .Some(init_resp) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(init_resp)
+        assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_resp.contains("\"agent-android-mcp\"")
+        assert !srv.initialized
+
+        let note_resp = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert note_resp.is_none()
+        assert srv.initialized
+
+        let cancel_resp = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}")
+        assert cancel_resp.is_none()
+
+        let .Some(ping_resp) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(ping_resp)
+        assert ping_resp.contains("\"id\":\"p1\"")
+        assert ping_resp.contains("\"result\":{}")
+
+        let .Some(list_resp) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(list_resp)
+        assert list_resp.contains("\"android_status\"")
+        assert list_resp.contains("\"android_canvas\"")
+        assert !list_resp.contains("\"android_resume\"")
+        assert !list_resp.contains("\"android_estop_clear\"")
+        assert !list_resp.contains("\"android_quarantine_clear\"")
+    }
+}
+
+test "08 resources/list and resources/read return live-mirror MCP app" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-res-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        let .Some(res_list) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"resources/list\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(res_list)
+        assert res_list.contains(LIVE_MIRROR_RESOURCE_URI)
+        assert res_list.contains(MCP_APP_MIME_TYPE)
+
+        let .Some(res_read) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://agent-android/live-mirror\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(res_read)
+        assert res_read.contains("PRIVACY CURTAIN ACTIVE")
+        assert res_read.contains("Content-Security-Policy")
+        assert !res_read.contains("http://")
+        assert !res_read.contains("https://")
+
+        let .Some(res_bad) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://other\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(res_bad)
+        assert res_bad.contains("\"error\"")
+    }
+}
+
+test "09 invalid json and unknown method return JSON-RPC errors" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-err-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        let .Some(parse_err) = srv.handle_json_line("{not valid json") else { assert false; return }
+        assert_single_line_json(parse_err)
+        assert parse_err.contains("-32700")
+
+        let .Some(meth_err) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/op\"}") else { assert false; return }
+        assert_single_line_json(meth_err)
+        assert meth_err.contains("-32601")
+
+        assert srv.handle_json_line("   ").is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tool calls: status, observe, act policy, script, operator-only, push/pull (tests 10-17)
+// ---------------------------------------------------------------------------
+
+test "10 tools/call android_status and android_observe succeed read-only" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-obs-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        let .Some(st) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_status\",\"arguments\":{}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(st)
+        assert st.contains("\"isError\":false")
+        assert st.contains("mock-emulator-5554")
+
+        let .Some(obs) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_observe\",\"arguments\":{\"include_som\":true,\"privacy_redact\":true}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(obs)
+        assert obs.contains("\"isError\":false")
+        assert obs.contains("[EMAIL]")
+        assert !obs.contains("support@example.com")
+    }
+}
+
+test "11 tools/call android_act refused when read-only and allowed when control enabled" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-act-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let ro = make_test_server(false, tmp.path(), .None)
+        let .Some(refused) = ro.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_act\",\"arguments\":{\"action\":\"tap\",\"selector\":\"Wi-Fi\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(refused)
+        assert refused.contains("\"isError\":true")
+        assert refused.contains("CONTROL_DISABLED")
+
+        let rw = make_test_server(true, tmp.path(), .None)
+        let _ = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_observe\",\"arguments\":{}}}")
+        let .Some(ok) = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_act\",\"arguments\":{\"action\":\"tap\",\"ref\":\"@e4\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ok)
+        assert ok.contains("\"isError\":false")
+        assert ok.contains("wifi")
+    }
+}
+
+test "12 tools/call android_script rejects async function and Promise with SCRIPT_ASYNC_UNSUPPORTED" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-scr-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        let .Some(r1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_script\",\"arguments\":{\"code\":\"async function run() { return 1; }\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r1)
+        assert r1.contains("\"isError\":true")
+        assert r1.contains("SCRIPT_ASYNC_UNSUPPORTED")
+
+        let .Some(r2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_script\",\"arguments\":{\"code\":\"const p = new Promise(r => r(1));\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r2)
+        assert r2.contains("\"isError\":true")
+        assert r2.contains("SCRIPT_ASYNC_UNSUPPORTED")
+
+        let .Some(r3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_script\",\"arguments\":{\"code\":\"const x = android.status(); x;\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r3)
+        assert r3.contains("\"isError\":false")
+        assert r3.contains("sync_validated")
+    }
+}
+
+test "13 tools/call android_script clamps mutating script in read-only session" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-scr-ro-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let ro = make_test_server(false, tmp.path(), .None)
+
+        let .Some(r) = ro.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_script\",\"arguments\":{\"code\":\"android.tap('@e4');\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r)
+        assert r.contains("\"isError\":true")
+        assert r.contains("CONTROL_DISABLED")
+    }
+}
+
+test "14 tools/call rejects resume estop_clear and quarantine_clear with OPERATOR_ONLY" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-op-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        let forbidden: [str; 4] = [
+            "android_resume",
+            "android_estop_clear",
+            "android_quarantine_clear",
+            "phone_resume",
+        ]
+        for tool in forbidden {
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":{}}}"
+            let .Some(resp) = srv.handle_json_line(req) else { assert false; return }
+            assert_single_line_json(resp)
+            assert resp.contains("\"isError\":true")
+            assert resp.contains("OPERATOR_ONLY")
+        }
+
+        // Also estop(action=clear) is rejected as OPERATOR_ONLY
+        let .Some(ec) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_estop\",\"arguments\":{\"action\":\"clear\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ec)
+        assert ec.contains("\"isError\":true")
+        assert ec.contains("OPERATOR_ONLY")
+    }
+}
+
+test "15 tools/call android_push rejects path traversal and unsafe remote roots" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-push-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        let .Some(r1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_push\",\"arguments\":{\"local_path\":\"../../etc/passwd\",\"remote_path\":\"/data/local/tmp/a.txt\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r1)
+        assert r1.contains("\"isError\":true")
+        assert r1.contains("UNSAFE_OUTPUT_PATH")
+
+        let .Some(r2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_push\",\"arguments\":{\"local_path\":\"/tmp/ok.txt\",\"remote_path\":\"/system/bin/sh\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r2)
+        assert r2.contains("\"isError\":true")
+        assert r2.contains("UNSAFE_OUTPUT_PATH")
+
+        let .Some(r3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_push\",\"arguments\":{\"local_path\":\"/tmp/ok.txt\",\"remote_path\":\"/data/local/tmp/ok.txt\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r3)
+        assert r3.contains("\"isError\":false")
+    }
+}
+
+test "16 tools/call fill_secret requires held control lock and never cold-auto-acquires" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-sec-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        // Without active lock -> CONTROL_LOCK_NOT_HELD
+        let .Some(r1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_fill_secret\",\"arguments\":{\"alias\":\"demo_pin\",\"session_key\":\"worker-1\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r1)
+        assert r1.contains("\"isError\":true")
+        assert r1.contains("CONTROL_LOCK_NOT_HELD")
+
+        // Acquire explicit lock via android_control_lock -> fill_secret succeeds
+        let .Some(acq) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control_lock\",\"arguments\":{\"operation\":\"acquire\",\"session_key\":\"worker-1\",\"owner\":\"agent\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(acq)
+        assert acq.contains("\"isError\":false")
+
+        let .Some(r2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_fill_secret\",\"arguments\":{\"alias\":\"demo_pin\",\"session_key\":\"worker-1\",\"control_epoch\":1}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(r2)
+        assert r2.contains("\"isError\":false")
+        assert r2.contains("redacted")
+    }
+}
+
+test "17 tools/call eval batch dnd flow visual_assert manage_workflows" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-misc-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(true, tmp.path(), .None)
+
+        // eval against mock settings
+        let .Some(ev) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_eval\",\"arguments\":{\"spec\":{\"id\":\"t1\",\"name\":\"Settings\",\"postconditions\":[{\"type\":\"package_active\",\"package\":\"com.android.settings\"},{\"type\":\"text_visible\",\"text\":\"Wi-Fi\"}]}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ev)
+        assert ev.contains("\"isError\":false")
+        assert ev.contains("passed\\\":true")
+
+        // batch
+        let .Some(bt) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_batch\",\"arguments\":{\"steps\":[{\"action\":\"observe\"},{\"action\":\"tap\",\"ref\":\"@e4\"}]}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(bt)
+        assert bt.contains("\"isError\":false")
+        assert bt.contains("steps_executed\\\":2")
+
+        // dnd
+        let .Some(dnd_on) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_dnd\",\"arguments\":{\"action\":\"priority\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(dnd_on)
+        assert dnd_on.contains("priority")
+
+        // flow
+        let .Some(fl) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"android_flow\",\"arguments\":{\"flow\":\"appId: com.android.settings\\n---\\n- tapOn: Wi-Fi\\n- back\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(fl)
+        assert fl.contains("\"isError\":false")
+        assert fl.contains("command_count\\\":2")
+
+        // visual_assert fails closed without VLM config
+        let .Some(va) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_visual_assert\",\"arguments\":{\"prompt\":\"Is Wi-Fi on?\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(va)
+        assert va.contains("\"isError\":true")
+        assert va.contains("VLM_NOT_CONFIGURED")
+
+        // manage_workflows
+        let .Some(mw) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"list\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(mw)
+        assert mw.contains("\"isError\":false")
+        assert mw.contains("tool_count\\\":41")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. OAuth PKCE S256 (OpenSSL FFI) & loopback redirect URI validation (tests 18-20)
+// ---------------------------------------------------------------------------
+
+test "18 PKCE S256 matches RFC 7636 Appendix B test vector via OpenSSL aa_ffi.sha256" {
+    provide { aa_ffi.Native } {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        assert is_valid_pkce_verifier(verifier)
+        let challenge = compute_pkce_s256(verifier)?
+        assert challenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        assert !challenge.contains("=")
+    }
+}
+
+test "19 PKCE verifier validation enforces RFC 7636 bounds and charset" {
+    assert !is_valid_pkce_verifier("too-short-42-chars-01234567890123456789012")
+    assert is_valid_pkce_verifier("valid-43-chars-0123456789012345678901234567")
+    assert !is_valid_pkce_verifier("has space 0123456789012345678901234567890123456")
+    assert !is_valid_pkce_verifier("has+plus+01234567890123456789012345678901234567")
+}
+
+test "20 loopback redirect URI validation accepts loopback HTTP and rejects remote or spoofing URIs" {
+    let valid_uris: [str; 5] = [
+        "http://127.0.0.1/callback",
+        "http://127.0.0.1:49152/cb?code=1",
+        "http://localhost/cb",
+        "http://localhost:8080/oauth",
+        "http://[::1]:8443/cb",
+    ]
+    for u in valid_uris {
+        assert is_valid_loopback_redirect_uri(u)
+    }
+
+    let invalid_uris: [str; 10] = [
+        "https://evil.example/cb",
+        "http://evil.example/cb",
+        "http://localhost.evil.example/cb",
+        "http://localhost:@evil.example/cb",
+        "http://127.0.0.1:80@evil.example/cb",
+        "http://[::1]:80@evil.example/cb",
+        "http://localhost:0/cb",
+        "http://localhost:65536/cb",
+        "http://127.0.0.1/cb#frag",
+        "javascript://localhost/cb",
+    ]
+    for u in invalid_uris {
+        assert !is_valid_loopback_redirect_uri(u)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Stdio transport, live Daemon IPC proxy, and Loopback HTTP /mcp (tests 21-23)
+// ---------------------------------------------------------------------------
+
+test "21 run_stdio processes multiple lines and exits cleanly on EOF" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        provide { std.sys.Stdio.Capture } {
+            let tmp = std.test.TempDir.with_prefix("aa-mcp-stdio-")?
+            defer { std.test.TempDir.close_quiet(move tmp) }
+            let srv = make_test_server(false, tmp.path(), .None)
+
+            std.sys.Stdio.Capture.feed_text(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+            )
+            srv.run_stdio()
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            let lines: Vec<str> = []
+            for l in out.lines() {
+                if !l.trim().is_empty() { lines.push(l.clone()) }
+            }
+            assert lines.len() == 2u64
+            assert_single_line_json(lines[0])
+            assert lines[0].contains("\"protocolVersion\":\"2025-11-25\"")
+            assert_single_line_json(lines[1])
+            assert lines[1].contains("\"id\":2")
+            assert srv.initialized
+        }
+    }
+}
+
+test "22 live daemon IPC proxy routes android_status through real Unix domain socket" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-ipc-")?
+        let tmp_p = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let p_bytes: [u8] = tmp_p
+        let id_hash = aa_ffi.sha256_hex(p_bytes)?
+        let h_bytes: [u8] = id_hash
+        let short_id = mcp_slice_str(h_bytes, 0u64, 10u64)
+        let rt = "/tmp/aa-mcp-ipc-${short_id}"
+        std.sys.Fs.make_dir_all(rt)?
+        defer {
+            try { std.sys.Fs.remove_tree(rt)? } catch { _ => {} }
+        }
+
+        let sock = aa_core.default_ipc_endpoint(rt)
+        let sock_for_mcp = sock.clone()
+        let rt_for_mcp = rt.clone()
+
+        scope {
+            let mcp_task = fork {
+                let ready = false
+                for _ in 0u64..100u64 {
+                    if aa_core.daemon_is_alive(sock_for_mcp) {
+                        ready = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+                }
+                assert ready
+
+                let srv = make_test_server(false, rt_for_mcp, .Some(sock_for_mcp.clone()))
+                // 1. android_status proxied to live daemon
+                let r1_ok = match srv.handle_json_line_ipc("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"android_status\",\"arguments\":{}}}") {
+                    .Some(resp) => {
+                        assert_single_line_json(resp)
+                        assert resp.contains("\"isError\":false")
+                        // Daemon client has mock_package="com.example.daemon" proving proxy ran on daemon
+                        assert resp.contains("com.example.daemon")
+                        true
+                    }
+                    .None => false,
+                }
+                // 2. android_observe proxied to live daemon (runs OpenSSL SHA-256 + SoM + PII redaction on daemon)
+                let r2_ok = match srv.handle_json_line_ipc("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"android_observe\",\"arguments\":{\"include_som\":true,\"privacy_redact\":true}}}") {
+                    .Some(resp) => {
+                        assert_single_line_json(resp)
+                        assert resp.contains("\"isError\":false")
+                        assert resp.contains("[EMAIL]")
+                        true
+                    }
+                    .None => false,
+                }
+                // 3. android_act on read-only daemon returns CONTROL_DISABLED
+                let r3_ok = match srv.handle_json_line_ipc("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"android_act\",\"arguments\":{\"action\":\"tap\",\"ref\":\"@e4\"}}}") {
+                    .Some(resp) => {
+                        assert_single_line_json(resp)
+                        assert resp.contains("\"isError\":true")
+                        assert resp.contains("CONTROL_DISABLED")
+                        true
+                    }
+                    .None => false,
+                }
+                r1_ok && r2_ok && r3_ok
+            }
+
+            let daemon_client = aa_core.AndroidClient.mock(false, false, false, .None, rt)
+            daemon_client.mock_package = "com.example.daemon"
+            let served_res = try {
+                Result.Ok<u64, aa_core.CoreError>(aa_core.serve_ipc_once_or_loop(sock, mut daemon_client, 3u64)?)
+            } catch {
+                e => Result.Err<u64, aa_core.CoreError>(move e),
+            }
+            let ok = mcp_task.join()?
+            let served = match served_res {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+            assert ok
+            assert served == 3u64
+        }
+    }
+}
+
+priv fn send_http_test_req(addr: std.sys.SocketAddr, raw: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..100u64 {
+        let c = try {
+            Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+        }
+        match c {
+            .Ok(fd) => {
+                let raw_bs: [u8] = raw
+                let _ = try { std.sys.Net.send(fd, raw_bs)? } catch { _ => {} }
+                let acc = std.bytes.Bytes.with_capacity(1024)
+                let tmp_b = std.bytes.Bytes.with_capacity(1024)
+                loop {
+                    tmp_b.clear()
+                    let n = try { std.sys.Net.recv_upto(fd, mut tmp_b, 4096u64)? } catch { _ => 0u64 }
+                    if n == 0u64 { break }
+                    acc.push_bytes(tmp_b.view_of())
+                }
+                std.sys.Net.close_quiet(move fd)
+                return acc.into_str_lossy()
+            }
+            .Err(_) => {
+                std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+            }
+        }
+    }
+    ""
+}
+
+test "23 serve_http_loopback rejects non-loopback host and enforces Bearer auth on POST /mcp" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-http-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        // Non-loopback host must fail closed
+        let bad_srv = make_test_server(false, rt, .None)
+        let bad_res = try {
+            let _ = bad_srv.serve_http_loopback("0.0.0.0", 0u16, "example-test-placeholder-token", 1u64)?
+            Result.Ok<u64, aa_core.CoreError>(0u64)
+        } catch {
+            e => Result.Err<u64, aa_core.CoreError>(move e),
+        }
+        let .Err(be) = bad_res else { assert false; return }
+        assert be.code == "UNSAFE_BIND_HOST"
+
+        // Pick a free ephemeral port by briefly binding port 0
+        let probe = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 },
+        )?
+        let port_res = try {
+            Result.Ok<u16, std.sys.IoError>(std.sys.Net.local_port(probe)?)
+        } catch {
+            e => Result.Err<u16, std.sys.IoError>(move e),
+        }
+        std.sys.Net.close_quiet(move probe)
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+
+        let token = "example-test-placeholder-token"
+
+        scope {
+            let cli = fork {
+                let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+
+                // 1. Missing bearer -> 401
+                let body1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+                let r1 = send_http_test_req(addr, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}")
+                assert r1.starts_with("HTTP/1.1 401")
+
+                // 2. Valid bearer + ping -> 200 OK compact JSON
+                let r2 = send_http_test_req(addr, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${body1.len()}\r\n\r\n${body1}")
+                assert r2.starts_with("HTTP/1.1 200")
+                assert r2.contains("\"result\":{}")
+
+                // 3. Valid bearer + notification -> 202 Accepted
+                let body3 = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+                let r3 = send_http_test_req(addr, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${body3.len()}\r\n\r\n${body3}")
+                assert r3.starts_with("HTTP/1.1 202")
+                true
+            }
+
+            let srv = make_test_server(false, rt, .None)
+            let served_res = try {
+                Result.Ok<u64, aa_core.CoreError>(srv.serve_http_loopback("127.0.0.1", port, token, 3u64)?)
+            } catch {
+                e => Result.Err<u64, aa_core.CoreError>(move e),
+            }
+            let ok = cli.join()?
+            let served = match served_res {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+            assert ok
+            assert served == 3u64
+        }
+    }
+}

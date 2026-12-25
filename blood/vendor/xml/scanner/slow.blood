@@ -1,0 +1,652 @@
+/// Incremental byte-by-byte XML state machine (`scan_slow`).
+namespace xml
+
+@inline(always)
+priv fn xml_malformed_if(cond: bool, at: u64, fault: Fault) fails { Error } {
+    if cond { fail Error.Malformed { at, fault } }
+}
+
+@derive(Copy)
+priv struct SlowSpan {
+    priv p: u64
+    priv lim: u64
+    priv cap: u64
+    priv abs_start: u64
+    priv eof: bool
+}
+
+/// Scans name-continuation bytes in `scan_slow` until the stop byte selected by `stop_kind`
+/// (`0` = PI target, `1` = end tag, `2` = start tag, `3` = attribute, `4` = declaration).
+/// Returns `true` when stopped at a delimiter (leaving `q` at that byte after counting `work += 1`),
+/// or `false` when more input is needed (failing `Error.Truncated` if `eof` is true).
+@cold @overflow(wrap)
+priv fn scan_name_cont(data: [u8], span: SlowSpan, mut q: u64, mut work: u64, stop_kind: u8) -> bool fails { Error } {
+    let n = data.len
+    let p = span.p
+    let rem = if p < n { data[p..p + span.lim] } else { data[0..0] }
+    let fault = if stop_kind == 0u8 { Fault.InvalidPi } else { Fault.BadName }
+    while p + q < n {
+        if q < span.lim {
+            let nq = skip_ascii_name(rem, q)
+            if nq > q { work += nq - q; q = nq; continue }
+        }
+        check_rel(q, span.cap, span.abs_start)?
+        let b = data[p + q]
+        let is_stop = match stop_kind {
+            0u8 => b == '?' || is_xml_space(b),
+            1u8 => is_xml_space(b) || b == '>',
+            2u8 => is_xml_space(b) || b == '/' || b == '>',
+            3u8 => is_xml_space(b) || b == '=' || b == '>' || b == '/' || b == '"' || b == '\'',
+            _ => is_xml_space(b) || b == '>' || b == '[',
+        }
+        if is_stop {
+            work += 1
+            return true
+        }
+        let .Some((cp, width)) = step_markup_char(data, p, q, span.cap, span.abs_start, span.eof, mut work)? else {
+            return false
+        }
+        xml_malformed_if(!is_name_char(cp), span.abs_start + q, fault)?
+        q += width
+    }
+    if span.eof { fail Error.Truncated { at: span.abs_start } }
+    false
+}
+
+@cold @overflow(wrap)
+priv fn scan_slow(data: [u8], p: u64, base: u64, eof: bool, opts: Options, mut state: ScanState, mut work: u64) -> Step fails { Error } {
+    let n = data.len
+    let cap = opts.max_token_bytes
+    let abs_start = base + p
+    let cap_end = if p < n && cap < n - p { p + cap } else { n }
+    let lim = if p < n { cap_end - p } else { 0 }
+    let rem = if p < n { data[p..cap_end] } else { data[0..0] }
+    let slow_span = SlowSpan { p, lim, cap, abs_start, eof }
+    loop {
+        match state {
+            .Start => {
+                if p >= n {
+                    if eof { return .Eof }
+                    return .NeedMore
+                }
+                check_rel(0, cap, abs_start)?
+                if data[p] != '<' {
+                    state = .Text { at: 0 }
+                    continue
+                }
+                work += 1
+                if p + 1 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                check_rel(1, cap, abs_start)?
+                work += 1
+                let c = data[p + 1]
+                if c == '/' {
+                    state = .EndTagStart
+                    continue
+                }
+                if c == '?' {
+                    state = .PiStart
+                    continue
+                }
+                if c == '!' {
+                    state = .Bang
+                    continue
+                }
+                state = .TagStart
+                continue
+            },
+            .Text { at } => {
+                if cap == 0 { fail Error.TooLarge { at: abs_start, cap } }
+                let q = at
+                while q < lim {
+                    let nq = scan_plain2(rem, q, '<', '>')
+                    if nq > q { work += nq - q; q = nq; if q >= lim { break } }
+                    let b = rem[q]
+                    if b == '<' {
+                        work += 1
+                        return .Token { token: make_bare(.Text, p, p + q, p, p + q) }
+                    }
+                    if b == '>' {
+                        work += 1
+                        if q >= 2 && data[p + q - 1] == ']' && data[p + q - 2] == ']' {
+                            fail Error.Malformed { at: abs_start + q - 2, fault: Fault.UnexpectedCdataEnd }
+                        }
+                        q += 1
+                        continue
+                    }
+                    if b >= 0x20 && b < 0x80 {
+                        work += 1
+                        q += 1
+                        continue
+                    }
+                    if b < 0x20 {
+                        work += 1
+                        xml_malformed_if(b != '\t' && b != '\n' && b != '\r', abs_start + q, Fault.InvalidChar)?
+                        q += 1
+                        continue
+                    }
+                    let uq = skip_utf8_xml_run(rem, q)
+                    if uq > q { work += uq - q; q = uq; continue }
+                    match decode_utf8(data, p + q, cap_end) {
+                        .Scalar { cp, width } => {
+                            work += width
+                            if q + width > cap {
+                                fail Error.TooLarge { at: abs_start, cap }
+                            }
+                            xml_malformed_if(!is_xml_char(cp), abs_start + q, Fault.InvalidChar)?
+                            q += width
+                        },
+                        .Incomplete { seen } => {
+                            work += seen
+                            if p + q + seen < n {
+                                work += 1
+                                xml_malformed_if(data[p + cap] == '<', abs_start + q, Fault.InvalidUtf8)?
+                                fail Error.TooLarge { at: abs_start, cap }
+                            }
+                            xml_malformed_if(eof, abs_start + q, Fault.InvalidUtf8)?
+                            state = .Text { at: q }
+                            return .NeedMore
+                        },
+                        .Invalid { seen } => {
+                            work += seen
+                            fail Error.Malformed { at: abs_start + q, fault: Fault.InvalidUtf8 }
+                        },
+                    }
+                }
+                if q == cap {
+                    if p < n && cap < n - p {
+                        work += 1
+                        if data[p + cap] == '<' {
+                            return .Token { token: make_bare(.Text, p, p + cap, p, p + cap) }
+                        }
+                        fail Error.TooLarge { at: abs_start, cap }
+                    }
+                    if eof {
+                        return .Token { token: make_bare(.Text, p, p + cap, p, p + cap) }
+                    }
+                    state = .Text { at: cap }
+                    return .NeedMore
+                }
+                if eof {
+                    return .Token { token: make_bare(.Text, p, p + q, p, p + q) }
+                }
+                state = .Text { at: q }
+                return .NeedMore
+            },
+            .Bang => {
+                let after = 2
+                check_rel(after, cap, abs_start)?
+                if p + after >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                work += 1
+                let b0 = data[p + after]
+                if b0 == '-' {
+                    if p + after + 1 >= n {
+                        if eof { fail Error.Truncated { at: abs_start } }
+                        return .NeedMore
+                    }
+                    check_rel(after + 1, cap, abs_start)?
+                    work += 1
+                    if data[p + after + 1] == '-' {
+                        state = .Comment { at: 4 }
+                        continue
+                    }
+                }
+                if b0 == '[' {
+                    let prefix = "[CDATA["
+                    let matched = for pa in 0u64..7u64 {
+                        let idx = after + pa
+                        if p + idx >= n {
+                            if eof { fail Error.Truncated { at: abs_start } }
+                            return .NeedMore
+                        }
+                        check_rel(idx, cap, abs_start)?
+                        work += 1
+                        if data[p + idx] != prefix.byte(pa) {
+                            break false
+                        }
+                    } else { true }
+                    if matched {
+                        state = .Cdata { at: 9 }
+                        continue
+                    }
+                }
+                state = .DeclStart
+                continue
+            },
+            .Comment { at } => {
+                let q = at
+                if scan_xml_delim2(data, rem, p, n, lim, cap, abs_start, eof, '-', true, mut q, mut work)? {
+                    return .Token { token: make_bare(.Comment, p, p + q + 3, p + 4, p + q) }
+                }
+                state = .Comment { at: q }
+                return .NeedMore
+            },
+            .Cdata { at } => {
+                let q = at
+                if scan_xml_delim2(data, rem, p, n, lim, cap, abs_start, eof, ']', false, mut q, mut work)? {
+                    return .Token { token: make_bare(.Cdata, p, p + q + 3, p + 9, p + q) }
+                }
+                state = .Cdata { at: q }
+                return .NeedMore
+            },
+            .PiStart => {
+                check_rel(2, cap, abs_start)?
+                if p + 2 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                let .Some((cp, width)) = step_markup_char(data, p, 2, cap, abs_start, eof, mut work)? else {
+                    return .NeedMore
+                }
+                if !is_name_start_char(cp) {
+                    let fault: Fault = if cp < 0x80 && (is_xml_space(cp.to_u8()) || cp == '?') {
+                        Fault.MissingName
+                    } else {
+                        Fault.InvalidPi
+                    }
+                    fail Error.Malformed { at: abs_start + 2, fault }
+                }
+                state = .PiTarget { at: 2 + width }
+                continue
+            },
+            .PiTarget { at } => {
+                let q = at
+                if !scan_name_cont(data, slow_span, mut q, mut work, 0u8)? { state = .PiTarget { at: q }; return .NeedMore }
+                if data[p + q] == '?' {
+                    if p + q + 1 >= n {
+                        if eof { fail Error.Truncated { at: abs_start } }
+                        state = .PiTarget { at: q }
+                        return .NeedMore
+                    }
+                    check_rel(q + 1, cap, abs_start)?
+                    work += 1
+                    if data[p + q + 1] == '>' {
+                        return .Token { token: make_named(.Pi, data, p, p + q + 2, p + 2, p + q, p + q, p + q, 0) }
+                    }
+                    fail Error.Malformed { at: abs_start + q, fault: Fault.InvalidPi }
+                }
+                state = .PiBody { name_end: q, at: q + 1 }
+                continue
+            },
+            .PiBody { name_end, at } => {
+                let q = at
+                loop {
+                    if !scan_xml_until_delim(data, rem, p, n, lim, cap, abs_start, eof, '?', '?', mut q, mut work)? {
+                        state = .PiBody { name_end, at: q }
+                        return .NeedMore
+                    }
+                    work += 1
+                    if p + q + 1 >= n {
+                        if eof { fail Error.Truncated { at: abs_start } }
+                        state = .PiBody { name_end, at: q }
+                        return .NeedMore
+                    }
+                    check_rel(q + 1, cap, abs_start)?
+                    work += 1
+                    if data[p + q + 1] == '>' {
+                        return .Token { token: make_named(.Pi, data, p, p + q + 2, p + 2, p + name_end, p + name_end, p + q, 0) }
+                    }
+                    q += 1
+                }
+            },
+            .EndTagStart => {
+                check_rel(2, cap, abs_start)?
+                if p + 2 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                let .Some((cp, width)) = step_markup_char(data, p, 2, cap, abs_start, eof, mut work)? else {
+                    return .NeedMore
+                }
+                xml_malformed_if(!is_name_start_char(cp), abs_start + 2, name_fault(cp))?
+                state = .EndTagName { at: 2 + width }
+                continue
+            },
+            .EndTagName { at } => {
+                let q = at
+                if !scan_name_cont(data, slow_span, mut q, mut work, 1u8)? { state = .EndTagName { at: q }; return .NeedMore }
+                state = .EndTagSpace { name_end: q, at: q }
+                continue
+            },
+            .EndTagSpace { name_end, at } => {
+                let s = at
+                while p + s < n && is_xml_space(data[p + s]) {
+                    check_rel(s, cap, abs_start)?
+                    work += 1
+                    s += 1
+                }
+                if p + s >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .EndTagSpace { name_end, at: s }
+                    return .NeedMore
+                }
+                check_rel(s, cap, abs_start)?
+                work += 1
+                xml_malformed_if(data[p + s] != '>', abs_start + s, Fault.BadMarkup)?
+                let end_rel = s + 1
+                return .Token { token: make_named(.EndTag, data, p, p + end_rel, p + 2, p + name_end, p + name_end, p + end_rel, 0) }
+            },
+            .TagStart => {
+                check_rel(1, cap, abs_start)?
+                if p + 1 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                let .Some((cp, width)) = step_markup_char(data, p, 1, cap, abs_start, eof, mut work)? else {
+                    return .NeedMore
+                }
+                xml_malformed_if(!is_name_start_char(cp), abs_start + 1, name_fault(cp))?
+                state = .TagName { at: 1 + width }
+                continue
+            },
+            .TagName { at } => {
+                let q = at
+                if !scan_name_cont(data, slow_span, mut q, mut work, 2u8)? { state = .TagName { at: q }; return .NeedMore }
+                state = .TagAttrs { name_end: q, at: q, attr_count: 0, need_space: false }
+                continue
+            },
+            .TagAttrs { name_end, at, attr_count, need_space } => {
+                let s = at
+                let need_ws = need_space
+                while p + s < n && is_xml_space(data[p + s]) {
+                    check_rel(s, cap, abs_start)?
+                    work += 1
+                    s += 1
+                    need_ws = false
+                }
+                if p + s >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .TagAttrs { name_end, at: s, attr_count, need_space: need_ws }
+                    return .NeedMore
+                }
+                check_rel(s, cap, abs_start)?
+                let c = data[p + s]
+                if c == '>' {
+                    work += 1
+                    let end_rel = s + 1
+                    return .Token { token: make_named(.StartTag, data, p, p + end_rel, p + 1, p + name_end, p + name_end, p + end_rel, attr_count) }
+                }
+                if c == '/' {
+                    work += 1
+                    state = .TagSlash { name_end, at: s, attr_count }
+                    continue
+                }
+                if need_ws {
+                    work += 1
+                    fail Error.Malformed { at: abs_start + s, fault: Fault.BadAttribute }
+                }
+                if attr_count >= opts.max_attributes {
+                    fail Error.TooManyAttributes { at: abs_start + s, cap: opts.max_attributes }
+                }
+                let .Some((cp, width)) = step_markup_char(data, p, s, cap, abs_start, eof, mut work)? else {
+                    state = .TagAttrs { name_end, at: s, attr_count, need_space: false }
+                    return .NeedMore
+                }
+                xml_malformed_if(!is_name_start_char(cp), abs_start + s, name_fault(cp))?
+                state = .AttrName { name_end, at: s + width, attr_count }
+                continue
+            },
+            .TagSlash { name_end, at, attr_count } => {
+                if p + at + 1 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .TagSlash { name_end, at, attr_count }
+                    return .NeedMore
+                }
+                check_rel(at + 1, cap, abs_start)?
+                work += 1
+                xml_malformed_if(data[p + at + 1] != '>', abs_start + at, Fault.BadMarkup)?
+                let end_rel = at + 2
+                return .Token { token: make_named(.EmptyTag, data, p, p + end_rel, p + 1, p + name_end, p + name_end, p + end_rel, attr_count) }
+            },
+            .AttrName { name_end, at, attr_count } => {
+                let q = at
+                if !scan_name_cont(data, slow_span, mut q, mut work, 3u8)? { state = .AttrName { name_end, at: q, attr_count }; return .NeedMore }
+                state = .AttrEq { name_end, at: q, attr_count }
+                continue
+            },
+            .AttrEq { name_end, at, attr_count } => {
+                let eq = at
+                while p + eq < n && is_xml_space(data[p + eq]) {
+                    check_rel(eq, cap, abs_start)?
+                    work += 1
+                    eq += 1
+                }
+                if p + eq >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .AttrEq { name_end, at: eq, attr_count }
+                    return .NeedMore
+                }
+                check_rel(eq, cap, abs_start)?
+                work += 1
+                xml_malformed_if(data[p + eq] != '=', abs_start + eq, Fault.MissingEquals)?
+                state = .AttrQuote { name_end, at: eq + 1, attr_count }
+                continue
+            },
+            .AttrQuote { name_end, at, attr_count } => {
+                let vq = at
+                while p + vq < n && is_xml_space(data[p + vq]) {
+                    check_rel(vq, cap, abs_start)?
+                    work += 1
+                    vq += 1
+                }
+                if p + vq >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .AttrQuote { name_end, at: vq, attr_count }
+                    return .NeedMore
+                }
+                check_rel(vq, cap, abs_start)?
+                work += 1
+                let quote_byte = data[p + vq]
+                xml_malformed_if(quote_byte != '"' && quote_byte != '\'', abs_start + vq, Fault.MissingQuote)?
+                let value_start = vq + 1
+                check_rel(value_start, cap, abs_start)?
+                state = .AttrValue { name_end, at: value_start, attr_count, quote_byte }
+                continue
+            },
+            .AttrValue { name_end, at, attr_count, quote_byte } => {
+                let q = at
+                if !scan_xml_until_delim(data, rem, p, n, lim, cap, abs_start, eof, '<', quote_byte, mut q, mut work)? {
+                    state = .AttrValue { name_end, at: q, attr_count, quote_byte }
+                    return .NeedMore
+                }
+                work += 1
+                xml_malformed_if(data[p + q] == '<', abs_start + q, Fault.BadAttribute)?
+                state = .TagAttrs { name_end, at: q + 1, attr_count: attr_count + 1, need_space: true }
+                continue
+            },
+            .DeclStart => {
+                check_rel(2, cap, abs_start)?
+                if p + 2 >= n {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    return .NeedMore
+                }
+                let .Some((cp, width)) = step_markup_char(data, p, 2, cap, abs_start, eof, mut work)? else {
+                    return .NeedMore
+                }
+                xml_malformed_if(!is_name_start_char(cp), abs_start + 2, name_fault(cp))?
+                state = .DeclName { at: 2 + width }
+                continue
+            },
+            .DeclName { at } => {
+                let q = at
+                if !scan_name_cont(data, slow_span, mut q, mut work, 4u8)? { state = .DeclName { at: q }; return .NeedMore }
+                state = .Decl { name_end: q, at: q, mode: .Plain, depth: 0 }
+                continue
+            },
+            .Decl { name_end, at, mode, depth } => {
+                let cursor = at
+                let m = mode
+                let d = depth
+                let found = false
+                let end_rel: u64 = 0
+                while p + cursor < n {
+                    if cursor < lim {
+                        let stop: u8 = match m { .Quoted { byte } => byte, .Comment => '-', .Pi => '?', .Plain => 0 }
+                        if stop != 0 { let nc = scan_plain2(rem, cursor, stop, stop); if nc > cursor { work += nc - cursor; cursor = nc; continue } }
+                    }
+                    check_rel(cursor, cap, abs_start)?
+                    let b = data[p + cursor]
+                    match m {
+                        .Quoted { byte: quote_byte } => {
+                            if b == quote_byte {
+                                work += 1
+                                m = .Plain
+                                cursor += 1
+                                continue
+                            }
+                        },
+                        .Comment => {
+                            if b == '-' && cursor + 1 < cap {
+                                if p + cursor + 1 >= n {
+                                    if eof { fail Error.Truncated { at: abs_start } }
+                                    state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                    return .NeedMore
+                                }
+                                work += 1
+                                if data[p + cursor + 1] == '-' && cursor + 2 < cap {
+                                    if p + cursor + 2 >= n {
+                                        if eof { fail Error.Truncated { at: abs_start } }
+                                        state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                        return .NeedMore
+                                    }
+                                    work += 1
+                                    xml_malformed_if(data[p + cursor + 2] != '>', abs_start + cursor, Fault.InvalidComment)?
+                                    cursor += 3
+                                    m = .Plain
+                                    continue
+                                }
+                            }
+                        },
+                        .Pi => {
+                            if b == '?' && cursor + 1 < cap {
+                                if p + cursor + 1 >= n {
+                                    if eof { fail Error.Truncated { at: abs_start } }
+                                    state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                    return .NeedMore
+                                }
+                                work += 1
+                                if data[p + cursor + 1] == '>' {
+                                    cursor += 2
+                                    m = .Plain
+                                    continue
+                                }
+                            }
+                        },
+                        .Plain => {
+                            if b == '"' || b == '\'' {
+                                work += 1
+                                m = .Quoted { byte: b }
+                                cursor += 1
+                                continue
+                            } else if b == '[' {
+                                work += 1
+                                d += 1
+                                cursor += 1
+                                continue
+                            } else if b == ']' {
+                                work += 1
+                                xml_malformed_if(d == 0, abs_start + cursor, Fault.BadMarkup)?
+                                d -= 1
+                                cursor += 1
+                                continue
+                            } else if b == '>' && d == 0 {
+                                work += 1
+                                end_rel = cursor + 1
+                                found = true
+                                break
+                            } else if b == '<' && d > 0 {
+                                // Decide one byte at a time so non-comment/non-PI '<' advances immediately.
+                                // Refuse a lookahead past the token cap before asking for more input.
+                                check_rel(cursor + 1, cap, abs_start)?
+                                if p + cursor + 1 >= n {
+                                    if !eof {
+                                        state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                        return .NeedMore
+                                    }
+                                    work += 1
+                                    cursor += 1
+                                    continue
+                                }
+                                let b1 = data[p + cursor + 1]
+                                if b1 == '?' {
+                                    if cursor + 2 > cap { fail Error.TooLarge { at: abs_start, cap } }
+                                    work += 2
+                                    m = .Pi
+                                    cursor += 2
+                                    continue
+                                }
+                                if b1 != '!' {
+                                    work += 1
+                                    cursor += 1
+                                    continue
+                                }
+                                check_rel(cursor + 2, cap, abs_start)?
+                                if p + cursor + 2 >= n {
+                                    if !eof {
+                                        state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                        return .NeedMore
+                                    }
+                                    work += 1
+                                    cursor += 1
+                                    continue
+                                }
+                                if data[p + cursor + 2] != '-' {
+                                    work += 1
+                                    cursor += 1
+                                    continue
+                                }
+                                check_rel(cursor + 3, cap, abs_start)?
+                                if p + cursor + 3 >= n {
+                                    if !eof {
+                                        state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                                        return .NeedMore
+                                    }
+                                    work += 1
+                                    cursor += 1
+                                    continue
+                                }
+                                if data[p + cursor + 3] == '-' {
+                                    if cursor + 4 > cap { fail Error.TooLarge { at: abs_start, cap } }
+                                    work += 4
+                                    m = .Comment
+                                    cursor += 4
+                                    continue
+                                }
+                                work += 1
+                                cursor += 1
+                                continue
+                            }
+                        },
+                    }
+                    if b >= 0x20 && b < 0x80 {
+                        work += 1
+                        cursor += 1
+                        continue
+                    }
+                    if b < 0x20 {
+                        work += 1
+                        xml_malformed_if(b != '\t' && b != '\n' && b != '\r', abs_start + cursor, Fault.InvalidChar)?
+                        cursor += 1
+                        continue
+                    }
+                    let .Some((_, width)) = step_markup_char(data, p, cursor, cap, abs_start, eof, mut work)? else {
+                        state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                        return .NeedMore
+                    }
+                    cursor += width
+                }
+                if !found {
+                    if eof { fail Error.Truncated { at: abs_start } }
+                    state = .Decl { name_end, at: cursor, mode: m, depth: d }
+                    return .NeedMore
+                }
+                return .Token { token: make_named(.Declaration, data, p, p + end_rel, p + 2, p + name_end, p + 2, p + cursor, 0) }
+            },
+        }
+    }
+}

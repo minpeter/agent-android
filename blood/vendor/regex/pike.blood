@@ -1,0 +1,437 @@
+/// Linear-time `O(m * n)` Thompson / PikeVM regular expression engine over `Parsed` ASTs.
+///
+/// Zero backtracking (ReDoS-proof), zero recursion during execution, zero `unsafe`, zero C FFI,
+/// and zero heap allocations on warm `PikeWork` reuse. Supports leftmost-first Perl/Rust capture
+/// semantics (`(...)`, `(?P<name>...)`, `(?<name>...)`), lazy quantifiers (`*?`, `+?`, `??`,
+/// `{m,n}?`, `(?U)`), multiline `(?m)` `^`/`$`, mixed anchors (`^foo|bar`), `\A`/`\z`,
+/// ASCII/Unicode `\b`/`\B`, whole-word wrapping, `(?!X)` lookahead, and invalid-UTF-8 skipping.
+namespace regex
+
+/// Zero-width line or text anchor evaluated by `Pike` without consuming input.
+@derive(Copy)
+priv enum AssertKind {
+    StartText,
+    EndText,
+    StartLine { crlf: bool },
+    EndLine { crlf: bool },
+}
+
+/// A CR and LF each form a break under `R`, but never assert between the two.
+@inline
+priv fn pike_assertion(kind: AssertKind, d: [u8], at: u64) -> bool {
+    match kind {
+        .StartText => at == 0,
+        .EndText => at == d.len(),
+        .StartLine(crlf) => at == 0 || d[at - 1] == '\n'
+            || (crlf && d[at - 1] == '\r' && (at == d.len() || d[at] != '\n')),
+        .EndLine(crlf) => at == d.len() || (crlf && d[at] == '\r')
+            || (d[at] == '\n' && (!crlf || at == 0 || d[at - 1] != '\r')),
+    }
+}
+
+/// 256-bit byte membership mask for byte-stepping `Pike` (`(?-u)` raw-byte mode).
+@derive(Copy)
+priv struct ByteMask256 {
+    priv w0: u64,
+    priv w1: u64,
+    priv w2: u64,
+    priv w3: u64,
+}
+
+@inline
+priv fn byte_mask256_empty() -> ByteMask256 {
+    ByteMask256 { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+@inline
+priv fn byte_mask256_holds(m: ByteMask256, b: u8) -> bool {
+    let v: u64 = b.to_u64()
+    if v < 64 {
+        ((m.w0 >> v) & 1u64) != 0
+    } else if v < 128 {
+        ((m.w1 >> (v - 64)) & 1u64) != 0
+    } else if v < 192 {
+        ((m.w2 >> (v - 128)) & 1u64) != 0
+    } else {
+        ((m.w3 >> (v - 192)) & 1u64) != 0
+    }
+}
+
+priv fn byte_mask256_set_range(mut m: ByteMask256, lo: u8, hi_incl: u8) {
+    let c: u64 = lo.to_u64()
+    let stop: u64 = hi_incl.to_u64() + 1
+    while c < stop {
+        if c < 64 {
+            m.w0 = m.w0 | (1u64 << c)
+        } else if c < 128 {
+            m.w1 = m.w1 | (1u64 << (c - 64))
+        } else if c < 192 {
+            m.w2 = m.w2 | (1u64 << (c - 128))
+        } else {
+            m.w3 = m.w3 | (1u64 << (c - 192))
+        }
+        c = c + 1
+    }
+}
+
+/// One bytecode instruction in a compiled Thompson / PikeVM program (`const`/BIR-VM safe).
+@derive(Copy)
+priv enum PikeOp {
+    /// Consume one valid UTF-8 scalar whose class bit is set in `mask`, jumping to `to`.
+    Sym { mask: u64, to: u32 },
+    /// Consume one raw byte whose bit is set in `byte_sets[set_id]`, jumping to `to`.
+    ByteSym { set_id: u32, to: u32 },
+    /// Consume one ill-formed UTF-8 byte (not inside a valid scalar) in `byte_sets[set_id]`, jumping to `to`.
+    IllByteSym { set_id: u32, to: u32 },
+    /// Positive one-symbol lookahead against class bits plus EOF (`eof_cls`); `inv` permits ill-formed UTF-8.
+    Ahead { mask: u64, inv: bool, to: u32 },
+    /// Negative one-symbol lookahead in raw-byte mode (`!pike_raw_set_matches_at(raw_not_sets[set_id])`).
+    /// When `reject_ill` is set (strict-Unicode non-empty `(?!X)`), ill-formed UTF-8 bytes at `at` fail.
+    RawNot { set_id: u32, reject_ill: bool, to: u32 },
+    /// Word boundary (`\b`, `\B`, `\<`, `\>`) against word class bitmask `mask`. `unicode`
+    /// selects `decode_last` for the scalar before it instead of the literal preceding byte.
+    WordBound { mask: u64, kind: WordBoundKind, unicode: bool, to: u32 },
+    /// Word boundary in raw-byte mode (`unicode` selects UCD 16.0.0 Perl word vs ASCII word).
+    RawWordBound { unicode: bool, kind: WordBoundKind, to: u32 },
+    /// Preceding valid scalar is not in `mask` (`^|\P{word}` for whole-word matchers); `inv`
+    /// permits an ill-formed byte, which byte-mode (`--no-unicode`) reads as non-word.
+    PrevNotWord { mask: u64, inv: bool, to: u32 },
+    /// Next valid scalar is not in `mask` (`$|\P{word}` for whole-word matchers); `inv` permits an
+    /// ill-formed byte, as above.
+    NextNotWord { mask: u64, inv: bool, to: u32 },
+    /// Preceding boundary for `-w` in raw-byte mode (`at == 0` or valid non-word scalar/byte).
+    RawPrevNotWord { unicode: bool, to: u32 },
+    /// Following boundary for `-w` in raw-byte mode (`at == d.len` or valid non-word scalar/byte).
+    RawNextNotWord { unicode: bool, to: u32 },
+    /// Ordered epsilon split: `first` has strictly higher priority than `second`.
+    Fork { first: u32, second: u32 },
+    /// A repetition head, split like `Fork`. Re-entering it at the same byte is a zero-width
+    /// iteration (Perl/Rust leftmost-first semantics), so the thread leaves through `exit`
+    /// instead of looping again: `(|a)*` matches empty, not `a`.
+    Loop { first: u32, second: u32, exit: u32 },
+    /// Record current byte offset in capture `slot`, jumping to `to`.
+    Save { slot: u16, to: u32 },
+    /// Zero-width anchor assertion (`^`, `$`, `\A`, `\z`, `(?m)^`, `(?m)$`).
+    Assert { kind: AssertKind, to: u32 },
+    /// Accepting state (highest-priority thread to reach `Match` wins).
+    Match,
+}
+
+/// Sentinel stored in unassigned capture slots.
+priv const PIKE_UNSET: u64 = std.u64.MAX;
+/// Sentinel class for "no valid UTF-8 scalar" (before byte 0 or at an ill-formed byte).
+priv const PIKE_CLS_NONE: u64 = 64;
+/// Extra headroom above `MAX_NODES` for the outer `Match` and word-wrap guards.
+priv const PIKE_MAX_OPS: u64 = MAX_NODES + 8;
+/// Runtime PikeVM bytecode ceiling (`2M` ops, supporting `x{1000}{1000}` and `(x{1000}){1000}`).
+priv const PIKE_RUNTIME_MAX_OPS: u64 = 2097152;
+/// Stack marker distinguishing a deferred `Save` undo record from a bytecode PC.
+priv const PIKE_UNDO_TAG: u32 = 0xffff_ffffu32;
+
+/// A counted transition or Pike bytecode without the scalar `Alphabet`, shared by `Pike` and `Matcher`.
+priv struct PikeProg {
+    priv run: Option<CountedRun> = .None,
+    priv ops: buf<PikeOp>,
+    priv byte_sets: buf<ByteMask256>,
+    priv raw_not_sets: buf<Set>,
+    priv raw_bytes: bool,
+    /// Empty matches step one byte for raw atoms or a byte-mode haystack. A large
+    /// Unicode alphabet can use byte instructions without changing this policy.
+    priv byte_mode: bool,
+    priv min_bytes: u64,
+    priv start: u32,
+    priv eof_cls: u64,
+    priv all_mask: u64,
+    priv anchored: bool,
+    priv captures: u64,
+    priv names: buf<str>,
+    priv has_names: bool,
+    priv lead: LeadSkip,
+    priv lead_lit: str,
+    priv skip: SkipKind,
+    priv inner: InnerSkip,
+    priv teddy: Option<Teddy>,
+    priv teddy_full: bool,
+    priv longest: bool = false,
+    priv raw_ill: bool = false,
+    priv accel_pc: u32 = 0xffff_ffffu32,
+    priv accel_kind: u8 = 0u8,
+    priv accel_len: u8 = 0u8,
+    priv accel_sole_line: bool = false,
+    priv accel_lit: [u8; 16] = [0u8; 16],
+}
+
+/// Standalone linear-time `O(m * n)` PikeVM engine bundled with its scalar `Alphabet`.
+pub struct Pike {
+    priv prog: PikeProg,
+    priv alphabet: Alphabet,
+}
+
+/// Reusable scratch buffers for zero-allocation warm PikeVM execution.
+pub struct PikeWork {
+    priv raw_cur_pc: buf<u32>,
+    priv raw_cur_slots: buf<u64>,
+    priv raw_nxt_pc: buf<u32>,
+    priv raw_nxt_slots: buf<u64>,
+    priv cur_pc: buf<u32>,
+    priv cur_slots: buf<u64>,
+    priv seen: buf<u32>,
+    priv nxt_seen: buf<u32>,
+    priv gen: u32,
+    priv nxt_gen: u32,
+    priv stack_pc: buf<u32>,
+    priv undo_slot: buf<u16>,
+    priv undo_val: buf<u64>,
+    priv scratch: buf<u64>,
+    priv best_slots: buf<u64>,
+}
+
+/// Inline slot capacity inside `Captures` (group 0 + up to 7 explicit groups without heap alloc).
+priv const CAP_INLINE_SLOTS: u64 = 16;
+
+/// Captured byte spans of one match (`0` = full match, `1..=captures` = explicit groups).
+/// Patterns with up to 7 explicit groups store slots inline with zero heap allocation per match.
+pub struct Captures {
+    priv nslots: u64,
+    priv inline_slots: [u64; 16],
+    priv extra: buf<u64>,
+    priv names: buf<str>,
+}
+
+/// Empty placeholder `PikeProg` used while building intermediate `Matcher` tables.
+priv fn empty_pike_prog() -> PikeProg {
+    PikeProg {
+        ops: std.buf.new<PikeOp>(),
+        byte_sets: std.buf.new<ByteMask256>(),
+        raw_not_sets: std.buf.new<Set>(),
+        raw_bytes: false,
+        byte_mode: false,
+        min_bytes: 0,
+        start: 0u32,
+        eof_cls: 0,
+        all_mask: 0,
+        anchored: false,
+        captures: 0,
+        names: std.buf.new<str>(),
+        has_names: false,
+        lead: LeadSkip.None,
+        lead_lit: "",
+        skip: SkipKind.None,
+        inner: InnerSkip.None,
+        teddy: Option.None,
+        teddy_full: false,
+    }
+}
+
+/// Parse `text` against pinned `u` and compile a standalone linear-time `Pike` engine.
+pub fn pike(text: str, u: Unicode) -> Pike fails { Refused } {
+    pike_from_parsed(parse(text, u)?)?
+}
+
+/// Parse `text` against builtin UCD 16.0.0 tables and compile a standalone linear-time `Pike` engine.
+pub fn pike_unicode(text: str) -> Pike fails { Refused } {
+    pike_from_parsed(parse_unicode(text)?)?
+}
+
+/// Compile an already-parsed `Parsed` tree into a standalone linear-time `Pike` engine.
+pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
+    let plan: PrefilterPlan = extract_prefilter_plan(parsed)
+    let tex: TeddyExtract = extract_teddy(parsed, false, !(plan.inner is InnerSkip.None))
+    if !parsed.raw_bytes {
+        let words = pat_sig_words(parsed.sets.len())
+        let sig = std.buf.filled<u64>(words, 0)
+        let split = pat_partition_mode(parsed.sets, mut sig, words, parsed.raw_ill)
+        let pieces = pat_compact(if parsed.raw_ill { move split } else { pat_coalesce_surrogates(move split) }, mut sig, words)
+        let count = sig.len() / words
+        if count + 1 <= PAT_CLASSES {
+            let masks = pat_masks(sig, words, parsed.sets.len())
+            let prog = match counted_program(parsed, masks) {
+                .Some(run) => move run,
+                .None => pike_compile_prog_with_cap(parsed, masks, count, 0, false, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?,
+            }
+            let alphabet: Alphabet = pat_alphabet_mode(pieces, parsed.raw_ill)
+            if prog.run is .None { pike_init_accel(mut prog, alphabet) }
+            return Pike { prog, alphabet }
+        }
+        if !parsed.builtin {
+            fail Refused { from: 0, to: parsed.text_len, why: "the pattern names more classes than one mask holds" }
+        }
+    }
+    let prog = pike_compile_raw_prog(parsed, false, false, plan.inner, move tex.teddy, tex.full, PIKE_RUNTIME_MAX_OPS)?
+    let pieces = std.buf.one<Piece>(Piece { lo: 0, hi: PAT_SCALARS, class: 0 })
+    Pike { prog, alphabet: pat_alphabet_mode(pieces, parsed.raw_ill) }
+}
+
+/// Empty reusable `PikeWork` (zero heap allocations; grows lazily in `pike_ensure_work`).
+priv fn pike_work_empty() -> PikeWork {
+    PikeWork {
+        raw_cur_pc: std.buf.new<u32>(),
+        raw_cur_slots: std.buf.new<u64>(),
+        raw_nxt_pc: std.buf.new<u32>(),
+        raw_nxt_slots: std.buf.new<u64>(),
+        cur_pc: std.buf.new<u32>(),
+        cur_slots: std.buf.new<u64>(),
+        seen: std.buf.new<u32>(),
+        nxt_seen: std.buf.new<u32>(),
+        gen: 0u32,
+        nxt_gen: 0u32,
+        stack_pc: std.buf.new<u32>(),
+        undo_slot: std.buf.new<u16>(),
+        undo_val: std.buf.new<u64>(),
+        scratch: std.buf.new<u64>(),
+        best_slots: std.buf.new<u64>(),
+    }
+}
+
+/// Allocate reusable `PikeWork` sized for `prog`.
+priv fn pike_work_for(prog: PikeProg) -> PikeWork {
+    let nops: u64 = prog.ops.len()
+    let nslots: u64 = (prog.captures + 1) * 2
+    PikeWork {
+        raw_cur_pc: std.buf.new<u32>(),
+        raw_cur_slots: std.buf.new<u64>(),
+        raw_nxt_pc: std.buf.new<u32>(),
+        raw_nxt_slots: std.buf.new<u64>(),
+        cur_pc: std.buf.new<u32>(),
+        cur_slots: std.buf.new<u64>(),
+        seen: std.buf.filled<u32>(nops, 0u32),
+        nxt_seen: std.buf.filled<u32>(nops, 0u32),
+        gen: 0u32,
+        nxt_gen: 0u32,
+        stack_pc: std.buf.new<u32>(),
+        undo_slot: std.buf.new<u16>(),
+        undo_val: std.buf.new<u64>(),
+        scratch: std.buf.filled<u64>(nslots, PIKE_UNSET),
+        best_slots: std.buf.filled<u64>(nslots, PIKE_UNSET),
+    }
+}
+
+/// Allocate reusable `PikeWork` scratch space for `p` (zero allocations on warm reuse).
+pub fn Pike.work(p: Pike) -> PikeWork { pike_work_for(p.prog) }
+
+@inline
+priv fn cap_slot(c: Captures, idx: u64) -> u64 {
+    if c.nslots <= CAP_INLINE_SLOTS { c.inline_slots[idx] } else { c.extra.get(idx) }
+}
+
+/// Single-span `Captures` binding group `0` (`$0`, `${0}`, `$00`, `${00}`) to `lo..hi` without heap allocation.
+pub fn Captures.span(lo: u64, hi: u64) -> Captures {
+    let inline_slots: [u64; 16] = [PIKE_UNSET; 16]
+    inline_slots[0] = lo
+    inline_slots[1] = hi
+    Captures { nslots: 2, inline_slots, extra: std.buf.new<u64>(), names: std.buf.new<str>() }
+}
+
+/// Number of capture slots including group 0 (the entire match): `1 + explicit_captures`.
+@inline
+pub fn Captures.len(c: Captures) -> u64 { c.nslots / 2 }
+
+/// Half-open byte `Span` of capture group `idx` (`0` = full match), or `None` if unmatched.
+@inline
+pub fn Captures.get(c: Captures, idx: u64) -> Option<Span> {
+    if idx >= c.nslots / 2 { return .None }
+    let base: u64 = idx * 2
+    let lo: u64 = cap_slot(c, base)
+    let hi: u64 = cap_slot(c, base + 1)
+    if lo == PIKE_UNSET || hi == PIKE_UNSET || lo > hi {
+        Option.None
+    } else {
+        .Some(Span { lo, hi })
+    }
+}
+
+/// Half-open `(lo, hi)` byte bounds of capture group `idx`, or `None` if unmatched.
+pub fn Captures.group(c: Captures, idx: u64) -> Option<(u64, u64)> {
+    match c.get(idx) {
+        .Some(sp) => .Some((sp.lo, sp.hi)),
+        .None => Option.None,
+    }
+}
+
+/// Half-open byte `Span` of named capture group `name`, or `None` if unknown or unmatched.
+pub fn Captures.name(c: Captures, name: str) -> Option<Span> {
+    match pike_name_index(c.names, name) {
+        .Some(idx) => c.get(idx),
+        .None => Option.None,
+    }
+}
+
+/// Half-open `(lo, hi)` byte bounds of named capture group `name`, or `None` if unknown or unmatched.
+pub fn Captures.named(c: Captures, name: str) -> Option<(u64, u64)> {
+    match c.name(name) {
+        .Some(sp) => .Some((sp.lo, sp.hi)),
+        .None => Option.None,
+    }
+}
+
+/// Substring of `hay` matched by capture group `idx`, or `None` if unmatched or out of bounds.
+pub fn Captures.text(c: Captures, hay: str, idx: u64) -> Option<str> {
+    match c.get(idx) {
+        // A byte-mode match may split a scalar (`--no-unicode .` on `é`), so the slice is read
+        // as bytes and repaired lossily rather than trapping on the UTF-8 boundary check.
+        .Some(sp) => if sp.hi <= hay.len && sp.lo <= sp.hi {
+            let bytes: [u8] = hay
+            Option.Some(std.text.from_utf8_lossy(bytes[sp.lo..sp.hi]))
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+}
+
+/// First leftmost-first match of `p` in `s`, returning all capture group spans.
+pub fn captures(p: Pike, mut w: PikeWork, s: str) -> Option<Captures> {
+    pike_captures_bytes(p.prog, p.alphabet, mut w, s, 0)
+}
+
+/// First leftmost-first match of `p` in raw bytes `d` at or after `from`, returning captures.
+pub fn captures_bytes(p: Pike, mut w: PikeWork, d: [u8], from: u64) -> Option<Captures> {
+    pike_captures_bytes(p.prog, p.alphabet, mut w, d, from)
+}
+
+/// Every non-overlapping leftmost-first match of `p` in raw bytes `d`, returning captures.
+pub fn captures_all_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Captures> {
+    pike_prog_captures_all(p.prog, p.alphabet, mut w, d, false)
+}
+
+/// Every non-overlapping leftmost-first `Captures` of `m` in raw bytes `d`, suppressing empty
+/// matches adjacent to the end of the previous non-empty match and stepping past UTF-8 scalars.
+pub fn pike_captures_all_bytes(m: Matcher, d: [u8]) -> buf<Captures> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Captures>() }
+    let w: PikeWork = pike_work_for(m.prog)
+    pike_prog_captures_all(m.prog, m.alphabet, mut w, d, false)
+}
+
+/// Raw-byte twin of `pike_captures_all_bytes` for `rg`-compatible searchers: empty matches step
+/// one byte and never snap to a scalar boundary.
+pub fn pike_captures_all_bytes_raw(m: Matcher, d: [u8]) -> buf<Captures> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Captures>() }
+    let w: PikeWork = pike_work_for(m.prog)
+    pike_prog_captures_all(m.prog, m.alphabet, mut w, d, true)
+}
+
+/// Every non-overlapping leftmost-first match `Span` of `m` in raw bytes `d`, suppressing empty
+/// matches adjacent to the end of the previous non-empty match and stepping past UTF-8 scalars.
+pub fn pike_find_all_bytes(m: Matcher, d: [u8]) -> buf<Span> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Span>() }
+    let w: PikeWork = pike_work_for(m.prog)
+    pike_find_all_first(m.prog, m.alphabet, mut w, d, false)
+}
+
+/// Raw-byte twin of `pike_find_all_bytes` for `rg`-compatible searchers: empty matches step one
+/// byte and never snap to a scalar boundary.
+pub fn pike_find_all_bytes_raw(m: Matcher, d: [u8]) -> buf<Span> {
+    if d.len < m.prog.min_bytes { return std.buf.new<Span>() }
+    let w: PikeWork = pike_work_for(m.prog)
+    pike_find_all_first(m.prog, m.alphabet, mut w, d, true)
+}
+
+/// First leftmost-first match `Span` of `p` in raw bytes `d` at or after `from`.
+pub fn find_first_bytes(p: Pike, mut w: PikeWork, d: [u8], from: u64) -> Option<Span> {
+    pike_find_first_bytes(p.prog, p.alphabet, mut w, d, from)
+}
+
+/// Every non-overlapping leftmost-first match `Span` of `p` in raw bytes `d`.
+pub fn find_all_first_bytes(p: Pike, mut w: PikeWork, d: [u8]) -> buf<Span> {
+    pike_find_all_first(p.prog, p.alphabet, mut w, d, false)
+}

@@ -1,0 +1,400 @@
+/// Single-atom VM matchers (UTF-8 decoding, `PcreSet` membership, case folding, `\X`
+/// grapheme clusters, anchors, word boundaries, and backreferences) for `regex_pcre.blood`.
+namespace regex
+
+/// Decode one valid UTF-8 scalar at `hay[pos..]`, returning `(scalar, byte_width)` or `(0, 0)` on ill-formed bytes.
+@inline
+@overflow(wrap)
+priv fn pcre_decode_utf8(hay: [u8], pos: u64) -> (u64, u64) {
+    if pos >= hay.len { return (0, 0) }
+    let b: u8 = hay[pos]
+    if b < 128u8 { return (b.to_u64(), 1) }
+    let w: u64 = match_utf8(hay, pos)
+    if w < 2 { return (0, 0) }
+    let c1: u64 = (hay[pos + 1] & 63u8).to_u64()
+    let sc: u64 = if w == 2 {
+        ((b & 31u8).to_u64() << 6) | c1
+    } else if w == 3 {
+        ((b & 15u8).to_u64() << 12) | (c1 << 6) | (hay[pos + 2] & 63u8).to_u64()
+    } else {
+        ((b & 7u8).to_u64() << 18)
+            | (c1 << 12)
+            | ((hay[pos + 2] & 63u8).to_u64() << 6)
+            | (hay[pos + 3] & 63u8).to_u64()
+    };
+    (sc, w)
+}
+
+/// Step backward one valid UTF-8 scalar ending at `pos`, or `None` at byte 0 / ill-formed bytes.
+@inline
+priv fn pcre_prev_scalar(hay: [u8], pos: u64) -> Option<u64> {
+    if pos == 0 { return Option.None }
+    let p: u64 = pos - 1
+    let back: u64 = 0
+    while p > 0 && back < 3 && (hay[p] & 192u8) == 128u8 {
+        p -= 1
+        back += 1
+    }
+    let w: u64 = match_utf8(hay, p)
+    if w > 0 && p + w == pos {
+        Option.Some(p)
+    } else {
+        Option.None
+    }
+}
+
+/// Test whether `PcreSet` holds scalar `c`.
+@inline
+priv fn pcre_set_holds(s: PcreSet, c: u64) -> bool {
+    if c < 64 {
+        ((s.ascii_lo >> c) & 1u64) != 0
+    } else if c < 128 {
+        ((s.ascii_hi >> (c - 64)) & 1u64) != 0
+    } else {
+        let lo: u64 = 0
+        let hi: u64 = s.wide.len()
+        while lo < hi {
+            let mid: u64 = (lo + hi) >> 1
+            let r: Chars = s.wide[mid]
+            if c < r.lo {
+                hi = mid
+            } else if c >= r.hi {
+                lo = mid + 1
+            } else {
+                return true
+            }
+        }
+        false
+    }
+}
+
+/// Whether every unit `s` matches is exactly one byte: its wide ranges all lie inside the raw
+/// band `PAT_RAW_BASE..PAT_RAW_END`, so a greedy repetition backtracks one byte, never one
+/// decoded scalar. An ASCII-only class needs no flag: the scalar path already steps one byte.
+@inline
+priv fn pcre_set_byte_units(s: PcreSet) -> bool {
+    let n: u64 = s.wide.len()
+    if n == 0 { return false }
+    s.wide[0].lo >= PAT_RAW_BASE && s.wide[n - 1].hi <= PAT_RAW_END
+}
+
+/// Width in bytes of the one unit `s` matches at `pos`: one raw byte for a byte-mode `(?-u)`
+/// set (its class is the virtual code `PAT_RAW_BASE + b - 128`), else one decoded UTF-8 scalar.
+/// `0` where `s` matches nothing, or where an ill-formed byte names no scalar.
+@inline(always)
+priv fn pcre_set_unit(s: PcreSet, hay: [u8], pos: u64) -> u64 {
+    if pos >= hay.len { return 0 }
+    let b: u8 = hay[pos]
+    if b < 128u8 {
+        if pcre_set_holds_ascii(s, b) { 1 } else { 0 }
+    } else if s.wide.len() == 0 {
+        0
+    } else if pcre_set_holds(s, PAT_RAW_BASE + b.to_u64() - 128) {
+        1
+    } else {
+        let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos)
+        if w > 0 && pcre_set_holds(s, sc_val) { w } else { 0 }
+    }
+}
+
+/// Width in bytes of the one unit `s` matches ending at `pos`, mirroring `pcre_set_unit`: one raw
+/// byte for a byte-mode `(?-u)` set, else the UTF-8 scalar that ends at `pos`. `0` where `s`
+/// matches nothing, at byte 0, or where an ill-formed byte ends no scalar.
+@inline
+priv fn pcre_set_prev_unit(s: PcreSet, hay: [u8], pos: u64) -> u64 {
+    if pos == 0 { return 0 }
+    let b: u8 = hay[pos - 1]
+    if b < 128u8 {
+        if pcre_set_holds_ascii(s, b) { 1 } else { 0 }
+    } else if s.wide.len() == 0 {
+        0
+    } else if pcre_set_holds(s, PAT_RAW_BASE + b.to_u64() - 128) {
+        1
+    } else {
+        match pcre_prev_scalar(hay, pos) {
+            .Some(prev) => {
+                let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, prev)
+                if w > 0 && pcre_set_holds(s, sc_val) { w } else { 0 }
+            },
+            .None => 0,
+        }
+    }
+}
+
+/// The one raw byte `s` names (`0x80..=0xFF` held as a `PAT_RAW_BASE` virtual code), else `.None`.
+/// `literal_scalar` has already claimed every single ASCII or wide scalar, so this reads the raw
+/// band alone: a byte-mode `\xff` becomes one `Byte` instruction this way.
+priv fn pcre_raw_byte(s: Set) -> Option<u8> {
+    if s.ranges.len() != 1 { return .None }
+    let r: Chars = s.ranges.get(0)
+    if r.hi != r.lo + 1 { return .None }
+    pat_raw_code_to_byte(r.lo)
+}
+
+/// Map `c` to its canonical simple case-folded scalar via sorted `folds`.
+priv fn pcre_fold_scalar(folds: Vec<regex.ucd.Fold>, c: u64) -> u64 {
+    if c < 128 {
+        return std.text.ascii_lower(c.to_u8()).to_u64()
+    }
+    let lo: u64 = 0
+    let hi: u64 = folds.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        let f: regex.ucd.Fold = folds[mid]
+        if c < f.plain {
+            hi = mid
+        } else if c > f.plain {
+            lo = mid + 1
+        } else {
+            return f.folded
+        }
+    }
+    c
+}
+
+/// Advance past one UAX #29 extended grapheme cluster (`\X`) starting at `hay[pos..]`, or `Miss`
+/// on EOF / ill-formed UTF-8. Under `(?-u)` a cluster is one raw byte `0x00..=0xFF`, including
+/// `0x80..=0xFF`, except that a CR LF pair is one cluster. Every scalar the walk reads charges one
+/// instruction, and a backtracking attempt also charges one step per `PCRE_UNIT_STEP` scalars, so
+/// a `\X` over a multi-megabyte run of combining marks cannot spend unbudgeted UCD lookups;
+/// `OverBudget` reports that a budget stopped the walk.
+@inline
+priv fn pcre_grapheme_end(
+    hay: [u8], pos: u64, unicode: bool, in_bt: bool, mut sc: PcreScratch,
+) -> ScanStep {
+    if pos >= hay.len { return .Miss }
+    let b0: u8 = hay[pos]
+    if !unicode {
+        if b0 == 13u8 && pos + 1 < hay.len && hay[pos + 1] == 10u8 { return .Hit { end: pos + 2 } }
+        return .Hit { end: pos + 1 }
+    }
+    if b0 < 128u8 {
+        if b0 == 13u8 {
+            if pos + 1 < hay.len && hay[pos + 1] == 10u8 { return .Hit { end: pos + 2 } }
+            return .Hit { end: pos + 1 }
+        }
+        if b0 == 10u8 || b0 < 32u8 || b0 == 127u8 { return .Hit { end: pos + 1 } }
+        if pos + 1 >= hay.len || hay[pos + 1] < 128u8 { return .Hit { end: pos + 1 } }
+    }
+    let (c0, w0): (u64, u64) = pcre_decode_utf8(hay, pos)
+    if w0 == 0 { return .Miss }
+    let g0: u8 = regex.ucd.gcb_kind(c0.to_u32())
+    if g0 == 1u8 {
+        if pos + 1 < hay.len && hay[pos + 1] == 10u8 { return .Hit { end: pos + 2 } }
+        return .Hit { end: pos + 1 }
+    }
+    if g0 == 2u8 || g0 == 3u8 { return .Hit { end: pos + w0 } }
+    let cur: u64 = pos + w0
+    let prev: u8 = g0
+    let ri_odd: bool = g0 == 5u8
+    // UAX #29 GB11 needs exactly `ExtPict Extend* ZWJ` before an `ExtPict`, so two booleans track
+    // the chain: `ep_chain` holds `ExtPict Extend*` and `ep_zwj` holds that plus a ZWJ. A second
+    // ZWJ or an Extend after the ZWJ clears `ep_zwj`, and neither may be folded into one flag.
+    let ep_chain: bool = g0 == 14u8
+    let ep_zwj: bool = false
+    let scanned: u64 = 0
+    // UAX #29 GB9c: a consonant, then linkers and extenders, then another consonant is one
+    // cluster, so `\X` reads a Devanagari conjunct as a single grapheme.
+    let conj_cons: bool = regex.ucd.incb_kind(c0.to_u32()) == 1u8
+    let conj_linker: bool = false
+    while cur < hay.len {
+        if !pcre_charge_scan(mut sc, scanned, in_bt) { return .OverBudget }
+        scanned += 1
+        let (c, w): (u64, u64) = pcre_decode_utf8(hay, cur)
+        if w == 0 { break }
+        let g: u8 = regex.ucd.gcb_kind(c.to_u32())
+        if g == 1u8 || g == 2u8 || g == 3u8 { break }
+        let incb: u8 = regex.ucd.incb_kind(c.to_u32())
+        let keep: bool = if incb == 1u8 && conj_cons && conj_linker {
+            true
+        } else if prev == 9u8 && (g == 9u8 || g == 10u8 || g == 12u8 || g == 13u8) {
+            true
+        } else if (prev == 12u8 || prev == 10u8) && (g == 10u8 || g == 11u8) {
+            true
+        } else if (prev == 13u8 || prev == 11u8) && g == 11u8 {
+            true
+        } else if g == 6u8 || g == 4u8 || g == 7u8 {
+            true
+        } else if prev == 8u8 {
+            true
+        } else if ep_zwj && g == 14u8 {
+            true
+        } else if prev == 5u8 && ri_odd && g == 5u8 {
+            true
+        } else {
+            false
+        }
+        if !keep { break }
+        if incb == 1u8 {
+            conj_cons = true
+            conj_linker = false
+        } else if incb == 2u8 {
+            if conj_cons { conj_linker = true }
+        } else if incb != 3u8 {
+            conj_cons = false
+            conj_linker = false
+        }
+        ep_zwj = ep_chain && g == 4u8
+        ep_chain = g == 14u8 || (ep_chain && g == 6u8)
+        ri_odd = if g == 5u8 { !ri_odd } else { false }
+        prev = g
+        cur += w
+    };
+    .Hit { end: cur }
+}
+
+/// Evaluate zero-width anchor `kind` at byte offset `pos` in `hay`.
+priv fn pcre_check_anchor(kind: PcreAnchor, hay: [u8], pos: u64, search_start: u64) -> bool {
+    match kind {
+        .StartText => pos == 0,
+        .StartSearch => pos == search_start,
+        .EndText => pos == hay.len,
+        .EndTextOptNl { crlf } => {
+            pos == hay.len
+                || (pos + 1 == hay.len && ((hay[pos] == '\n' && !(crlf && pos > 0 && hay[pos - 1] == '\r')) || (crlf && hay[pos] == '\r')))
+                || (crlf && pos + 2 == hay.len && hay[pos] == '\r' && hay[pos + 1] == '\n')
+        },
+        .StartLine => pos == 0 || hay[pos - 1] == '\n',
+        .EndLine => pos == hay.len || hay[pos] == '\n',
+        .StartLineCrlf => pos == 0 || hay[pos - 1] == '\n' || (hay[pos - 1] == '\r' && (pos == hay.len || hay[pos] != '\n')),
+        .EndLineCrlf => pos == hay.len || hay[pos] == '\r' || (hay[pos] == '\n' && (pos == 0 || hay[pos - 1] != '\r')),
+    }
+}
+
+/// Fast ASCII-byte membership test on `PcreSet` (caller guarantees `b < 128`).
+@inline
+priv fn pcre_set_holds_ascii(s: PcreSet, b: u8) -> bool {
+    let c: u64 = b.to_u64()
+    if c < 64 {
+        ((s.ascii_lo >> c) & 1u64) != 0
+    } else {
+        ((s.ascii_hi >> (c - 64)) & 1u64) != 0
+    }
+}
+
+/// Evaluate `\b` / `\B` word boundary against word set `s` at byte offset `pos`.
+/// Under Unicode (`s.wide.len() > 0`), `\B` fails whenever both sides fail UTF-8 decoding (e.g.
+/// inside a multi-byte scalar like `xßy` byte 2 or between two stray bytes `\x80|\x80`), matching
+/// PCRE2 / `rg 16.0.0 -P`.
+@inline(always)
+priv fn pcre_check_word_bound(s: PcreSet, negate: bool, hay: [u8], pos: u64) -> bool {
+    let unicode: bool = s.wide.len() > 0
+    let left_valid: bool = true
+    let left_word: bool = if pos == 0 {
+        false
+    } else {
+        let lb: u8 = hay[pos - 1]
+        if lb < 128u8 {
+            pcre_set_holds_ascii(s, lb)
+        } else if !unicode {
+            false
+        } else {
+            match pcre_prev_scalar(hay, pos) {
+                .Some(prev) => {
+                    let (sc, w): (u64, u64) = pcre_decode_utf8(hay, prev)
+                    if w > 0 { pcre_set_holds(s, sc) } else { left_valid = false; false }
+                },
+                .None => { left_valid = false; false },
+            }
+        }
+    }
+    let right_valid: bool = true
+    let right_word: bool = if pos >= hay.len {
+        false
+    } else {
+        let rb: u8 = hay[pos]
+        if rb < 128u8 {
+            pcre_set_holds_ascii(s, rb)
+        } else if !unicode {
+            false
+        } else {
+            let (sc, w): (u64, u64) = pcre_decode_utf8(hay, pos)
+            if w > 0 { pcre_set_holds(s, sc) } else { right_valid = false; false }
+        }
+    }
+    let bound: bool = left_word != right_word
+    if negate {
+        (!unicode || left_valid || right_valid) && !bound
+    } else {
+        bound
+    }
+}
+
+/// Match backreference `hay[lo..hi]` at `pos`, returning the new byte offset on a hit.
+///
+/// Every byte or scalar compared is charged by `pcre_charge_scan`, so `(a+)(?:(?=\1)a)+z` over a
+/// few thousand `a`s cannot compare its growing `\1` at every offset unbudgeted.
+@inline
+priv fn pcre_match_backref(
+    m: PcreMatcher,
+    hay: [u8],
+    pos: u64,
+    lo_opt: Option<u64>,
+    hi_opt: Option<u64>,
+    icase: bool,
+    unicode: bool,
+    in_bt: bool,
+    mut sc: PcreScratch,
+) -> ScanStep {
+    let .Some(lo) = lo_opt else { return .Miss }
+    let .Some(hi) = hi_opt else { return .Miss }
+    if hi < lo { return .Miss }
+    let len: u64 = hi - lo
+    if !icase {
+        if pos + len > hay.len { return .Miss }
+        for k in 0..len {
+            if !pcre_charge_scan(mut sc, k, in_bt) { return .OverBudget }
+            if hay[lo + k] != hay[pos + k] { return .Miss }
+        }
+        return .Hit { end: pos + len }
+    }
+    if !unicode {
+        if pos + len > hay.len { return .Miss }
+        for k in 0..len {
+            if !pcre_charge_scan(mut sc, k, in_bt) { return .OverBudget }
+            if std.text.ascii_lower(hay[lo + k]) != std.text.ascii_lower(hay[pos + k]) {
+                return .Miss
+            }
+        }
+        return .Hit { end: pos + len }
+    }
+    let p1: u64 = lo
+    let p2: u64 = pos
+    let work: u64 = 0
+    while p1 < hi {
+        if !pcre_charge_scan(mut sc, work, in_bt) { return .OverBudget }
+        work += 1
+        if p2 >= hay.len { return .Miss }
+        let b1: u8 = hay[p1]
+        let b2: u8 = hay[p2]
+        if b1 < 128u8 && b2 < 128u8 {
+            if std.text.ascii_lower(b1) != std.text.ascii_lower(b2) { return .Miss }
+            p1 += 1
+            p2 += 1
+        } else {
+            let (c1, w1): (u64, u64) = pcre_decode_utf8(hay, p1)
+            let (c2, w2): (u64, u64) = pcre_decode_utf8(hay, p2)
+            if w1 == 0 || w2 == 0 || p1 + w1 > hi { return .Miss }
+            if pcre_fold_scalar(m.folds, c1) != pcre_fold_scalar(m.folds, c2) {
+                return .Miss
+            }
+            p1 += w1
+            p2 += w2
+        }
+    };
+    .Hit { end: p2 }
+}
+
+/// Charge one scanned unit (a `\X` cluster scalar or a backreference comparison) and report
+/// whether the scan may go on. Every unit costs one instruction, and a live backtracking attempt
+/// also pays one step per `PCRE_UNIT_STEP` units.
+@inline
+priv fn pcre_charge_scan(mut sc: PcreScratch, work: u64, in_bt: bool) -> bool {
+    sc.insns += 1
+    if sc.insns >= PCRE_INSN_BUDGET { return false }
+    if in_bt && (work & PCRE_UNIT_MASK) == PCRE_UNIT_MASK {
+        sc.steps += 1
+        if sc.steps >= PCRE_STEP_BUDGET { return false }
+    }
+    true
+}

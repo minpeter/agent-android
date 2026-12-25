@@ -1,0 +1,168 @@
+/// MCP Apps `ui://agent-android/live-mirror` resource catalog/renderer and OAuth 2.1 + PKCE S256
+/// helpers backed by audited OpenSSL FFI (`aa_ffi.sha256`).
+///
+/// Hard invariants:
+/// - Zero unaudited Blood `std.crypto` / `pkg/tls` usage.
+/// - Zero external URLs/CDNs and strict CSP on the live-mirror HTML resource.
+/// - Privacy Curtain fail-closed default (zero image pixels emitted without a valid leased frame)
+///   and zero `resume` controls (`OPERATOR_ONLY`).
+namespace aa_mcp;
+
+pub const LIVE_MIRROR_RESOURCE_URI: str = "ui://agent-android/live-mirror"
+pub const MCP_APP_MIME_TYPE: str = "text/html;profile=mcp-app"
+
+/// Return compact single-line JSON for MCP `resources/list`.
+pub fn list_mcp_resources_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"resources\":[{\"uri\":")
+    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
+    out.push_str(",\"name\":\"Android Live Mirror\",\"description\":\"Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease.\",\"mimeType\":")
+    std.json.push_str(mut out, MCP_APP_MIME_TYPE)
+    out.push_str("}]}")
+    out.into_str_lossy()
+}
+
+/// Return compact single-line JSON for MCP `resources/templates/list`.
+pub fn list_mcp_resource_templates_json() -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_str("{\"resourceTemplates\":[{\"uriTemplate\":")
+    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
+    out.push_str(",\"name\":\"Android Live Mirror\",\"description\":\"Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease.\",\"mimeType\":")
+    std.json.push_str(mut out, MCP_APP_MIME_TYPE)
+    out.push_str("}]}")
+    out.into_str_lossy()
+}
+
+/// Return compact single-line JSON for MCP `resources/read` of `ui://agent-android/live-mirror`.
+/// Uses a self-contained dark-mode HTML view with strict CSP, zero external origins, fail-closed
+/// Privacy Curtain active by default, and no `resume` action.
+pub fn read_live_mirror_resource_json() -> str {
+    let html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\"><title>Android Live Mirror</title><style>body{margin:0;background:#0b1020;color:#e5e7eb;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}.card{border:1px solid #1f2937;border-radius:12px;padding:24px;max-width:420px;background:#111827;text-align:center}.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#3a5cff;color:#fff;font-size:12px;font-weight:600;margin-bottom:12px}h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#9ca3af;margin:0}</style></head><body><main class=\"card\"><div class=\"badge\">PRIVACY CURTAIN ACTIVE</div><h1>Android Live Mirror (Read-Only)</h1><p>No active 5-second frame lease. Sensitive, locked, paused, or FLAG_SECURE screens remain hidden.</p></main></body></html>"
+    let out = std.bytes.Bytes.with_capacity(html.len() + 192)
+    out.push_str("{\"contents\":[{\"uri\":")
+    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
+    out.push_str(",\"mimeType\":")
+    std.json.push_str(mut out, MCP_APP_MIME_TYPE)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, html)
+    out.push_str("}]}")
+    out.into_str_lossy()
+}
+
+/// Validate RFC 7636 `code_verifier`: length `43..=128` using only unreserved ASCII `[A-Za-z0-9\-._~]`.
+pub fn is_valid_pkce_verifier(v: str) -> bool {
+    let bs: [u8] = v
+    if bs.len < 43u64 || bs.len > 128u64 {
+        return false
+    }
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '.'
+            || b == '_'
+            || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Compute RFC 7636 PKCE `S256` code challenge (`BASE64URL-NO-PAD(SHA256(ASCII(verifier)))`)
+/// via audited OpenSSL FFI (`aa_ffi.sha256`).
+pub fn compute_pkce_s256(verifier: str) -> str needs { aa_ffi.Native } fails { aa_core.CoreError } {
+    if !is_valid_pkce_verifier(verifier) {
+        fail aa_core.CoreError.coded(
+            "INVALID_PKCE_VERIFIER",
+            "PKCE code_verifier must be 43..=128 RFC 7636 unreserved ASCII characters.",
+        )
+    }
+    let v_bytes: [u8] = verifier
+    let digest = try {
+        aa_ffi.sha256(v_bytes)?
+    } catch {
+        e => fail aa_core.CoreError.coded("CRYPTO_ERROR", "OpenSSL SHA-256 failed: ${std.text.show<aa_ffi.FfiError>(e)}"),
+    }
+    std.enc.base64_str(digest.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn is_valid_port_str(port_str: str) -> bool {
+    let bs: [u8] = port_str
+    if bs.len == 0 || bs.len > 5 { return false }
+    for b in bs {
+        if b < '0' || b > '9' { return false }
+    }
+    let parsed = try {
+        std.num.parse_u64(port_str)?
+    } catch {
+        _ => return false,
+    }
+    parsed >= 1u64 && parsed <= 65535u64
+}
+
+/// Validate an HTTP authority (`host[:port]`) as strictly loopback (`127.0.0.1`, `localhost`, `[::1]`)
+/// with optional port `1..=65535`, rejecting `@` userinfo, whitespace, path/query/fragment/backslash.
+pub fn is_valid_loopback_authority(authority: str) -> bool {
+    let bs: [u8] = authority
+    if bs.len == 0 { return false }
+    for b in bs {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r'
+            || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\'
+        {
+            return false
+        }
+    }
+    let low = mcp_ascii_lower(authority)
+    let lbs: [u8] = low
+    if low.starts_with("[") {
+        if low == "[::1]" { return true }
+        if low.starts_with("[::1]:") {
+            return is_valid_port_str(mcp_slice_str(lbs, 6u64, lbs.len))
+        }
+        return false
+    }
+    let colon_idx: u64 = 0
+    let has_colon = false
+    for i in 0u64..lbs.len {
+        if lbs[i] == ':' {
+            colon_idx = i
+            has_colon = true
+            break
+        }
+    }
+    if has_colon {
+        let host = mcp_slice_str(lbs, 0u64, colon_idx)
+        let port_s = mcp_slice_str(lbs, colon_idx + 1u64, lbs.len)
+        (host == "127.0.0.1" || host == "localhost") && is_valid_port_str(port_s)
+    } else {
+        low == "127.0.0.1" || low == "localhost"
+    }
+}
+
+/// Restrict OAuth client `redirect_uri` values strictly to loopback HTTP URIs
+/// (`http://127.0.0.1`, `http://localhost`, `http://[::1]` with optional port/path/query).
+pub fn is_valid_loopback_redirect_uri(uri: str) -> bool {
+    let trimmed = uri.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0 { return false }
+    for b in bs {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '#' || b == '\\' || b < 0x20u8 {
+            return false
+        }
+    }
+    let low_prefix = mcp_ascii_lower(mcp_slice_str(bs, 0u64, if bs.len >= 7u64 { 7u64 } else { bs.len }))
+    if low_prefix != "http://" {
+        return false
+    }
+    let rest = mcp_slice_str(bs, 7u64, bs.len)
+    let rbs: [u8] = rest
+    let end = rbs.len
+    for i in 0u64..rbs.len {
+        if rbs[i] == '/' || rbs[i] == '?' {
+            end = i
+            break
+        }
+    }
+    let authority = mcp_slice_str(rbs, 0u64, end)
+    is_valid_loopback_authority(authority)
+}

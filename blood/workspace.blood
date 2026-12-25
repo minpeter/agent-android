@@ -1,0 +1,16 @@
+Workspace {
+    members: [
+        "vendor/jsonrpc"
+        "vendor/toml"
+        "vendor/xml"
+        "vendor/image"
+        "vendor/regex"
+        "packages/aa_ffi"
+        "packages/aa_protocol"
+        "packages/aa_vision"
+        "packages/aa_core"
+        "packages/aa_mcp"
+        "packages/aa_cli"
+        "packages/aa_mcp_bin"
+    ]
+}

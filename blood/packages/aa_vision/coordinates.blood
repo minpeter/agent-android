@@ -1,0 +1,56 @@
+/// 4-orientation (0/90/180/270 deg) logical <-> physical display coordinate transforms.
+namespace aa_vision;
+
+priv fn normalize_rotation(rot: u32) -> u32 {
+    match rot {
+        1 | 90 => 90u32,
+        2 | 180 => 180u32,
+        3 | 270 => 270u32,
+        _ => 0u32,
+    }
+}
+
+/// Transform a logical (rotated AX) point `(x, y)` into physical portrait display coordinates
+/// using `dims.physical_w`, `dims.physical_h`, and `dims.rotation` (`0`/`90`/`180`/`270` degrees
+/// or Android `Surface.ROTATION_*` enum `0..=3`).
+pub fn logical_to_physical_point(x: i64, y: i64, dims: ScreenDimensions) -> (i64, i64) {
+    let pw = if dims.physical_w == 0 { 1i64 } else { dims.physical_w.to_i64() }
+    let ph = if dims.physical_h == 0 { 1i64 } else { dims.physical_h.to_i64() }
+    let rot = normalize_rotation(dims.rotation)
+    let (px, py) = match rot {
+        90u32 => (pw - 1 - y, x),
+        180u32 => (pw - 1 - x, ph - 1 - y),
+        270u32 => (y, ph - 1 - x),
+        _ => (x, y),
+    }
+    (
+        std.num.clamp<i64>(px, 0i64, pw - 1),
+        std.num.clamp<i64>(py, 0i64, ph - 1),
+    )
+}
+
+/// Inverse of `logical_to_physical_point`: map a physical portrait point `(x, y)` into
+/// logical rotated coordinates.
+pub fn physical_to_logical_point(x: i64, y: i64, dims: ScreenDimensions) -> (i64, i64) {
+    let pw = if dims.physical_w == 0 { 1i64 } else { dims.physical_w.to_i64() }
+    let ph = if dims.physical_h == 0 { 1i64 } else { dims.physical_h.to_i64() }
+    let rot = normalize_rotation(dims.rotation)
+    match rot {
+        90u32 => (
+            std.num.clamp<i64>(y, 0i64, ph - 1),
+            std.num.clamp<i64>(pw - 1 - x, 0i64, pw - 1),
+        ),
+        180u32 => (
+            std.num.clamp<i64>(pw - 1 - x, 0i64, pw - 1),
+            std.num.clamp<i64>(ph - 1 - y, 0i64, ph - 1),
+        ),
+        270u32 => (
+            std.num.clamp<i64>(ph - 1 - y, 0i64, ph - 1),
+            std.num.clamp<i64>(x, 0i64, pw - 1),
+        ),
+        _ => (
+            std.num.clamp<i64>(x, 0i64, pw - 1),
+            std.num.clamp<i64>(y, 0i64, ph - 1),
+        ),
+    }
+}

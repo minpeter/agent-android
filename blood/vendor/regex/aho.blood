@@ -1,0 +1,654 @@
+// Kernel: AhoCorasick.find_plain steps 4 bytes per iteration with speculative masked dense-table loads and a cold fallback for sparse targets.
+// Reference: pkg/regex/aho_tests.blood#ref_aho_find
+// Test: pkg/regex/aho_tests.blood#aho partial-dense plain scan matches brute-force oracle
+/// Aho–Corasick scanning for a **wide** literal alternation: the `65+`-arm case `Teddy`'s
+/// `2..=64` bucket tables cannot reach. A 5,000-arm `tok0000|…|tok4999` used to fall through to
+/// the PikeVM, which steps every arm at every byte; this automaton steps the bytes once and reports
+/// the leftmost-first arm that matches, so a 4 MB scan costs milliseconds instead of seconds.
+namespace regex
+
+/// Sentinel for absent trie edges, outputs, and output links (node and edge ids are `u32`).
+priv const AC_NONE: u32 = std.u32.MAX;
+
+/// Most distinct first bytes a pattern may have and still take the `mask64` block skip; above
+/// this the scan steps every byte and the skip would cost more than it saves.
+priv const AC_SKIP_MAX: u8 = 3u8;
+
+/// How many dense 256-wide goto rows the build fills, for the shallowest trie states in BFS order
+/// (`4096` rows of `256` `u32`s is 4 MiB). Deep enough that a shared-prefix trie answers every
+/// byte of a non-matching scan in one lookup, short enough that a wide 50k-arm trie's table is a
+/// few milliseconds of array copies instead of millions of edge walks.
+priv const AC_DENSE_ROWS_MAX: u64 = 4096u64;
+
+/// One trie node: its `(byte, child)` edges as a singly linked list (`AC_NONE` ends it), its
+/// failure link, the head of its output list, and the nearest failure ancestor that has outputs.
+@derive(Copy)
+priv struct AcNode { priv head: u32, priv fail: u32, priv out: u32, priv out_link: u32 }
+
+/// One `(byte, child)` trie edge; `next` chains the edges of one node.
+@derive(Copy)
+priv struct AcEdge { priv b: u8, priv next: u32, priv kid: u32 }
+
+/// One needle ending at a node, in alternation order: its byte length and `0`-based arm index.
+@derive(Copy)
+priv struct AcOut { priv len: u32, priv idx: u32, priv next: u32 }
+
+/// A compiled Aho–Corasick automaton over non-empty exact byte literals, with a dense root row and
+/// a first-byte `mask64` skip for blocks that cannot start any literal (`first_n == 0` disables it).
+pub struct AhoCorasick {
+    priv nodes: buf<AcNode>,
+    /// Trie depth in bytes of each node (the root is `0`): the length of the longest needle
+    /// prefix state `s` stands for, which bounds every unfinished arm at the scan byte.
+    priv depth: buf<u32>,
+    priv edges: buf<AcEdge>,
+    priv outs: buf<AcOut>,
+    priv first: buf<u32>,
+    priv min_len: u64,
+    priv first_n: u8,
+    priv first_bytes: [u8; 3],
+    priv first_nib_ok: bool = false,
+    priv first_nib_lo: [u8; 32] = [0u8; 32],
+    /// Dense O(1) transitions for the shallowest `AC_DENSE_ROWS_MAX` trie states (root at row 0):
+    /// an unanchored scan that never matches lives in the top of the trie, where an edge-list walk
+    /// would pay a cache miss per byte. When `nodes.len() > AC_DENSE_ROWS_MAX`, `dense_row[s]` is
+    /// `s`'s row or `AC_NONE` and `row_node[row]` maps back to the trie node id; both stay empty
+    /// when every state fits (`row == node_id`).
+    priv dense_row: buf<u32>,
+    priv row_node: buf<u32>,
+    priv dense: buf<u32>,
+    /// ASCII lowercase both the trie's bytes and each scanned byte (`bgrep -i` over plain
+    /// literals). The first-byte block skip stays off here because it would need a folded mask.
+    priv fold: bool,
+}
+
+/// Child of `s` under `b` by walking its edge list, or `AC_NONE`.
+@inline
+priv fn ac_child(nodes: buf<AcNode>, edges: buf<AcEdge>, s: u32, b: u8) -> u32 {
+    let e: u32 = nodes.get(s.to_u64()).head
+    while e != AC_NONE {
+        let edge: AcEdge = edges.get(e.to_u64())
+        if edge.b == b { return edge.kid }
+        e = edge.next
+    }
+    AC_NONE
+}
+
+/// The edge-walk transition: one step of the automaton for a state with no dense row.
+@cold
+priv fn ac_step_raw(nodes: buf<AcNode>, edges: buf<AcEdge>, first: buf<u32>, state: u32, b: u8) -> u32 {
+    let s: u32 = state
+    loop {
+        if s == 0 { return first.get(b.to_u64()) }
+        let kid: u32 = ac_child(nodes, edges, s, b)
+        if kid != AC_NONE { return kid }
+        s = nodes.get(s.to_u64()).fail
+    }
+}
+
+/// The first-byte mask of the 64 bytes at `at` (`0` when no literal can start inside the block).
+@inline
+@overflow(wrap)
+priv fn ac_first_mask(a: AhoCorasick, d: [u8], at: u64) -> u64
+    requires at <= d.len && d.len - at >= 64
+{
+    if a.first_n == 1u8 {
+        std.bytes.mask64(d, at, a.first_bytes[0])
+    } else if a.first_n == 2u8 {
+        std.bytes.mask64_2(d, at, a.first_bytes[0], a.first_bytes[1])
+    } else {
+        std.bytes.mask64_3(d, at, a.first_bytes[0], a.first_bytes[1], a.first_bytes[2])
+    }
+}
+
+/// Whether `b` is already one of the recorded first bytes.
+@inline
+priv fn ac_first_seen(first_bytes: [u8; 3], first_n: u8, b: u8) -> bool {
+    let k: u8 = 0
+    while k < first_n {
+        if first_bytes[k.to_u64()] == b { return true }
+        k = k + 1u8
+    }
+    false
+}
+
+/// Build an automaton over `needles` in alternation order, or `None` for a degenerate set (fewer
+/// than two arms, an empty arm, or more trie nodes than 30-bit node ids can name).
+pub fn regex.aho_build(needles: Vec<str>) -> Option<AhoCorasick> {
+    aho_build_fold(needles, false)
+}
+
+/// Build an automaton over `needles` in alternation order, ASCII-lowercasing both sides when
+/// `fold` is set (simple ASCII case folding, exactly `bgrep`'s literal fold).
+pub fn regex.aho_build_fold(needles: Vec<str>, fold: bool) -> Option<AhoCorasick> {
+    let n: u64 = needles.len()
+    if n < 2 { return .None }
+    let nodes: buf<AcNode> = std.buf.new<AcNode>()
+    let edges: buf<AcEdge> = std.buf.new<AcEdge>()
+    let outs: buf<AcOut> = std.buf.new<AcOut>()
+    // `depth` holds one entry per node, pushed in lockstep with `nodes`.
+    let depth: buf<u32> = std.buf.new<u32>()
+    nodes.push(AcNode { head: AC_NONE, fail: 0u32, out: AC_NONE, out_link: AC_NONE })
+    depth.push(0u32)
+    let min_len: u64 = std.u64.MAX
+    let first_bytes: [u8; 3] = [0u8; 3]
+    let first_n: u8 = 0u8
+    for i in 0..n {
+        let s: [u8] = needles[i]
+        if s.len == 0 { return .None }
+        if s.len < min_len { min_len = s.len }
+        if !fold && first_n <= AC_SKIP_MAX && !ac_first_seen(first_bytes, first_n, s[0]) {
+            if first_n == AC_SKIP_MAX {
+                first_n = AC_SKIP_MAX + 1u8
+            } else {
+                first_bytes[first_n.to_u64()] = s[0]
+                first_n = first_n + 1u8
+            }
+        }
+        let st: u32 = 0
+        for k in 0..s.len {
+            let b: u8 = if fold { std.text.ascii_lower(s[k]) } else { s[k] }
+            let kid: u32 = ac_child(nodes, edges, st, b)
+            if kid != AC_NONE {
+                st = kid
+            } else {
+                if nodes.len() >= AC_MAX_NODES { return .None }
+                let next: u32 = nodes.len().to_u32()
+                nodes.push(AcNode { head: AC_NONE, fail: 0u32, out: AC_NONE, out_link: AC_NONE })
+                depth.push((k + 1u64).to_u32())
+                edges.push(AcEdge { b, next: nodes.get(st.to_u64()).head, kid: next })
+                let nd: AcNode = nodes.get(st.to_u64())
+                nodes.set(st.to_u64(), AcNode {
+                    head: edges.len().to_u32() - 1u32, fail: nd.fail, out: nd.out, out_link: nd.out_link,
+                })
+                st = next
+            }
+        }
+        let prev: AcNode = nodes.get(st.to_u64())
+        outs.push(AcOut { len: s.len.to_u32(), idx: i.to_u32(), next: prev.out })
+        nodes.set(st.to_u64(), AcNode {
+            head: prev.head, fail: prev.fail, out: outs.len().to_u32() - 1u32, out_link: prev.out_link,
+        })
+    }
+    if first_n > AC_SKIP_MAX { first_n = 0u8; first_bytes = [0u8; 3] }
+    // Root row: one dense lookup per byte, so a root step never walks an edge list.
+    let first: buf<u32> = std.buf.filled<u32>(256, 0u32)
+    let e: u32 = nodes.get(0u64).head
+    while e != AC_NONE {
+        let edge: AcEdge = edges.get(e.to_u64())
+        first.set(edge.b.to_u64(), edge.kid)
+        e = edge.next
+    }
+    // Breadth-first failure links (root children fail to the root), then output links.
+    let queue: buf<u32> = std.buf.new<u32>()
+    let q: u32 = nodes.get(0u64).head
+    while q != AC_NONE {
+        let edge: AcEdge = edges.get(q.to_u64())
+        queue.push(edge.kid)
+        q = edge.next
+    }
+    let at: u64 = 0
+    while at < queue.len() {
+        let s: u32 = queue.get(at)
+        at = at + 1
+        let base: AcNode = nodes.get(s.to_u64())
+        let fail_of: AcNode = nodes.get(base.fail.to_u64())
+        let out_link: u32 = if fail_of.out != AC_NONE { base.fail } else { fail_of.out_link }
+        nodes.set(s.to_u64(), AcNode { head: base.head, fail: base.fail, out: base.out, out_link })
+        let cur: u32 = base.head
+        while cur != AC_NONE {
+            let edge: AcEdge = edges.get(cur.to_u64())
+            let kid: u32 = edge.kid
+            let f: u32 = base.fail
+            let target: u32 = AC_NONE
+            loop {
+                let t: u32 = ac_child(nodes, edges, f, edge.b)
+                if t != AC_NONE {
+                    target = t
+                    break
+                }
+                if f == 0 { break }
+                f = nodes.get(f.to_u64()).fail
+            }
+            let fail: u32 = if target != AC_NONE && target != kid { target } else { 0u32 }
+            let kd: AcNode = nodes.get(kid.to_u64())
+            nodes.set(kid.to_u64(), AcNode { head: kd.head, fail, out: kd.out, out_link: kd.out_link })
+            queue.push(kid)
+            cur = edge.next
+        }
+    }
+    // Build a power-of-two table of tagged 256-wide goto rows indexed by `row << 8 | byte` (root
+    // at row 0), packing `AC_MATCH_BIT` and (for unadmitted targets) `AC_SPARSE_BIT` so the hot
+    // scan takes one masked load per byte. Because `fail(s)` is strictly shallower than `s` and
+    // admission takes a BFS prefix of `queue`, `fail(s)` always has an earlier filled row: each
+    // row copies `fail(s)`'s row and overwrites `s`'s own edges. When every state fits,
+    // `row == node_id` and `dense_row`/`row_node` stay empty; otherwise all admitted rows are
+    // assigned up front so forward edges into admitted states immediately encode `row << 8`.
+    let dense_row: buf<u32> = std.buf.new<u32>()
+    let row_node: buf<u32> = std.buf.new<u32>()
+    let partial: bool = nodes.len() > AC_DENSE_ROWS_MAX
+    let active_rows: u64 = if partial { AC_DENSE_ROWS_MAX } else { nodes.len() }
+    let cap_rows: u64 = 1u64
+    while cap_rows < active_rows { cap_rows = cap_rows << 1u64 }
+    let n_fill: u64 = active_rows - 1u64
+    if partial {
+        dense_row = std.buf.filled<u32>(nodes.len(), AC_NONE)
+        row_node = std.buf.filled<u32>(AC_DENSE_ROWS_MAX, 0u32)
+        dense_row.set(0u64, 0u32)
+        for qi: u64 in 0..n_fill {
+            let s: u32 = queue.get(qi)
+            let row: u64 = qi + 1u64
+            dense_row.set(s.to_u64(), row.to_u32())
+            row_node.set(row, s)
+        }
+    }
+    let dense: buf<u32> = std.buf.filled<u32>(cap_rows * 256u64, 0u32)
+    for b: u64 in 0..256 {
+        dense.set(b, ac_tagged_entry(nodes, dense_row, first.get(b)))
+    }
+    for qi: u64 in 0..n_fill {
+        let s: u32 = queue.get(qi)
+        let f: u32 = nodes.get(s.to_u64()).fail
+        let srow: u64 = if partial { qi + 1u64 } else { s.to_u64() }
+        let frow: u64 = if partial { dense_row.get(f.to_u64()).to_u64() } else { f.to_u64() }
+        let sbase: u64 = srow * 256u64
+        let fbase: u64 = frow * 256u64
+        for b: u64 in 0..256 {
+            dense.set(sbase + b, dense.get(fbase + b))
+        }
+        let e: u32 = nodes.get(s.to_u64()).head
+        while e != AC_NONE {
+            let edge: AcEdge = edges.get(e.to_u64())
+            dense.set(sbase + edge.b.to_u64(), ac_tagged_entry(nodes, dense_row, edge.kid))
+            e = edge.next
+        }
+    }
+    if fold {
+        for r: u64 in 0..active_rows {
+            let sbase: u64 = r * 256u64
+            for b: u64 in 65..91 { dense.set(sbase + b, dense.get(sbase + b + 32u64)) }
+        }
+    }
+    let first_nib_lo: [u8; 32] = [0u8; 32]; let nib_cnt: u64 = 0u64; let nib_freq: u64 = 0u64; let nib_ok: bool = first_n == 0u8 || fold
+    if nib_ok {
+        for b: u64 in 0..256 {
+            if first.get(b) != 0u32 {
+                if b >= 128u64 { nib_ok = false; break }
+                let bu: u8 = b.to_u8(); ascii_nib_add(mut first_nib_lo, bu); nib_cnt += 1u64; nib_freq += BYTE_FREQ[b].to_u64()
+                if fold && bu >= 'a' && bu <= 'z' { ascii_nib_add(mut first_nib_lo, bu - 32u8); nib_cnt += 1u64; nib_freq += BYTE_FREQ[b - 32u64].to_u64() }
+            }
+        }
+    }
+    let first_nib_ok: bool = nib_ok && nib_cnt >= 1u64 && nib_cnt <= 32u64 && nib_freq <= 1200u64
+    .Some(AhoCorasick { nodes, depth, edges, outs, first, min_len, first_n, first_bytes, first_nib_ok, first_nib_lo, fold, dense_row, row_node, dense })
+}
+
+/// High bit in dense-table entries flagging states with an output or output link.
+priv const AC_MATCH_BIT: u32 = 0x8000_0000u32
+/// Second-highest bit in dense-table entries flagging a target with no dense row (low 30 bits are
+/// the raw trie node id).
+priv const AC_SPARSE_BIT: u32 = 0x4000_0000u32
+/// Strips `AC_MATCH_BIT` while preserving `AC_SPARSE_BIT`.
+priv const AC_STATE_MASK: u32 = 0x7fff_ffffu32
+/// Strips both tag bits: `row << 8` when dense, raw `node_id` when sparse.
+priv const AC_PAYLOAD_MASK: u32 = 0x3fff_ffffu32
+/// Maximum trie node count (2^30); node ids 0..2^30 fit in AC_PAYLOAD_MASK, and the next insertion is refused.
+priv const AC_MAX_NODES: u64 = 0x4000_0000u64
+
+/// Tie-breaking order among matches sharing the same start offset.
+@derive(Copy, Eq)
+priv enum AcTie { First, Longest }
+
+/// Returns `AC_MATCH_BIT` when `nd` carries a direct output or suffix output link, else `0`.
+@inline(always)
+priv fn AcNode.match_bit(nd: AcNode) -> u32 {
+    if nd.out != AC_NONE || nd.out_link != AC_NONE { AC_MATCH_BIT } else { 0u32 }
+}
+
+/// Encodes `target` as a tagged dense-table entry: `row << 8` when admitted (`row == target` in
+/// full-flat mode where `dense_row` is empty), or `target | AC_SPARSE_BIT` otherwise, OR'd with
+/// `AC_MATCH_BIT` when `target` matches.
+@inline(always)
+@overflow(wrap)
+priv fn ac_tagged_entry(nodes: buf<AcNode>, dense_row: buf<u32>, target: u32) -> u32 {
+    let hit: u32 = nodes.get(target.to_u64()).match_bit()
+    if dense_row.len() == 0u64 { return (target << 8u32) | hit }
+    let row: u32 = dense_row.get(target.to_u64())
+    if row != AC_NONE { (row << 8u32) | hit } else { target | AC_SPARSE_BIT | hit }
+}
+
+/// Masks off both tag bits of `st` and returns its trie node id: the raw node id for sparse
+/// entries, `row` directly when `row_node` is empty, or `row_node[row]` in partial-dense mode.
+@inline(always)
+@overflow(wrap)
+priv fn AhoCorasick.entry_node(a: AhoCorasick, st: u32) -> u32 {
+    let v: u32 = st & AC_PAYLOAD_MASK
+    if (st & AC_SPARSE_BIT) != 0u32 { return v }
+    let row: u32 = v >> 8u32
+    if a.row_node.len() == 0u64 { row } else { a.row_node.get(row.to_u64()) }
+}
+
+/// Steps one byte from raw trie `node` via edge/failure links (ASCII-lowercasing `raw_b` when
+/// `a.fold` is set) and encodes the target through `a.dense_row`; partial-dense mode only.
+@cold
+@overflow(wrap)
+priv fn AhoCorasick.step_sparse_tagged(a: AhoCorasick, node: u32, raw_b: u8) -> u32 {
+    let b: u8 = if a.fold { std.text.ascii_lower(raw_b) } else { raw_b }
+    let next: u32 = ac_step_raw(a.nodes, a.edges, a.first, node, b)
+    ac_tagged_entry(a.nodes, a.dense_row, next)
+}
+
+/// Steps one byte from a match-bit-cleared tagged state `st` using a masked lookup in `dense`
+/// (`dmask == dense.len() - 1`, power of two) or `step_sparse_tagged` when `AC_SPARSE_BIT` is set.
+@inline(always)
+@overflow(wrap)
+priv fn AhoCorasick.step_tagged(a: AhoCorasick, dense: [u32], dmask: u64, st: u32, raw_b: u8) -> u32 {
+    if st < AC_SPARSE_BIT {
+        dense[(st.to_u64() + raw_b.to_u64()) & dmask]
+    } else {
+        a.step_sparse_tagged(st & AC_PAYLOAD_MASK, raw_b)
+    }
+}
+
+/// Record all outputs ending at `at` in state `start_s` into `(best_lo, best_hi, best_idx)`
+/// without word-boundary checks.
+@cold
+@overflow(wrap)
+priv fn AhoCorasick.record_hits_bare(
+    a: AhoCorasick, start_s: u32, at: u64, tie: AcTie,
+    mut best_lo: u64, mut best_hi: u64, mut best_idx: u64,
+) {
+    let s: u32 = start_s
+    loop {
+        let nd: AcNode = a.nodes.get(s.to_u64())
+        let o: u32 = nd.out
+        while o != AC_NONE {
+            let out: AcOut = a.outs.get(o.to_u64())
+            let lo: u64 = at - out.len.to_u64()
+            let idx: u64 = out.idx.to_u64()
+            let tie_ok: bool = if tie is .Longest { at > best_hi || (at == best_hi && idx < best_idx) } else { idx < best_idx }
+            if lo < best_lo || (lo == best_lo && tie_ok) {
+                best_lo = lo; best_hi = at; best_idx = idx
+            }
+            o = out.next
+        }
+        if nd.out_link == AC_NONE { break }
+        s = nd.out_link
+    }
+}
+
+/// Record all outputs ending at `at` in state `start_s`, checking `m.wrap_word` when enabled.
+@cold
+@overflow(wrap)
+priv fn AhoCorasick.record_hits_mode(
+    a: AhoCorasick, m: Matcher, d: [u8], start_s: u32, at: u64, tie: AcTie,
+    mut best_lo: u64, mut best_hi: u64, mut best_idx: u64,
+) {
+    if !m.wrap_word {
+        a.record_hits_bare(start_s, at, tie, mut best_lo, mut best_hi, mut best_idx)
+        return
+    }
+    let s: u32 = start_s
+    loop {
+        let nd: AcNode = a.nodes.get(s.to_u64())
+        let o: u32 = nd.out
+        while o != AC_NONE {
+            let out: AcOut = a.outs.get(o.to_u64())
+            let lo: u64 = at - out.len.to_u64()
+            let idx: u64 = out.idx.to_u64()
+            let tie_ok: bool = if tie is .Longest { at > best_hi || (at == best_hi && idx < best_idx) } else { idx < best_idx }
+            if (lo < best_lo || (lo == best_lo && tie_ok)) && ac_word_edges(m, d, lo, at) {
+                best_lo = lo; best_hi = at; best_idx = idx
+            }
+            o = out.next
+        }
+        if nd.out_link == AC_NONE { break }
+        s = nd.out_link
+    }
+}
+
+/// Settle the leftmost match starting from the first matching tagged entry `first_e` ending at
+/// `start_at`, stopping once `depth[node]` proves no later hit can start at or before `best_lo`.
+@cold
+@overflow(wrap)
+priv fn AhoCorasick.settle_bare(
+    a: AhoCorasick, dense: [u32], dmask: u64, d: [u8], first_e: u32, start_at: u64, tie: AcTie,
+) -> Option<Span> {
+    let cur: u32 = first_e & AC_STATE_MASK
+    let node: u32 = a.entry_node(cur)
+    let at: u64 = start_at
+    let best_lo: u64 = std.u64.MAX
+    let best_hi: u64 = 0u64
+    let best_idx: u64 = std.u64.MAX
+    a.record_hits_bare(node, at, tie, mut best_lo, mut best_hi, mut best_idx)
+    while at < d.len() {
+        if best_lo != std.u64.MAX && at - best_lo > a.depth.get(node.to_u64()).to_u64() { break }
+        let e2: u32 = a.step_tagged(dense, dmask, cur, d[at])
+        at += 1u64
+        cur = e2 & AC_STATE_MASK
+        node = a.entry_node(cur)
+        if e2 >= AC_MATCH_BIT {
+            a.record_hits_bare(node, at, tie, mut best_lo, mut best_hi, mut best_idx)
+        }
+    }
+    if best_lo == std.u64.MAX { .None } else { .Some(Span { lo: best_lo, hi: best_hi }) }
+}
+
+/// Handle a matching or sparse transition `e` from `find_plain`. Returns `.Some` once a
+/// match settles, or `.None` after either returning to a dense non-matching state in `st` or
+/// reaching EOF (`at == d.len()`).
+@cold
+@overflow(wrap)
+priv fn AhoCorasick.resolve_special_bare(
+    a: AhoCorasick, dense: [u32], dmask: u64, d: [u8], e: u32, tie: AcTie,
+    mut at: u64, mut st: u32,
+) -> Option<Span> {
+    if e >= AC_MATCH_BIT {
+        return a.settle_bare(dense, dmask, d, e, at, tie)
+    }
+    let cur: u32 = e & AC_PAYLOAD_MASK
+    while at < d.len() {
+        let next_e: u32 = a.step_sparse_tagged(cur, d[at])
+        at += 1u64
+        if next_e >= AC_MATCH_BIT {
+            return a.settle_bare(dense, dmask, d, next_e, at, tie)
+        }
+        if next_e < AC_SPARSE_BIT {
+            st = next_e
+            return .None
+        }
+        cur = next_e & AC_PAYLOAD_MASK
+    }
+    .None
+}
+
+/// Tight tagged dense-table scan for both full-flat and partial-dense automata (`!m.wrap_word`,
+/// `a.first_n == 0`, which `a.fold` implies; `A..Z` mirrored into `dense` when `a.fold`).
+@overflow(wrap)
+priv fn AhoCorasick.find_plain(a: AhoCorasick, d: [u8], from: u64, tie: AcTie) -> Option<Span> {
+    let dense: [u32] = a.dense.slice(0, a.dense.len())
+    let dmask: u64 = dense.len() - 1u64
+    if dense.len() < 256u64 || (dense.len() & dmask) != 0u64 { return .None }
+    let nib_ok: bool = a.first_nib_ok; let st: u32 = 0u32; let at: u64 = from
+    let lv: simd<u8, 32> = std.simd.u8x32.from_array(a.first_nib_lo); let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI)
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8); let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    while at < d.len() {
+        if !nib_ok {
+            while d.len() - at >= 4u64 {
+                let e0: u32 = dense[(st.to_u64() + d[at].to_u64()) & dmask]
+                let e1: u32 = dense[(e0.to_u64() + d[at + 1u64].to_u64()) & dmask]
+                let e2: u32 = dense[(e1.to_u64() + d[at + 2u64].to_u64()) & dmask]
+                let e3: u32 = dense[(e2.to_u64() + d[at + 3u64].to_u64()) & dmask]
+                if (e0 | e1 | e2 | e3) >= AC_SPARSE_BIT { break }
+                st = e3; at += 4u64
+            }
+            if at >= d.len() { break }
+        } else if st == 0u32 && d.len() - at >= 32u64 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(d, at); let pm: u32 = ((lv.swizzle(v & m0f) & hv.swizzle(v >> sh4)) != z).bitmask()
+            if pm == 0u32 { at += 32u64; continue }
+            at += pm.to_u64().trailing_zeros()
+        }
+        let e: u32 = dense[(st.to_u64() + d[at].to_u64()) & dmask]
+        at += 1u64
+        if e < AC_SPARSE_BIT { st = e; continue }
+        if a.resolve_special_bare(dense, dmask, d, e, tie, mut at, mut st) is .Some(sp) {
+            return .Some(sp)
+        }
+    }
+    .None
+}
+
+/// Tagged dense-table scan supporting `first_n` SIMD skip, `fold`, and `m.wrap_word`.
+@overflow(wrap)
+priv fn AhoCorasick.find_general(a: AhoCorasick, m: Matcher, d: [u8], from: u64, tie: AcTie) -> Option<Span> {
+    let dense: [u32] = a.dense.slice(0, a.dense.len())
+    let dmask: u64 = dense.len - 1u64
+    if dense.len < 256u64 || (dense.len & dmask) != 0u64 { return .None }
+    let has_skip: bool = !a.fold && a.first_n > 0u8; let nib_ok: bool = !has_skip && a.first_nib_ok
+    let lv: simd<u8, 32> = std.simd.u8x32.from_array(a.first_nib_lo); let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI)
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8); let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let st: u32 = 0u32; let at: u64 = from
+    let best_lo: u64 = std.u64.MAX; let best_hi: u64 = 0u64; let best_idx: u64 = std.u64.MAX
+    while at < d.len {
+        if st == 0u32 {
+            if has_skip && d.len - at >= 64u64 {
+                let skip: u64 = ac_first_mask(a, d, at)
+                if skip == 0u64 { at += 64u64; continue }
+                at += skip.trailing_zeros()
+            } else if nib_ok && d.len - at >= 32u64 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(d, at); let pm: u32 = ((lv.swizzle(v & m0f) & hv.swizzle(v >> sh4)) != z).bitmask()
+                if pm == 0u32 { at += 32u64; continue }
+                at += pm.to_u64().trailing_zeros()
+            }
+        }
+        let e: u32 = a.step_tagged(dense, dmask, st, d[at])
+        at = at + 1u64
+        st = e & AC_STATE_MASK
+        if e >= AC_MATCH_BIT {
+            a.record_hits_mode(m, d, a.entry_node(st), at, tie, mut best_lo, mut best_hi, mut best_idx)
+        }
+        if best_lo != std.u64.MAX && at - best_lo > a.depth.get(a.entry_node(st).to_u64()).to_u64() { break }
+    }
+    if best_lo == std.u64.MAX { .None } else { .Some(Span { lo: best_lo, hi: best_hi }) }
+}
+/// Number of literals the automaton holds.
+pub fn AhoCorasick.len(a: AhoCorasick) -> u64 { a.outs.len() }
+
+/// Shortest literal byte length (`>= 1`).
+pub fn AhoCorasick.min_len(a: AhoCorasick) -> u64 { a.min_len }
+
+/// Leftmost-first match at or after byte `from`: the smallest start where any arm matches, and
+/// among the arms matching there the lowest arm index (alternation order), like the PikeVM.
+///
+/// A `-w` matcher checks every arm's `(?<!\w)…(?!\w)` edges **before** the arm can become the
+/// best hit, so an arm the boundary rejects never hides another arm at the same start (`a|ab` on
+/// `"ab "` reports `ab`, `a b|a` on `"a bc"` reports `a`).
+pub fn AhoCorasick.find_at(a: AhoCorasick, m: Matcher, d: [u8], from: u64) -> Option<Span> {
+    a.find_at_mode(m, d, from, false)
+}
+
+@overflow(wrap)
+pub fn AhoCorasick.find_at_mode(a: AhoCorasick, m: Matcher, d: [u8], from: u64, longest: bool) -> Option<Span> {
+    if from > d.len() { return .None }
+    if d.len() - from < a.min_len { return .None }
+    let tie: AcTie = if longest { .Longest } else { .First }
+    if a.first_n == 0u8 && !m.wrap_word {
+        return a.find_plain(d, from, tie)
+    }
+    a.find_general(m, d, from, tie)
+}
+
+/// Tagged dense-table byte scan supporting `first_n` SIMD skip and `fold` without a `Matcher`.
+@overflow(wrap)
+priv fn AhoCorasick.find_bytes_general(a: AhoCorasick, d: [u8], from: u64) -> Option<Span> {
+    let dense: [u32] = a.dense.slice(0, a.dense.len())
+    let dmask: u64 = dense.len - 1u64
+    if dense.len < 256u64 || (dense.len & dmask) != 0u64 { return .None }
+    let has_skip: bool = !a.fold && a.first_n > 0u8; let nib_ok: bool = !has_skip && a.first_nib_ok
+    let lv: simd<u8, 32> = std.simd.u8x32.from_array(a.first_nib_lo); let hv: simd<u8, 32> = std.simd.u8x32.from_array(ASCII_NIB_HI)
+    let m0f: simd<u8, 32> = std.simd.u8x32.splat(15u8); let sh4: simd<u8, 32> = std.simd.u8x32.splat(4u8); let z: simd<u8, 32> = std.simd.u8x32.splat(0u8)
+    let st: u32 = 0u32; let at: u64 = from
+    let best_lo: u64 = std.u64.MAX; let best_hi: u64 = 0u64; let best_idx: u64 = std.u64.MAX
+    while at < d.len {
+        if st == 0u32 {
+            if has_skip && d.len - at >= 64u64 {
+                let skip: u64 = ac_first_mask(a, d, at)
+                if skip == 0u64 { at += 64u64; continue }
+                at += skip.trailing_zeros()
+            } else if nib_ok && d.len - at >= 32u64 {
+                let v: simd<u8, 32> = std.simd.u8x32.load(d, at); let pm: u32 = ((lv.swizzle(v & m0f) & hv.swizzle(v >> sh4)) != z).bitmask()
+                if pm == 0u32 { at += 32u64; continue }
+                at += pm.to_u64().trailing_zeros()
+            }
+        }
+        let e: u32 = a.step_tagged(dense, dmask, st, d[at])
+        at = at + 1u64
+        st = e & AC_STATE_MASK
+        if e >= AC_MATCH_BIT {
+            a.record_hits_bare(a.entry_node(st), at, .First, mut best_lo, mut best_hi, mut best_idx)
+        }
+        if best_lo != std.u64.MAX && at - best_lo > a.depth.get(a.entry_node(st).to_u64()).to_u64() { break }
+    }
+    if best_lo == std.u64.MAX { .None } else { .Some(Span { lo: best_lo, hi: best_hi }) }
+}
+
+/// Leftmost-first match at or after byte `from` over plain byte haystacks: the smallest start
+/// where any arm matches, and among the arms matching there the lowest alternation index. No
+/// `Matcher` and no word boundaries — `bgrep` applies its own Unicode `-w` edges and re-asks
+/// other arms at the same start, exactly as it does after a Teddy hit.
+@overflow(wrap)
+pub fn AhoCorasick.find_bytes_at(a: AhoCorasick, d: [u8], from: u64) -> Option<Span> {
+    if from > d.len() { return .None }
+    if d.len() - from < a.min_len { return .None }
+    if a.first_n == 0u8 {
+        return a.find_plain(d, from, .First)
+    }
+    a.find_bytes_general(d, from)
+}
+
+/// Earliest byte offset `>= from` where a match starts, or `d.len` when none does. A `-w` answer
+/// is a real match start, never a start whose boundary an arm already failed.
+pub fn AhoCorasick.find_candidate_at(a: AhoCorasick, m: Matcher, d: [u8], from: u64) -> u64 {
+    match a.find_at(m, d, from) {
+        .Some(sp) => sp.lo,
+        .None => d.len,
+    }
+}
+/// The `AhoCorasick` for a pattern that is exactly a `65+`-arm alternation of plain literal runs
+/// (`tok0000|tok0001|…`), or `None` for every other pattern. Teddy already covers `2..=64` arms
+/// with SIMD buckets; beyond that the buckets stop paying and one automaton is the whole answer.
+priv fn extract_aho(parsed: Parsed) -> Option<AhoCorasick> {
+    if parsed.anchored || parsed.mixed_anchor || parsed.has_multiline {
+        return .None
+    }
+    // Cheapest test first: only a wide choice is worth naming its arms.
+    let root: u64 = pat_bare_root(parsed.parts, parsed.root)
+    match parsed.parts.get(root) {
+        Part.Choice { kids } => if kids.len() <= TEDDY_MAX_LITERALS { return .None },
+        _ => return .None,
+    }
+    let alts: Vec<str> = pat_literal_alts(parsed)
+    if alts.len() <= TEDDY_MAX_LITERALS { return .None }
+    aho_build(alts)
+}
+
+/// `(valid, is_word)` for the scalar starting at `at`, over `m`'s `\w` set: the end of input is
+/// a valid non-word position, and a stray ill-formed byte is neither, so `-w`'s `(?!\w)` fails
+/// there exactly as `NextNotWord` does (`tok0000` followed by `0xFF` is no match).
+@inline
+priv fn ac_next_scalar(m: Matcher, d: [u8], at: u64) -> (bool, bool) {
+    if at >= d.len { return (true, false) }
+    let b: u8 = d[at]
+    if b < 128u8 { return (true, ((m.word_mask >> m.alphabet.ascii[b.to_u64()].to_u64()) & 1) != 0) }
+    let ws: WideStep = match_wide_step(m, d, at)
+    if ws.width == 0 { return (false, false) };
+    (true, ((m.word_mask >> ws.cls) & 1) != 0)
+}
+
+/// Whether `lo..hi` satisfies `-w`'s `(?<!\w)…(?!\w)`; either side next to a stray ill-formed
+/// byte fails it, the same relation `PrevNotWord` / `NextNotWord` hold.
+@inline
+priv fn ac_word_edges(m: Matcher, d: [u8], lo: u64, hi: u64) -> bool {
+    if match_prev_word_bytes(m, d, lo) { return false }
+    let (nv, nw): (bool, bool) = ac_next_scalar(m, d, hi)
+    nv && !nw
+}

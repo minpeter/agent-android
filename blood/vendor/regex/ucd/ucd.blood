@@ -1,0 +1,501 @@
+/// One inclusive code-point range in a UCD property file. Surrogates are code points too.
+namespace regex.ucd
+
+pub struct regex.ucd.Range { pub lo: u64, pub hi: u64, pub property: str }
+
+priv fn ucd_spaces(s: [u8], start: u64, end: u64) -> u64 {
+    let at: u64 = start
+    for i in start..end {
+        if s[i] != 32 && s[i] != 9 && s[i] != 13 { break }
+        at = i + 1
+    }
+    at
+}
+
+priv fn ucd_point(s: [u8], mut at: u64, end: u64) -> u64 fails { std.Malformed } {
+    let start: u64 = at
+    let p: u64 = 0
+    for i in start..end {
+        let digit: u8 = std.num.digit_value(s[i])
+        if digit >= 16 { break }
+        p = p * 16 + digit.to_u64()
+        if p > 1114111 { fail std.Malformed { at: i } }
+        at = i + 1
+    }
+    if at == start { fail std.Malformed { at } }
+    p
+}
+
+/// One `CaseFolding.txt` simple mapping: `plain` and `folded` are one letter in either case, and
+/// `folded` is the lowercase form both fold to.
+@derive(Copy)
+pub struct regex.ucd.Fold { pub plain: u64, pub folded: u64 }
+
+/// Parse the `C` and `S` records of `CaseFolding.txt`, the simple foldings that map one scalar to
+/// one scalar. `F` (a full mapping, like `ß` to `ss`, or a second scalar like `0069 0307`) and `T`
+/// (Turkic) are not simple foldings and are skipped, so `ß` folds to itself.
+pub fn regex.ucd.folds(s: [u8]) -> Vec<regex.ucd.Fold> fails { std.Malformed } {
+    let folds: Vec<regex.ucd.Fold> = Vec.new<regex.ucd.Fold>()
+    let line: u64 = 0
+    for _n in 0..s.len {
+        if line >= s.len { break }
+        let end: u64 = std.bytes.find_byte(s, line, s.len, 10)
+        let at: u64 = ucd_spaces(s, line, end)
+        line = end + 1
+        if at == end || s[at] == 35 { continue }
+        let plain: u64 = ucd_point(s, mut at, end)?
+        at = ucd_spaces(s, at, end)
+        if at >= end || s[at] != 59 { fail std.Malformed { at } }
+        let status: u64 = ucd_spaces(s, at + 1, end)
+        if status >= end { fail std.Malformed { at: status } }
+        at = ucd_spaces(s, status + 1, end)
+        if at >= end || s[at] != 59 { fail std.Malformed { at } }
+        let st: u8 = s[status]
+        if st == 70 || st == 84 { continue }
+        if st != 67 && st != 83 { fail std.Malformed { at: status } }
+        at = ucd_spaces(s, at + 1, end)
+        if at >= end { fail std.Malformed { at } }
+        let folded: u64 = ucd_point(s, mut at, end)?
+        at = ucd_spaces(s, at, end)
+        if at < end && s[at] == 59 { at = ucd_spaces(s, at + 1, end) }
+        if at < end && s[at] != 35 { fail std.Malformed { at } }
+        if folded != plain { folds.push(regex.ucd.Fold { plain, folded }) }
+    }
+    folds
+}
+
+/// Parse `HEX[..HEX] ; property` records from a UCD range file, skipping blank lines and
+/// `#` comments. Reject reversed ranges, missing fields and extra columns at their byte offset.
+pub fn regex.ucd.ranges(s: [u8]) -> Vec<regex.ucd.Range> fails { std.Malformed } {
+    let rows: Vec<regex.ucd.Range> = Vec.new<regex.ucd.Range>()
+    let line: u64 = 0
+    for _n in 0..s.len {
+        if line >= s.len { break }
+        let end: u64 = std.bytes.find_byte(s, line, s.len, 10)
+        let at: u64 = ucd_spaces(s, line, end)
+        line = end + 1
+        if at == end || s[at] == 35 { continue }
+        let lo: u64 = ucd_point(s, mut at, end)?
+        let hi: u64 = lo
+        if at + 1 < end && s[at] == 46 && s[at + 1] == 46 {
+            at += 2
+            hi = ucd_point(s, mut at, end)?
+            if hi < lo { fail std.Malformed { at } }
+        }
+        at = ucd_spaces(s, at, end)
+        if at >= end || s[at] != 59 { fail std.Malformed { at } }
+        let start: u64 = ucd_spaces(s, at + 1, end)
+        at = start
+        for i in start..end {
+            let b: u8 = s[i]
+            if !(std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) || b == 95) { break }
+            at = i + 1
+        }
+        if at == start { fail std.Malformed { at } }
+        let property: str = std.bytes.to_str(s[start..at])?
+        at = ucd_spaces(s, at, end)
+        if at < end && s[at] != 35 { fail std.Malformed { at } }
+        rows.push(regex.ucd.Range { lo, hi, property })
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Pinned UCD 16.0.0 compact builtin tables (generated from
+// `{DerivedGeneralCategory,PropList,CaseFolding}.txt`).
+// Encoded as 5-bit base-64 varints over unescaped ASCII `[0-9A-Za-z+/]`:
+//   final chunk (0..31): `0..9` (0..9), `A..V` (10..31)
+//   cont  chunk (0..31): `a..z` (0..25), `W..Z` (26..29), `+` (30), `/` (31)
+// ---------------------------------------------------------------------------
+
+/// Decoded digit and continuation flag packed as `(val << 1) | cont`.
+@inline
+@overflow(wrap)
+priv fn ucd_vdigit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b.to_u64() - 48) << 1
+    } else if b >= 'A' && b <= 86u8 {
+        (b.to_u64() - 55) << 1
+    } else if b >= 'a' && b <= 'z' {
+        ((b.to_u64() - 97) << 1) | 1
+    } else if b >= 87u8 && b <= 'Z' {
+        ((b.to_u64() - 61) << 1) | 1
+    } else if b == '+' {
+        (30 << 1) | 1
+    } else {
+        (31 << 1) | 1
+    }
+}
+
+/// Read one unsigned 5-bit varint from `s` starting at `at`.
+@inline
+@overflow(wrap)
+priv fn ucd_var_u(s: str, mut at: u64) -> u64 {
+    let val: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let raw: u64 = ucd_vdigit(s.byte(at))
+        at = at + 1
+        val = val | ((raw >> 1) << shift)
+        if (raw & 1) == 0 { break val }
+        shift = shift + 5
+    }
+}
+
+/// Read one zigzag-encoded signed delta from `s` starting at `at`.
+@inline
+@overflow(wrap)
+priv fn ucd_var_s(s: str, mut at: u64) -> i64 {
+    let z: u64 = ucd_var_u(s, mut at)
+    if (z & 1) == 0 { (z >> 1).to_i64() } else { 0i64 - ((z >> 1) + 1).to_i64() }
+}
+
+/// Decode delta-encoded inclusive `(lo, hi)` ranges into half-open `regex.Chars`.
+priv fn ucd_decode_ranges(s: str) -> buf<regex.Chars> {
+    let out: buf<regex.Chars> = std.buf.new<regex.Chars>()
+    let at: u64 = 0
+    let prev: u64 = 0
+    while at < s.len {
+        let gap: u64 = ucd_var_u(s, mut at)
+        let span: u64 = ucd_var_u(s, mut at)
+        let lo: u64 = prev + gap
+        let hi: u64 = lo + span
+        out.push(regex.Chars { lo, hi: hi + 1 })
+        prev = hi + 1
+    }
+    out
+}
+
+/// UCD 16.0.0 UTS #18 Perl word (`L | M | Nd | Nl | Pc | Other_Alphabetic | Join_Control`, 796 ranges).
+priv const UCD_WORD: str = "q197P401Pp10A0405M1U1jE4BE47010Hu31123106012101J1s21k41m51f1206i18m1101111108Q43TA5j24f317291I20GW12e3Ev140202n1IR4A5N158k21a4291I17212L1610332821238041142BA0102215412L16111111201441223073107FB218121L16111429121220F329961217212L1611142821227241142910G115321331101131323B4432132060E9GC121M1F2812137112202329G317121M19142812137161132912CC121s11214537429A5121H3N181026304510176921Dz15E19h1110141N101M2410161923a10N169B01010491d14J1H1d190z1j26n22f110502k11mA132610132i1132a1132610132E1y1132c222a1FGv2253lJ2G1P5k23A7L9LBJCC1211Ct2304129b121A6y27k15f2AU1B4BAh124Bl14P69g1R4+11S2A69D08Ur1m239H8Ct3Cx1893q12A5k122G21g15vG252f125271010101U2u11610321633254C5216F1r11J0S0D0GCt1a1H040291034601010131A235440Hi1nPt1wy1e768Cf110502x170FN96161616161616161Vp10vE2PE14244v221221z2135k11Z2HVq1FaG/n6a2muLd2n12m83RKs1191s3f182g32c2211017Lv140Jt1Cf2A96N301q12d1CS3a2EA6U1w19D296M3i2O22F24A5252596161k11D6W311296dZACM4q1ei8nB2j3g16C45B1C141011111l3b1kBI/12v1i1B4FGF31O2a141g4J97P401PBy235252522d1B1P1I111E2Dc1W3f2u1i40c4S3q1F0VVDT5k15T2d14714k1Z4296d14d14h18t1CA1E16111A1E16113t1Cw99LA7O51j118f25201l111302MAM9Ub2I11ALAPg2x161a231157121S2240a1S3Sd171TPv1ALAIDHo3i2x1s1Ds1Dh1896f1341MW7j11131G2x1a1A08a1VLk1KRM9g2VF9X170DO796u119438d1209e2431C10d1H1e163+1610131E197W1596317212L1611141921222060562634B910201f11910201317D1Tk25943Uf21089g5v128N5c1a230B9g1y1796JSQ2E4966z5W1f3j2L72027111T1128C9g272n12711R+1808j230Ii2h6a1F9681m118F9OT2L1Dj26111l13011188965111e1111579w9M9G1i134DAv20p2zSg3o3Hd6ms2a3Fpb1GLAWY35gIzv6z1gw1yH7U196o2196T24Bw193C99K5IqDm139g6/1a4k24y17Ga2111B1Ex/58vg1j19hx8316111c9F0T220E38lCei2k35C387931rc49gGn12M+G4358726U3u42XDu21g2112021231B10161a21327161R131410361tA2O1O1U1O1U1O1U1O1U1O172r1aGw14r180E0M41Eqc1U65v661G2611145Z1b10q3m13D2940bAUHz1wEj1w6k1fF613111E1e6B6j1l249gf131Q1110201913101060401010121110201010101011102316131310191G52141GuJP6P6Pgt29ga1/wj1a1zb46Z62bu5Eqj7FnJcn2ZGcp1kW45/c4qkxLp7";
+priv const UCD_WORD_CHK_CP: [u32; 16] = [0u32, 2140u32, 2788u32, 3252u32, 3898u32, 6170u32, 8206u32, 12687u32, 55292u32, 66518u32, 68498u32, 70458u32, 72162u32, 92910u32, 120004u32, 125125u32];
+priv const UCD_WORD_CHK_OFF: [u16; 16] = [0u16, 114u16, 216u16, 316u16, 420u16, 536u16, 653u16, 770u16, 898u16, 1020u16, 1138u16, 1260u16, 1375u16, 1505u16, 1635u16, 1756u16];
+
+/// UCD 16.0.0 `Nd` decimal numbers (71 ranges).
+priv const UCD_DIGIT: str = "q19gr19g49g69YC9w39w39w39w39w39w39w39w39w39a39w39g29w89g29gW19g19m99a49g5969w59w29g4969goc19gL9g19g69M9w29wC9wyK9gm19ge2969YO9a49Y19q49w89wA9w39wB9g396Jm29gD9g39wK9w29w79g29gD9woG9gj29w29g49wG9wXN9uw2r1ak29gD9wF9x79vQ9wu49";
+
+/// UCD 16.0.0 `White_Space` (10 ranges).
+priv const UCD_SPACE: str = "94I0e30Q0/o50/l2AT150p10aZ30";
+
+/// UCD 16.0.0 `CaseFolding.txt` simple (`C`/`S`) mappings (210 delta runs = 1,484 pairs).
+priv const UCD_FOLD: str = "b2s1a2u30oq1Bm1a2OCa2i1p12s1527F2Hn12o10r715260xG20eD13240YC10222WC20230+410uC10wC10220WC10+C20gD10cD10240gD10kD20mD15260uD10220uD30220uD10222sD23240wD1024028041022041022041H2JH2J0413240b610p31h12i10d82H2O0wcL10220fA10qcL30220fC10k410o4192/70i7l13260290i770m224k240a422+33a1a2IGa2V02D0G10X110r140T10l12N2O0l310/230x310/320220D10234d83Ua5G+1a2q2b12k1v12w10U1D2F/22b3k2a3pX2k2agEh10agE60agElPAFie20XeC10zeC10heC12deC20feC10xdC10hcC10gYe21027u2/X5n14/X5dAv42X40t330ZXE2/22i3EFGAFGEFGEFGAFH7FFEFa1EFGEFGEFG2F22t420H20jaEA6l540H70feE52F22h690fdE52F22/620DC2/722X720Hk90zvE40ZlG10leG70y1o1Ua1d102tPs1u1kW1+2a3a30220n/K10lo710n+K35260xbL10z/K10ZbL10XbL20230292ZdL2d32l332702okUn12a2R2c5D2GZ12h23240haf2192D0220pss23326J2K0hus210Zus210vus210bus210hus220drs210tss210jrs210aW11F2G0/210fus210pdf213240nws210240265260bet2P02XR+4/Yl2vYJ02Ya1s1a2/g1o2q2q5g2q2a6Ko2CSo2GCo282o2mx1e3a4q6k1a2qW2+1a2anL+1a2awUc2e2";
+
+/// UCD 16.0.0 `DerivedGeneralCategory.txt` non-`Cn` categories (3,368 merged ranges, 29 categories).
+priv const UCD_GC: str = "0VP00M02H00J02H00D00E00H00I00H00C01H09801H02I01H0P000D00H00E00K00B00K0P100D00I00E00I0a1P00M00H03J00L00H00K00L00400F00I00Q00L00K00L00I01A00K00101H00K00A00400G02A00H0M000I0600N100I0710000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000110000010000010000010000010000010000010000010000110000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010100010000010000210100010000010100010200110300010100010200210100010100010000010000010100010000110000010100010200010000010100110040000210340000020010000020010000020010000010000010000010000010000010000010000010000110000010000010000010000010000010000010000010000010000110000020010000010200010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000610100010100110000010300010000010000010000010000e210040Q10H303K0B30DK04306K00300K0030GK0p3500000100000100300K00000120302100H00041K00000H0201001100010G01800c1100001102002100000100000100000100000100000100000100000100000100000100000100000100004100000100I0000010100110s100p1100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100L0450170000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010100010000010000010000010000010000010000110000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000011f1020305H0i1100H00C21L00J1m1500C00500H01500H01500H0058Q443401HB5Q02I01H00J01H01L0A500H00Q02H0V40030940K509803H0140050c3400H00406500Q00L05501301500L03501409802401L0040DH10Q0040050T40Q52y240A5004E980a1408501300L02H00320501J0L40350030850030250030452EH1O402520H1A45N400K05411Q5850i140030N500Q0V50060v1400500600500402607503600501600406509401501H09800H0030E40050161742142L416410433420500402603521621600500480641412401529801401J05A00L00J00400H0052150061544142L416411411411420512601541522530573410479801502400500HA150061841241L4164114144205004026045115006116005204F1401529800H00J7040551050161742142L416411414420500400600500603521621600571500641412401529800L00405AA050041543241343141041143143243B4416005016326126005204606E9802A05L00J00L5050260050741241M41F420500402503612513571512420421401529870H06A00L00400501600H0741241M4194144205004006005046105016116015716614114015298114006C150160841241i1401500402603512612600500400L42400606A02401529808A00L0541050161H43N418410426430542602510517669821600HCp1400501406540J05400307500H09801Hf1141041441N4104194005014085004244103165198234a10402L0EH00L00H02L01505L09809A00L00500L00500L00500D00E00D00E0160741d144D500604500H0150440A51d1517L00505L11L04H03L01Hf1k1401603500605500601501601500409805H0540160150340250040260140660240350C400501601505600500400609802600501L0f101005002k1100H0030210iA41342641041342i141342a141342641041342E41y141342c2422508H0JA3F409L6v2025120C0lJ400L00H0G400M0P400D00E3k2402H0290747H40250069I401500601H9H4015CC4124115Ct140150060650760050160A502H00302H00J00400529869A65H00C03H02500Q0050986c140030u147440150b140050045f24AU412503601502641600505602540L31H0980T4244Bl144P469800A3b1L0M401501600521H0u1400600500606510500600501607505609520509869866H00305H2D50070F5r1350060o1400500604500600504600501607411H09806H09L08508L02H0150060T40060350160150060250140980l1400500601502600500602501683H0d1407607501601534H0983240980T405301H0810000015k1022007H82500H0C50060650340050540050140060150045l110+130C10030b110e130/150000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000810000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000010000810700512502710700710700512502711001001001000710700D127107207107207107204111103000200K00102K02111103000202K03121103012K07104002K22111103000201K1AM04Q05C01H00F00G00D01F00G00D00F07H00N00O04Q00M08H00F00G03H01B02H00I00D00E0AH00I00H00B09H00M04Q19Q00A00325A02I00D00E00309A02I00D00E1C33a1JFC50370050270B5F1L00003L00001L00102001102000100L00001L00I04005L00000L00000L00000L03000L00103000103400101L01101004I00003100L00I01L00100L0FA0c1900000103900A01L44I04L01I03L00I01L00I01L00I06L00I0UL01I01L00I00L00I0UL0l8I07L00D00E00D00E0JL01I06L00D00E0q2L00I0TL0OI0h1L05I0h2LMALLX1A0n2L0LA0w5L00I08L00I0v1L07I0o3L00I0x7L00D00E00D00E00D00E00D00E00D00E00D00E00D00E0TA0l1L04I00D00E0UI00D00E00D00E00D00E00D00E00D00E0FI0/7L0c4I00D00E00D00E00D00E00D00E00D00E00D00E00D00E00D00E00D00E00D00E00D00E0+1I00D00E00D00E0VI00D00E0b8I0p1L0KI01L05I0g1L2VL1i3L0p100p1100000102001100000100000100000103000100001100005101302000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100001105L00000100000102500000153H00A01H0f111015012x1470300HE050M49641641641641641641641641V501H00F00G00F00G02H00F00G00H00F00G08H00C01H00C00H00F00G01H00F00G00D00E00D00E00D00E00D00E04H00309H01C03H00C00H00D0CH01L02H00D00E00D00E00D00E00D00E00Cc1PL1y2LCv6LQFL00M02H00L00300400900D00E00D00E00D00E00D00E00D00E01L00D00E00D00E00D00E00D00E00C00D01E00L08903501600C04301L02900300400H01L1v2421501K01300400C0z2400H0230045k141Z2411L03A09L0V40f1L90L0F40UL19A0TL07A00L0EA0VL09A0g1L0EA0/9L0/n640/1L0uqK40030wd143w1L9h1405301H0l8400302H0F4098014K0000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100400502700H09500H0030000010000010000010000010000010000010000010000010000010000010000010000010000010000010130150f2409901505H8MK08301K00000100000100000100000100000100000100002100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100000100307100000100000101000100000100000100000100000100301K000001000001004000001000021000001000001000001000001000001000001000001000001000001000001040001040001000001000001000001000001000001000001000001030001000001010001200001101101000001000001000001000L230000010040130010640050240050340050M401601500603L00535A01L00J00L6t1403H8160r140F601581H0986H505402H00400H0140050980R407501H0M40A5016B0H0S43250060o140050160350160150260CH10309841H0440050030840980441i1405501601501601592400507400500629823H0F400305402L0040060050060r14005004025014015044015004005004O1400301H0A400601501601H004013006005A542542549641641k1100K03308100301K4p210c1401600501600501600H0060052986dZA4CM44q144//1R0/h6S0nB42j34g161C4150400509400I0C41441041141141l340GKGkB400E00D0FL0/142v1470La1B400J02L0F506H00D00E00H6F500H01C01B00D00E00D00E00D00E00D00E00D00E00D00E00D00E00D00E01H00D00E03H02B02H13H00C00D00E00D00E00D00E02H00I00C02I10H00J01H4441g4420Q12H00J02H00D00E00H00I00H00C01H09801H02I01H0P000D00H00E00K00B00K0P100D00I00E00I00D00E00H00D00E01H0940030m140130U435425425422431J00I00K00L01J10L03I01LA2Q01L2B41P41I41141E42D4c1W3452H4m1A38L0u1903A0GL01A02L1CL30Lp1m1L005c4S43q14F050QA4V403A9J40090740095f140455T410H0d1447400H049k1h100h110n242986d104d114h148t14B0H0A01E01601101A11E11611113t14Cw949L4A74O531j13183f2542041l141143042M410H07A0M401L06A0U488Aq1I411454A0L405A30H0P450Ha2x1441A0140FA2n1A0040251155350341241S422540508A78H7S401A00H0S402Aa17400L0R401544A06H9v1436H0L427A0I457A0H473HC6Aq2i24x1s10Ds1175A0d140358986980340030040L034500C0030L181Iq6UA1j1411500C214G24x1350S409A0048L40A503A04HMH403503Hg1K406AKM49060050060u140E506H4JA0980050140150049250060m1402603501601501H00Q03H005A0Q2O47986250d1404500607519803H0040160048c1400501H0049150060p1402608501603403H03500H00600509800400H00402H1JABH41O402602501600500601505H005014005+1641041341E419400H6o140050260755986150161742142L4164114144115004016005036216226204606544016265345B941042041f1410402605510620613611600500600500400500401H11H815Tu1402607501602500600503404H09801H10H005024Up1402605500600503601500601501400H004898g5o140260352360150060150MH034015c1p1402607501600500601502H004B986CHJk1400500600501605500600500400H6986J8SQ420500600501603500604549801A02H00L064z5l1402608500601500He3V00V109808AC742042741141N405611621500600500400600400600502H998g2742g1402603521503600500400H004006R040950h1405500600403507H0058040550160250n140C500601502H00404HDi2479Hw5a1400HE986841e1400606515500600500404HA980IA31H0T42L5106065006015006015j2641141f140553051151650040058986541141V4046115116005006005004798w9I401501601H7150040060C41b140160453160050060050CH098005v204FKA07L03J0GLD0H0zS4g3o3914HBd64ms2a3401HDpb140FQ0050540E5AWY345gI4zv6T40B5026025098gw1yH47U419841H0o241986T424500HAp1406504H03L03300H00LA9816A1K45I4qD230h1401302H098g6V00V10MA03Hf3k244050040w167350C3a21300H003005B16Ex/548vg14j194hx8331631131c94F04T24204E348lC4ei2k345C438479420L01500H03QYW3p7L0986tDLm2n152M59t3LY1v7LAg1L2X1L01602502L05607Q07501L0650TL0350Y1LLb2L02500LW3JACJACw2L9OAh4P00P10P00611H10P00P10001102002102301700311011611A10P00P10101302701601P10101301401003601P10P00P10P00P10P00P10P00P10P00P10P00R12O000I0O100I0510O000I0O100I0510O000I0O100I0510O000I0O100I0510O000I0O100I0510000012r180/FL0w1503L0r1507L0050DL00501L04HF451E5qc1910040J1651v6651G52651151455Z13b105q3m1436506329840400LaAT4005Hl1403509850JqEQ4003035098w6T401500409840HaF641341141E41e6428A065j1b100b1106500349841HrOW1A00L02A00J03Am2m1A00L0EAc6341Q41141042041941341041046044041041041241141042041041041041041141042341641341341041941G45241441G4u11Io8l1L4d3LCEL2EL1EL1e1LACA0a5Ly1SLDl1L48L71LE5LW4W7L04K0xML4GL3CL3w3L4+2L6BL40LFBL4x1L89L6h1L8TL2BL41L+1tALCDL2CL39L5x1L7EL2AL68L7s4L1X2L098ga1/wj14a1zb446Z642bu54Eqj74FnJ4cn2ZG4cp1kW445/c44rcxL0QU/2Qa4p75qq/1Z//1S2Z//1S";
+
+/// Whether `c` is a Unicode Perl word scalar (`\w` in default Unicode mode, matching `ripgrep`).
+/// Pure, zero-allocation: inline check for ASCII, 16-way checkpointed scan of `UCD_WORD` above 127.
+pub fn regex.ucd.is_word(c: u32) -> bool {
+    if c < 128u32 {
+        return (c >= 48u32 && c <= 57u32)
+            || (c >= 65u32 && c <= 90u32)
+            || (c >= 97u32 && c <= 122u32)
+            || c == 95u32
+    }
+    let k: u64 = 0
+    for j: u64 in 1..16 {
+        if UCD_WORD_CHK_CP[j] <= c { k = j } else { break }
+    }
+    let target: u64 = c.to_u64()
+    let prev: u64 = UCD_WORD_CHK_CP[k].to_u64()
+    let at: u64 = UCD_WORD_CHK_OFF[k].to_u64()
+    while at < UCD_WORD.len {
+        let gap: u64 = ucd_var_u(UCD_WORD, mut at)
+        let span: u64 = ucd_var_u(UCD_WORD, mut at)
+        let lo: u64 = prev + gap
+        if target < lo { return false }
+        let hi: u64 = lo + span
+        if target <= hi { return true }
+        prev = hi + 1
+    }
+    false
+}
+
+/// Half-open sorted ranges for UCD 16.0.0 Unicode `\w`.
+pub fn regex.ucd.word_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_WORD) }
+
+/// Half-open sorted ranges for UCD 16.0.0 Unicode `\d` (`Nd`).
+pub fn regex.ucd.digit_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_DIGIT) }
+
+/// Half-open sorted ranges for UCD 16.0.0 Unicode `\s` (`White_Space`).
+pub fn regex.ucd.space_ranges() -> buf<regex.Chars> { ucd_decode_ranges(UCD_SPACE) }
+
+/// All UCD 16.0.0 simple (`C`/`S`) case-folding pairs.
+pub fn regex.ucd.simple_folds() -> buf<regex.ucd.Fold> {
+    let out: buf<regex.ucd.Fold> = std.buf.new<regex.ucd.Fold>()
+    let at: u64 = 0
+    let prev: u64 = 0
+    while at < UCD_FOLD.len {
+        let gap: u64 = ucd_var_u(UCD_FOLD, mut at)
+        let meta: u64 = ucd_var_u(UCD_FOLD, mut at)
+        let delta: i64 = ucd_var_s(UCD_FOLD, mut at)
+        let p0: u64 = prev + gap
+        let count: u64 = (meta >> 1) + 1
+        let step: u64 = (meta & 1) + 1
+        for k in 0..count {
+            let plain: u64 = p0 + k * step
+            let folded: u64 = (plain.to_i64() + delta).to_u64()
+            out.push(regex.ucd.Fold { plain, folded })
+        }
+        prev = p0
+    }
+    out
+}
+
+/// Bitmask over the 29 non-`Cn` categories in `UCD_GC`, plus bit 29 for `Cn` (unassigned).
+/// Returns `0` for any name that is not a Unicode general category (e.g. script names).
+@inline
+@overflow(wrap)
+priv fn ucd_gc_mask(name: str) -> u64 {
+    if name.len == 1 {
+        let c: u8 = name.byte(0)
+        if c == 76u8 { return 0x0000_001Fu64 } // L: 0..4
+        if c == 77u8 { return 0x0000_00E0u64 } // M: 5..7
+        if c == 78u8 { return 0x0000_0700u64 } // N: 8..10
+        if c == 80u8 { return 0x0003_F800u64 } // P: 11..17
+        if c == 83u8 { return 0x003C_0000u64 } // S: 18..21
+        if c == 'Z' { return 0x01C0_0000u64 } // Z: 22..24
+        if c == 67u8 { return 0x3E00_0000u64 } // C: 25..29 (incl. Cn)
+        return 0
+    }
+    if name.len != 2 { return 0 }
+    let a: u8 = name.byte(0)
+    let b: u8 = name.byte(1)
+    if a == 76u8 {
+        if b == 117u8 { 1u64 << 0 } else if b == 108u8 { 1u64 << 1 }
+        else if b == 116u8 { 1u64 << 2 } else if b == 109u8 { 1u64 << 3 }
+        else if b == 111u8 { 1u64 << 4 } else if b == 67u8 || b == 38u8 { 0x0000_0007u64 } else { 0 }
+    } else if a == 77u8 {
+        if b == 110u8 { 1u64 << 5 } else if b == 99u8 { 1u64 << 6 }
+        else if b == 101u8 { 1u64 << 7 } else { 0 }
+    } else if a == 78u8 {
+        if b == 100u8 { 1u64 << 8 } else if b == 108u8 { 1u64 << 9 }
+        else if b == 111u8 { 1u64 << 10 } else { 0 }
+    } else if a == 80u8 {
+        if b == 99u8 { 1u64 << 11 } else if b == 100u8 { 1u64 << 12 }
+        else if b == 115u8 { 1u64 << 13 } else if b == 101u8 { 1u64 << 14 }
+        else if b == 105u8 { 1u64 << 15 } else if b == 'f' { 1u64 << 16 }
+        else if b == 111u8 { 1u64 << 17 } else { 0 }
+    } else if a == 83u8 {
+        if b == 109u8 { 1u64 << 18 } else if b == 99u8 { 1u64 << 19 }
+        else if b == 107u8 { 1u64 << 20 } else if b == 111u8 { 1u64 << 21 }
+        else { 0 }
+    } else if a == 90u8 {
+        if b == 115u8 { 1u64 << 22 } else if b == 108u8 { 1u64 << 23 }
+        else if b == 112u8 { 1u64 << 24 } else { 0 }
+    } else if a == 67u8 {
+        if b == 99u8 { 1u64 << 25 } else if b == 'f' { 1u64 << 26 }
+        else if b == 115u8 { 1u64 << 27 } else if b == 111u8 { 1u64 << 28 }
+        else if b == 110u8 { 1u64 << 29 } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Append `[lo, hi)` onto `out`, merging with the trailing range when contiguous.
+@inline
+@overflow(wrap)
+priv fn ucd_push_range(mut out: buf<regex.Chars>, lo: u64, hi: u64) {
+    let n: u64 = out.len()
+    if n > 0 && lo <= out.get(n - 1).hi {
+        let last: regex.Chars = out.get(n - 1)
+        out.set(n - 1, regex.Chars { lo: last.lo, hi: if hi > last.hi { hi } else { last.hi } })
+    } else if lo < hi {
+        out.push(regex.Chars { lo, hi })
+    }
+}
+
+/// Half-open sorted ranges for Unicode 16.0.0 general category `name` (`L`, `Lu`, `Nd`, `Cn`, …),
+/// or empty when `name` is not a general category (scripts and derived properties are refused).
+pub fn regex.ucd.general_ranges(name: str) -> buf<regex.Chars> {
+    let mask: u64 = ucd_gc_mask(name)
+    let out: buf<regex.Chars> = std.buf.new<regex.Chars>()
+    if mask == 0 { return out }
+    let want_cn: bool = (mask & (1u64 << 29)) != 0
+    let at: u64 = 0
+    let prev: u64 = 0
+    while at < UCD_GC.len {
+        let gap: u64 = ucd_var_u(UCD_GC, mut at)
+        let span: u64 = ucd_var_u(UCD_GC, mut at)
+        let cid: u64 = ucd_vdigit(UCD_GC.byte(at)) >> 1
+        at = at + 1
+        let lo: u64 = prev + gap
+        let hi: u64 = lo + span + 1
+        if want_cn && lo > prev { ucd_push_range(mut out, prev, lo) }
+        if (mask & (1u64 << cid)) != 0 { ucd_push_range(mut out, lo, hi) }
+        prev = hi
+    }
+    if want_cn && prev < 1114112 { ucd_push_range(mut out, prev, 1114112) }
+    out
+}
+
+/// Bitmask over the 29 non-`Cn` categories in `UCD_GC`, plus bit 29 for `Cn` (unassigned),
+/// or `0` when `name` is not a Unicode general category.
+pub fn regex.ucd.gc_mask(name: str) -> u64 { ucd_gc_mask(name) }
+
+/// General-category bit masks for codes named directly outside `ucd`: uppercase and titlecase
+/// letters (smart case) and UTF-16 surrogates (`Cs`).
+pub const regex.ucd.GC_LU: u64 = 1u64 << 0;
+pub const regex.ucd.GC_LT: u64 = 1u64 << 2;
+pub const regex.ucd.GC_CS: u64 = 1u64 << 27;
+
+/// PCRE2's case-loose general-category codes (UAX #44 LM3): `raw` is normalized first (case
+/// folded, `_`/`-`/space dropped), so one or two remaining letters resolve while `gc=Lu`,
+/// `Is_Lu` and `Uppercase_Letter` do not. PCRE2 accepts exactly this spelling and no long name.
+pub fn regex.ucd.gc_mask_fold(raw: str) -> u64 {
+    let norm: str = regex.ucd.normalize_prop_name(raw)
+    if norm.len == 0 || norm.len > 2 { return 0 }
+    let first: u8 = norm.byte(0)
+    if first >= 128u8 { return 0 }
+    let up0: u8 = if first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    let cand: str = ""
+    cand.push_byte(up0)
+    if norm.len == 1 { return ucd_gc_mask(cand) }
+    let second: u8 = norm.byte(1)
+    if second >= 128u8 { return 0 }
+    if up0 == 76u8 && second == 99u8 { return ucd_gc_mask("LC") }
+    cand.push_byte(second)
+    ucd_gc_mask(cand)
+}
+
+priv struct GcLongAlias { priv alias: str, priv mask: u64 }
+
+priv const UCD_GC_LONG_ALIASES: [GcLongAlias; 74] = [
+    GcLongAlias { alias: "l", mask: 0x0000_001Fu64 },
+    GcLongAlias { alias: "letter", mask: 0x0000_001Fu64 },
+    GcLongAlias { alias: "lc", mask: 0x0000_0007u64 },
+    GcLongAlias { alias: "l&", mask: 0x0000_0007u64 },
+    GcLongAlias { alias: "casedletter", mask: 0x0000_0007u64 },
+    GcLongAlias { alias: "lu", mask: 1u64 << 0 },
+    GcLongAlias { alias: "uppercaseletter", mask: 1u64 << 0 },
+    GcLongAlias { alias: "ll", mask: 1u64 << 1 },
+    GcLongAlias { alias: "lowercaseletter", mask: 1u64 << 1 },
+    GcLongAlias { alias: "lt", mask: 1u64 << 2 },
+    GcLongAlias { alias: "titlecaseletter", mask: 1u64 << 2 },
+    GcLongAlias { alias: "lm", mask: 1u64 << 3 },
+    GcLongAlias { alias: "modifierletter", mask: 1u64 << 3 },
+    GcLongAlias { alias: "lo", mask: 1u64 << 4 },
+    GcLongAlias { alias: "otherletter", mask: 1u64 << 4 },
+    GcLongAlias { alias: "m", mask: 0x0000_00E0u64 },
+    GcLongAlias { alias: "mark", mask: 0x0000_00E0u64 },
+    GcLongAlias { alias: "combiningmark", mask: 0x0000_00E0u64 },
+    GcLongAlias { alias: "mn", mask: 1u64 << 5 },
+    GcLongAlias { alias: "nonspacingmark", mask: 1u64 << 5 },
+    GcLongAlias { alias: "mc", mask: 1u64 << 6 },
+    GcLongAlias { alias: "spacingmark", mask: 1u64 << 6 },
+    GcLongAlias { alias: "me", mask: 1u64 << 7 },
+    GcLongAlias { alias: "enclosingmark", mask: 1u64 << 7 },
+    GcLongAlias { alias: "n", mask: 0x0000_0700u64 },
+    GcLongAlias { alias: "number", mask: 0x0000_0700u64 },
+    GcLongAlias { alias: "nd", mask: 1u64 << 8 },
+    GcLongAlias { alias: "decimalnumber", mask: 1u64 << 8 },
+    GcLongAlias { alias: "digit", mask: 1u64 << 8 },
+    GcLongAlias { alias: "nl", mask: 1u64 << 9 },
+    GcLongAlias { alias: "letternumber", mask: 1u64 << 9 },
+    GcLongAlias { alias: "no", mask: 1u64 << 10 },
+    GcLongAlias { alias: "othernumber", mask: 1u64 << 10 },
+    GcLongAlias { alias: "p", mask: 0x0003_F800u64 },
+    GcLongAlias { alias: "punctuation", mask: 0x0003_F800u64 },
+    GcLongAlias { alias: "punct", mask: 0x0003_F800u64 },
+    GcLongAlias { alias: "pc", mask: 1u64 << 11 },
+    GcLongAlias { alias: "connectorpunctuation", mask: 1u64 << 11 },
+    GcLongAlias { alias: "pd", mask: 1u64 << 12 },
+    GcLongAlias { alias: "dashpunctuation", mask: 1u64 << 12 },
+    GcLongAlias { alias: "ps", mask: 1u64 << 13 },
+    GcLongAlias { alias: "openpunctuation", mask: 1u64 << 13 },
+    GcLongAlias { alias: "pe", mask: 1u64 << 14 },
+    GcLongAlias { alias: "closepunctuation", mask: 1u64 << 14 },
+    GcLongAlias { alias: "pi", mask: 1u64 << 15 },
+    GcLongAlias { alias: "initialpunctuation", mask: 1u64 << 15 },
+    GcLongAlias { alias: "pf", mask: 1u64 << 16 },
+    GcLongAlias { alias: "finalpunctuation", mask: 1u64 << 16 },
+    GcLongAlias { alias: "po", mask: 1u64 << 17 },
+    GcLongAlias { alias: "otherpunctuation", mask: 1u64 << 17 },
+    GcLongAlias { alias: "s", mask: 0x003C_0000u64 },
+    GcLongAlias { alias: "symbol", mask: 0x003C_0000u64 },
+    GcLongAlias { alias: "sm", mask: 1u64 << 18 },
+    GcLongAlias { alias: "mathsymbol", mask: 1u64 << 18 },
+    GcLongAlias { alias: "sc", mask: 1u64 << 19 },
+    GcLongAlias { alias: "currencysymbol", mask: 1u64 << 19 },
+    GcLongAlias { alias: "sk", mask: 1u64 << 20 },
+    GcLongAlias { alias: "modifiersymbol", mask: 1u64 << 20 },
+    GcLongAlias { alias: "so", mask: 1u64 << 21 },
+    GcLongAlias { alias: "othersymbol", mask: 1u64 << 21 },
+    GcLongAlias { alias: "z", mask: 0x01C0_0000u64 },
+    GcLongAlias { alias: "separator", mask: 0x01C0_0000u64 },
+    GcLongAlias { alias: "zs", mask: 1u64 << 22 },
+    GcLongAlias { alias: "spaceseparator", mask: 1u64 << 22 },
+    GcLongAlias { alias: "zl", mask: 1u64 << 23 },
+    GcLongAlias { alias: "lineseparator", mask: 1u64 << 23 },
+    GcLongAlias { alias: "zp", mask: 1u64 << 24 },
+    GcLongAlias { alias: "paragraphseparator", mask: 1u64 << 24 },
+    GcLongAlias { alias: "c", mask: 0x3E00_0000u64 },
+    GcLongAlias { alias: "other", mask: 0x3E00_0000u64 },
+    GcLongAlias { alias: "cc", mask: 1u64 << 25 },
+    GcLongAlias { alias: "control", mask: 1u64 << 25 },
+    GcLongAlias { alias: "cntrl", mask: 1u64 << 25 },
+    GcLongAlias { alias: "cf", mask: 1u64 << 26 },
+];
+
+/// Resolve UAX #44 long or `gc=`/`General_Category=` General_Category names (used by default engine).
+pub fn regex.ucd.gc_mask_long(raw: str) -> u64 {
+    let sep: u64 = ucd_sc_sep(raw)
+    let start: u64 = 0
+    if sep < raw.len {
+        if !ucd_sc_eq_norm(raw, 0, sep, "gc") && !ucd_sc_eq_norm(raw, 0, sep, "generalcategory") {
+            return 0
+        }
+        start = sep + 1
+    }
+    for i in 0..UCD_GC_LONG_ALIASES.len {
+        if ucd_sc_eq_norm(raw, start, raw.len, UCD_GC_LONG_ALIASES[i].alias) {
+            return UCD_GC_LONG_ALIASES[i].mask
+        }
+    }
+    if ucd_sc_eq_norm(raw, start, raw.len, "format") { return 1u64 << 26 }
+    if ucd_sc_eq_norm(raw, start, raw.len, "cs") || ucd_sc_eq_norm(raw, start, raw.len, "surrogate") { return 1u64 << 27 }
+    if ucd_sc_eq_norm(raw, start, raw.len, "co") || ucd_sc_eq_norm(raw, start, raw.len, "privateuse") { return 1u64 << 28 }
+    if ucd_sc_eq_norm(raw, start, raw.len, "cn") || ucd_sc_eq_norm(raw, start, raw.len, "unassigned") { return 1u64 << 29 }
+    0
+}
+
+/// Decode all 3,368 non-`Cn` ranges of `UCD_GC` once into packed `lo | (hi << 21) | (cid << 42)`
+/// words (`0 <= lo < hi <= 0x110000 < 2^21`, `0 <= cid < 29 < 2^5`).
+@overflow(wrap)
+pub fn regex.ucd.decode_gc() -> buf<u64> {
+    let out: buf<u64> = std.buf.new<u64>()
+    let at: u64 = 0
+    let prev: u64 = 0
+    while at < UCD_GC.len {
+        let gap: u64 = ucd_var_u(UCD_GC, mut at)
+        let span: u64 = ucd_var_u(UCD_GC, mut at)
+        let cid: u64 = ucd_vdigit(UCD_GC.byte(at)) >> 1
+        at = at + 1
+        let lo: u64 = prev + gap
+        let hi: u64 = lo + span + 1
+        out.push(lo | (hi << 21) | (cid << 42))
+        prev = hi
+    }
+    out
+}
+
+/// Extract half-open sorted merged ranges matching `mask` from a table produced by `decode_gc`.
+@overflow(wrap)
+pub fn regex.ucd.general_ranges_from(table: [u64], mask: u64) -> buf<regex.Chars> {
+    let out: buf<regex.Chars> = std.buf.new<regex.Chars>()
+    if mask == 0 { return out }
+    let want_cn: bool = (mask & (1u64 << 29)) != 0
+    let cp_mask: u64 = (1u64 << 21) - 1
+    let prev: u64 = 0
+    for i in 0..table.len {
+        let entry: u64 = table[i]
+        let lo: u64 = entry & cp_mask
+        let hi: u64 = (entry >> 21) & cp_mask
+        let cid: u64 = (entry >> 42) & 31
+        if want_cn && lo > prev { ucd_push_range(mut out, prev, lo) }
+        if (mask & (1u64 << cid)) != 0 { ucd_push_range(mut out, lo, hi) }
+        prev = hi
+    }
+    if want_cn && prev < 1114112 { ucd_push_range(mut out, prev, 1114112) }
+    out
+}

@@ -1,0 +1,680 @@
+/// Sound AST prefilter analysis and SIMD candidate scanners for `PcreMatcher`.
+///
+/// Walks the parsed `PcreAst` (where escapes, character classes, inline `(?i)`/`(?-i)`/`(?u)`/`(?-u)`,
+/// and Unicode case-folding including `s`/`S`/`ſ` and `k`/`K`/`K` are already resolved into `Set`s)
+/// to extract 100% sound whole-buffer and match-start prefilters with zero false negatives:
+/// - Required literals (from main body, positive lookahead, positive lookbehind, and `\K`),
+/// - Fixed-offset prefix + lookbehind literals (`(?<=LIT1)LIT2` with `behind_shift`),
+/// - Required top-level alternation literals (`2..=8` branches where every branch has a literal),
+/// - Start-byte `SkipKind` + 4-byte fixed-offset `ByteMask`s (intersected with leading `(?=...)`),
+/// - Leading `\b` AVX2 ASCII word-start scanner (conservatively preserving all non-ASCII bytes).
+namespace regex
+
+/// Maximum number of required literal runs collected during AST walk.
+priv const PCRE_MAX_RUNS: u64 = 32;
+
+/// Maximum number of top-level alternation branches tracked by `PcreBufPf.AltLits`.
+priv const PCRE_MAX_ALT_LITS: u64 = 8;
+
+/// One sound required literal (exact UTF-8 or per-byte ASCII-folded) plus AVX2 probe metadata.
+priv struct PcreLitSpec {
+    priv bytes: Vec<u8>,
+    priv fmask: u64,
+    priv o1: u64,
+    priv c1: u8,
+    priv m1: u8,
+    priv o2: u64,
+    priv c2: u8,
+    priv m2: u8,
+    priv any_fold: bool,
+    priv has_nl: bool,
+    priv has_cr: bool,
+    priv score: u64,
+    /// Byte mask a match's scalar immediately before this literal must satisfy. Only used by
+    /// whole-buffer candidate scanners; `pre_ne` is false when no sound constraint exists.
+    priv pre: ByteMask,
+    priv pre_ne: bool,
+}
+
+/// Whole-buffer SIMD candidate-line prefilter mode used by line searchers such as `bgrep -P`.
+priv enum PcreBufPf {
+    /// No whole-buffer literal/ASCII-skip prefilter; scan line-by-line with `PcreScratch`.
+    None,
+    /// One rarest required literal (optionally anchored at byte 0 of line).
+    Lit1 {
+        req: PcreLitSpec,
+        at_line_start: bool,
+    },
+    /// Two required literals: scan whole buffer for rarer `req1`, verify `req2` on candidate line.
+    Lit2 {
+        req1: PcreLitSpec,
+        req2: PcreLitSpec,
+        at_line_start: bool,
+    },
+    /// Top-level alternation where every branch (`2..=8`) has a required literal.
+    AltLits {
+        lits: Vec<PcreLitSpec>,
+        any_nl: bool,
+        any_cr: bool,
+    },
+    /// No required literal, but match-start is an ASCII-only `SkipKind` (e.g. `[A-Z]` range).
+    StartSkip {
+        kind: SkipKind,
+    },
+}
+
+/// Match-start jump strategy used inside `PcreMatcher.find_at` / `pcre_search_into_scratch`.
+priv enum PcreStartScan {
+    /// No SIMD start jump; step UTF-8 positions guarded by `start_mask` and `pos_masks`.
+    None,
+    /// Required literal at `pos - behind_shift` (`0` = prefix literal, `> 0` = fixed `PosBehind`).
+    Lit {
+        lit: PcreLitSpec,
+        behind_shift: u64,
+    },
+    /// SIMD start-byte skip (`Byte`, `Byte2`, `Byte3`, `Fold2`, `Fold3`, `Range`).
+    Skip {
+        kind: SkipKind,
+    },
+    /// Leading `\b` + word-char start: AVX2 32-byte word-start scanner on ASCII, conservative on wide.
+    WordStart {
+        word_set_id: u32,
+    },
+}
+
+/// Up to 4 fixed-offset ASCII `ByteMask`s starting at match-execution offset `pos + 0..3`.
+@derive(Copy)
+priv struct PcrePosMasks {
+    priv len: u8,
+    priv m0: ByteMask,
+    priv m1: ByteMask,
+    priv m2: ByteMask,
+    priv m3: ByteMask,
+}
+
+/// Complete compiled prefilter plan stored on `PcreMatcher`.
+priv struct PcrePlan {
+    priv start_scan: PcreStartScan,
+    priv start_mask: ByteMask,
+    priv pos_masks: PcrePosMasks,
+    priv min_match_bytes: u64,
+    priv min_behind_bytes: u64,
+    priv min_line_bytes: u64,
+    priv buf_pf: PcreBufPf,
+    /// Candidate-start anchor: a leading possessive `X+` (with optional `Y*` gap) before a
+    /// mandatory literal, so a search only tries starts inside the maximal `X` run before each
+    /// literal hit. `use_lit == false` keeps only the run-end skip.
+    priv anchor: PcreRunAnchor,
+}
+
+/// Start-position anchor derived from the compiled program (see `PcrePlan.anchor`).
+priv struct PcreRunAnchor {
+    priv ok: bool,
+    priv use_lit: bool,
+    priv lit: PcreLitSpec,
+    priv x_set: u32,
+    priv has_gap: bool,
+    priv gap_set: u32,
+    /// First byte a match may need right after the `X+` run (sound run-end skip).
+    priv follow_mask: ByteMask,
+    priv run_skip_ok: bool,
+}
+
+priv fn pcre_run_anchor_none() -> PcreRunAnchor {
+    PcreRunAnchor {
+        ok: false,
+        use_lit: false,
+        lit: pcre_lit_finish(Vec.new(), 0),
+        x_set: 0,
+        has_gap: false,
+        gap_set: 0,
+        follow_mask: MASK_ANY,
+        run_skip_ok: false,
+    }
+}
+
+/// Build a `PcreLitSpec` with optimal 2-byte AVX2 probe offsets and rarity score.
+priv fn pcre_lit_finish(move bytes: Vec<u8>, fmask: u64) -> PcreLitSpec {
+    let probes = literal_probes(bytes.view_of(), fmask, .Probe)
+    PcreLitSpec {
+        bytes: move bytes, fmask,
+        o1: probes.o1, c1: probes.c1, m1: probes.m1,
+        o2: probes.o2, c2: probes.c2, m2: probes.m2,
+        any_fold: fmask != 0, has_nl: probes.has_nl, has_cr: probes.has_cr,
+        score: probes.score, pre: MASK_ANY, pre_ne: false,
+    }
+}
+
+priv fn pcre_lit_clone(lit: PcreLitSpec) -> PcreLitSpec {
+    PcreLitSpec {
+        bytes: lit.bytes.clone(),
+        fmask: lit.fmask,
+        o1: lit.o1,
+        c1: lit.c1,
+        m1: lit.m1,
+        o2: lit.o2,
+        c2: lit.c2,
+        m2: lit.m2,
+        any_fold: lit.any_fold,
+        has_nl: lit.has_nl,
+        has_cr: lit.has_cr,
+        score: lit.score,
+        pre: lit.pre,
+        pre_ne: lit.pre_ne,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pcre_exact_holds(d: [u8], at: u64, bv: [u8]) -> bool {
+    at <= d.len && d.len - at >= bv.len && lead_exact_eq(d, at, bv)
+}
+
+@overflow(wrap)
+priv fn pcre_next_byte256(a: [u8], from: u64, c: u8) -> u64 {
+    let n: u64 = a.len
+    if from >= n { return n }
+    let at: u64 = from
+    let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+    if n - at >= 32 {
+        let pm0: u32 = (std.simd.u8x32.load(a, at) == vc).bitmask()
+        if pm0 != 0 { return at + pm0.to_u64().trailing_zeros() }
+        at += 32
+    }
+    if n >= 256 && at <= n - 256 {
+        let lim256: u64 = n - 256
+        while at <= lim256 {
+            let h0: simd<bool, 32> = std.simd.u8x32.load(a, at) == vc
+            let h1: simd<bool, 32> = std.simd.u8x32.load(a, at + 32) == vc
+            let h2: simd<bool, 32> = std.simd.u8x32.load(a, at + 64) == vc
+            let h3: simd<bool, 32> = std.simd.u8x32.load(a, at + 96) == vc
+            let h4: simd<bool, 32> = std.simd.u8x32.load(a, at + 128) == vc
+            let h5: simd<bool, 32> = std.simd.u8x32.load(a, at + 160) == vc
+            let h6: simd<bool, 32> = std.simd.u8x32.load(a, at + 192) == vc
+            let h7: simd<bool, 32> = std.simd.u8x32.load(a, at + 224) == vc
+            if (((h0 | h1) | (h2 | h3)) | ((h4 | h5) | (h6 | h7))).bitmask() != 0 {
+                let m01: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32)
+                if m01 != 0 { return at + m01.trailing_zeros() }
+                let m23: u64 = h2.bitmask().to_u64() | (h3.bitmask().to_u64() << 32)
+                if m23 != 0 { return at + 64 + m23.trailing_zeros() }
+                let m45: u64 = h4.bitmask().to_u64() | (h5.bitmask().to_u64() << 32)
+                if m45 != 0 { return at + 128 + m45.trailing_zeros() }
+                let m67: u64 = h6.bitmask().to_u64() | (h7.bitmask().to_u64() << 32)
+                return at + 192 + m67.trailing_zeros()
+            }
+            at += 256
+        }
+    }
+    while n - at >= 32 {
+        let pm: u32 = (std.simd.u8x32.load(a, at) == vc).bitmask()
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    while at < n {
+        if a[at] == c { return at }
+        at += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn pcre_next_pair128(a: [u8], b: [u8], from: u64, c1: u8, c2: u8) -> u64 {
+    let n: u64 = a.len
+    if b.len != n || from >= n { return n }
+    let at: u64 = from
+    let vc1: simd<u8, 32> = std.simd.u8x32.splat(c1)
+    let vc2: simd<u8, 32> = std.simd.u8x32.splat(c2)
+    if n - at >= 32 {
+        let pm0: u32 = ((std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)).bitmask()
+        if pm0 != 0 { return at + pm0.to_u64().trailing_zeros() }
+        at += 32
+    }
+    if n >= 128 && at <= n - 128 {
+        let lim128: u64 = n - 128
+        while at <= lim128 {
+            let h0: simd<bool, 32> = (std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)
+            let h1: simd<bool, 32> = (std.simd.u8x32.load(a, at + 32) == vc1) & (std.simd.u8x32.load(b, at + 32) == vc2)
+            let h2: simd<bool, 32> = (std.simd.u8x32.load(a, at + 64) == vc1) & (std.simd.u8x32.load(b, at + 64) == vc2)
+            let h3: simd<bool, 32> = (std.simd.u8x32.load(a, at + 96) == vc1) & (std.simd.u8x32.load(b, at + 96) == vc2)
+            if ((h0 | h1) | (h2 | h3)).bitmask() != 0 {
+                let lo: u64 = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32)
+                if lo != 0 { return at + lo.trailing_zeros() }
+                let hi: u64 = h2.bitmask().to_u64() | (h3.bitmask().to_u64() << 32)
+                return at + 64 + hi.trailing_zeros()
+            }
+            at += 128
+        }
+    }
+    while n - at >= 32 {
+        let pm: u32 = ((std.simd.u8x32.load(a, at) == vc1) & (std.simd.u8x32.load(b, at) == vc2)).bitmask()
+        if pm != 0 { return at + pm.to_u64().trailing_zeros() }
+        at += 32
+    }
+    while at < n {
+        if a[at] == c1 && b[at] == c2 { return at }
+        at += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn pcre_exact_lit_find(lit: PcreLitSpec, d: [u8], from: u64) -> u64 {
+    let bv: [u8] = lit.bytes.view_of()
+    let m: u64 = bv.len
+    if from >= d.len || d.len - from < m { return d.len }
+    if lit.o1 >= m || lit.o2 >= m { return std.bytes.find(d, from, d.len, bv) }
+    let starts: u64 = d.len - from - m + 1
+    let a: [u8] = d[from + lit.o1..from + lit.o1 + starts]
+    if a.len != starts { return std.bytes.find(d, from, d.len, bv) }
+    let at: u64 = 0
+    if starts >= 2048 {
+        let fp: u64 = 0
+        while at < starts {
+            let hit: u64 = pcre_next_byte256(a, at, lit.c1)
+            if hit >= starts { return d.len }
+            if pcre_exact_holds(d, from + hit, bv) { return from + hit }
+            fp += 1
+            at = hit + 1
+            if fp >= 8 && at < fp * 2048 { break }
+        }
+    }
+    if lit.o1 == lit.o2 {
+        while at < starts {
+            let hit: u64 = pcre_next_byte256(a, at, lit.c1)
+            if hit >= starts { return d.len }
+            if pcre_exact_holds(d, from + hit, bv) { return from + hit }
+            at = hit + 1
+        }
+        return d.len
+    }
+    let b: [u8] = d[from + lit.o2..from + lit.o2 + starts]
+    if b.len != starts { return std.bytes.find(d, from, d.len, bv) }
+    while at < starts {
+        let hit: u64 = pcre_next_pair128(a, b, at, lit.c1, lit.c2)
+        if hit >= starts { return d.len }
+        if pcre_exact_holds(d, from + hit, bv) { return from + hit }
+        at = hit + 1
+    }
+    d.len
+}
+
+/// Earliest occurrence `>= from` of `lit` in `d`, or `d.len`.
+@inline
+priv fn pcre_lit_find(lit: PcreLitSpec, d: [u8], from: u64) -> u64 {
+    let bv: [u8] = lit.bytes.view_of()
+    if bv.len == 0 { return if from <= d.len { from } else { d.len } }
+    if from >= d.len || d.len - from < bv.len { return d.len }
+    if !lit.any_fold {
+        if bv.len == 1 {
+            std.bytes.find_byte(d, from, d.len, bv[0])
+        } else {
+            pcre_exact_lit_find(lit, d, from)
+        }
+    } else {
+        lead_fold_next(d, from, bv, lit.o1, lit.c1, lit.m1, lit.o2, lit.c2, lit.m2, lit.fmask)
+    }
+}
+
+/// Exact or per-byte ASCII-folded check of `lit` at `d[at..]`.
+@inline
+priv fn pcre_lit_holds_at(lit: PcreLitSpec, d: [u8], at: u64) -> bool {
+    let bv: [u8] = lit.bytes.view_of()
+    if at > d.len || d.len - at < bv.len { return false }
+    if !lit.any_fold {
+        pcre_exact_holds(d, at, bv)
+    } else {
+        eq_fold_lit(d, at, bv, lit.fmask)
+    }
+}
+
+/// Minimum line byte length required for `m` to match any single line.
+pub fn PcreMatcher.min_line_bytes(m: PcreMatcher) -> u64 {
+    m.plan.min_line_bytes
+}
+
+/// Whether `m` has a sound whole-buffer SIMD prefilter valid under `crlf` mode.
+pub fn PcreMatcher.has_buf_prefilter(m: PcreMatcher, crlf: bool) -> bool {
+    match m.plan.buf_pf {
+        .None => false,
+        .Lit1 { req, .. } => !req.has_nl && (!crlf || !req.has_cr),
+        .Lit2 { req1, req2, .. } => !req1.has_nl && !req2.has_nl && (!crlf || (!req1.has_cr && !req2.has_cr)),
+        .AltLits { any_nl, any_cr, .. } => !any_nl && (!crlf || !any_cr),
+        .StartSkip { .. } => true,
+    }
+}
+
+/// Whether offsets returned by `find_buf_candidate` are exact sound match-start floors on their line.
+pub fn PcreMatcher.buf_candidate_is_start(m: PcreMatcher) -> bool {
+    !m.has_start_search && (m.plan.buf_pf is .StartSkip { .. })
+}
+
+/// Whether the scanner uses scratch to try the last winning alternative first.
+pub fn PcreMatcher.buf_prefilter_needs_scratch(m: PcreMatcher) -> bool {
+    m.plan.buf_pf is .AltLits { .. }
+}
+
+priv fn pcre_next_line(data: [u8], at: u64, crlf: bool) -> u64 {
+    let end = if crlf {
+        std.bytes.find_byte2(data, at, data.len, '\r', '\n')
+    } else {
+        std.bytes.find_byte(data, at, data.len, '\n')
+    }
+    if end == data.len { return end }
+    if crlf && data[end] == '\r' && end + 1 < data.len && data[end + 1] == '\n' { end + 2 } else { end + 1 }
+}
+
+/// Scratch-free whole-buffer candidate scanner for `Lit1`, `Lit2`, and `StartSkip` prefilters
+/// (avoids allocating `PcreScratch` on chunks containing zero prefilter hits).
+pub fn PcreMatcher.find_buf_candidate_fast(m: PcreMatcher, data: [u8], from: u64, crlf: bool) -> u64 {
+    if from >= data.len { return data.len }
+    match m.plan.buf_pf {
+        .None | .AltLits { .. } => from,
+        .Lit1 { req, at_line_start } | .Lit2 { req1: req, at_line_start, .. } => {
+            let cur: u64 = from
+            while cur < data.len {
+                let p: u64 = pcre_lit_find(req, data, cur)
+                if p >= data.len { return data.len }
+                if m.plan.anchor.use_lit && !pcre_lit_pre_ok(req, data, p) {
+                    cur = p + 1
+                    continue
+                }
+                if at_line_start && !pike_assertion(.StartLine(crlf), data, p) {
+                    cur = pcre_next_line(data, p, crlf)
+                    continue
+                }
+                return p
+            }
+            data.len
+        },
+        .StartSkip { kind } => {
+            let cur: u64 = from
+            let pm: PcrePosMasks = m.plan.pos_masks
+            let min_m: u64 = m.plan.min_match_bytes
+            while cur < data.len {
+                let p: u64 = skip_next(kind, data, cur)
+                if p >= data.len { return data.len }
+                if m.anchored && !pike_assertion(.StartLine(crlf), data, p) {
+                    cur = pcre_next_line(data, p, crlf)
+                    continue
+                }
+                if data.len - p < min_m { return data.len }
+                if pm.len >= 2u8 && !pcre_pos_masks_ok(pm, data, p) {
+                    cur = p + 1
+                    continue
+                }
+                return p
+            }
+            data.len
+        },
+    }
+}
+
+/// Scratch may come from a different matcher. The preferred arm affects only
+/// probe order; never reuse a hit or miss. Bound rare-arm scans to windows
+/// partitioning literal starts, so a matching line need not rescan the whole file.
+priv fn pcre_alt_lits_next(lits: Vec<PcreLitSpec>, data: [u8], from: u64, mut sc: PcreScratch) -> u64 {
+    let first = if sc.alt_first < lits.len() { sc.alt_first } else { 0 }
+    if pcre_lit_holds_at(lits[first], data, from) { return from }
+    let cur = from
+    while cur < data.len {
+        let stop = if data.len - cur > 4096 { cur + 4096 } else { data.len }
+        let best = stop
+        for j in 0..lits.len() {
+            let i = if j == 0 { first } else if j == first { 0 } else { j }
+            let extra = lits[i].bytes.len() - 1
+            let end = if data.len - best < extra { data.len } else { best + extra }
+            let hit = pcre_lit_find(lits[i], data[0..end], cur)
+            if hit < best {
+                sc.alt_first = i
+                best = hit
+                if best == cur { break }
+            }
+        }
+        if best < stop { return best }
+        cur = stop
+    }
+    data.len
+}
+
+/// Earliest candidate byte offset `>= from` in `data` under `m`'s whole-buffer SIMD prefilter,
+/// or `data.len` if no candidate exists.
+pub fn PcreMatcher.find_buf_candidate(
+    m: PcreMatcher,
+    data: [u8],
+    from: u64,
+    crlf: bool,
+    mut sc: PcreScratch,
+) -> u64 {
+    if from >= data.len { return data.len }
+    if m.plan.buf_pf is .AltLits { lits, .. } {
+        return pcre_alt_lits_next(lits, data, from, mut sc)
+    }
+    m.find_buf_candidate_fast(data, from, crlf)
+}
+
+/// Whether a required-literal hit at `at` satisfies the literal's necessary predecessor class.
+@inline
+priv fn pcre_lit_pre_ok(lit: PcreLitSpec, d: [u8], at: u64) -> bool {
+    if !lit.pre_ne { return true }
+    if at == 0 { return false }
+    lit.pre.allows(d[at - 1])
+}
+
+/// Fast candidate-line check (minimum byte length + secondary required literal) before invoking VM.
+@inline
+pub fn PcreMatcher.line_passes_prefilter(m: PcreMatcher, line: [u8]) -> bool {
+    if line.len < m.plan.min_line_bytes { return false }
+    if m.plan.buf_pf is .Lit2 { req2, .. } {
+        let at: u64 = 0
+        loop {
+            let hit = pcre_lit_find(req2, line, at)
+            if hit >= line.len { return false }
+            if !m.plan.anchor.use_lit || pcre_lit_pre_ok(req2, line, hit) { break }
+            at = hit + 1
+        }
+    }
+    true
+}
+
+/// Byte mask mirror of a compiled `PcreSet`: ASCII bits plus `wide` when any scalar >= 128.
+@inline
+priv fn pcre_pset_mask(s: PcreSet) -> ByteMask {
+    ByteMask { lo: s.ascii_lo, hi: s.ascii_hi, wide: s.wide.len() > 0 }
+}
+
+/// Whether `s` matches any wide Unicode scalar (`128..PAT_SCALARS`); every `PcreSet.wide` entry
+/// sits at or above 128, so a range below the raw band is exactly that.
+priv fn pcre_pset_has_wide_scalars(s: PcreSet) -> bool {
+    for i in 0..s.wide.len() {
+        if s.wide[i].lo < PAT_SCALARS { return true }
+    }
+    false
+}
+
+/// Whether `s` matches any raw `(?-u)` byte (`PAT_RAW_BASE..PAT_RAW_END`).
+priv fn pcre_pset_has_raw_bytes(s: PcreSet) -> bool {
+    let n: u64 = s.wide.len()
+    n > 0 && s.wide[n - 1].hi > PAT_SCALARS
+}
+
+/// Whether two `PcreSet`s share no scalar (ASCII bits and sorted wide ranges both disjoint).
+priv fn pcre_pset_disjoint(a: PcreSet, b: PcreSet) -> bool {
+    if (a.ascii_lo & b.ascii_lo) != 0 || (a.ascii_hi & b.ascii_hi) != 0 { return false }
+    // A raw `(?-u)` byte and a wide Unicode scalar overlap in the haystack: the byte can be the
+    // lead or continuation byte of that scalar's UTF-8 form, so neither set proves disjoint.
+    if (pcre_pset_has_wide_scalars(a) && pcre_pset_has_raw_bytes(b))
+        || (pcre_pset_has_raw_bytes(a) && pcre_pset_has_wide_scalars(b))
+    {
+        return false
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.wide.len() && j < b.wide.len() {
+        let ra: Chars = a.wide[i]
+        let rb: Chars = b.wide[j]
+        if ra.hi <= rb.lo {
+            i += 1
+        } else if rb.hi <= ra.lo {
+            j += 1
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Start offset of the maximal `s` run ending at `end` (a unit boundary).
+priv fn pcre_run_start(s: PcreSet, hay: [u8], end: u64) -> u64 {
+    let p: u64 = end
+    loop {
+        let w: u64 = pcre_set_prev_unit(s, hay, p)
+        if w == 0 { break }
+        p -= w
+    }
+    p
+}
+
+/// End offset of the maximal `s` run starting at `from` (a unit boundary).
+priv fn pcre_run_end(s: PcreSet, hay: [u8], from: u64) -> u64 {
+    let p: u64 = from
+    while p < hay.len {
+        let w: u64 = pcre_set_unit(s, hay, p)
+        if w == 0 { break }
+        p += w
+    }
+    p
+}
+
+/// Start of the `s` run ending at `end`, walking back at most `max_units` units.
+priv fn pcre_gap_start(s: PcreSet, hay: [u8], end: u64, max_units: u64) -> u64 {
+    let p: u64 = end
+    let n: u64 = 0
+    while n < max_units {
+        let w: u64 = pcre_set_prev_unit(s, hay, p)
+        if w == 0 { break }
+        p -= w
+        n += 1
+    }
+    p
+}
+
+/// First-byte mask of a consuming op plus whether falling off its start is position-only
+/// (a required atom that cannot depend on captures), enabling the run-end skip.
+priv fn pcre_op_first_mask(op: PcreOp, lits: Vec<u8>, sets: Vec<PcreSet>) -> (ByteMask, bool) {
+    match op {
+        .Byte { b } => (mask_from_byte(b), true),
+        .Bytes { off, len: _ } => (mask_from_byte(lits[off.to_u64()]), true),
+        .Char { ch } => (if ch < 128u32 { mask_from_byte(ch.to_u8()) } else { MASK_ANY }, true),
+        .Set { id } => (pcre_pset_mask(sets[id.to_u64()]), true),
+        .RepSet { set_id, min, .. } => (pcre_pset_mask(sets[set_id.to_u64()]), min >= 1),
+        .RepSetLazy { set_id, min, .. } => (pcre_pset_mask(sets[set_id.to_u64()]), min >= 1),
+        _ => (MASK_ANY, false),
+    }
+}
+
+/// Derive the leading `X+` (optional `Y*`) start anchor from the emitted program.
+priv fn pcre_extract_run_anchor(ops: Vec<PcreOp>, lits: Vec<u8>, sets: Vec<PcreSet>) -> PcreRunAnchor {
+    let i: u64 = 0
+    while i < ops.len() {
+        match ops[i] {
+            .CapOpen { .. } | .CapClose { .. } | .Save { .. } | .Anchor { .. } | .WordBound { .. } => i += 1,
+            _ => break,
+        }
+    }
+    if i >= ops.len() { return pcre_run_anchor_none() }
+    let x_set: u32 = 0
+    if ops[i] is .RepSet { set_id: xs, min: xmin, .. } {
+        if xmin < 1 { return pcre_run_anchor_none() }
+        x_set = xs
+    } else {
+        return pcre_run_anchor_none()
+    }
+    let xset: PcreSet = sets[x_set.to_u64()]
+    let xmask: ByteMask = pcre_pset_mask(xset)
+    i += 1
+    while i < ops.len() {
+        match ops[i] {
+            .CapOpen { .. } | .CapClose { .. } | .Save { .. } => i += 1,
+            _ => break,
+        }
+    }
+    if i >= ops.len() { return pcre_run_anchor_none() }
+    let has_gap: bool = false
+    let gap_set: u32 = 0
+    if ops[i] is .RepSet { set_id: ys, min: ymin, max: ymax, .. } {
+        if ymin == 0 && ymax == std.u32.MAX {
+            let yset: PcreSet = sets[ys.to_u64()]
+            if pcre_pset_disjoint(xset, yset) {
+                has_gap = true
+                gap_set = ys
+                i += 1
+                while i < ops.len() {
+                    match ops[i] {
+                        .CapOpen { .. } | .CapClose { .. } | .Save { .. } => i += 1,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    if i >= ops.len() { return pcre_run_anchor_none() }
+    let direct_lit: bool = ops[i] is .Byte { .. } || ops[i] is .Bytes { .. }
+    if direct_lit {
+        let lb: Vec<u8> = Vec.new()
+        match ops[i] {
+            .Byte { b } => lb.push(b),
+            .Bytes { off, len } => {
+                let o: u64 = off.to_u64()
+                let l: u64 = len.to_u64()
+                for k in 0..l { lb.push(lits[o + k]) }
+            },
+            _ => (),
+        }
+        let lit: PcreLitSpec = pcre_lit_finish(move lb, 0)
+        if lit.bytes.len() == 0 || lit.bytes[0] >= 128u8 { return pcre_run_anchor_none() }
+        // The literal's first byte must be disjoint from X, so no shorter X run can be followed
+        // by it whether or not the VM marked X possessive (e.g. `(w+)s*==`).
+        if xmask.allows(lit.bytes[0]) { return pcre_run_anchor_none() }
+        // An optional `Y*` gap may itself hold the literal's first byte, and then the byte before a
+        // literal hit does not end the `X+` run: `(a+)[^a]*=\1z` would try every start of the run
+        // for every `=` and lose the run-end skip. Fall through to the mask path instead.
+        let gap_holds_lit: bool = has_gap && pcre_pset_mask(sets[gap_set.to_u64()]).allows(lit.bytes[0])
+        if !gap_holds_lit {
+            return PcreRunAnchor {
+                ok: true,
+                use_lit: true,
+                lit,
+                x_set,
+                has_gap,
+                gap_set,
+                follow_mask: MASK_ANY,
+                run_skip_ok: false,
+            }
+        }
+    }
+    let (fm0, skip_ok): (ByteMask, bool) = pcre_op_first_mask(ops[i], lits, sets)
+    // An optional `Y*` gap sits between the `X+` run and this atom, so the byte right after the
+    // run may be a `Y` byte and must satisfy the run-end check too. `pcre_pset_mask` sets `wide`
+    // for a non-ASCII gap set, so the union stays a sound over-approximation.
+    let fm: ByteMask = if has_gap {
+        mask_union(fm0, pcre_pset_mask(sets[gap_set.to_u64()]))
+    } else {
+        fm0
+    }
+    let disjoint_follow: bool = true
+    let j: u64 = 0
+    while j < 256 {
+        if fm.allows(j.to_u8()) && xmask.allows(j.to_u8()) { disjoint_follow = false; break }
+        j += 1
+    }
+    PcreRunAnchor {
+        ok: true,
+        use_lit: false,
+        lit: pcre_lit_finish(Vec.new(), 0),
+        x_set,
+        has_gap,
+        gap_set,
+        follow_mask: fm,
+        run_skip_ok: skip_ok && disjoint_follow,
+    }
+}

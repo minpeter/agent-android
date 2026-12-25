@@ -1,0 +1,831 @@
+/// MCP tool catalog, schema target profiles, annotations, catalog validator, and JSON renderers
+/// for all 41 `android_*` tools (plus the 5-tool `compact` profile).
+///
+/// Hard invariants:
+/// - `resume`, `estop_clear`, and `quarantine_clear` are NEVER exposed in the catalog (`OPERATOR_ONLY`).
+/// - Every serialized tool definition and print-tools output is compact single-line JSON (zero `\n`/`\r`).
+namespace aa_mcp;
+
+/// Target LLM / gateway JSON Schema dialect.
+@derive(Copy, Eq, Show)
+pub enum SchemaProfile {
+    StrictMcp
+    OpenAi
+    Anthropic
+    Gemini
+    DeepSeek
+    OpenApi
+}
+
+pub fn SchemaProfile.parse(raw: str) -> Option<SchemaProfile> {
+    let low = mcp_ascii_lower(raw.trim())
+    if low == "strict" || low == "strict_mcp" || low == "mcp" {
+        return .Some(.StrictMcp)
+    }
+    if low == "openai" || low == "openai_strict" {
+        return .Some(.OpenAi)
+    }
+    if low == "anthropic" || low == "anthropic_strict" || low == "claude" {
+        return .Some(.Anthropic)
+    }
+    if low == "gemini" {
+        return .Some(.Gemini)
+    }
+    if low == "deepseek" || low == "deepseek_strict" {
+        return .Some(.DeepSeek)
+    }
+    if low == "openapi" {
+        return .Some(.OpenApi)
+    }
+    .None
+}
+
+pub fn SchemaProfile.as_str(p: SchemaProfile) -> str {
+    match p {
+        .StrictMcp => "strict_mcp",
+        .OpenAi => "openai",
+        .Anthropic => "anthropic",
+        .Gemini => "gemini",
+        .DeepSeek => "deepseek",
+        .OpenApi => "openapi",
+    }
+}
+
+/// Which subset of the catalog `tools/list` exposes.
+@derive(Copy, Eq, Show)
+pub enum ToolProfile {
+    Full
+    Compact
+}
+
+pub fn ToolProfile.parse(raw: str) -> Option<ToolProfile> {
+    let low = mcp_ascii_lower(raw.trim())
+    if low == "full" {
+        return .Some(.Full)
+    }
+    if low == "compact" {
+        return .Some(.Compact)
+    }
+    .None
+}
+
+pub fn ToolProfile.as_str(p: ToolProfile) -> str {
+    match p {
+        .Full => "full",
+        .Compact => "compact",
+    }
+}
+
+pub fn ToolProfile.includes(p: ToolProfile, suffix: str) -> bool {
+    let s = mcp_ascii_lower(suffix.trim())
+    if is_forbidden_operator_suffix(s) {
+        return false
+    }
+    match p {
+        .Full => true,
+        .Compact => s == "status"
+            || s == "observe"
+            || s == "act"
+            || s == "wait"
+            || s == "script",
+    }
+}
+
+/// MCP tool behaviour hints (advisory; server still enforces safety policy itself).
+@derive(Copy, Eq, Show)
+pub struct McpToolAnnotations {
+    pub read_only_hint: bool
+    pub destructive_hint: bool
+    pub idempotent_hint: bool
+    pub open_world_hint: bool
+}
+
+priv fn ann_ro(open_world: bool) -> McpToolAnnotations {
+    McpToolAnnotations {
+        read_only_hint: true,
+        destructive_hint: false,
+        idempotent_hint: true,
+        open_world_hint: open_world,
+    }
+}
+
+priv fn ann_mut(destructive: bool, idempotent: bool, open_world: bool) -> McpToolAnnotations {
+    McpToolAnnotations {
+        read_only_hint: false,
+        destructive_hint: destructive,
+        idempotent_hint: idempotent,
+        open_world_hint: open_world,
+    }
+}
+
+/// One MCP tool entry exposed in `tools/list`.
+@derive(Eq, Show)
+pub struct McpToolDefinition {
+    pub suffix: str
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input_schema_json: str
+    pub annotations: McpToolAnnotations
+}
+
+/// Serialize `McpToolDefinition` as compact single-line JSON (zero embedded `\n`/`\r`).
+pub fn McpToolDefinition.to_json_str(t: McpToolDefinition) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.name.len() + t.title.len() + t.description.len() + t.input_schema_json.len() + 192)
+    push_tool_json_into(t, mut out)
+    out.into_str_lossy()
+}
+
+priv fn push_tool_json_into(t: McpToolDefinition, mut out: std.bytes.Bytes) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, t.name)
+    out.push_str(",\"title\":")
+    std.json.push_str(mut out, t.title)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, t.description)
+    out.push_str(",\"inputSchema\":")
+    out.push_str(t.input_schema_json)
+    out.push_str(",\"annotations\":{\"readOnlyHint\":")
+    out.push_str(if t.annotations.read_only_hint { "true" } else { "false" })
+    out.push_str(",\"destructiveHint\":")
+    out.push_str(if t.annotations.destructive_hint { "true" } else { "false" })
+    out.push_str(",\"idempotentHint\":")
+    out.push_str(if t.annotations.idempotent_hint { "true" } else { "false" })
+    out.push_str(",\"openWorldHint\":")
+    out.push_str(if t.annotations.open_world_hint { "true" } else { "false" })
+    out.push_str("}}")
+}
+
+// ---------------------------------------------------------------------------
+// Package-internal pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn mcp_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn mcp_slice_str(bs: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= bs.len { return "" }
+    let end = if to <= bs.len { to } else { bs.len }
+    std.text.from_utf8_lossy(bs[from..end])
+}
+
+priv fn is_forbidden_operator_suffix(raw: str) -> bool {
+    let s = mcp_ascii_lower(raw.trim())
+    s == "resume"
+        || s == "estop_clear"
+        || s == "quarantine_clear"
+        || s.ends_with("_resume")
+        || s.ends_with("_estop_clear")
+        || s.ends_with("_quarantine_clear")
+}
+
+priv fn strip_tool_prefix(name: str, prefix: str) -> str {
+    let n = name.trim()
+    let nbs: [u8] = n
+    if !prefix.is_empty() && n.starts_with(prefix) {
+        return mcp_slice_str(nbs, prefix.len(), nbs.len)
+    }
+    if n.starts_with("android_") {
+        return mcp_slice_str(nbs, 8u64, nbs.len)
+    }
+    if n.starts_with("phone_") {
+        return mcp_slice_str(nbs, 6u64, nbs.len)
+    }
+    n
+}
+
+priv fn has_newline_or_cr(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv fn is_valid_mcp_tool_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0 || bs.len > 64 { return false }
+    for b in bs {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Build an object JSON Schema tailored for `schema_profile`.
+/// `props_json` is the inner JSON of `"properties":{...}` (may be empty `""`).
+/// `req_json` is the inner JSON of `"required":[...]` (may be empty `""`).
+priv fn build_obj_schema(profile: SchemaProfile, props_json: str, req_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(props_json.len() + req_json.len() + 96)
+    out.push_str("{\"type\":\"object\"")
+    if !props_json.is_empty() {
+        out.push_str(",\"properties\":{")
+        out.push_str(props_json)
+        out.push_byte('}')
+    } else if profile != .Gemini {
+        out.push_str(",\"properties\":{}")
+    }
+    if !req_json.is_empty() {
+        out.push_str(",\"required\":[")
+        out.push_str(req_json)
+        out.push_byte(']')
+    }
+    match profile {
+        .StrictMcp | .OpenAi | .Anthropic | .DeepSeek => {
+            out.push_str(",\"additionalProperties\":false")
+        }
+        .Gemini | .OpenApi => {}
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn filter_matches(filter: [str], full_name: str, suffix: str) -> bool {
+    if filter.len == 0 { return true }
+    let fn_low = mcp_ascii_lower(full_name)
+    let suf_low = mcp_ascii_lower(suffix)
+    for item in filter {
+        let f = mcp_ascii_lower(item.trim())
+        if f.is_empty() { continue }
+        if f == fn_low || f == suf_low { return true }
+    }
+    false
+}
+
+priv fn push_if_selected(
+    mut out: Vec<McpToolDefinition>,
+    prefix: str,
+    tool_profile: ToolProfile,
+    schema_profile: SchemaProfile,
+    filter: [str],
+    suffix: str,
+    title: str,
+    description: str,
+    annotations: McpToolAnnotations,
+    props_json: str,
+    req_json: str,
+) {
+    if is_forbidden_operator_suffix(suffix) { return }
+    if !tool_profile.includes(suffix) { return }
+    let full_name = "${prefix}${suffix}"
+    if !filter_matches(filter, full_name, suffix) { return }
+    let schema = build_obj_schema(schema_profile, props_json, req_json)
+    out.push(McpToolDefinition {
+        suffix: suffix.clone(),
+        name: full_name,
+        title: title.clone(),
+        description: description.clone(),
+        input_schema_json: schema,
+        annotations,
+    })
+}
+
+priv const COMMON_SESSION_PROPS: str = "\"serial\":{\"type\":\"string\",\"description\":\"Target Android device serial.\"},\"session_key\":{\"type\":\"string\",\"description\":\"Per-worker key for cooperative control_lock coordination.\"}"
+
+/// Build the MCP tool catalog (all 41 tools in `ToolProfile.Full`, 5 tools in `ToolProfile.Compact`),
+/// optionally filtered by `filter` when non-empty.
+pub fn build_tool_catalog(
+    prefix: str,
+    tool_profile: ToolProfile,
+    schema_profile: SchemaProfile,
+    filter: [str],
+) -> Vec<McpToolDefinition> {
+    let eff_prefix = if prefix.trim().is_empty() { "android_" } else { prefix.trim() }
+    let out: Vec<McpToolDefinition> = Vec.with_capacity(41)
+
+    // 1. devices
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "devices",
+        "List Android devices",
+        "List connected USB and Wireless ADB Android device serials. Read-only.",
+        ann_ro(false),
+        "\"include_mdns\":{\"type\":\"boolean\",\"description\":\"Include Wireless Debugging mDNS services.\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 2. capabilities
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "capabilities",
+        "Bridge capabilities",
+        "Inspect active Android bridge capabilities and policy flags. Takes no arguments; read-only.",
+        ann_ro(false),
+        "",
+        "",
+    )
+    // 3. status
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "status",
+        "Device status",
+        "Inspect Android device status, display geometry, foreground package, lock/auth/pause/estop state, and FLAG_SECURE. Read-only.",
+        ann_ro(true),
+        COMMON_SESSION_PROPS,
+        "",
+    )
+    // 4. control_lock
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "control_lock",
+        "Device control lock",
+        "Inspect, acquire, renew, preempt, release, or FIFO-wait for exclusive device control lock with fencing control_epoch.",
+        ann_mut(false, false, false),
+        "\"operation\":{\"type\":\"string\",\"description\":\"Operation: status, acquire, renew, preempt, release, or wait.\"},\"action\":{\"type\":\"string\",\"description\":\"Alias for operation.\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"ttl_s\":{\"type\":\"integer\"},\"force\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 5. apps
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "apps",
+        "List installed apps",
+        "List installed Android packages with optional name/query filter. Read-only.",
+        ann_ro(true),
+        "\"serial\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"include_system\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 6. icons
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "icons",
+        "Read launcher icons",
+        "Read launcher and app icon layout from the foreground Accessibility tree. Read-only.",
+        ann_ro(true),
+        COMMON_SESSION_PROPS,
+        "",
+    )
+    // 7. ax
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "ax",
+        "Read accessibility tree",
+        "Dump raw or compacted Android Accessibility hierarchy nodes without taking a screenshot. Read-only; passwords redacted.",
+        ann_ro(true),
+        "\"serial\":{\"type\":\"string\"},\"compact\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 8. push
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "push",
+        "Push file to device",
+        "Push a local file onto the Android device under /data/local/tmp/ or /sdcard/Download/. local_path is confined to the runtime directory.",
+        ann_mut(true, true, true),
+        "\"local_path\":{\"type\":\"string\",\"description\":\"Confined local file path to upload.\"},\"remote_path\":{\"type\":\"string\",\"description\":\"Destination path on Android device.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"local_path\",\"remote_path\"",
+    )
+    // 9. pull
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "pull",
+        "Pull file from device",
+        "Pull a remote file from the Android device to an owner-only 0600 local file. Read-only; local_path is confined to the runtime directory.",
+        ann_ro(true),
+        "\"remote_path\":{\"type\":\"string\",\"description\":\"Source path on Android device.\"},\"local_path\":{\"type\":\"string\",\"description\":\"Confined local destination file path.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"local_path\",\"remote_path\"",
+    )
+    // 10. observe
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "observe",
+        "Observe screen",
+        "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback. Read-only; refuses raw pixels on FLAG_SECURE.",
+        ann_ro(true),
+        "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 11. act
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "act",
+        "Perform device action",
+        "Perform one Android UI or device action (tap, type, back, home, launch_app, open_uri, swipe, scroll). Never auto-retry outcome=unknown.",
+        ann_mut(true, false, true),
+        "\"action\":{\"type\":\"string\",\"description\":\"Action verb (tap, type, back, home, launch_app, open_uri, etc.).\"},\"ref\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"confirm_risky\":{\"type\":\"boolean\"},\"expected_gen\":{\"type\":\"integer\"},\"control_epoch\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 12. batch
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "batch",
+        "Run action batch",
+        "Execute an ordered list of Android actions, sleeps, and observes in one tool call. Halts immediately on outcome=unknown.",
+        ann_mut(true, false, true),
+        "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"Ordered list of step objects.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"steps\"",
+    )
+    // 13. pause
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "pause",
+        "Pause AI control",
+        "Release active injected touches/keys and pause AI control so the human operator can interact with the phone directly.",
+        ann_mut(false, true, false),
+        "\"reason\":{\"type\":\"string\"},\"paused_by\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 14. wait
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "wait",
+        "Wait for condition",
+        "Poll until a UI postcondition matches (text, gone_text, selector, screen_changed) or timeout expires. Read-only.",
+        ann_ro(true),
+        "\"text\":{\"type\":\"string\"},\"gone_text\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"screen_changed\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 15. wait_auth
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "wait_auth",
+        "Wait for human authentication",
+        "Hand off Keyguard, BiometricPrompt, OTP, or FLAG_SECURE authentication screens to the human owner and wait until unlocked. Read-only.",
+        ann_ro(true),
+        "\"timeout\":{\"type\":\"number\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 16. wait_ready
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "wait_ready",
+        "Wait until device ready",
+        "Zero-screenshot readiness wait until control_lock is free, screen is unlocked, unpaused, and outside sensitive/auth screens.",
+        ann_mut(false, true, false),
+        "\"auto_acquire\":{\"type\":\"boolean\"},\"timeout\":{\"type\":\"number\"},\"owner\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 17. doctor
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "doctor",
+        "Run diagnostics",
+        "Run host prerequisite checks and optional live Android device readiness diagnostics. Read-only.",
+        ann_ro(true),
+        "\"device_checks\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 18. read
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "read",
+        "Read screen text",
+        "Read normalized, human-readable screen text and interactive element summaries without capturing pixels. Read-only; password fields redacted.",
+        ann_ro(true),
+        "\"privacy_redact\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 19. find
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "find",
+        "Find elements",
+        "Find UI targets by Accessibility selector DSL or visual template/color matching. Read-only.",
+        ann_ro(true),
+        "\"selector\":{\"type\":\"string\"},\"template_path\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 20. logcat
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "logcat",
+        "Android logcat buffer",
+        "Start, cursor-read, inspect status, or stop the resident Android logcat ring buffer. Output text is untrusted data.",
+        ann_mut(false, false, true),
+        "\"action\":{\"type\":\"string\",\"description\":\"Operation: status, start, read, stop, or clear.\"},\"after\":{\"type\":\"integer\"},\"grep\":{\"type\":\"string\"},\"output_path\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 21. record
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "record",
+        "Record screen",
+        "Start, stop, or inspect Android screen recording to an owner-only 0600 MP4 file.",
+        ann_mut(false, false, true),
+        "\"action\":{\"type\":\"string\",\"description\":\"Operation: start, stop, or status.\"},\"output_path\":{\"type\":\"string\"},\"max_seconds\":{\"type\":\"number\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 22. script
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "script",
+        "Run QuickJS script",
+        "Run an embedded synchronous QuickJS automation script or list/show saved scripts. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED).",
+        ann_mut(true, false, true),
+        "\"code\":{\"type\":\"string\",\"description\":\"Synchronous JavaScript source code.\"},\"script\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"show\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 23. dnd
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "dnd",
+        "Do Not Disturb",
+        "Inspect or change Android Do Not Disturb mode (status, on, off, priority, alarms, none). Mutations require control.",
+        ann_mut(false, true, false),
+        "\"action\":{\"type\":\"string\",\"description\":\"Operation: status, on, off, priority, alarms, or none.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 24. connect
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "connect",
+        "Wireless debugging endpoints",
+        "Manage ADB wireless and USB endpoints (list, connect, disconnect, pair, remove, enable-tcpip, switch-usb).",
+        ann_mut(false, true, true),
+        "\"action\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 25. diagnose
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "diagnose",
+        "Collect diagnostic bundle",
+        "Collect a secret-redacted 0600 diagnostic JSON bundle inside the private runtime directory. Read-only.",
+        ann_ro(true),
+        "\"output_path\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 26. fill_secret
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "fill_secret",
+        "Inject stored secret by alias",
+        "Inject a host-stored secret by alias into a target input field without exposing the raw secret. Requires an active control lease.",
+        ann_mut(true, false, true),
+        "\"alias\":{\"type\":\"string\",\"description\":\"Opaque secret alias in local secret store.\"},\"ref\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"control_epoch\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"alias\"",
+    )
+    // 27. qa
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "qa",
+        "Run read-only QA matrix",
+        "Run the zero-mutation read-only QA verification matrix against the connected Android device. Read-only.",
+        ann_ro(true),
+        COMMON_SESSION_PROPS,
+        "",
+    )
+    // 28. eval
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "eval",
+        "Evaluate TaskEval postconditions",
+        "Evaluate a deterministic TaskEval JSON postcondition spec against live device state. Read-only.",
+        ann_ro(true),
+        "\"spec\":{\"type\":\"object\",\"description\":\"TaskEval postcondition specification.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"spec\"",
+    )
+    // 29. audio_listen
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "audio_listen",
+        "Listen and transcribe device audio",
+        "Capture device audio, apply an RMS silence gate, and optionally transcribe speech locally. Read-only.",
+        ann_ro(true),
+        "\"duration_s\":{\"type\":\"number\"},\"source\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 30. manage_workflows
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "manage_workflows",
+        "Manage active workflow tool groups",
+        "List, enable, disable, or reset dynamic MCP workflow tool groups (core, input, vision, safety, diagnostics, flow_eval).",
+        ann_mut(false, true, false),
+        "\"action\":{\"type\":\"string\",\"description\":\"Operation: list, enable, disable, set, or reset.\"},\"workflows\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 31. visual_assert
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "visual_assert",
+        "Opt-in redacted VLM visual assertion",
+        "Evaluate a yes/no natural-language visual assertion against a PII-redacted screenshot using an opt-in VLM. Read-only; refuses FLAG_SECURE.",
+        ann_ro(true),
+        "\"prompt\":{\"type\":\"string\",\"description\":\"Yes/no visual assertion prompt.\"},\"allow_vlm\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"prompt\"",
+    )
+    // 32. visual_query
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "visual_query",
+        "Opt-in redacted VLM visual query / ground",
+        "Run an opt-in PII-redacted VLM visual question, visual click grounding, or grounded action execution. Refuses FLAG_SECURE.",
+        ann_mut(false, false, true),
+        "\"prompt\":{\"type\":\"string\",\"description\":\"Visual question or grounding prompt.\"},\"allow_vlm\":{\"type\":\"boolean\"},\"ground\":{\"type\":\"boolean\"},\"execute\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"prompt\"",
+    )
+    // 33. vision_dag
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "vision_dag",
+        "Run declarative Vision DAG",
+        "Parse and execute a declarative multi-engine Vision DAG over a privacy-redacted screenshot and UI elements.",
+        ann_mut(false, false, true),
+        "\"dag\":{\"type\":\"object\"},\"execute\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 34. otg
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "otg",
+        "USB AOAv2 OTG HID input",
+        "Probe USB AOAv2 OTG hardware or inject low-level USB HID keyboard/mouse/touch input. probe is read-only; HID requires control.",
+        ann_mut(true, false, true),
+        "\"action\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 35. vdisplay
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "vdisplay",
+        "Manage headless VirtualDisplay",
+        "Manage a headless non-secure Android VirtualDisplay (list, capture, create, handoff, park, unpark, destroy).",
+        ann_mut(false, false, false),
+        "\"action\":{\"type\":\"string\",\"description\":\"Operation: list, capture, create, handoff, park, unpark, or destroy.\"},\"display_id\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"action\"",
+    )
+    // 36. cameras
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "cameras",
+        "List device cameras",
+        "List device cameras via scrcpy camera enumeration (id, facing, supported sizes, and fps_ranges). Read-only.",
+        ann_ro(true),
+        COMMON_SESSION_PROPS,
+        "",
+    )
+    // 37. flow
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "flow",
+        "Run declarative Maestro flow",
+        "Parse and execute a declarative Maestro-compatible YAML or JSON flow against live device state.",
+        ann_mut(true, false, true),
+        "\"flow\":{\"type\":\"string\",\"description\":\"Maestro YAML flow text.\"},\"yaml\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 38. bench
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "bench",
+        "Run offline benchmark suite",
+        "Run deterministic offline benchmark suites with optional category filter and JUnit XML export. Read-only.",
+        ann_ro(false),
+        "\"suite\":{\"type\":\"string\"},\"junit_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 39. estop
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "estop",
+        "Emergency stop trigger and status",
+        "Inspect Emergency Stop (E-STOP) latch status (action=status). Clearing a manual stop is strictly OPERATOR_ONLY.",
+        ann_mut(false, true, false),
+        "\"action\":{\"type\":\"string\",\"description\":\"status (read-only) or trigger; clear is OPERATOR_ONLY.\"},\"reason\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 40. steering
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "steering",
+        "Inspect human steering queue",
+        "Inspect queued human-in-the-loop steering instructions (action=peek). Read-only.",
+        ann_ro(false),
+        "\"action\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 41. canvas
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "canvas",
+        "Multi-device canvas orchestrator",
+        "Capture a tiled multi-device contact-sheet screenshot, run concurrent multi-device actions, or inspect fleet status via agent-canvas/v1.",
+        ann_mut(true, false, true),
+        "\"op\":{\"type\":\"string\",\"description\":\"Operation: status, observe, or act.\"},\"devices\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+
+    out
+}
+
+/// Validate a built MCP tool catalog against universal safety invariants and `profile` rules.
+/// Returns an empty `Vec<str>` when the catalog is clean.
+pub fn validate_catalog(tools: [McpToolDefinition], profile: SchemaProfile) -> Vec<str> {
+    let violations: Vec<str> = []
+    let seen: Vec<str> = Vec.with_capacity(tools.len)
+
+    for t in tools {
+        if !is_valid_mcp_tool_name(t.name) {
+            violations.push("invalid tool name '${t.name}'")
+        }
+        if is_forbidden_operator_suffix(t.suffix) || is_forbidden_operator_suffix(t.name) {
+            violations.push("forbidden OPERATOR_ONLY tool exposed: '${t.name}'")
+        }
+        for prev in seen {
+            if prev == t.name {
+                violations.push("duplicate tool name '${t.name}'")
+                break
+            }
+        }
+        seen.push(t.name.clone())
+
+        if t.title.trim().is_empty() || has_newline_or_cr(t.title) {
+            violations.push("invalid title for '${t.name}'")
+        }
+        if t.description.trim().is_empty() || has_newline_or_cr(t.description) {
+            violations.push("invalid description for '${t.name}'")
+        }
+        if has_newline_or_cr(t.input_schema_json) {
+            violations.push("schema for '${t.name}' contains newline characters")
+        }
+
+        let parsed = try {
+            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(t.input_schema_json)?)
+        } catch {
+            e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+        }
+        match parsed {
+            .Err(_) => {
+                violations.push("unparseable JSON schema for '${t.name}'")
+            }
+            .Ok(doc) => {
+                let root = doc.root()
+                if !root.is_object() {
+                    violations.push("root schema for '${t.name}' is not a JSON object")
+                } else {
+                    let is_obj_type = if root.get("type") is .Some(tn) {
+                        if tn.as_str() is .Some(ts) { ts == "object" } else { false }
+                    } else {
+                        false
+                    }
+                    if !is_obj_type {
+                        violations.push("root schema for '${t.name}' missing type=object")
+                    }
+                    match profile {
+                        .Gemini => {
+                            if root.get("additionalProperties").is_some() {
+                                violations.push("gemini schema for '${t.name}' must omit additionalProperties")
+                            }
+                        }
+                        .StrictMcp | .OpenAi | .Anthropic | .DeepSeek => {
+                            let closed = if root.get("additionalProperties") is .Some(ap) {
+                                if ap.as_bool() is .Some(b) { !b } else { false }
+                            } else {
+                                false
+                            }
+                            if !closed {
+                                violations.push("strict schema for '${t.name}' must set additionalProperties=false")
+                            }
+                        }
+                        .OpenApi => {}
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Render `print-tools` inspection output as compact single-line JSON containing
+/// `ok`, `schema_profile`, `tool_profile`, `tool_count`, `violations`, and `tools`.
+pub fn render_print_tools_json(
+    tools: [McpToolDefinition],
+    schema_profile: SchemaProfile,
+    tool_profile: ToolProfile,
+) -> str {
+    let violations = validate_catalog(tools, schema_profile)
+    let out = std.bytes.Bytes.with_capacity(tools.len * 384 + 256)
+    out.push_str("{\"ok\":")
+    out.push_str(if violations.is_empty() { "true" } else { "false" })
+    out.push_str(",\"schema_profile\":")
+    std.json.push_str(mut out, schema_profile.as_str())
+    out.push_str(",\"tool_profile\":")
+    std.json.push_str(mut out, tool_profile.as_str())
+    out.push_str(",\"tool_count\":")
+    out.push_u64(tools.len)
+    out.push_str(",\"violations\":[")
+    for i in 0u64..violations.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, violations[i])
+    }
+    out.push_str("],\"tools\":[")
+    for i in 0u64..tools.len {
+        if i > 0 { out.push_byte(',') }
+        push_tool_json_into(tools[i], mut out)
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}

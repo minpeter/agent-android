@@ -1,0 +1,762 @@
+/// regex.pattern: a split pattern written the way its language writes it, parsed by the
+/// checker into the table `regex.reader` reads, with the classes its own atoms name.
+///
+/// `regex.compile` takes a hand-built NFA over caller-numbered classes. This takes the text:
+///
+///     const O200K: regex.Compiled = regex.pattern(
+///         "[^\\r\\n\\p{L}\\p{N}]?[\\p{N}]{1,3}|\\s+",
+///         regex.Unicode { general: GC_16, properties: PROPS_16, folding: FOLD_16 },
+///     )?;
+///     const O_READER: regex.Scanner = regex.scanner(O200K);
+///
+/// **The alphabet is derived, never numbered.** Every atom the text names is one set of scalars.
+/// Scalars that every atom matches both or neither are one class, so a literal like `'` or `/`
+/// becomes a class of its own, `(?i:'s)` gives `s` and `ſ` the same one, and `[^\\s\\p{L}\\p{N}]`
+/// becomes a class mask. End of input is the class after the last. The reader's class map comes
+/// from the same partition: 128 ASCII classes inline, then one 256-scalar page per `scalar >> 8`,
+/// deduplicated.
+///
+/// `regex.parse` is the first half, the text into a tree; a refusal is the failure value of
+/// the `const` that calls this, so the checker draws it under the pattern text.
+namespace regex
+
+/// A compiled pattern: the minimized table, and the class map its atoms named for `reader`.
+pub struct Compiled {
+    priv table: Table,
+    priv alphabet: Alphabet,
+}
+
+/// A run of scalars no atom splits: every atom holds all of it or none.
+@derive(Copy)
+priv struct Piece {
+    priv lo: u64,
+    priv hi: u64,
+    priv class: u64,
+}
+
+/// The shortest UTF-8 text with one scalar per class, in class order: the witness `compile`
+/// prints and the byte widths its work check measures.
+priv fn pat_representatives(pieces: buf<Piece>, count: u64) -> str {
+    let first: buf<u64> = std.buf.filled<u64>(count, 0)
+    let seen: buf<u64> = std.buf.filled<u64>(count, 0)
+    for i in 0..pieces.len() {
+        let x: Piece = pieces.get(i)
+        if seen.get(x.class) == 0 {
+            seen.set(x.class, 1)
+            first.set(x.class, if x.lo >= 55296 && x.lo < 57344 { 57344 } else { x.lo })
+        }
+    }
+    let out: str = ""
+    for k in 0..count { out.push(std.text.from_scalar(first.get(k).to_u32())) }
+    out
+}
+
+/// How many `u64` words each class signature needs for `atoms` distinct sets (at least 1).
+priv fn pat_sig_words(atoms: u64) -> u64 { if atoms == 0 { 1 } else { (atoms + 63) >> 6 } }
+
+/// `0..PAT_SCALARS` cut into the classes the atoms name, with `sig[class * words + (a >> 6)]`
+/// holding bit `a & 63` for every atom that holds the whole class. Compacts early when dead
+/// classes accumulate, folding the surrogate block onto U+E000 first so a surrogate-only class
+/// cannot trip the cap, and stops as soon as surviving classes already reach `PAT_CLASSES`.
+priv fn pat_partition(sets: buf<Set>, mut sig: buf<u64>, words: u64) -> buf<Piece> {
+    pat_partition_mode(sets, mut sig, words, false)
+}
+
+@overflow(wrap)
+priv fn pat_partition_mode(sets: buf<Set>, mut sig: buf<u64>, words: u64, keep_surrogates: bool) -> buf<Piece> {
+    let pieces: buf<Piece> = std.buf.new<Piece>()
+    let out: buf<Piece> = std.buf.new<Piece>()
+    let split_stk: [u64; 64] = [std.u64.MAX; 64]
+    let split_gen: [u32; 64] = [0u32; 64]
+    let gen: u32 = 0u32
+    pieces.push(Piece { lo: 0, hi: PAT_SCALARS, class: 0 })
+    for a in 0..sets.len() {
+        let s: Set = sets.get(a)
+        let word_idx: u64 = a >> 6
+        let bit: u64 = 1u64 << (a & 63)
+        let n_classes: u64 = sig.len() / words
+        let use_stk: bool = n_classes <= 64u64
+        gen = gen.wrapping_add(1u32)
+        if gen == 0u32 { split_gen = [0u32; 64]; gen = 1u32 }
+        let split: buf<u64> = if use_stk { std.buf.new<u64>() } else { std.buf.filled<u64>(n_classes, std.u64.MAX) }
+        out.clear();
+        {
+            let ps: [Piece] = pieces.slice(0, pieces.len())
+            let rs: [Chars] = s.ranges.slice(0, s.ranges.len())
+            let r: u64 = 0
+            for q in 0..ps.len {
+                let pc: Piece = ps[q]
+                while r < rs.len && rs[r].hi <= pc.lo { r = r + 1 }
+                let at: u64 = pc.lo
+                loop {
+                    if at >= pc.hi { break () }
+                    if r >= rs.len || rs[r].lo >= pc.hi {
+                        out.push(Piece { lo: at, hi: pc.hi, class: pc.class })
+                        break ()
+                    }
+                    let x: Chars = rs[r]
+                    if x.lo > at {
+                        let stop: u64 = if x.lo < pc.hi { x.lo } else { pc.hi }
+                        out.push(Piece { lo: at, hi: stop, class: pc.class })
+                        at = stop
+                        if at >= pc.hi { break () }
+                    }
+                    let to: u64 = if x.hi < pc.hi { x.hi } else { pc.hi }
+                    let k: u64 = if use_stk {
+                        if split_gen[pc.class] == gen { split_stk[pc.class] } else { std.u64.MAX }
+                    } else {
+                        split.get(pc.class)
+                    }
+                    if k == std.u64.MAX {
+                        let base: u64 = pc.class * words
+                        let old: u64 = sig.get(base + word_idx)
+                        if (old & bit) != 0 {
+                            k = pc.class
+                        } else {
+                            k = n_classes
+                            for w in 0..words {
+                                let v: u64 = sig.get(base + w)
+                                sig.push(if w == word_idx { v | bit } else { v })
+                            }
+                            n_classes = n_classes + 1
+                        }
+                        if use_stk { split_gen[pc.class] = gen; split_stk[pc.class] = k } else { split.set(pc.class, k) }
+                    }
+                    out.push(Piece { lo: at, hi: to, class: k })
+                    at = to
+                    if at >= pc.hi { break () }
+                    if x.hi <= at { r = r + 1 }
+                    continue
+                }
+            }
+        }
+        let tmp_p: buf<Piece> = move pieces
+        pieces = move out
+        out = move tmp_p
+        if n_classes >= PAT_CLASSES {
+            let joined: buf<Piece> = if keep_surrogates { move pieces } else { pat_coalesce_surrogates(move pieces) }
+            pieces = pat_compact(joined, mut sig, words)
+            if sig.len() / words >= PAT_CLASSES { break }
+        }
+    }
+    pieces
+}
+
+/// Fold the UTF-16 surrogate block (`0xD800..0xE000`) onto the class of scalar `U+E000`. No valid
+/// UTF-8 text can spell a surrogate, so a piece made only of them is a table column no reader can
+/// ever take; joining it to its neighbour keeps `pieces` contiguous over `0..PAT_SCALARS`, which
+/// `pat_page_hash` reads, and `pat_compact` drops the class no piece names any more.
+priv fn pat_coalesce_surrogates(move pieces: buf<Piece>) -> buf<Piece> {
+    let sur_lo: u64 = 55296
+    let sur_hi: u64 = 57344
+    let sur_class: u64 = 0
+    let found: bool = for i in 0..pieces.len() {
+        let p: Piece = pieces.get(i)
+        if p.lo <= sur_hi && p.hi > sur_hi { sur_class = p.class; break true }
+    } else { false }
+    if !found { return pieces }
+    let out: buf<Piece> = std.buf.new<Piece>()
+    for i in 0..pieces.len() {
+        let p: Piece = pieces.get(i)
+        if p.hi <= sur_lo || p.lo >= sur_hi {
+            pat_push_piece(mut out, p.lo, p.hi, p.class)
+            continue
+        }
+        if p.lo < sur_lo { pat_push_piece(mut out, p.lo, sur_lo, p.class) }
+        let mid_lo: u64 = if p.lo > sur_lo { p.lo } else { sur_lo }
+        let mid_hi: u64 = if p.hi < sur_hi { p.hi } else { sur_hi }
+        pat_push_piece(mut out, mid_lo, mid_hi, sur_class)
+        if p.hi > sur_hi { pat_push_piece(mut out, sur_hi, p.hi, p.class) }
+    }
+    out
+}
+
+/// Append `[lo, hi)` of class `class`, merging it into the trailing piece when it continues it.
+priv fn pat_push_piece(mut out: buf<Piece>, lo: u64, hi: u64, class: u64) {
+    if lo >= hi { return }
+    let n: u64 = out.len()
+    if n > 0 && out.get(n - 1).class == class && out.get(n - 1).hi == lo {
+        let last: Piece = out.get(n - 1)
+        out.set(n - 1, Piece { lo: last.lo, hi, class })
+    } else {
+        out.push(Piece { lo, hi, class })
+    }
+}
+
+/// Number the classes that survived the split from 0, in the order their first scalar appears, and
+/// drop the ones an atom emptied. A class no scalar belongs to would be a table column the reader
+/// can never take, and `compile` rightly refuses an input class nothing can match.
+priv fn pat_compact(pieces: buf<Piece>, mut sig: buf<u64>, words: u64) -> buf<Piece> {
+    let map: buf<u64> = std.buf.filled<u64>(sig.len() / words, std.u64.MAX)
+    let order: buf<u64> = std.buf.new<u64>()
+    let out: buf<Piece> = std.buf.new<Piece>()
+    for i in 0..pieces.len() {
+        let x: Piece = pieces.get(i)
+        let k: u64 = map.get(x.class)
+        let id: u64 = if k == std.u64.MAX {
+            let fresh: u64 = order.len()
+            map.set(x.class, fresh)
+            order.push(x.class)
+            fresh
+        } else {
+            k
+        }
+        out.push(Piece { lo: x.lo, hi: x.hi, class: id })
+    }
+    let next: buf<u64> = std.buf.new<u64>()
+    for i in 0..order.len() {
+        let base: u64 = order.get(i) * words
+        for w in 0..words { next.push(sig.get(base + w)) }
+    }
+    sig = next
+    out
+}
+
+/// The class mask of every one of `atoms` atoms: bit `class` for each class the atom holds whole.
+/// One mask per atom, not per class: an atom can add no class at all when another atom already
+/// separates everything it names (`[\s\S]` beside `\s`).
+priv fn pat_masks(sig: buf<u64>, words: u64, atoms: u64) -> buf<u64> {
+    let count: u64 = sig.len() / words
+    let masks: buf<u64> = std.buf.new<u64>()
+    for a in 0..atoms {
+        let w: u64 = a >> 6
+        let bit: u64 = 1u64 << (a & 63)
+        let mask: u64 = 0
+        for k in 0..count { if (sig.get(k * words + w) & bit) != 0 { mask = mask | (1u64 << k) } }
+        masks.push(mask)
+    }
+    masks
+}
+
+/// The reader's class map from the same partition: 128 ASCII classes inline, then one page per
+/// `scalar >> 8`, deduplicated, so a wide scalar is `cells[pages[c >> 8] << 8 | (c & 255)]`.
+///
+/// A page is hashed and compared as the *runs* of classes it holds, not as 256 bytes: a page
+/// inside one piece is two numbers, and only a distinct row is ever written out. That keeps the
+/// whole map to a walk over the pieces plus one 256-byte row per distinct page.
+///
+/// A partition that splits nothing beyond ASCII needs neither stage: 128 inline classes cover the
+/// input, and every scalar at or above 128 is the one class `cells[0]` names. `.` and `[^a]`
+/// take this path, so compiling them never walks the 4,352 pages or writes their cells.
+priv fn pat_alphabet_mode(pieces: buf<Piece>, raw_ill: bool) -> Alphabet {
+    let a: Alphabet = pat_alphabet(pieces)
+    a.raw_ill = raw_ill
+    a
+}
+
+priv fn pat_alphabet(pieces: buf<Piece>) -> Alphabet {
+    let ascii: [u8; 128] = [0u8; 128]
+    let q: u64 = 0
+    for b: u64 in 0..128 {
+        while q + 1 < pieces.len() && pieces.get(q).hi <= b { q = q + 1 }
+        ascii[b] = pieces.get(q).class.to_u8()
+    }
+    let wide: Option<u8> = pat_ascii_wide(pieces)
+    if wide is Option.Some(k) {
+        return Alphabet { ascii, pages: std.buf.new<u16>(), cells: std.buf.one<u8>(k) }
+    }
+    pat_alphabet_pages(pieces, ascii)
+}
+
+/// The one class every scalar at or above 128 has, when the partition never splits them apart.
+priv fn pat_ascii_wide(pieces: buf<Piece>) -> Option<u8> {
+    let wide: u64 = std.u64.MAX
+    let same: bool = for i in 0..pieces.len() {
+        let x: Piece = pieces.get(i)
+        if x.hi > 128 {
+            if wide == std.u64.MAX { wide = x.class; } else if x.class != wide { break false }
+        }
+    } else { true }
+    if !same { Option.None } else if wide == std.u64.MAX { Option.Some(0u8) } else { Option.Some(wide.to_u8()) }
+}
+
+/// The full two-stage page map for a partition with real non-ASCII classes, deduplicated via
+/// an open-addressed hash table (stores `id + 1`; `0` is empty) sized for `PAT_PAGES = 4352`.
+priv fn pat_alphabet_pages(pieces: buf<Piece>, ascii: [u8; 128]) -> Alphabet {
+    let pages: buf<u16> = std.buf.new<u16>()
+    pages.reserve(PAT_PAGES)
+    let cells: buf<u8> = std.buf.new<u8>()
+    let keys: buf<u64> = std.buf.new<u64>()
+    let rows: buf<u64> = std.buf.new<u64>()
+    let firsts: buf<u64> = std.buf.new<u64>()
+    let uniform: [u16; 64] = [0xffffu16; 64]
+    let cap: u64 = 512
+    let index: buf<u64> = std.buf.filled<u64>(cap, 0)
+    let at: u64 = 0
+    let plen: u64 = pieces.len()
+    let page: u64 = 0
+    while page < PAT_PAGES {
+        while at + 1 < plen && pieces.get(at).hi <= page * PAT_PAGE { at = at + 1 }
+        let cur_p: Piece = pieces.get(at)
+        let page_hi: u64 = (page + 1) * PAT_PAGE
+        if cur_p.hi >= page_hi && cur_p.class < 64 {
+            let cls: u64 = cur_p.class
+            let uid: u16 = uniform[cls]
+            if uid == 0xffffu16 {
+                let fresh: u64 = keys.len()
+                keys.push(0)
+                rows.push(page)
+                firsts.push(at)
+                let kb: u8 = cls.to_u8()
+                for _c in 0..PAT_PAGE { cells.push(kb) }
+                uid = fresh.to_u16()
+                uniform[cls] = uid
+            }
+            let end_page: u64 = cur_p.hi / PAT_PAGE
+            if end_page > PAT_PAGES { end_page = PAT_PAGES }
+            while page < end_page {
+                pages.push(uid)
+                page = page + 1
+            }
+            continue
+        }
+        let h: u64 = pat_page_hash(pieces, at, page)
+        if keys.len() * 2 >= cap {
+            cap = cap * 2
+            index = std.buf.filled<u64>(cap, 0)
+            let rmask: u64 = cap - 1
+            for j in 0..keys.len() {
+                let rs: u64 = keys.get(j) & rmask
+                while index.get(rs) != 0 { rs = (rs + 1) & rmask }
+                index.set(rs, j + 1)
+            }
+        }
+        let mask: u64 = cap - 1
+        let slot: u64 = h & mask
+        let id: u64 = loop {
+            let entry: u64 = index.get(slot)
+            if entry == 0 {
+                let fresh: u64 = keys.len()
+                keys.push(h)
+                rows.push(page)
+                firsts.push(at)
+                pat_page_out(mut cells, pieces, at, page)
+                index.set(slot, fresh + 1)
+                break fresh
+            }
+            let i: u64 = entry - 1
+            if keys.get(i) == h && pat_page_same(pieces, rows.get(i), page, firsts.get(i), at) {
+                break i
+            }
+            slot = (slot + 1) & mask
+        }
+        pages.push(id.to_u16())
+        page = page + 1
+    }
+    Alphabet { ascii, pages, cells }
+}
+
+/// The run of `pieces` that holds the scalar at the page's start: the piece index to walk from.
+priv fn pat_page_piece(pieces: buf<Piece>, at: u64, page: u64) -> u64 {
+    let c: u64 = page * PAT_PAGE
+    let i: u64 = at
+    while i + 1 < pieces.len() && pieces.get(i).hi <= c { i = i + 1 }
+    i
+}
+
+/// One `PAT_PAGE`-scalar page's classes as a hash over its runs: each run is its length and class.
+priv fn pat_page_hash(pieces: buf<Piece>, at: u64, page: u64) -> u64 {
+    let h: u64 = std.hash.FNV_BASIS
+    let hi: u64 = (page + 1) * PAT_PAGE
+    let c: u64 = page * PAT_PAGE
+    let i: u64 = pat_page_piece(pieces, at, page)
+    loop {
+        if c >= hi { break h }
+        let p: Piece = pieces.get(i)
+        let stop: u64 = if p.hi < hi { p.hi } else { hi }
+        h = (h ^ (stop - c)).wrapping_mul(std.hash.FNV_PRIME)
+        h = (h ^ p.class).wrapping_mul(std.hash.FNV_PRIME)
+        c = stop
+        if i + 1 < pieces.len() { i = i + 1 }
+        continue
+    }
+}
+
+/// Whether pages `a` and `b` hold the same runs of classes, starting from the pieces `ai` and `bi`
+/// their first scalars are in.
+priv fn pat_page_same(pieces: buf<Piece>, a: u64, b: u64, from_a: u64, from_b: u64) -> bool {
+    let same: bool = true
+    let ahi: u64 = (a + 1) * PAT_PAGE
+    let bhi: u64 = (b + 1) * PAT_PAGE
+    let ca: u64 = a * PAT_PAGE
+    let cb: u64 = b * PAT_PAGE
+    let ai: u64 = from_a
+    let bi: u64 = from_b
+    loop {
+        if ca >= ahi || cb >= bhi {
+            same = ca >= ahi && cb >= bhi
+            break ()
+        }
+        let pa: Piece = pieces.get(ai)
+        let pb: Piece = pieces.get(bi)
+        let astop: u64 = if pa.hi < ahi { pa.hi } else { ahi }
+        let bstop: u64 = if pb.hi < bhi { pb.hi } else { bhi }
+        if astop - ca != bstop - cb || pa.class != pb.class {
+            same = false
+            break ()
+        }
+        ca = astop
+        cb = bstop
+        if ai + 1 < pieces.len() { ai = ai + 1 }
+        if bi + 1 < pieces.len() { bi = bi + 1 }
+        continue
+    }
+    same
+}
+
+/// Write one page's `PAT_PAGE` classes onto `cells`.
+priv fn pat_page_out(mut cells: buf<u8>, pieces: buf<Piece>, at: u64, page: u64) {
+    let hi: u64 = (page + 1) * PAT_PAGE
+    let c: u64 = page * PAT_PAGE
+    let ps: [Piece] = pieces.slice(0, pieces.len())
+    let i: u64 = pat_page_piece(pieces, at, page)
+    cells.reserve(PAT_PAGE)
+    while c < hi {
+        let p: Piece = ps[i]
+        let stop: u64 = if p.hi < hi { p.hi } else { hi }
+        let k: u8 = p.class.to_u8()
+        let n: u64 = stop - c
+        for _ in 0..n { cells.push(k) }
+        c = stop
+        if i + 1 < ps.len { i = i + 1 }
+    }
+}
+
+/// The scanner for a compiled pattern, ready for `end` and `end_open`: the table plus the class
+/// map its atoms named. Bind it once outside the piece loop.
+pub fn scanner(c: Compiled) -> Scanner { reader(c.table, c.alphabet) }
+
+/// `a + b`, or `std.u64.MAX` where the sum would trap: a hostile nest of `{64}`s must refuse
+/// cleanly under a checked build, not overflow.
+priv fn pat_saturating_add(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+/// `a * b`, or `std.u64.MAX` where the product would trap: see `pat_saturating_add`.
+priv fn pat_saturating_mul(a: u64, b: u64) -> u64 {
+    std.u64.saturating_mul(a, b)
+}
+
+/// The fewest scalars any input of part `i` can consume, saturating rather than trapping. A split
+/// pattern that could match nothing would leave the reader where it started, so `pattern` refuses
+/// one; every deeper nest is refused for its node count, so only the zero matters.
+priv fn pat_least(parts: buf<Part>, i: u64) -> u64 {
+    match parts.get(i) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => 0,
+        Part.Nothing => 0,
+        Part.Sym { set: _ } => 1,
+        Part.AtEnd => 0,
+        Part.AtStart => 0,
+        Part.LineStart => 0,
+        Part.LineEnd => 0,
+        Part.Capture { body, .. } => pat_least(parts, body),
+        Part.Not { set: _, unicode: _ } => 0,
+        Part.WordBound { set: _, kind: _ } => 0,
+        Part.Series { kids } => {
+            let total: u64 = 0
+            for k in 0..kids.len() { total = pat_saturating_add(total, pat_least(parts, kids.get(k))) }
+            total
+        },
+        Part.Choice { kids } => {
+            let least: u64 = std.u64.MAX
+            for k in 0..kids.len() {
+                let n: u64 = pat_least(parts, kids.get(k))
+                if n < least { least = n }
+            }
+            least
+        },
+        Part.Repeat { body, min, max: _, possessive: _, lazy: _ } => pat_saturating_mul(min, pat_least(parts, body)),
+    }
+}
+
+/// The NFA for part `i` whose continuation is `to`: the same ordered Thompson program `compile`
+/// takes, built backwards through the tree. A repeat is greedy, so its loop prefers the body and
+/// falls back to the exit; `{m,}` is `m` copies then a star (`a{2,}` is `a a a*`) and `{m,n}` is
+/// `m` copies then `n - m` optionals, innermost first.
+priv fn close_repeat_lazy(mut n: Nfa, r: Repeat, body: u64) -> u64 {
+    if n.over || r.head >= n.nodes.len() { return r.head }
+    n.nodes.set(r.head, Node.Fork { first: r.exit, second: body })
+    r.head
+}
+
+/// Whether a parsed pattern permits strict Unicode `(?!X)` checks: neither `parsed.raw_bytes`
+/// (distinct from `PikeProg.raw_bytes`, which is also set for large Unicode alphabets) nor
+/// lossy (`parsed.raw_ill`).
+///
+/// Callers combine this with each node's `Part.Not.unicode` flag so scoped or re-toggled
+/// `(?-u)` / `(?u)` groups apply locally rather than reading end-of-parse `parsed.byte_mode`.
+/// A non-empty strict Unicode `(?!X)` rejects an ill-formed UTF-8 byte at the lookahead site;
+/// an impossible empty class is always allowed, and `parsed.raw_bytes` or `parsed.raw_ill`
+/// patterns inspect raw bytes instead.
+priv fn pat_strict_not(parsed: Parsed) -> bool {
+    !parsed.raw_bytes && !parsed.raw_ill
+}
+
+priv fn pat_lower(mut n: Nfa, parts: buf<Part>, i: u64, masks: buf<u64>, eof: u64, all: u64, strict_not: bool, to: u64) -> u64 {
+    if n.over { return to }
+    match parts.get(i) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => {
+            n.over = true
+            to
+        },
+        Part.Nothing => to,
+        Part.Sym { set } => take(mut n, masks.get(set), to),
+        Part.AtEnd => ahead(mut n, eof, to),
+        Part.AtStart => to,
+        Part.LineStart => to,
+        Part.LineEnd => to,
+        Part.Capture { body, .. } => pat_lower(mut n, parts, body, masks, eof, all, strict_not, to),
+        Part.Not { set, unicode } => {
+            let nm: u64 = masks.get(set) ^ all
+            if !(strict_not && unicode) || nm == all { ahead_inv(mut n, nm, to) } else { ahead(mut n, nm, to) }
+        },
+        Part.WordBound { set: _, kind: _ } => to,
+        Part.Series { kids } => {
+            let p: u64 = to
+            for k in 0..kids.len() { p = pat_lower(mut n, parts, kids.get(kids.len() - 1 - k), masks, eof, all, strict_not, p) }
+            p
+        },
+        Part.Choice { kids } => {
+            let p: u64 = pat_lower(mut n, parts, kids.get(kids.len() - 1), masks, eof, all, strict_not, to)
+            for k in 0..kids.len() - 1 {
+                let j: u64 = kids.len() - 2 - k
+                let first: u64 = pat_lower(mut n, parts, kids.get(j), masks, eof, all, strict_not, to)
+                p = alt(mut n, first, p)
+            }
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_possessive, lazy } => {
+            let mask: u64 = 0
+            if is_possessive {
+                match parts.get(body) {
+                    Part.Sym { set } => mask = masks.get(set),
+                    _ => mask = 0,
+                }
+            }
+            if mask != 0 {
+                possessive(mut n, mask, min, max, to)
+            } else if max == std.u64.MAX {
+                let q: u64 = match parts.get(body) {
+                    Part.Sym { set } => star_shared(mut n, masks.get(set), to, lazy),
+                    _ => {
+                        let r: Repeat = open_repeat(mut n, to)
+                        let inner: u64 = pat_lower(mut n, parts, body, masks, eof, all, strict_not, r.head)
+                        if lazy { close_repeat_lazy(mut n, r, inner) } else { close_repeat(mut n, r, inner) }
+                    }
+                }
+                for _k in 0..min { q = pat_lower(mut n, parts, body, masks, eof, all, strict_not, q) }
+                q
+            } else if max == 0 {
+                to
+            } else {
+                let p: u64 = to
+                for _k in 0..max - min {
+                    let step: u64 = pat_lower(mut n, parts, body, masks, eof, all, strict_not, p)
+                    p = if lazy { alt(mut n, to, step) } else { alt(mut n, step, to) }
+                }
+                let q: u64 = p
+                for _k in 0..min { q = pat_lower(mut n, parts, body, masks, eof, all, strict_not, q) }
+                q
+            }
+        },
+    }
+}
+
+priv const WB_NONE: u64 = std.u64.MAX;
+priv const WB_MIXED: u64 = std.u64.MAX - 1;
+
+/// Whether a word-boundary set counts Unicode `\w` scalars (anything above 127), the set whose
+/// members are scalars `rg` can call a word where an ASCII set has only raw bytes.
+priv fn wb_unicode(s: Set) -> bool { s.ranges.len() > 0 && s.ranges.get(s.ranges.len() - 1).hi > 128 }
+
+/// Whether `parts` holds a `\b{start-half}` over the Unicode word set: no scalar can stand before
+/// the match there, so a start next to a stray ill-formed byte is refused rather than called non-word.
+priv fn pat_start_half_unicode(parts: buf<Part>, sets: buf<Set>) -> bool {
+    for i in 0..parts.len() {
+        if parts.get(i) is Part.WordBound { set, kind } {
+            if kind is WordBoundKind.StartHalf {
+                let s: Set = sets.get(set)
+                if wb_unicode(s) { return true }
+            }
+        }
+    }
+    false
+}
+/// Unique `Part.WordBound.set` in `parts`, `WB_NONE` when absent, or `WB_MIXED` if two differ.
+priv fn pat_wb_set(parts: buf<Part>) -> u64 {
+    let found: u64 = WB_NONE
+    for i in 0..parts.len() {
+        if parts.get(i) is Part.WordBound { set, kind: _ } {
+            if found == WB_NONE { found = set } else if found != set { return WB_MIXED }
+        }
+    }
+    found
+}
+
+/// Entry NFA nodes for the two previous-scalar lanes: non-word (`nw`) and word (`w`).
+@derive(Copy)
+priv struct LanePair { priv nw: u64, priv w: u64 }
+
+/// Two-lane Thompson lowering for patterns with `\b`/`\B`. Word symbols step into `to.w` and
+/// non-word symbols into `to.nw`, turning `\b`/`\B` into ordinary one-symbol `Ahead` nodes.
+priv fn pat_lower_wb(
+    mut n: Nfa, parts: buf<Part>, i: u64, masks: buf<u64>,
+    word_mask: u64, word_uni: bool, eof: u64, all: u64, strict_not: bool, to: LanePair,
+) -> LanePair {
+    if n.over { return to }
+    let nw_mask: u64 = all ^ word_mask
+    match parts.get(i) {
+        .StartSearch | .EndTextOptNl { .. } | .Atomic { .. } | .Look { .. } | .Backref { .. } | .ResetStart | .Grapheme => {
+            n.over = true
+            to
+        },
+        Part.Nothing => to,
+        Part.AtStart => to,
+        Part.LineStart => to,
+        Part.LineEnd => to,
+        Part.Capture { body, .. } => pat_lower_wb(mut n, parts, body, masks, word_mask, word_uni, eof, all, strict_not, to),
+        Part.AtEnd => LanePair { nw: ahead(mut n, eof, to.nw), w: ahead(mut n, eof, to.w) },
+        Part.Not { set, unicode } => {
+            let nm: u64 = masks.get(set) ^ all
+            if !(strict_not && unicode) || nm == all {
+                LanePair { nw: ahead_inv(mut n, nm, to.nw), w: ahead_inv(mut n, nm, to.w) }
+            } else {
+                LanePair { nw: ahead(mut n, nm, to.nw), w: ahead(mut n, nm, to.w) }
+            }
+        },
+        Part.WordBound { set: _, kind } => match kind {
+            WordBoundKind.Boundary => LanePair { nw: ahead(mut n, word_mask, to.nw), w: ahead_inv(mut n, nw_mask, to.w) },
+            WordBoundKind.NotBoundary => if word_uni {
+                LanePair { nw: ahead(mut n, nw_mask, to.nw), w: ahead(mut n, word_mask, to.w) }
+            } else {
+                LanePair { nw: ahead_inv(mut n, nw_mask, to.nw), w: ahead(mut n, word_mask, to.w) }
+            },
+            WordBoundKind.Start => LanePair { nw: ahead(mut n, word_mask, to.nw), w: ahead(mut n, 0, to.w) },
+            WordBoundKind.End => LanePair { nw: ahead(mut n, 0, to.nw), w: ahead_inv(mut n, nw_mask, to.w) },
+            // `\b{start-half}` reads only the scalar before it, so the word lane dies outright.
+            // The start itself refuses an ill-formed byte before the match (`ill_prev_word`).
+            WordBoundKind.StartHalf => LanePair { nw: to.nw, w: ahead(mut n, 0, to.w) },
+            // `\b{end-half}` reads only the scalar after it, so both lanes survive it intact. A
+            // stray ill-formed byte there is no scalar `rg` can call non-word, so the Unicode set
+            // takes a plain `Ahead` (EOF included: `nw_mask` holds the end-of-input class) while an
+            // ASCII set takes `ahead_inv`, where a raw byte above 127 is simply a non-word byte.
+            WordBoundKind.EndHalf => if word_uni {
+                LanePair { nw: ahead(mut n, nw_mask, to.nw), w: ahead(mut n, nw_mask, to.w) }
+            } else {
+                LanePair { nw: ahead_inv(mut n, nw_mask, to.nw), w: ahead_inv(mut n, nw_mask, to.w) }
+            },
+        },
+        Part.Sym { set } => {
+            let sm: u64 = masks.get(set)
+            let wm: u64 = sm & word_mask
+            let nm: u64 = sm & nw_mask
+            let p: u64 = if wm != 0 && nm != 0 {
+                let tw: u64 = take(mut n, wm, to.w)
+                let tn: u64 = take(mut n, nm, to.nw)
+                alt(mut n, tw, tn)
+            } else if wm != 0 { take(mut n, wm, to.w) } else { take(mut n, nm, to.nw) }
+            LanePair { nw: p, w: p }
+        },
+        Part.Series { kids } => {
+            let p: LanePair = to
+            for k in 0..kids.len() {
+                p = pat_lower_wb(mut n, parts, kids.get(kids.len() - 1 - k), masks, word_mask, word_uni, eof, all, strict_not, p)
+            }
+            p
+        },
+        Part.Choice { kids } => {
+            let p: LanePair = pat_lower_wb(mut n, parts, kids.get(kids.len() - 1), masks, word_mask, word_uni, eof, all, strict_not, to)
+            for k in 0..kids.len() - 1 {
+                let f: LanePair = pat_lower_wb(mut n, parts, kids.get(kids.len() - 2 - k), masks, word_mask, word_uni, eof, all, strict_not, to)
+                p = LanePair { nw: alt(mut n, f.nw, p.nw), w: alt(mut n, f.w, p.w) }
+            }
+            p
+        },
+        Part.Repeat { body, min, max, possessive: is_pos, lazy } => {
+            let pm: u64 = 0
+            if is_pos { if parts.get(body) is Part.Sym { set } { pm = masks.get(set) } }
+            let ex: LanePair = if pm != 0 {
+                LanePair { nw: ahead_inv(mut n, pm ^ all, to.nw), w: ahead_inv(mut n, pm ^ all, to.w) }
+            } else { to }
+            if max == std.u64.MAX {
+                let r0: Repeat = open_repeat(mut n, ex.nw)
+                let r1: Repeat = open_repeat(mut n, ex.w)
+                let inner: LanePair = pat_lower_wb(mut n, parts, body, masks, word_mask, word_uni, eof, all, strict_not, LanePair { nw: r0.head, w: r1.head })
+                let q: LanePair = if lazy {
+                    LanePair { nw: close_repeat_lazy(mut n, r0, inner.nw), w: close_repeat_lazy(mut n, r1, inner.w) }
+                } else {
+                    LanePair { nw: close_repeat(mut n, r0, inner.nw), w: close_repeat(mut n, r1, inner.w) }
+                }
+                for _k in 0..min { q = pat_lower_wb(mut n, parts, body, masks, word_mask, word_uni, eof, all, strict_not, q) }
+                q
+            } else if max == 0 {
+                to
+            } else {
+                let p: LanePair = to
+                for _k in 0..max - min {
+                    let step: LanePair = pat_lower_wb(mut n, parts, body, masks, word_mask, word_uni, eof, all, strict_not, p)
+                    p = if lazy {
+                        LanePair { nw: alt(mut n, ex.nw, step.nw), w: alt(mut n, ex.w, step.w) }
+                    } else {
+                        LanePair { nw: alt(mut n, step.nw, ex.nw), w: alt(mut n, step.w, ex.w) }
+                    }
+                }
+                let q: LanePair = p
+                for _k in 0..min { q = pat_lower_wb(mut n, parts, body, masks, word_mask, word_uni, eof, all, strict_not, q) }
+                q
+            }
+        },
+    }
+}
+
+/// Parse `text` against the pinned `u` and compile it, or refuse it with the bytes that made it
+/// impossible. Most of the work is reading the pinned UCD files.
+///
+/// The classes are the coarsest alphabet the pattern's own atoms name, so nobody numbers a class
+/// by hand: `[^\s\p{L}\p{N}]`, `'`, `/` and `\p{N}` each become one mask. A `^` is
+/// refused by name: a splitter reads pieces, so it has no line for one to anchor to.
+pub fn pattern(text: str, u: Unicode) -> Compiled fails { Refused } {
+    pattern_from_parsed(text, parse(text, u)?)?
+}
+
+/// Parse `text` against the builtin pinned UCD 16.0.0 tables and compile it into a Mealy scanner,
+/// or refuse it with the bytes that made it impossible.
+///
+/// Supports inline `(?-u)` / `(?u)` flags; refuses `^`, empty-matching patterns, unsupported
+/// syntax, or unknown properties.
+pub fn pattern_unicode(text: str) -> Compiled fails { Refused } {
+    pattern_from_parsed(text, parse_unicode(text)?)?
+}
+
+priv fn pattern_from_parsed(text: str, parsed: Parsed) -> Compiled fails { Refused } {
+    if parsed.anchored || parsed.mixed_anchor || parsed.has_multiline {
+        fail Refused { from: 0, to: text.len, why: "a splitter reads pieces, so `^` has no line to anchor to" }
+    }
+    if pat_wb_set(parsed.parts) != WB_NONE {
+        fail Refused { from: 0, to: text.len, why: "a splitter reads pieces, so `\\b`/`\\B` is not supported" }
+    }
+    if pat_least(parsed.parts, parsed.root) == 0 {
+        fail Refused { from: 0, to: text.len, why: "a split pattern must consume at least one symbol" }
+    }
+    let words: u64 = pat_sig_words(parsed.sets.len())
+    let sig: buf<u64> = std.buf.filled<u64>(words, 0)
+    let split: buf<Piece> = pat_partition(parsed.sets, mut sig, words)
+    let joined: buf<Piece> = pat_coalesce_surrogates(split)
+    let pieces: buf<Piece> = pat_compact(joined, mut sig, words)
+    let count: u64 = sig.len() / words
+    if count + 1 > PAT_CLASSES {
+        fail Refused { from: 0, to: text.len, why: "the pattern names more classes than one mask holds" }
+    }
+    let masks: buf<u64> = pat_masks(sig, words, parsed.sets.len())
+    let all: u64 = if count + 1 >= 64 { std.u64.MAX } else { (1 << (count + 1)) - 1 }
+    let eof: u64 = 1 << count
+    let reps: str = pat_representatives(pieces, count)
+    let alphabet: Alphabet = pat_alphabet(pieces)
+    let n: Nfa = nfa()
+    let end: u64 = accept(mut n)
+    let start: u64 = pat_lower(mut n, parsed.parts, parsed.root, masks, eof, all, pat_strict_not(parsed), end)
+    match compile(n, start, reps) {
+        Build.Ready { table } => Compiled { table, alphabet },
+        Build.Refused { reason } => fail Refused { from: 0, to: text.len, why: reason },
+    }
+}

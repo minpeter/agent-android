@@ -1,0 +1,14 @@
+Package {
+    name: "aa_mcp"
+    src: "."
+    caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio]
+    test_caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "aa_ffi", allow_ffi: true }
+        Dep { name: "aa_protocol", caps: [.Net, .Fs, .Process, .Env, .Clock], allow_ffi: true }
+        Dep { name: "aa_vision", caps: [.Fs, .Process], allow_ffi: true }
+        Dep { name: "aa_core", caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "jsonrpc" }
+        Dep { name: "regex" }
+    ]
+}

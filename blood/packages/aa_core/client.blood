@@ -1,0 +1,1004 @@
+/// Unified `AndroidClient` supporting deterministic `Mock` mode and live TCP-5037 `Adb` mode,
+/// enforcing safety policies, E-STOP/pause latches, taint tracking, ref generations, privacy redaction,
+/// Cobalt `#3A5CFF` SoM rendering, and compact single-line JSON-RPC method dispatch.
+namespace aa_core;
+
+@derive(Copy, Eq, Show)
+pub enum BackendMode {
+    Mock
+    Adb
+}
+
+@derive(Show)
+pub struct AndroidClient {
+    pub mode: BackendMode
+    pub adb: aa_protocol.AdbClient
+    pub policy: ControlPolicy
+    pub lock_policy: LockPolicy = .Auto
+    pub refs_generation: u64 = 0
+    pub last_elements: Vec<aa_vision.UiElement> = []
+    pub tainted: bool = false
+    pub mock_screen: str = "settings"
+    pub mock_typed_text: str = ""
+    pub mock_package: str = "com.android.settings"
+    pub mock_dnd: str = "off"
+    pub journal: Vec<str> = []
+}
+
+/// Create a deterministic offline `Mock` `AndroidClient`.
+pub fn AndroidClient.mock(
+    allow_control: bool,
+    strict_block: bool,
+    dry_run: bool,
+    lock_package: Option<str>,
+    runtime_dir: str,
+) -> AndroidClient {
+    AndroidClient {
+        mode: .Mock,
+        adb: aa_protocol.AdbClient.default_local(.Some("mock-emulator-5554")),
+        policy: ControlPolicy {
+            allow_control,
+            strict_block,
+            dry_run,
+            lock_package: lock_package.clone(),
+            blocked_packages: [],
+            approval_mode: .ConfirmFlag,
+            runtime_dir: runtime_dir.clone(),
+        },
+        lock_policy: .Auto,
+        refs_generation: 0,
+        last_elements: [],
+        tainted: false,
+        mock_screen: "settings",
+        mock_typed_text: "",
+        mock_package: "com.android.settings",
+        mock_dnd: "off",
+        journal: [],
+    }
+}
+
+/// Create a live TCP-5037 `Adb` `AndroidClient`.
+pub fn AndroidClient.adb(
+    serial: Option<str>,
+    allow_control: bool,
+    strict_block: bool,
+    dry_run: bool,
+    lock_package: Option<str>,
+    runtime_dir: str,
+) -> AndroidClient {
+    AndroidClient {
+        mode: .Adb,
+        adb: aa_protocol.AdbClient.default_local(serial.clone()),
+        policy: ControlPolicy {
+            allow_control,
+            strict_block,
+            dry_run,
+            lock_package: lock_package.clone(),
+            blocked_packages: [],
+            approval_mode: .ConfirmFlag,
+            runtime_dir: runtime_dir.clone(),
+        },
+        lock_policy: .Auto,
+        refs_generation: 0,
+        last_elements: [],
+        tainted: false,
+        mock_screen: "live",
+        mock_typed_text: "",
+        mock_package: "",
+        mock_dnd: "unknown",
+        journal: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mock scene synthesis (7 realistic Android Settings elements + real PNG)
+// ---------------------------------------------------------------------------
+
+priv const MOCK_SCREEN_W: u32 = 1080u32
+priv const MOCK_SCREEN_H: u32 = 2400u32
+
+priv fn build_mock_elements(screen: str, pkg: str, typed_text: str) -> Vec<aa_vision.UiElement> {
+    let search_label = if typed_text.is_empty() { "Search settings" } else { typed_text.clone() }
+    let header_title = if screen == "wifi" { "Wi-Fi Settings" } else { "Settings" }
+    [
+        aa_vision.UiElement {
+            ref_id: "@e1",
+            label: header_title.clone(),
+            role: "text",
+            bounds: aa_vision.BBox { x: 36, y: 72, width: 1008, height: 216 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: false,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/toolbar_title",
+            text: header_title,
+        },
+        aa_vision.UiElement {
+            ref_id: "@e2",
+            label: search_label.clone(),
+            role: "input",
+            bounds: aa_vision.BBox { x: 36, y: 336, width: 1008, height: 252 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: true,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/search_bar",
+            text: search_label,
+            content_desc: "Search settings",
+        },
+        aa_vision.UiElement {
+            ref_id: "@e3",
+            label: "Network & internet",
+            role: "button",
+            bounds: aa_vision.BBox { x: 36, y: 648, width: 1008, height: 276 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: true,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/network_row",
+            text: "Network & internet",
+        },
+        aa_vision.UiElement {
+            ref_id: "@e4",
+            label: "Wi-Fi",
+            role: "toggle",
+            bounds: aa_vision.BBox { x: 36, y: 972, width: 1008, height: 276 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: true,
+            enabled: true,
+            checked: screen == "wifi",
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/wifi_switch",
+            text: "Wi-Fi",
+        },
+        aa_vision.UiElement {
+            ref_id: "@e5",
+            label: "Bluetooth",
+            role: "button",
+            bounds: aa_vision.BBox { x: 36, y: 1296, width: 1008, height: 276 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: true,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/bluetooth_row",
+            text: "Bluetooth",
+        },
+        aa_vision.UiElement {
+            ref_id: "@e6",
+            label: "Display",
+            role: "button",
+            bounds: aa_vision.BBox { x: 36, y: 1620, width: 1008, height: 276 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: true,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/display_row",
+            text: "Display",
+        },
+        aa_vision.UiElement {
+            ref_id: "@e7",
+            label: "Contact support@example.com",
+            role: "text",
+            bounds: aa_vision.BBox { x: 36, y: 1944, width: 1008, height: 360 },
+            source: "ax",
+            confidence: 1.0,
+            clickable: false,
+            enabled: true,
+            package_name: pkg.clone(),
+            resource_id: "${pkg}:id/support_footer",
+            text: "Contact support@example.com",
+        },
+    ]
+}
+
+priv fn render_mock_png(w: u32, h: u32, elements: [aa_vision.UiElement]) -> Vec<u8> fails { CoreError } {
+    let npix = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(npix * 4)
+    for y in 0u64..h.to_u64() {
+        let shade = (22u64 + (y * 18u64) / h.to_u64()).to_u8()
+        for _ in 0u64..w.to_u64() {
+            px.push(shade)
+            px.push(shade + 4u8)
+            px.push(shade + 12u8)
+            px.push(255u8)
+        }
+    }
+    for el in elements {
+        let col: [u8; 4] = if el.clickable { [46u8, 62u8, 96u8, 255u8] } else { [34u8, 42u8, 56u8, 255u8] }
+        aa_vision.fill_rect(mut px, w, h, el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height, col)
+    }
+    let img = image.Image { w, h, pixels: move px }
+    try {
+        image.png_encode(img)?
+    } catch {
+        err => fail map_vision_error(aa_vision.map_image_error(err, "mock png encode")),
+    }
+}
+
+priv fn ax_nodes_to_elements(nodes: [aa_protocol.AxNode]) -> Vec<aa_vision.UiElement> {
+    let out: Vec<aa_vision.UiElement> = Vec.with_capacity(nodes.len)
+    let idx: u64 = 1
+    for n in nodes {
+        let lbl = if !n.text.trim().is_empty() { n.text.trim() } else { n.content_desc.trim() }
+        if !n.clickable && lbl.is_empty() && n.resource_id.trim().is_empty() {
+            continue
+        }
+        out.push(aa_vision.UiElement {
+            ref_id: "@e${idx}",
+            label: lbl,
+            role: n.role.clone(),
+            bounds: aa_vision.BBox {
+                x: n.bounds.x,
+                y: n.bounds.y,
+                width: n.bounds.width,
+                height: n.bounds.height,
+            },
+            source: "ax",
+            confidence: 1.0,
+            clickable: n.clickable,
+            enabled: n.enabled,
+            focused: n.focused,
+            checked: n.checked,
+            password: n.password,
+            package_name: n.package_name.clone(),
+            resource_id: n.resource_id.clone(),
+            text: n.text.clone(),
+            content_desc: n.content_desc.clone(),
+        })
+        idx += 1
+    }
+    out
+}
+
+priv fn encode_element_json(mut out: std.bytes.Bytes, el: aa_vision.UiElement) {
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "ref", el.ref_id)
+    json_push_kv_str(mut out, true, "label", aa_vision.effective_label(el))
+    json_push_kv_str(mut out, true, "role", el.role)
+    json_push_kv_str(mut out, true, "resource_id", el.resource_id)
+    json_push_kv_str(mut out, true, "package", el.package_name)
+    json_push_kv_bool(mut out, true, "clickable", el.clickable)
+    json_push_kv_bool(mut out, true, "enabled", el.enabled)
+    json_push_kv_bool(mut out, true, "checked", el.checked)
+    json_push_kv_bool(mut out, true, "password", el.password)
+    out.push_str(",\"bounds\":{\"x\":")
+    out.push_i64(el.bounds.x)
+    out.push_str(",\"y\":")
+    out.push_i64(el.bounds.y)
+    out.push_str(",\"width\":")
+    out.push_i64(el.bounds.width)
+    out.push_str(",\"height\":")
+    out.push_i64(el.bounds.height)
+    out.push_str("}}")
+}
+
+priv fn encode_elements_array(elements: [aa_vision.UiElement]) -> str {
+    let out = std.bytes.Bytes.with_capacity(elements.len * 160 + 4)
+    out.push_byte('[')
+    for i in 0u64..elements.len {
+        if i > 0 { out.push_byte(',') }
+        encode_element_json(mut out, elements[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Public Client Operations
+// ---------------------------------------------------------------------------
+
+/// List connected Android devices (or the deterministic mock device) as compact JSON.
+pub fn AndroidClient.devices_json(c: AndroidClient) -> str needs { std.sys.Net } fails { CoreError } {
+    if c.mode == .Mock {
+        return "{\"ok\":true,\"mode\":\"mock\",\"devices\":[{\"serial\":\"mock-emulator-5554\",\"status\":\"device\",\"model\":\"Pixel_Mock\",\"transport\":\"emulator\"}]}"
+    }
+    let devs = try {
+        c.adb.devices()?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"mode\":\"adb\",\"devices\":[")
+    for i in 0u64..devs.len() {
+        let d = devs[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "serial", d.serial)
+        json_push_kv_str(mut out, true, "status", d.status.as_str())
+        json_push_kv_str(mut out, true, "model", d.model)
+        json_push_kv_str(mut out, true, "transport", d.transport_kind)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Return static + policy capabilities as compact JSON.
+pub fn AndroidClient.capabilities_json(c: AndroidClient) -> str {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+    json_push_kv_bool(mut out, true, "allow_control", c.policy.allow_control)
+    json_push_kv_bool(mut out, true, "dry_run", c.policy.dry_run)
+    json_push_kv_str(mut out, true, "approval_mode", c.policy.approval_mode.as_str())
+    json_push_kv_str(mut out, true, "lock_policy", c.lock_policy.as_str())
+    json_push_kv_bool(mut out, true, "flag_secure_bypass", false)
+    json_push_kv_raw(mut out, true, "features", "[\"observe\",\"ax\",\"som\",\"privacy_redact\",\"control_lock\",\"estop\",\"selector\",\"flow\",\"eval\",\"ipc\"]")
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Return device & safety latch status as compact JSON.
+pub fn AndroidClient.status_json(c: AndroidClient) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+    let estop = EstopController.new(c.policy.runtime_dir).status()
+    let paused = load_pause(c.policy.runtime_dir)
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+    json_push_kv_bool(mut out, true, "allow_control", c.policy.allow_control)
+    json_push_kv_bool(mut out, true, "tainted", c.tainted)
+    json_push_kv_u64(mut out, true, "refs_generation", c.refs_generation)
+    json_push_kv_bool(mut out, true, "estop_active", estop.active)
+    json_push_kv_bool(mut out, true, "paused", paused.paused)
+
+    if c.mode == .Mock {
+        json_push_kv_str(mut out, true, "serial", "mock-emulator-5554")
+        json_push_kv_str(mut out, true, "foreground_package", c.mock_package)
+        json_push_kv_str(mut out, true, "screen", c.mock_screen)
+        json_push_kv_bool(mut out, true, "screen_on", true)
+    } else {
+        let disp_raw = try { c.adb.shell("wm size && dumpsys display | head -n 60")? } catch { e => fail map_protocol_error(e, false) }
+        let win_raw = try { c.adb.shell("dumpsys window windows")? } catch { e => fail map_protocol_error(e, false) }
+        let disp = aa_protocol.parse_display_state(disp_raw)
+        let fg = aa_protocol.parse_foreground_state(win_raw)
+        let sec = aa_protocol.parse_flag_secure(win_raw)
+        json_push_kv_str(mut out, true, "serial", c.adb.serial ?? "")
+        json_push_kv_str(mut out, true, "foreground_package", fg.package_name)
+        json_push_kv_bool(mut out, true, "screen_on", disp.screen_on)
+        json_push_kv_u64(mut out, true, "width", disp.width.to_u64())
+        json_push_kv_u64(mut out, true, "height", disp.height.to_u64())
+        json_push_kv_bool(mut out, true, "flag_secure", sec.flag_secure)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Observe current UI tree + screenshot (with optional Cobalt SoM overlay and PII redaction).
+/// Clears `c.tainted` and monotonically increments `c.refs_generation`.
+pub fn AndroidClient.observe_json(
+    mut c: AndroidClient,
+    include_som: bool,
+    privacy_redact: bool,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let screen_w: u32 = MOCK_SCREEN_W
+    let screen_h: u32 = MOCK_SCREEN_H
+    let fg_pkg = c.mock_package.clone()
+    let capture_blocked = false
+    let elements: Vec<aa_vision.UiElement> = []
+    let png_bytes: Vec<u8> = []
+
+    if c.mode == .Mock {
+        elements = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
+        png_bytes = render_mock_png(screen_w, screen_h, elements.view_of())?
+    } else {
+        let disp_raw = try { c.adb.shell("wm size && wm density && dumpsys display | head -n 80")? } catch { e => fail map_protocol_error(e, false) }
+        let win_raw = try { c.adb.shell("dumpsys window windows")? } catch { e => fail map_protocol_error(e, false) }
+        let disp = aa_protocol.parse_display_state(disp_raw)
+        let fg = aa_protocol.parse_foreground_state(win_raw)
+        let sec = aa_protocol.parse_flag_secure(win_raw)
+        if disp.width > 0u32 && disp.height > 0u32 {
+            screen_w = disp.width
+            screen_h = disp.height
+        }
+        fg_pkg = fg.package_name
+        capture_blocked = sec.flag_secure
+
+        let xml_raw = try {
+            c.adb.shell("uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml)")?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        let parsed_ax = try {
+            aa_protocol.parse_uiautomator_xml(xml_raw)?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        elements = ax_nodes_to_elements(parsed_ax.nodes.view_of())
+
+        if !capture_blocked {
+            let cap = try {
+                Result.Ok<Vec<u8>, aa_protocol.ProtocolError>(c.adb.screencap_png()?)
+            } catch {
+                e => Result.Err<Vec<u8>, aa_protocol.ProtocolError>(move e),
+            }
+            match cap {
+                .Ok(raw_png) => {
+                    let blank = try { aa_vision.is_blank_screenshot(raw_png.view_of())? } catch { _ => false }
+                    if blank {
+                        capture_blocked = true
+                    } else {
+                        png_bytes = move raw_png
+                    }
+                }
+                .Err(_) => {
+                    capture_blocked = true
+                }
+            }
+        }
+    }
+
+    let redacted_boxes_count: u64 = 0
+    if privacy_redact {
+        let (redacted_els, mask_boxes) = redact_elements_and_collect_bounds(elements.view_of())
+        redacted_boxes_count = mask_boxes.len()
+        elements = move redacted_els
+        if !png_bytes.is_empty() && !mask_boxes.is_empty() {
+            png_bytes = try {
+                aa_vision.mask_png_regions(png_bytes.view_of(), mask_boxes.view_of())?
+            } catch {
+                e => fail map_vision_error(e),
+            }
+        }
+    }
+
+    let som_applied = false
+    if include_som && !png_bytes.is_empty() {
+        png_bytes = try {
+            aa_vision.draw_som_markup(png_bytes.view_of(), elements.view_of(), aa_vision.SomOptions {})?
+        } catch {
+            e => fail map_vision_error(e),
+        }
+        som_applied = true
+    }
+
+    let quality = aa_vision.assess_ax_tree_quality(elements.view_of(), screen_w, screen_h)
+    let frame_hash = if !png_bytes.is_empty() {
+        try { aa_ffi.sha256_hex(png_bytes.view_of())? } catch { _ => "" }
+    } else {
+        ""
+    }
+
+    // Fresh observe clears session taint and advances ref generation
+    c.tainted = false
+    c.refs_generation += 1
+    c.last_elements = elements.clone()
+    c.journal.push("observe:gen=${c.refs_generation}:els=${elements.len()}")
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+    json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+    json_push_kv_u64(mut out, true, "refs_generation", c.refs_generation)
+    json_push_kv_str(mut out, true, "foreground_package", fg_pkg)
+    json_push_kv_u64(mut out, true, "screen_width", screen_w.to_u64())
+    json_push_kv_u64(mut out, true, "screen_height", screen_h.to_u64())
+    json_push_kv_bool(mut out, true, "capture_blocked", capture_blocked)
+    json_push_kv_bool(mut out, true, "som_applied", som_applied)
+    json_push_kv_bool(mut out, true, "privacy_redacted", privacy_redact)
+    json_push_kv_u64(mut out, true, "redacted_regions", redacted_boxes_count)
+    json_push_kv_u64(mut out, true, "png_bytes_len", png_bytes.len())
+    json_push_kv_str(mut out, true, "frame_sha256", frame_hash)
+    json_push_kv_str(mut out, true, "ax_quality", quality.quality.as_str())
+    json_push_kv_u64(mut out, true, "element_count", elements.len())
+    json_push_kv_raw(mut out, true, "elements", encode_elements_array(elements.view_of()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn AndroidClient.refresh_elements_only(mut c: AndroidClient) -> Vec<aa_vision.UiElement> needs { std.sys.Net } fails { CoreError } {
+    if c.mode == .Mock {
+        let els = build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text)
+        c.last_elements = els.clone()
+        return els
+    }
+    let xml_raw = try {
+        c.adb.shell("uiautomator dump /dev/tty 2>/dev/null || (uiautomator dump /sdcard/window_dump.xml >/dev/null && cat /sdcard/window_dump.xml)")?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let parsed_ax = try {
+        aa_protocol.parse_uiautomator_xml(xml_raw)?
+    } catch {
+        e => fail map_protocol_error(e, false),
+    }
+    let els = ax_nodes_to_elements(parsed_ax.nodes.view_of())
+    c.last_elements = els.clone()
+    els
+}
+
+/// Dump accessibility tree elements as compact JSON.
+pub fn AndroidClient.ax_json(mut c: AndroidClient) -> str needs { std.sys.Net } fails { CoreError } {
+    let els = c.refresh_elements_only()?
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_u64(mut out, true, "count", els.len())
+    json_push_kv_raw(mut out, true, "elements", encode_elements_array(els.view_of()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// List installed packages filtered by optional substring `query`.
+pub fn AndroidClient.apps_json(c: AndroidClient, query: str) -> str needs { std.sys.Net } fails { CoreError } {
+    let ql = ascii_lower(query.trim())
+    let pkgs: Vec<str> = []
+    if c.mode == .Mock {
+        let mock_pkgs: [str; 4] = [
+            "com.android.settings",
+            "com.android.chrome",
+            "com.android.contacts",
+            "com.google.android.apps.messaging",
+        ]
+        for p in mock_pkgs {
+            if ql.is_empty() || ascii_lower(p).contains(ql) {
+                pkgs.push(p.clone())
+            }
+        }
+    } else {
+        let raw = try { c.adb.shell("pm list packages")? } catch { e => fail map_protocol_error(e, false) }
+        for line in raw.lines() {
+            let t = line.trim()
+            if t.starts_with("package:") {
+                let bs: [u8] = t
+                let pkg = slice_str(bs, 8, bs.len).trim()
+                if !pkg.is_empty() && (ql.is_empty() || ascii_lower(pkg).contains(ql)) {
+                    pkgs.push(pkg)
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"ok\":true,\"count\":")
+    out.push_u64(pkgs.len())
+    out.push_str(",\"packages\":[")
+    for i in 0u64..pkgs.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, pkgs[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Find elements matching `selector_str` DSL against the current UI tree.
+pub fn AndroidClient.find_json(mut c: AndroidClient, selector_str: str) -> str needs { std.sys.Net } fails { CoreError } {
+    let q = SelectorQuery.parse_str(selector_str)?
+    let els = if c.last_elements.is_empty() { c.refresh_elements_only()? } else { c.last_elements.clone() }
+    let hits = q.find_matches(els.view_of())
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "selector", selector_str)
+    json_push_kv_u64(mut out, true, "count", hits.len())
+    json_push_kv_raw(mut out, true, "matches", encode_elements_array(hits.view_of()))
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Read visible text lines (optionally PII-redacted) as compact JSON.
+pub fn AndroidClient.read_json(mut c: AndroidClient, privacy_redact: bool) -> str needs { std.sys.Net } fails { CoreError } {
+    let els = c.refresh_elements_only()?
+    let lines: Vec<str> = []
+    for el in els {
+        let lbl = aa_vision.effective_label(el)
+        if !lbl.is_empty() {
+            let final_lbl = if el.password {
+                "[CREDENTIAL]"
+            } else if privacy_redact {
+                redact_text(lbl)
+            } else {
+                lbl
+            }
+            lines.push(final_lbl)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ok\":true,\"privacy_redacted\":")
+    out.push_str(if privacy_redact { "true" } else { "false" })
+    out.push_str(",\"lines\":[")
+    for i in 0u64..lines.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, lines[i])
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn find_element_by_ref(els: [aa_vision.UiElement], target_ref: str) -> Option<aa_vision.UiElement> {
+    let want = target_ref.trim()
+    if want.is_empty() { return .None }
+    for el in els {
+        if el.ref_id == want { return .Some(el.clone()) }
+    }
+    .None
+}
+
+/// Execute a mutating device action with full safety enforcement (`CONTROL_DISABLED`, `ESTOP_ACTIVE`,
+/// `PAUSED_BY_HUMAN`, `SESSION_TAINTED`, `STALE_REF_GENERATION`, `OUT_OF_SCOPE_APP`,
+/// `BLOCKED_SENSITIVE_APP`, `BLOCKED_URI_SCHEME`, `IRREVERSIBLE_ACTION_BLOCKED`, `APPROVAL_REQUIRED`,
+/// `dry_run`).
+pub fn AndroidClient.act_json(
+    mut c: AndroidClient,
+    action: str,
+    target_ref: str,
+    selector_str: str,
+    x: i64,
+    y: i64,
+    text: str,
+    uri: str,
+    confirm_risky: bool,
+    expected_gen: u64,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env } fails { CoreError } {
+    // 1. Read-only default gate
+    check_control_allowed(c.policy)?
+    // 2. Hardware kill-switch + E-STOP fail-closed gate
+    EstopController.new(c.policy.runtime_dir).check_fast()?
+    // 3. Human pause latch gate
+    check_not_paused(c.policy.runtime_dir)?
+    // 4. Session taint gate
+    if c.tainted {
+        fail CoreError.session_tainted("Refusing mutation on tainted session; call observe first.")
+    }
+    // 5. Stale ref generation gate
+    if expected_gen > 0u64 && expected_gen != c.refs_generation {
+        fail CoreError.coded(
+            "STALE_REF_GENERATION",
+            "Stale refs_generation: expected ${expected_gen}, current is ${c.refs_generation}.",
+        )
+    }
+    // 6. Package scope & sensitive app gate
+    let cur_pkg = c.mock_package.clone()
+    check_package_scope(c.policy, cur_pkg, confirm_risky)?
+    // 7. URI scheme gate
+    let act = ascii_lower(action.trim())
+    if !uri.trim().is_empty() {
+        check_uri_allowed(uri)?
+    }
+
+    // 8. Resolve target & check label risk
+    let resolved_el: Option<aa_vision.UiElement> = .None
+    if !target_ref.trim().is_empty() {
+        resolved_el = find_element_by_ref(c.last_elements.view_of(), target_ref)
+        if resolved_el.is_none() {
+            fail CoreError.coded("REF_NOT_FOUND", "Element reference '${target_ref}' not found in current observation.")
+        }
+    } else if !selector_str.trim().is_empty() {
+        let q = SelectorQuery.parse_str(selector_str)?
+        let els = if c.last_elements.is_empty() {
+            if c.mode == .Mock { build_mock_elements(c.mock_screen, c.mock_package, c.mock_typed_text) } else { [] }
+        } else {
+            c.last_elements.clone()
+        }
+        let hits = q.find_matches(els.view_of())
+        if hits.is_empty() {
+            fail CoreError.coded("ELEMENT_NOT_FOUND", "No element matched selector '${selector_str}'.")
+        }
+        resolved_el = .Some(hits[0].clone())
+    }
+
+    let tap_x = x
+    let tap_y = y
+    let target_label = ""
+    if resolved_el is .Some(el) {
+        tap_x = el.bounds.center_x()
+        tap_y = el.bounds.center_y()
+        target_label = aa_vision.effective_label(el)
+        check_label_risk_with_mode(c.policy.approval_mode, target_label, confirm_risky)?
+    } else if act == "tap" && !text.trim().is_empty() {
+        target_label = text.trim()
+        check_label_risk_with_mode(c.policy.approval_mode, target_label, confirm_risky)?
+    }
+
+    // 9. Dry-run short-circuit
+    if c.policy.dry_run {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_bool(mut out, true, "dry_run", true)
+        json_push_kv_str(mut out, true, "outcome", Outcome.NotSent.as_str())
+        json_push_kv_str(mut out, true, "action", act)
+        json_push_kv_i64(mut out, true, "x", tap_x)
+        json_push_kv_i64(mut out, true, "y", tap_y)
+        json_push_kv_str(mut out, true, "target_label", target_label)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // 10. Execute on Mock or live ADB
+    if c.mode == .Mock {
+        if act == "tap" || act == "click" {
+            if ascii_lower(target_label).contains("wi-fi") || ascii_lower(target_label).contains("network") {
+                c.mock_screen = if c.mock_screen == "wifi" { "settings" } else { "wifi" }
+            }
+        } else if act == "type" || act == "input_text" {
+            c.mock_typed_text = text.clone()
+        } else if act == "back" {
+            c.mock_screen = "settings"
+        } else if act == "home" {
+            c.mock_screen = "home"
+            c.mock_package = "com.android.launcher3"
+        } else if act == "launch" || act == "open_app" {
+            if !text.trim().is_empty() {
+                check_package_scope(c.policy, text.trim(), confirm_risky)?
+                c.mock_package = text.trim()
+                c.mock_screen = "app"
+            }
+        } else if act == "open_uri" || act == "deep_link" {
+            c.mock_screen = "uri"
+        } else if act == "dnd" {
+            c.mock_dnd = if text.trim().is_empty() { "on" } else { text.trim() }
+        }
+        c.journal.push("act:${act}:${target_ref}:${tap_x},${tap_y}")
+    } else {
+        let cmd = if act == "tap" || act == "click" {
+            "input tap ${tap_x} ${tap_y}"
+        } else if act == "type" || act == "input_text" {
+            let escaped = aa_protocol.shell_quote_arg(text.replace(" ", "%s"))
+            "input text ${escaped}"
+        } else if act == "back" {
+            "input keyevent 4"
+        } else if act == "home" {
+            "input keyevent 3"
+        } else if act == "open_uri" || act == "deep_link" {
+            let escaped = aa_protocol.shell_quote_arg(uri)
+            "am start -a android.intent.action.VIEW -d ${escaped}"
+        } else if act == "launch" || act == "open_app" {
+            let escaped = aa_protocol.shell_quote_arg(text.trim())
+            "monkey -p ${escaped} -c android.intent.category.LAUNCHER 1"
+        } else {
+            fail CoreError.coded("UNSUPPORTED_ACTION", "Unsupported act action '${act}'")
+        }
+        let exec_res = try {
+            let _ = c.adb.shell(cmd)?
+            Result.Ok<(), aa_protocol.ProtocolError>(())
+        } catch {
+            e => Result.Err<(), aa_protocol.ProtocolError>(move e),
+        }
+        if exec_res is .Err(pe) {
+            let ce = map_protocol_error(pe, true)
+            if ce.outcome == .Unknown {
+                c.tainted = true
+            }
+            fail ce
+        }
+        c.journal.push("act:adb:${act}")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "outcome", Outcome.Done.as_str())
+    json_push_kv_str(mut out, true, "action", act)
+    json_push_kv_i64(mut out, true, "x", tap_x)
+    json_push_kv_i64(mut out, true, "y", tap_y)
+    json_push_kv_str(mut out, true, "target_label", target_label)
+    json_push_kv_str(mut out, true, "screen", c.mock_screen)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Run host & optional device diagnostics (including audited OpenSSL self-check via `aa_ffi.sha256_hex`).
+pub fn AndroidClient.doctor_json(
+    c: AndroidClient,
+    device_checks: bool,
+) -> str needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    let crypto_ok = try {
+        let h = aa_ffi.sha256_hex("ok")?
+        h == "2689367b205c16ce32ed4200942b8b8b1e262dfc70d9bc9fbc77c49699a4f1df"
+    } catch {
+        _ => false,
+    }
+    let adb_ok = if !device_checks {
+        true
+    } else if c.mode == .Mock {
+        true
+    } else {
+        try {
+            let _ = c.adb.devices()?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", crypto_ok && adb_ok)
+    json_push_kv_str(mut out, true, "mode", if c.mode == .Mock { "mock" } else { "adb" })
+    json_push_kv_bool(mut out, true, "openssl_ffi_ok", crypto_ok)
+    json_push_kv_bool(mut out, true, "device_checks", device_checks)
+    json_push_kv_bool(mut out, true, "adb_reachable", adb_ok)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Run a non-mutating read-only QA smoke check (`observe` + `status` + `doctor`).
+pub fn AndroidClient.qa_read_only_json(
+    mut c: AndroidClient,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, aa_ffi.Native } fails { CoreError } {
+    let obs = c.observe_json(false, true)?
+    let st = c.status_json()?
+    let doc = c.doctor_json(true)?
+    let out = std.bytes.Bytes.with_capacity(obs.len() + st.len() + doc.len() + 96)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_bool(mut out, true, "read_only", true)
+    json_push_kv_raw(mut out, true, "observe", obs)
+    json_push_kv_raw(mut out, true, "status", st)
+    json_push_kv_raw(mut out, true, "doctor", doc)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Unified JSON-RPC Method Dispatcher (used by Daemon IPC & MCP)
+// ---------------------------------------------------------------------------
+
+priv fn param_str(root: std.json.DocNode, key: str, fallback: str) -> str {
+    if root.get(key) is .Some(n) {
+        if n.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn param_bool(root: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if root.get(key) is .Some(n) {
+        if n.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn param_i64(root: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    if root.get(key) is .Some(n) {
+        if n.as_i64() is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn param_u64(root: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if root.get(key) is .Some(n) {
+        if n.as_u64() is .Some(v) { return v }
+    }
+    fallback
+}
+
+/// Unified JSON-RPC method dispatcher returning compact single-line JSON strings.
+pub fn AndroidClient.dispatch_rpc(
+    mut c: AndroidClient,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let trimmed_params = params_json.trim()
+    let raw_p = if trimmed_params.is_empty() { "{}" } else { trimmed_params }
+    let doc = try {
+        std.json.Doc.parse(raw_p)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("INVALID_PARAMS", "Invalid JSON params for method '${method}'"),
+    }
+    let root = doc.root()
+    let m = ascii_lower(method.trim())
+
+    if m == "ping" || m == "daemon_status" {
+        return "{\"ok\":true,\"pong\":true,\"mode\":\"${if c.mode == .Mock { "mock" } else { "adb" }}\",\"refs_generation\":${c.refs_generation}}"
+    }
+    if m == "daemon_stop" {
+        return "{\"ok\":true,\"stopping\":true}"
+    }
+    if m == "devices" || m == "android_devices" {
+        return c.devices_json()?
+    }
+    if m == "capabilities" || m == "android_capabilities" {
+        return c.capabilities_json()
+    }
+    if m == "status" || m == "android_status" {
+        return c.status_json()?
+    }
+    if m == "observe" || m == "android_observe" {
+        let som = param_bool(root, "include_som", false)
+        let redact = param_bool(root, "privacy_redact", false)
+        return c.observe_json(som, redact)?
+    }
+    if m == "ax" || m == "android_ax" {
+        return c.ax_json()?
+    }
+    if m == "apps" || m == "android_apps" {
+        let query = param_str(root, "query", "")
+        return c.apps_json(query)?
+    }
+    if m == "find" || m == "android_find" {
+        let sel = param_str(root, "selector", "")
+        return c.find_json(sel)?
+    }
+    if m == "read" || m == "android_read" {
+        let redact = param_bool(root, "privacy_redact", false)
+        return c.read_json(redact)?
+    }
+    if m == "act" || m == "android_act" {
+        let action = param_str(root, "action", "tap")
+        let target_ref = param_str(root, "ref", "")
+        let sel = param_str(root, "selector", "")
+        let x = param_i64(root, "x", 0i64)
+        let y = param_i64(root, "y", 0i64)
+        let text = param_str(root, "text", "")
+        let uri = param_str(root, "uri", "")
+        let confirm = param_bool(root, "confirm_risky", false)
+        let expected_gen = param_u64(root, "expected_gen", 0u64)
+        return c.act_json(action, target_ref, sel, x, y, text, uri, confirm, expected_gen)?
+    }
+    if m == "doctor" || m == "android_doctor" {
+        let dev = param_bool(root, "device_checks", true)
+        return c.doctor_json(dev)?
+    }
+    if m == "qa" || m == "android_qa" {
+        return c.qa_read_only_json()?
+    }
+    if m == "pause" || m == "android_pause" {
+        let reason = param_str(root, "reason", "Paused via RPC")
+        let by = param_str(root, "paused_by", "operator")
+        let rec = save_pause(c.policy.runtime_dir, reason, by)?
+        return std.json.encode<PauseRecord>(rec)
+    }
+    if m == "stop" || m == "estop" || m == "android_estop" {
+        let reason = param_str(root, "reason", "Unified halt triggered")
+        let by = param_str(root, "triggered_by", "operator")
+        let (_, erec) = trigger_unified_halt(c.policy.runtime_dir, reason, by)?
+        return std.json.encode<EstopRecord>(erec)
+    }
+    if m == "resume" || m == "android_resume" {
+        let from_mcp = param_bool(root, "from_mcp", true)
+        let removed = clear_pause(c.policy.runtime_dir, from_mcp)?
+        return "{\"ok\":true,\"resumed\":true,\"removed\":${if removed { "true" } else { "false" }}}"
+    }
+    if m == "estop_clear" || m == "android_estop_clear" {
+        let from_mcp = param_bool(root, "from_mcp", true)
+        let removed = EstopController.new(c.policy.runtime_dir).clear_operator_only(from_mcp)?
+        return "{\"ok\":true,\"cleared\":true,\"removed\":${if removed { "true" } else { "false" }}}"
+    }
+    if m == "script_check" {
+        let code = param_str(root, "code", "")
+        validate_script_source(code)?
+        return "{\"ok\":true,\"sync_safe\":true}"
+    }
+    if m == "control_lock" || m == "android_control_lock" {
+        let sub = ascii_lower(param_str(root, "action", "status"))
+        let lock = ControlLock.new(c.policy.runtime_dir)
+        let sk = param_str(root, "session_key", "default")
+        let owner = param_str(root, "owner", sk)
+        let reason = param_str(root, "reason", "rpc")
+        let ttl = param_u64(root, "ttl_s", DEFAULT_LOCK_TTL_S)
+        if sub == "status" {
+            let st = lock.status()?
+            if st is .Some(lease) {
+                return "{\"ok\":true,\"held\":true,\"owner\":${std.json.encode<str>(lease.owner)},\"epoch\":${lease.control_epoch},\"mode\":${std.json.encode<str>(lease.mode.as_str())}}"
+            }
+            return "{\"ok\":true,\"held\":false,\"epoch\":${lock.current_epoch()?}}"
+        }
+        if sub == "acquire" {
+            let lease = lock.acquire(owner, reason, sk, ttl)?
+            return "{\"ok\":true,\"acquired\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if sub == "renew" {
+            let lease = lock.renew(sk, ttl)?
+            return "{\"ok\":true,\"renewed\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if sub == "preempt" {
+            let lease = lock.preempt(owner, reason, sk, ttl)?
+            return "{\"ok\":true,\"preempted\":true,\"epoch\":${lease.control_epoch},\"expires_at_s\":${lease.expires_at_s}}"
+        }
+        if sub == "release" {
+            let force = param_bool(root, "force", false)
+            let released = lock.release(sk, force)?
+            return "{\"ok\":true,\"released\":${if released { "true" } else { "false" }}}"
+        }
+        fail CoreError.coded("INVALID_PARAMS", "Unknown control_lock action '${sub}'")
+    }
+
+    fail CoreError.coded("METHOD_NOT_FOUND", "Unknown RPC method '${method}'")
+}

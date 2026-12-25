@@ -1,0 +1,737 @@
+/// Document loop, table headers, assignments, and key-value/key-lexeme parsing.
+namespace toml;
+
+@overflow(wrap)
+priv fn parser_document(mut p: Parser, s: [u8], src: str, focus: Focus, hit_focus: Focus, segs: [SeekSeg], tagged: bool, mut out: std.bytes.Bytes, mut stream_active: bool) -> Doc fails { Error } {
+    let d: Doc = doc_with_hint(s.len, focus, hit_focus)
+    d.tagged = tagged
+    let jmode: Mode = if tagged { .Tagged } else { .Parse }
+    let n: u64 = s.len
+    let spec: Spec = p.spec
+    let at: u64 = p.at
+    let is_root_json: bool = focus is .Json
+    let stream_saved_out: u64 = out.len()
+    let stream_body_start: u64 = 0u64
+    let stream_node: u64 = 0u64
+    let stream_aborted: bool = false
+    let can_seek_tail_leaf: bool = (hit_focus is .Json | .Keep) && segs.len == 3u64
+        && (segs[2] is .Key { .. })
+
+    // Stack-cached active leaf table: avoids `Doc` indexing and `Vec<Field>` writes
+    // for flat `<= 16`-key sections and resets in O(1) on repeated `[[array]]` headers.
+    let a_starts: [u64; 32] = [0u64; 32]
+    let a_lens: [u64; 32] = [0u64; 32]
+    let a_shapes: [u8; 32] = [0u8; 32]
+    let a_count: u64 = 0u64
+    let a_on: bool = focus is .Skip | .Json | .Keep
+    let a_mode: u8 = if is_root_json { AMODE_JSON_NODE } else if focus is .Keep { AMODE_KEEP } else { AMODE_SKIP }
+    let a_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let a_in_pool: bool = is_root_json
+    let a_pool_start: u64 = 0u64
+    if is_root_json {
+        a_body = std.mem.replace<std.bytes.Bytes>(mut d.body_pool, std.bytes.Bytes.new())
+    }
+    let a_aot: bool = false
+    let a_aot_from: u64 = 0u64
+    let a_aot_len: u64 = 0u64
+    let a_aot_id: u64 = 0u64
+    let a_aot_count: u64 = 0u64
+    let a_aot_pfocus: u8 = 0u8
+    let a_aot_target: i64 = -2i64
+    let a_sel_from: u64 = 0u64
+    let a_sel_to: u64 = 0u64
+    let a_json_flat: bool = true
+
+    loop {
+        if a_on {
+            if a_mode == AMODE_SKIP {
+                let stop_at: u64 = if a_aot_pfocus != 0u8 && a_aot_target >= 0i64 { a_aot_target.to_u64() } else if a_aot_pfocus != 0u8 && a_aot_target == -1i64 { a_aot_count } else { std.u64.MAX }
+                let rc: u8 = run_skip_flat(s, mut at, d.header_depth, spec, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, stop_at)
+                if rc == 1u8 { fail err_at(s, at, "duplicate key") }
+                if rc == 2u8 { at = finish_eol_slow(at, s)?; continue }
+            } else if a_mode == AMODE_JSON_STREAM && a_json_flat {
+                let prev_at: u64 = at
+                let init_chunk: u64 = if n > at { (n - at) * (if tagged { 3u64 } else { 1u64 }) + 64u64 } else { 64u64 }
+                let rc: u8 = run_json_stream_flat(s, mut at, d.header_depth, init_chunk, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, tagged, mut out)
+                if rc == 1u8 { fail err_at(s, at, "duplicate key") }
+                if rc == 2u8 { at = finish_eol_slow(at, s)?; continue }
+                if at == prev_at && at < n && s[at] != '[' { a_json_flat = false }
+            } else if a_mode == AMODE_JSON_NODE && (a_in_pool || !is_root_json) && a_json_flat && at < n && is_bare(s[at]) {
+                let prev_at: u64 = at
+                // Seek-to-JSON bodies (`!is_root_json`) live in the node's own `body` and keep the
+                // flat batch path; only promoted non-tail bodies inside root `.Json` (`a_in_pool == false`
+                // with pools on) grow from local demand via the per-key path.
+                let init_chunk: u64 = if tagged { 512u64 } else { 256u64 }
+                if a_in_pool {
+                    let allow_full: bool = d.header_node.raw != ROOT.raw || stream_aborted || (a_body.len() - a_pool_start) >= 4096u64
+                    ensure_body_cap(mut a_body, d, allow_full, init_chunk)
+                }
+                let rc: u8 = run_json_stream_flat(s, mut at, d.header_depth, init_chunk, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, tagged, mut a_body)
+                if rc == 1u8 { fail err_at(s, at, "duplicate key") }
+                if rc == 2u8 { at = finish_eol_slow(at, s)?; continue }
+                if at == prev_at && at < n && s[at] != '[' { a_json_flat = false }
+            } else if a_mode == AMODE_SEEK_LEAF {
+                let target_name: str = match segs[2] {
+                    .Key { name, .. } => name,
+                    _ => "",
+                }
+                let target_key: [u8] = target_name
+                let sel_cleared: bool = false
+                let rc: u8 = run_seek_leaf_flat(s, mut at, d.header_depth, spec, target_key, mut a_starts, mut a_lens, mut a_shapes, mut a_count, a_aot, a_aot_from, a_aot_len, mut a_aot_count, mut a_sel_from, mut a_sel_to, mut sel_cleared)
+                if sel_cleared { d.selected = .None }
+                if rc == 1u8 { fail err_at(s, at, "duplicate key") }
+                if rc == 2u8 { at = finish_eol_slow(at, s)?; continue }
+            } else if a_mode == AMODE_KEEP {
+                let rc: u8 = run_keep_flat(s, src, spec, mut at, mut d, a_aot, a_aot_from, a_aot_len, a_aot_id)
+                if rc == 1u8 { fail err_at(s, at, "duplicate key") }
+                if rc == 2u8 {
+                    at = finish_eol_slow(at, s)?
+                    if node_field_count(d.nodes[d.header_node.raw]) != 0u64 { a_on = false; a_aot = false }
+                    continue
+                }
+                a_on = false
+                a_aot = false
+            }
+        }
+        while at < n {
+            let ws: u8 = s[at]
+            if ws != 32u8 && ws != 9u8 && ws != 10u8 { break }
+            at += 1u64
+        }
+        if at >= n { break }
+        let c: u8 = s[at]
+
+        // Fast path: bare-key flat assignment in the active leaf table.
+        if a_on && a_mode != AMODE_KEEP && is_bare(c) && a_count < 32u64 {
+            let kf: u64 = at
+            let kt: u64 = scan_bare_end(s, at)
+            let i: u64 = kt
+            if scan_assign_ws(mut i, s) {
+                let klen: u64 = kt - kf
+                let sh: u8 = FAST_SCALAR
+                let ok: bool = true
+                if a_mode == AMODE_SKIP {
+                    let vs: u64 = i
+                    if i < n && s[i] == '"' {
+                        let ve: u64 = scan_plain_str_at(s, i)
+                        if ve > 0u64 {
+                            i = ve
+                        } else {
+                            sh = check_value_fast(mut i, s, d.header_depth, spec)
+                            ok = sh != FAST_FAIL
+                        }
+                    } else {
+                        sh = check_value_fast(mut i, s, d.header_depth, spec)
+                        ok = sh != FAST_FAIL
+                    }
+                    if !ok { i = vs; sh = check_value_exact(mut i, s, d.header_depth, spec)?.to_u8() }
+                } else if a_mode == AMODE_JSON_STREAM {
+                    sh = emit_flat_json_kv(mut out, a_count > 0u64, s, kf, kt, mut i, d.header_depth, spec, jmode)?
+                } else if a_mode == AMODE_JSON_NODE {
+                    if a_in_pool {
+                        let allow_full: bool = d.header_node.raw != ROOT.raw || stream_aborted || (a_body.len() - a_pool_start) >= 4096u64
+                        ensure_body_cap(mut a_body, d, allow_full, 128u64)
+                    }
+                    sh = emit_flat_json_kv(mut a_body, a_count > 0u64, s, kf, kt, mut i, d.header_depth, spec, jmode)?
+                } else {
+                    // AMODE_SEEK_LEAF: trailing key segment `segs[2]` in `pkg[-1].field` with `hit_focus == .Json`.
+                    let want_match: bool = match segs[2] {
+                        .Key { name, .. } => klen == name.len && std.bytes.eq(s[kf..kt], name),
+                        _ => false,
+                    }
+                    let ve: u64 = if i < n && s[i] == '"' { scan_plain_str_at(s, i) } else { 0u64 }
+                    if ve > 0u64 {
+                        if want_match { a_sel_from = i; a_sel_to = ve }
+                        i = ve
+                    } else if !want_match {
+                        let vs: u64 = i
+                        sh = check_value_fast(mut i, s, d.header_depth, spec)
+                        if sh == FAST_FAIL { i = vs; sh = check_value_exact(mut i, s, d.header_depth, spec)?.to_u8() }
+                    } else if hit_focus is .Json {
+                        a_sel_to = 0u64
+                        d.selected_json.clear()
+                        let vs: u64 = i
+                        sh = scan_value_fast(mut i, s, d.header_depth, spec, jmode, mut d.selected_json)
+                        if sh == FAST_FAIL { i = vs; d.selected_json.clear(); sh = value_exact(mut i, s, d.header_depth, spec, jmode, mut d.selected_json)?.to_u8() }
+                        d.selected = .Some(.RawJson)
+                    } else {
+                        a_sel_to = 0u64
+                        let vp = Parser { at: i, mode: .Parse, spec, eol: .Lf }
+                        let val: Value = parser_value_src(mut vp, s, src, d.header_depth)?
+                        i = vp.at
+                        sh = if is_composite_val(val) { FAST_COMPOSITE } else { FAST_SCALAR }
+                        d.selected = .Some(.Closed(move val))
+                    }
+                }
+                if has_flat_key32(s, a_starts, a_lens, a_count, s[kf..kt]) { fail err_at(s, kf, "duplicate key") }
+                a_starts[a_count] = kf
+                a_lens[a_count] = klen
+                a_shapes[a_count] = sh
+                a_count += 1u64
+                if i < n && s[i] == '\n' {
+                    at = i + 1u64
+                } else {
+                    at = finish_eol_slow(i, s)?
+                }
+                continue
+            }
+        }
+
+        // Fast path: repeated top-level `[[key]]` array-of-tables header matching active item.
+        if c == '[' && a_on && a_mode != AMODE_KEEP && a_aot && at + a_aot_len + 4u64 <= n && s[at + 1u64] == '[' {
+            let kf: u64 = at + 2u64
+            let kt: u64 = kf + a_aot_len
+            if s[kt] == ']' && s[kt + 1u64] == ']' && std.bytes.eq(s[a_aot_from..a_aot_from + a_aot_len], s[kf..kt]) {
+                let after: u64 = kt + 2u64
+                if a_mode == AMODE_SKIP {
+                    if a_aot_pfocus == 0u8 || a_aot_target == -2i64 || (a_aot_target >= 0i64 && a_aot_count != a_aot_target.to_u64()) {
+                        a_count = 0u64
+                        a_aot_count += 1u64
+                        if after < n && s[after] == '\n' { at = after + 1u64 } else { at = finish_eol_slow(after, s)? }
+                        continue
+                    }
+                } else if a_mode == AMODE_JSON_STREAM {
+                    emit_obj_sep(mut out)
+                    a_count = 0u64
+                    a_aot_count += 1u64
+                    a_json_flat = true
+                    if after < n && s[after] == '\n' { at = after + 1u64 } else { at = finish_eol_slow(after, s)? }
+                    continue
+                } else if a_mode == AMODE_JSON_NODE {
+                    if a_in_pool {
+                        let allow_full: bool = d.header_node.raw != ROOT.raw || stream_aborted || (a_body.len() - a_pool_start) >= 4096u64
+                        ensure_body_cap(mut a_body, d, allow_full, 64u64)
+                    }
+                    emit_obj_sep(mut a_body)
+                    a_count = 0u64
+                    a_aot_count += 1u64
+                    a_json_flat = true
+                    if after < n && s[after] == '\n' { at = after + 1u64 } else { at = finish_eol_slow(after, s)? }
+                    continue
+                } else if a_mode == AMODE_SEEK_LEAF {
+                    a_count = 0u64
+                    a_aot_count += 1u64
+                    a_sel_to = 0u64
+                    d.selected = .None
+                    if after < n && s[after] == '\n' { at = after + 1u64 } else { at = finish_eol_slow(after, s)? }
+                    continue
+                }
+            }
+        }
+
+        if c == '#' {
+            at += 1u64
+            while at < n {
+                at = scan_ctrl_stop(s, at)
+                if at >= n { break }
+                let cb: u8 = s[at]
+                if cb == '\n' { at += 1u64; break }
+                if cb == '\t' { at += 1u64; continue }
+                fail err_at(s, at, "control character in a comment")
+            }
+            continue
+        }
+
+        // Flush active leaf cache and abort direct output streaming before general handling.
+        if a_on && a_mode != AMODE_KEEP {
+            let cur_raw: u64 = d.header_node.raw
+            if a_aot { d.arrays[a_aot_id].count = a_aot_count }
+            if a_mode == AMODE_JSON_NODE {
+                active_body_commit(mut d, cur_raw, a_in_pool, a_pool_start, mut a_body)
+            } else if a_mode == AMODE_JSON_STREAM && stream_active {
+                if out.len() > stream_body_start {
+                    ensure_body_pool_full(mut d)
+                    node_append_bytes(mut d, stream_node, out.view_of()[stream_body_start..out.len()])
+                }
+                out.truncate(stream_saved_out)
+                stream_active = false
+                stream_aborted = true
+            } else if a_mode == AMODE_SEEK_LEAF && a_sel_to > a_sel_from {
+                flush_seek_leaf(mut d, s, hit_focus, a_sel_from, a_sel_to)?
+                a_sel_to = 0u64
+            }
+            if a_count > 0u64 {
+                let end_off: u64 = node_body_len(d, cur_raw) << 3
+                if !pool_fields_batch(mut d, cur_raw, a_count, a_starts, a_lens, a_shapes, end_off) {
+                    if d.nodes[cur_raw].pool_len > 0u64 { unpack_node_fields(mut d, cur_raw, 4u64) }
+                    let existing: u64 = d.nodes[cur_raw].fields.len()
+                    let fields: Vec<Field> = if existing > 0u64 || (c == '[' && a_aot) {
+                        let f: Vec<Field> = std.mem.replace<Vec<Field>>(mut d.nodes[cur_raw].fields, [])
+                        f.reserve(a_count)
+                        f
+                    } else {
+                        Vec.with_capacity(if c == '[' || at >= n { a_count } else { a_count + 1u64 })
+                    }
+                    for j in 0..a_count {
+                        let tag: u64 = if a_shapes[j] == 0u8 { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+                        fields.push(Field { from: a_starts[j], to: (a_starts[j] + a_lens[j]) | KEY_JSON_SAFE, payload: 0u64, end_tag: end_off | tag })
+                    }
+                    let total: u64 = fields.len()
+                    d.nodes[cur_raw].fields = move fields
+                    if total >= SMALL_TABLE_LIMIT {
+                        index_or_grow_field(mut d.nodes[cur_raw], s, d.decoded.view_of(), total)
+                    }
+                }
+                a_count = 0u64
+            }
+            a_on = false
+            a_aot = false
+        }
+
+        p.at = at
+        if c == '[' {
+            let h_array: bool = false
+            let h_single: bool = false
+            let h_kf: u64 = 0u64
+            let h_kt: u64 = 0u64
+            let h_arr_id: u64 = 0u64
+            parser_header_rule(mut p, s, segs, mut d, mut h_array, mut h_single, mut h_kf, mut h_kt, mut h_arr_id)?
+            at = if p.at < n && s[p.at] == '\n' { p.at + 1u64 } else { finish_eol_slow(p.at, s)? }
+            let cur_raw: u64 = d.header_node.raw
+            let cur_focus: Focus = d.nodes[cur_raw].focus
+            if node_field_count(d.nodes[cur_raw]) == 0u64 && !d.nodes[cur_raw].has_open && d.nodes[cur_raw].slots.len() == 0u64 {
+                if h_array && h_single {
+                    let pf: Focus = d.arrays[h_arr_id].focus
+                    if cur_focus is .Skip {
+                        a_on = true
+                        a_mode = AMODE_SKIP
+                        a_aot = true
+                        a_aot_from = h_kf
+                        a_aot_len = h_kt - h_kf
+                        a_aot_id = h_arr_id
+                        a_aot_count = d.arrays[h_arr_id].count
+                        a_aot_pfocus = if pf is .Seek { .. } { 1u8 } else { 0u8 }
+                        a_aot_target = if pf is .Seek { .. } { array_seek_target(pf, segs) } else { -2i64 }
+                    } else if cur_focus is .Json && pf is .Json {
+                        a_on = true
+                        a_aot = true
+                        a_aot_from = h_kf
+                        a_aot_len = h_kt - h_kf
+                        a_aot_id = h_arr_id
+                        a_aot_count = d.arrays[h_arr_id].count
+                        a_aot_pfocus = 3u8
+                        a_aot_target = -2i64
+                        let is_top_aot: bool = std.bytes.find_byte(s, h_kf, h_kt, '.') >= h_kt
+                        if is_top_aot && is_root_json && !stream_active && !stream_aborted && h_arr_id == 0u64
+                            && d.arrays.len() == 1u64 && d.arrays[0].items.len() == 1u64
+                            && d.nodes[ROOT.raw].open_count == 1u64
+                            && node_body_len(d, cur_raw) == 0u64
+                        {
+                            let rlen: u64 = node_body_len(d, ROOT.raw)
+                            out.reserve((n - at) * (if tagged { 3u64 } else { 1u64 }) + rlen + 64u64)
+                            out.push_byte('{')
+                            out.push_bytes(node_body_view(d, ROOT.raw))
+                            out.push_u16_le(0x7b5bu16)
+                            stream_body_start = out.len()
+                            stream_node = cur_raw
+                            stream_active = true
+                            a_mode = AMODE_JSON_STREAM
+                            a_json_flat = true
+                        } else {
+                            a_mode = AMODE_JSON_NODE
+                            a_json_flat = true
+                            let begun: (bool, u64) = active_body_begin(mut d, cur_raw, mut a_body)
+                            a_in_pool = begun.0
+                            a_pool_start = begun.1
+                        }
+                    } else if cur_focus is .Keep && pf is .Keep && (focus is .Keep) {
+                        a_on = true
+                        a_mode = AMODE_KEEP
+                        a_aot = true
+                        a_aot_from = h_kf
+                        a_aot_len = h_kt - h_kf
+                        a_aot_id = h_arr_id
+                        a_aot_count = d.arrays[h_arr_id].count
+                    } else if cur_focus is .Seek(seg_i) && seg_i == 2u64 && can_seek_tail_leaf && is_tail_one(pf, segs) && std.bytes.find_byte(s, h_kf, h_kt, '.') >= h_kt {
+                        a_on = true
+                        a_mode = AMODE_SEEK_LEAF
+                        a_aot = true
+                        a_aot_from = h_kf
+                        a_aot_len = h_kt - h_kf
+                        a_aot_id = h_arr_id
+                        a_aot_count = d.arrays[h_arr_id].count
+                        a_aot_pfocus = 1u8
+                        a_aot_target = -1i64
+                    }
+                } else if cur_focus is .Skip | .Json | .Keep {
+                    a_on = true
+                    a_aot = false
+                    if cur_focus is .Json {
+                        a_mode = AMODE_JSON_NODE
+                        a_json_flat = true
+                        let begun: (bool, u64) = active_body_begin(mut d, cur_raw, mut a_body)
+                        a_in_pool = begun.0
+                        a_pool_start = begun.1
+                    } else if cur_focus is .Keep {
+                        a_mode = AMODE_KEEP
+                    } else {
+                        a_mode = AMODE_SKIP
+                    }
+                }
+            }
+        } else {
+            parser_key_value(mut p, s, src, segs, .Fast, mut d)?
+            let eol: u64 = skip_eol_inline(s, p.at)
+            at = if eol != std.u64.MAX { eol } else { finish_eol_slow(p.at, s)? }
+        }
+    }
+
+    if a_on && a_mode != AMODE_KEEP {
+        if a_aot { d.arrays[a_aot_id].count = a_aot_count }
+        if a_mode == AMODE_JSON_NODE {
+            active_body_commit(mut d, d.header_node.raw, a_in_pool, a_pool_start, mut a_body)
+        } else if a_mode == AMODE_JSON_STREAM && stream_active {
+            out.push_str("}]}")
+        } else if a_mode == AMODE_SEEK_LEAF && a_sel_to > a_sel_from {
+            flush_seek_leaf(mut d, s, hit_focus, a_sel_from, a_sel_to)?
+        }
+    }
+    p.at = at
+    d
+}
+
+@inline @overflow(wrap)
+priv fn parser_close_header(mut p: Parser, s: [u8], array: bool) fails { Error } {
+    if p.at >= s.len || s[p.at] != ']' { fail parser_bad(p, s, "expected ']' to close the table header") }
+    p.at += 1;
+    if array {
+        if p.at >= s.len || s[p.at] != ']' { fail parser_bad(p, s, "expected ']]' to close the array-of-tables header") }
+        p.at += 1;
+    }
+}
+
+@overflow(wrap)
+priv fn parser_header_rule(
+    mut p: Parser,
+    s: [u8],
+    segs: [SeekSeg],
+    mut d: Doc,
+    mut out_array: bool,
+    mut out_single_bare: bool,
+    mut out_kf: u64,
+    mut out_kt: u64,
+    mut out_arr_id: u64,
+) fails { Error } {
+    let i: u64 = p.at + 1u64
+    let array: bool = i < s.len && s[i] == '['
+    if array { i += 1u64 }
+    let hdr_start: u64 = i
+    let owner: NodeId = ROOT
+    let depth: u64 = 0u64
+    let tight_bare: bool = true
+    let cache_ok: bool = true
+    if d.hdr_len > 0u64 && i + d.hdr_len < s.len && s[i + d.hdr_len] == '.' && bytes_eq_short(s[i..i + d.hdr_len], s[d.hdr_from..d.hdr_from + d.hdr_len]) {
+        owner = NodeId { raw: d.hdr_node }; depth = d.hdr_depth; i += d.hdr_len + 1u64
+    } else if d.hdr_plen > 0u64 && i + d.hdr_plen < s.len && s[i + d.hdr_plen] == '.' && bytes_eq_short(s[i..i + d.hdr_plen], s[d.hdr_pfrom..d.hdr_pfrom + d.hdr_plen]) {
+        owner = NodeId { raw: d.hdr_pnode }; depth = d.hdr_pdepth; i += d.hdr_plen + 1u64
+    }
+    loop {
+        let before_ws: u64 = i
+        skip_ws_lf(mut i, s)
+        if i != before_ws { tight_bare = false }
+        let at: u64 = i
+        let is_b: bool = i < s.len && is_bare(s[i])
+        let key: KeyRef = if is_b {
+            let end: u64 = scan_bare_end(s, i)
+            i = end
+            KeyRef { from: at, to: end | KEY_JSON_SAFE }
+        } else {
+            tight_bare = false
+            scan_key_ref(mut i, s, p.spec, mut d.decoded, mut d.free_decoded)?
+        }
+        let after_key: u64 = i
+        skip_ws_lf(mut i, s)
+        if i != after_key { tight_bare = false }
+        if i >= s.len || s[i] != '.' {
+            p.at = i
+            parser_close_header(mut p, s, array)?
+            out_array = array
+            out_single_bare = tight_bare && is_b
+            out_kf = hdr_start
+            out_kt = key_end(key)
+            doc_finish_header(mut d, s, segs, at, owner, depth, key, array, mut out_arr_id)?
+            if !array && cache_ok && tight_bare && is_b {
+                d.hdr_from = hdr_start; d.hdr_len = out_kt - hdr_start; d.hdr_node = d.header_node.raw; d.hdr_depth = d.header_depth
+                if key.from > hdr_start {
+                    d.hdr_pfrom = hdr_start; d.hdr_plen = key.from - 1u64 - hdr_start; d.hdr_pnode = owner.raw; d.hdr_pdepth = depth
+                }
+            }
+            return
+        }
+        let d0: u64 = depth
+        owner = doc_step_parent(mut d, s, segs, at, owner, key, mut depth)?
+        if depth != d0 + 1u64 { cache_ok = false }
+        i += 1u64
+    }
+}
+
+fn assignment(mut p: Parser, s: [u8], src: str, segs: [SeekSeg], depth: u64, owner: NodeId, at: u64, key: KeyRef, scan: ValueScan, mut d: Doc) fails { Error } {
+    let parent: Focus = d.nodes[owner.raw].focus
+    let focus: Focus = key_focus(parent, segs, key, s, d.decoded.view_of(), d.hit_focus)
+    let tag: u64 = TAG_SEALED_SCALAR
+    let payload: u64 = 0u64
+    if focus is .Skip {
+        if scan is .Exact {
+            let child = Parser { at: p.at, mode: .Check, spec: p.spec, eol: p.eol }
+            let val: Value = parser_value(mut child, s, depth)?
+            p.at = child.at
+            tag = if is_composite_val(val) { TAG_SEALED_COMPOSITE } else { TAG_SEALED_SCALAR }
+        } else {
+            let i: u64 = p.at
+            let sh: u8 = if i < s.len && s[i] == '"' {
+                let ve: u64 = scan_plain_str_at(s, i)
+                if ve > 0u64 { i = ve; FAST_SCALAR } else { check_or_exact(mut i, s, depth, p.spec)? }
+            } else {
+                check_or_exact(mut i, s, depth, p.spec)?
+            }
+            p.at = i
+            tag = if sh == FAST_SCALAR { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+        }
+    } else if parent is .Seek { .. } {
+        let begin: u64 = match focus { .Seek(seg_i) => seg_i, _ => segs.len }
+        if begin == segs.len && focus is .Json {
+            d.selected_json.clear()
+            let i: u64 = p.at
+            let jm: Mode = if d.tagged { .Tagged } else { .Parse }
+            let sh: u8 = if scan is .Exact {
+                value_exact(mut i, s, depth, p.spec, jm, mut d.selected_json)?.to_u8()
+            } else {
+                json_or_exact(mut i, s, depth, p.spec, jm, mut d.selected_json)?
+            }
+            p.at = i
+            d.selected = .Some(.RawJson)
+            tag = if sh == FAST_SCALAR { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+        } else {
+            let (sh, result) = select_closed(mut p, s, depth, segs[begin..segs.len])?
+            if result is .Some(hit) { d.selected = .Some(.Closed(move hit)) }
+            tag = if sh == SHAPE_SCALAR { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+        }
+    } else if focus is .Json {
+        let comma: bool = node_field_count(d.nodes[owner.raw]) > 0u64
+        let jm: Mode = if d.tagged { .Tagged } else { .Parse }
+        let i: u64 = p.at
+        let sh: u8 = 0u8
+        if node_body_begin(mut d, owner.raw) {
+            if !(scan is .Exact) && key_is_safe(key) {
+                sh = emit_flat_json_kv(mut d.body_pool, comma, s, key.from, key_end(key), mut i, depth, p.spec, jm)?
+            } else {
+                write_key_into(mut d.body_pool, comma, s, d.decoded.view_of(), key)
+                if scan is .Exact { sh = value_exact(mut i, s, depth, p.spec, jm, mut d.body_pool)?.to_u8() }
+                else { sh = json_or_exact(mut i, s, depth, p.spec, jm, mut d.body_pool)? }
+            }
+            node_body_commit(mut d, owner.raw, true)
+        } else {
+            if !(scan is .Exact) && key_is_safe(key) {
+                sh = emit_flat_json_kv(mut d.nodes[owner.raw].body, comma, s, key.from, key_end(key), mut i, depth, p.spec, jm)?
+            } else {
+                write_key_into(mut d.nodes[owner.raw].body, comma, s, d.decoded.view_of(), key)
+                if scan is .Exact { sh = value_exact(mut i, s, depth, p.spec, jm, mut d.nodes[owner.raw].body)?.to_u8() }
+                else { sh = json_or_exact(mut i, s, depth, p.spec, jm, mut d.nodes[owner.raw].body)? }
+            }
+        }
+        p.at = i
+        tag = if sh == FAST_SCALAR { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+    } else {
+        let end_at: u64 = p.at
+        let packed_tag: u64 = scan_keep_scalar_at(s, mut end_at, scan is .Fast, mut payload)
+        if packed_tag != 0u64 {
+            p.at = end_at
+        } else {
+            let val: Value = parser_value_src(mut p, s, src, depth)?
+            packed_tag = pack_keep_value(mut d, move val, mut payload)
+        }
+        let (kh, kslot): (u64, u64) = (0u64, 0u64)
+        if field_lookup_doc(d.nodes[owner.raw], d.field_pool.view_of(), s, d.decoded.view_of(), key, mut kh, mut kslot) != 0u64 { fail err_at(s, at, "duplicate key") }
+        append_field_raw_h(mut d, owner.raw, s, key, payload, packed_tag, kh, kslot)
+        return
+    }
+    let kh: u64 = 0u64
+    let kslot: u64 = 0u64
+    if field_lookup_doc(d.nodes[owner.raw], d.field_pool.view_of(), s, d.decoded.view_of(), key, mut kh, mut kslot) != 0u64 {
+        fail err_at(s, at, "duplicate key")
+    }
+    append_field_h(mut d, owner.raw, s, key, tag, payload, kh, kslot)
+}
+
+@inline
+priv fn pack_keep_value(mut d: Doc, move val: Value, mut payload: u64) -> u64 {
+    match val {
+        .Int(iv) => { payload = iv.to_u64(); return (INLINE_INT << 3u64) | TAG_INLINE_SCALAR },
+        .Float(fv) => { payload = fv.to_bits(); return (INLINE_FLOAT << 3u64) | TAG_INLINE_SCALAR },
+        .Bool(bv) => return ((if bv { INLINE_TRUE } else { INLINE_FALSE }) << 3u64) | TAG_INLINE_SCALAR,
+        _ => (),
+    }
+    let is_comp: bool = is_composite_val(val)
+    payload = doc_push_value(mut d, move val)
+    if is_comp { TAG_CLOSED_COMPOSITE } else { TAG_CLOSED_SCALAR }
+}
+
+priv fn parse_keep_value_slow(s: [u8], src: str, mut at: u64, depth: u64, spec: Spec, mut d: Doc, mut payload: u64) -> u64 {
+    if at < s.len && s[at] == '[' && src.len == s.len && depth < MAX_DEPTH {
+        let items: Vec<Value> = []
+        let j: u64 = at
+        if scan_plain_array_tree(s, src, mut j, mut items) { at = j; payload = doc_push_value(mut d, .Array(move items)); return TAG_CLOSED_COMPOSITE }
+    }
+    let vp = Parser { at, mode: .Parse, spec, eol: .Lf }
+    let val: Value = try { parser_value_src(mut vp, s, src, depth)? } catch { Error { .. } => return 0u64 }
+    at = vp.at
+    pack_keep_value(mut d, move val, mut payload)
+}
+
+priv const POW10_EXACT: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+/// Clinger fast path: exact IEEE-754 rounding when mantissa has `<= 15` decimal digits and
+/// `|exp| <= 22` (both `mantissa` and `10^|exp|` are exact in binary64).
+@overflow(wrap)
+priv fn scan_keep_float_tail(s: [u8], dot: u64, neg: bool, iv0: u64, digs0: u64, fast: bool, mut out_at: u64, mut payload: u64) -> u64 {
+    let n: u64 = s.len
+    if digs0 >= 15u64 || dot + 1u64 >= n || !is_digit(s[dot + 1u64]) { return 0u64 }
+    let (k, iv, digs, flen): (u64, u64, u64, u64) = (dot + 1u64, iv0, digs0, 0u64)
+    while k < n && digs < 15u64 && is_digit(s[k]) {
+        iv = iv * 10u64 + (s[k] - '0').to_u64()
+        digs += 1u64; flen += 1u64; k += 1u64
+    }
+    let exp: i64 = 0i64 - flen.to_i64()
+    if k < n && (s[k] == 'e' || s[k] == 'E') {
+        k += 1u64
+        let eneg: bool = k < n && s[k] == '-'
+        if eneg || (k < n && s[k] == '+') { k += 1u64 }
+        if k >= n || !is_digit(s[k]) { return 0u64 }
+        let ev: u64 = 0u64
+        while k < n && is_digit(s[k]) {
+            if ev < 100u64 { ev = ev * 10u64 + (s[k] - '0').to_u64() }
+            k += 1u64
+        }
+        exp += if eneg { 0i64 - ev.to_i64() } else { ev.to_i64() }
+    }
+    if exp < -22i64 || exp > 22i64 || (k < n && !is_keep_end(s[k], fast)) { return 0u64 }
+    let x: f64 = if exp >= 0i64 { iv.to_f64() * POW10_EXACT[exp.to_u64()] } else { iv.to_f64() / POW10_EXACT[(0i64 - exp).to_u64()] }
+    payload = x.to_bits() | (if neg { 0x8000_0000_0000_0000u64 } else { 0u64 })
+    out_at = k
+    (INLINE_FLOAT << 3u64) | TAG_INLINE_SCALAR
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_keep_end(b: u8, fast: bool) -> bool {
+    if fast { is_stmt_end_byte(b) } else { b == ',' || b == ']' || b == '}' || b == ' ' || b == '\t' || b == '\n' }
+}
+
+@inline @overflow(wrap)
+priv fn scan_keep_scalar_at(s: [u8], mut at: u64, fast: bool, mut payload: u64) -> u64 {
+    let i: u64 = at
+    let n: u64 = s.len
+    if i >= n { return 0u64 }
+    let vc: u8 = s[i]
+    if vc == '"' {
+        let ve: u64 = scan_plain_str_at(s, i)
+        if ve > 0u64 { payload = i + 1u64; at = ve; return ((ve - 1u64) << 3u64) | TAG_SPAN_STR }
+    } else if vc == '\'' {
+        let ve: u64 = scan_plain_lit_at(s, i)
+        if ve > 0u64 { payload = i + 1u64; at = ve; return ((ve - 1u64) << 3u64) | TAG_SPAN_STR }
+    } else if is_digit(vc) || vc == '-' {
+        let neg: bool = vc == '-'
+        let p0: u64 = if neg { i + 1u64 } else { i }
+        if p0 >= n { return 0u64 }
+        let c0: u8 = s[p0]
+        if c0 == '0' {
+            let j: u64 = p0 + 1u64
+            if j >= n || is_keep_end(s[j], fast) { payload = 0u64; at = j; return (INLINE_INT << 3u64) | TAG_INLINE_SCALAR }
+            if s[j] == '.' { return scan_keep_float_tail(s, j, neg, 0u64, 1u64, fast, mut at, mut payload) }
+            if !neg && (s[j] == 'x' || s[j] == 'o' || s[j] == 'b') {
+                let (ri, over, base, shift): (u64, bool, u64, u64) = (j + 1u64, false, if s[j] == 'x' { 16u64 } else if s[j] == 'o' { 8u64 } else { 2u64 }, if s[j] == 'x' { 4u64 } else if s[j] == 'o' { 3u64 } else { 1u64 })
+                let mag: u64 = scan_mag_pow2(mut ri, s, base, shift, mut over) ?? return 0u64
+                if !over && mag <= 9223372036854775807u64 && (ri >= n || is_keep_end(s[ri], fast)) {
+                    payload = mag; at = ri; return (INLINE_INT << 3u64) | TAG_INLINE_SCALAR
+                }
+            }
+        } else if is_digit(c0) {
+            let (j, iv, digs, has_u): (u64, u64, u64, bool) = (p0 + 1u64, (c0 - '0').to_u64(), 1u64, false)
+            while j < n && digs < 18u64 {
+                let b: u8 = s[j]
+                if is_digit(b) { iv = iv * 10u64 + (b - '0').to_u64(); digs += 1u64; j += 1u64 }
+                else if b == '_' && j + 1u64 < n && is_digit(s[j + 1u64]) { has_u = true; j += 1u64 }
+                else { break }
+            }
+            if j >= n || is_keep_end(s[j], fast) {
+                payload = if neg { (0i64 - iv.to_i64()).to_u64() } else { iv }
+                at = j
+                return (INLINE_INT << 3u64) | TAG_INLINE_SCALAR
+            }
+            if s[j] == '.' && !has_u { return scan_keep_float_tail(s, j, neg, iv, digs, fast, mut at, mut payload) }
+        }
+    } else if vc == 't' && i + 4u64 <= n && s[i + 1u64] == 'r' && s[i + 2u64] == 'u' && s[i + 3u64] == 'e' && (i + 4u64 >= n || is_keep_end(s[i + 4u64], fast)) {
+        at = i + 4u64; return (INLINE_TRUE << 3u64) | TAG_INLINE_SCALAR
+    } else if vc == 'f' && i + 5u64 <= n && s[i + 1u64] == 'a' && s[i + 2u64] == 'l' && s[i + 3u64] == 's' && s[i + 4u64] == 'e' && (i + 5u64 >= n || is_keep_end(s[i + 5u64], fast)) {
+        at = i + 5u64; return (INLINE_FALSE << 3u64) | TAG_INLINE_SCALAR
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn parser_key_value(mut p: Parser, s: [u8], src: str, segs: [SeekSeg], scan: ValueScan, mut d: Doc) fails { Error } {
+    let owner: NodeId = d.header_node
+    let depth: u64 = d.header_depth
+    let (start, i, n, last_dot, pfx_ok, stepped): (u64, u64, u64, u64, bool, bool) = (p.at, p.at, s.len, 0u64, true, false)
+    if d.dot_len > 0u64 && d.dot_sec == owner.raw && i + d.dot_len < n && s[i + d.dot_len] == '.'
+        && bytes_eq_short(s[i..i + d.dot_len], s[d.dot_from..d.dot_from + d.dot_len])
+    {
+        last_dot = i + d.dot_len; owner = NodeId { raw: d.dot_node }; depth = d.dot_depth; i = last_dot + 1u64
+        if i < n && (s[i] == ' ' || s[i] == '\t') { pfx_ok = false; skip_ws_lf(mut i, s) }
+    }
+    loop {
+        let at: u64 = i
+        let key: KeyRef = if i < n && is_bare(s[i]) {
+            let end: u64 = scan_bare_end(s, i)
+            i = end
+            KeyRef { from: at, to: end | KEY_JSON_SAFE }
+        } else {
+            pfx_ok = false
+            scan_key_ref(mut i, s, p.spec, mut d.decoded, mut d.free_decoded)?
+        }
+        let key_end_at: u64 = i
+        if scan_assign_ws(mut i, s) {
+            if stepped && pfx_ok && last_dot > start {
+                d.dot_sec = d.header_node.raw; d.dot_from = start; d.dot_len = last_dot - start; d.dot_node = owner.raw; d.dot_depth = depth
+            }
+            p.at = i
+            assignment(mut p, s, src, segs, depth, owner, at, key, scan, mut d)?
+            return
+        }
+        if i >= s.len || s[i] != '.' { fail err_at(s, i, "expected '=' after a key") }
+        if i != key_end_at { pfx_ok = false }
+        last_dot = i
+        depth += 1u64
+        if depth > MAX_DEPTH || depth - d.header_depth >= MAX_DEPTH {
+            fail err_at(s, i, "a key nests deeper than 64 levels")
+        }
+        owner = doc_step_dotted(mut d, s, segs, at, owner, key)?
+        stepped = true
+        i += 1u64
+        if i < n && (s[i] == ' ' || s[i] == '\t') { pfx_ok = false; skip_ws_lf(mut i, s) }
+    }
+}
+
+@inline @overflow(wrap)
+fn parser_key_lexeme(mut p: Parser, s: [u8], quote_mode: Mode) -> Lexeme fails { Error } {
+    let n: u64 = s.len()
+    let start: u64 = p.at
+    if start >= n { fail parser_bad(p, s, "expected a key") }
+    let c: u8 = s[start]
+    if is_bare(c) {
+        let i: u64 = scan_bare_end(s, start)
+        p.at = i
+        .Source { from: start, to: i }
+    } else if c == '"' || c == '\'' {
+        parser_string(mut p, s, false, quote_mode)?
+    } else {
+        fail parser_bad(p, s, "invalid character at the start of a key")
+    }
+}
+
+@inline @overflow(wrap)
+priv fn parser_key_part(mut p: Parser, s: [u8]) -> Lexeme fails { Error } {
+    parser_key_lexeme(mut p, s, .Parse)?
+}

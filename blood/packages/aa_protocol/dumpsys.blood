@@ -1,0 +1,662 @@
+/// Pure Android `dumpsys` parsers (display, foreground, FLAG_SECURE, auth, power, IME, calls, banners, notifications, SurfaceFlinger).
+namespace aa_protocol;
+
+// ---------------------------------------------------------------------------
+// Display state
+// ---------------------------------------------------------------------------
+
+priv fn find_wxh_after(text: str, marker: str) -> Option<(u32, u32)> {
+    let pos = try { text.find(marker)? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = text
+    let i = pos + marker.len()
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    let .Some((w, after_w)) = parse_leading_u64(bs, i) else { return .None }
+    if after_w >= bs.len || (bs[after_w] != 'x' && bs[after_w] != 'X') { return .None }
+    let .Some((h, _)) = parse_leading_u64(bs, after_w + 1) else { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn find_u32_after(text: str, marker: str) -> Option<u32> {
+    let pos = try { text.find(marker)? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = text
+    let i = pos + marker.len()
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '=' || bs[i] == ':') { i += 1 }
+    let .Some((v, _)) = parse_leading_u64(bs, i) else { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_viewport_rotation(text: str) -> Option<u32> {
+    let best: Option<u32> = .None
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.contains("DisplayViewport{") { continue }
+        if t.contains("isActive=false") || t.contains("valid=false") { continue }
+        if t.contains("physicalWidth=-") || t.contains("deviceWidth=-") { continue }
+        if find_u32_after(t, "orientation=") is .Some(rot) {
+            if rot <= 3u32 {
+                if t.contains("displayId=0") { return .Some(rot) }
+                if best.is_none() { best = .Some(rot) }
+            }
+        }
+    }
+    best
+}
+
+priv fn parse_rotation(text: str) -> u32 {
+    if parse_viewport_rotation(text) is .Some(r) { return r }
+    if text.contains("ROTATION_90") || text.contains("Rotation90") { return 1u32 }
+    if text.contains("ROTATION_180") || text.contains("Rotation180") { return 2u32 }
+    if text.contains("ROTATION_270") || text.contains("Rotation270") { return 3u32 }
+    if text.contains("ROTATION_0") || text.contains("Rotation0") { return 0u32 }
+    if find_u32_after(text, "SurfaceOrientation:") is .Some(r) { if r <= 3u32 { return r } }
+    if find_u32_after(text, "mCurrentOrientation=") is .Some(r) { if r <= 3u32 { return r } }
+    if find_u32_after(text, "mCurrentRotation=") is .Some(r) { if r <= 3u32 { return r } }
+    if find_u32_after(text, "orientation=") is .Some(r) { if r <= 3u32 { return r } }
+    0u32
+}
+
+/// Parse display size, density, rotation, wakefulness, and screen power from combined `wm` / `dumpsys display` / `dumpsys power` output.
+pub fn parse_display_state(text: str) -> DisplayState {
+    let phys = find_wxh_after(text, "Physical size:")
+    let ovr = find_wxh_after(text, "Override size:")
+    let base: Option<(u32, u32)> = match ovr {
+        .Some(v) => .Some(v),
+        .None => phys,
+    }
+    let rotation = parse_rotation(text)
+    let orientation = Orientation.from_rotation(rotation)
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    if base is .Some((bw, bh)) {
+        if rotation == 1u32 || rotation == 3u32 {
+            width = bh
+            height = bw
+        } else {
+            width = bw
+            height = bh
+        }
+    } else if find_u32_after(text, "deviceWidth=") is .Some(dw) {
+        if find_u32_after(text, "deviceHeight=") is .Some(dh) {
+            width = dw
+            height = dh
+        }
+    }
+
+    let density_dpi = match find_u32_after(text, "Override density:") {
+        .Some(d) => d,
+        .None => find_u32_after(text, "Physical density:") ?? (find_u32_after(text, "density ") ?? 0u32),
+    }
+
+    let awake = parse_wakefulness_awake(text)
+    let screen_on = awake
+        || text.contains("Display Power: state=ON")
+        || text.contains("mScreenState=ON")
+        || text.contains("state=ON")
+
+    DisplayState {
+        width,
+        height,
+        rotation,
+        orientation,
+        density_dpi,
+        awake,
+        screen_on,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Foreground state
+// ---------------------------------------------------------------------------
+
+priv fn extract_pkg_and_act(comp: str) -> (str, str) {
+    let t = comp.trim()
+    if split_once_byte(t, '/') is .Some((pkg, act)) {
+        (pkg.trim(), act.trim())
+    } else {
+        (t, "")
+    }
+}
+
+priv fn extract_component_from_activity_record(line: str) -> Option<str> {
+    let start = try { line.find("ActivityRecord{")? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = line
+    let rest = slice_str(bs, start, bs.len)
+    let close = try { rest.find("}")? } catch { NotFound { .. } => rest.len() }
+    let rbs: [u8] = rest
+    let inner = slice_str(rbs, 0, close)
+    let toks = split_ws(inner)
+    for tok in toks {
+        if tok.contains("/") && !tok.starts_with("/") {
+            return .Some(tok.clone())
+        }
+    }
+    .None
+}
+
+priv fn extract_window_title_from_focus(line: str) -> Option<str> {
+    let start = try { line.find("Window{")? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = line
+    let rest = slice_str(bs, start + 7, bs.len)
+    let close = try { rest.find("}")? } catch { NotFound { .. } => return .None }
+    let rbs: [u8] = rest
+    let inner = slice_str(rbs, 0, close).trim()
+    let toks = split_ws(inner)
+    if toks.len() < 3 { return .None }
+    let title = ""
+    for i in 2..toks.len() {
+        if i > 2 { title.push(" ") }
+        title.push(toks[i])
+    }
+    if ascii_lower(title) == "null" { return .None }
+    .Some(title)
+}
+
+/// Parse foreground package, activity, focused window, and keyguard state from `dumpsys activity` / `dumpsys window`.
+pub fn parse_foreground_state(text: str) -> ForegroundState {
+    let package_name = ""
+    let activity = ""
+    let window = ""
+
+    for line in text.lines() {
+        let t = line.trim()
+        if package_name.is_empty()
+            && (t.contains("topResumedActivity") || t.contains("mResumedActivity") || t.contains("ResumedActivity"))
+        {
+            if extract_component_from_activity_record(t) is .Some(comp) {
+                let (p, a) = extract_pkg_and_act(comp)
+                package_name = p
+                activity = a
+            }
+        }
+        if window.is_empty() && t.contains("mCurrentFocus=Window{") {
+            if extract_window_title_from_focus(t) is .Some(title) {
+                window = title
+                if package_name.is_empty() && window.contains("/") {
+                    let (p, a) = extract_pkg_and_act(window)
+                    package_name = p
+                    activity = a
+                }
+            }
+        }
+        if package_name.is_empty() && t.contains("mFocusedApp=") {
+            if extract_component_from_activity_record(t) is .Some(comp) {
+                let (p, a) = extract_pkg_and_act(comp)
+                package_name = p
+                activity = a
+            }
+        }
+    }
+
+    let win_low = ascii_lower(window)
+    let is_keyguard = win_low.contains("keyguard")
+        || win_low.contains("lockscreen")
+        || win_low.contains("bouncer")
+        || text.contains("mShowingLockscreen=true")
+        || text.contains("isStatusBarKeyguard=true")
+
+    ForegroundState {
+        package_name,
+        activity,
+        window,
+        is_keyguard,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FLAG_SECURE detection (accurate reporting only; zero bypasses)
+// ---------------------------------------------------------------------------
+
+priv fn block_is_visible(block: str) -> bool {
+    if block.contains("mHasSurface=false") || block.contains("isVisible=false") {
+        return false
+    }
+    if block.contains("mViewVisibility=0x8") || block.contains("mViewVisibility=0x4") {
+        return false
+    }
+    if block.contains("mDrawState=NO_SURFACE") || block.contains("mDrawState=DRAW_PENDING") {
+        return false
+    }
+    true
+}
+
+priv fn hex_flags_has_bit(line: str, prefix: str, bit: u64) -> bool {
+    let pos = try { line.find(prefix)? } catch { NotFound { .. } => return false }
+    let bs: [u8] = line
+    let i = pos + prefix.len()
+    if i + 2 <= bs.len && bs[i] == '0' && (bs[i + 1] == 'x' || bs[i + 1] == 'X') {
+        i += 2
+    }
+    let start = i
+    while i < bs.len && is_ascii_hex(bs[i]) { i += 1 }
+    if i == start { return false }
+    let .Some(mask) = parse_hex_u64_slice(bs[start..i]) else { return false }
+    (mask & bit) != 0u64
+}
+
+priv fn block_has_flag_secure(block: str) -> (bool, str) {
+    if block.contains("mSecure=true") {
+        return (true, "window:mSecure=true")
+    }
+    if block.contains("FLAG_SECURE") {
+        return (true, "window:FLAG_SECURE")
+    }
+    for line in block.lines() {
+        let t = line.trim()
+        if hex_flags_has_bit(t, "fl=", 0x2000u64) || hex_flags_has_bit(t, "flags=", 0x2000u64) {
+            return (true, "window:flags_0x2000")
+        }
+    }
+    (false, "")
+}
+
+priv fn has_flag_word(s: str, word: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(bs[i]) && bs[i] != '_' { i += 1 }
+        let start = i
+        while i < n && (is_ascii_alnum(bs[i]) || bs[i] == '_') { i += 1 }
+        if i > start {
+            if slice_str(bs, start, i) == word { return true }
+        }
+    }
+    false
+}
+
+/// Detect `FLAG_SECURE` windows/layers accurately from `dumpsys window windows` and/or `dumpsys SurfaceFlinger`.
+pub fn parse_flag_secure(text: str) -> FlagSecureState {
+    // 1. Scan `Window #N Window{... title}:` blocks
+    let cur_title = ""
+    let cur_block = ""
+    let in_win = false
+
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("Window #") && trimmed.contains("Window{") {
+            if in_win && block_is_visible(cur_block) {
+                let (sec, reason) = block_has_flag_secure(cur_block)
+                if sec {
+                    return FlagSecureState { flag_secure: true, window_name: cur_title, reason }
+                }
+            }
+            cur_title = extract_window_title_from_focus(trimmed) ?? trimmed
+            cur_block = ""
+            in_win = true
+        } else if in_win {
+            cur_block.push(line)
+            cur_block.push("\n")
+        }
+    }
+    if in_win && block_is_visible(cur_block) {
+        let (sec, reason) = block_has_flag_secure(cur_block)
+        if sec {
+            return FlagSecureState { flag_secure: true, window_name: cur_title, reason }
+        }
+    }
+
+    // 2. Scan SurfaceFlinger layers (`+ Layer (...)` or `name | ... | SECURE`)
+    let cur_layer = ""
+    let layer_hidden = false
+    let layer_secure = false
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("+ Layer") || t.starts_with("Layer ") {
+            if layer_secure && !layer_hidden && !cur_layer.is_empty() {
+                return FlagSecureState {
+                    flag_secure: true,
+                    window_name: cur_layer,
+                    reason: "surfaceflinger:SECURE",
+                }
+            }
+            cur_layer = ""
+            layer_hidden = false
+            layer_secure = false
+            if split_once_byte(t, '(') is .Some((_, after_open)) {
+                if rsplit_once_byte(after_open, ')') is .Some((inside, _)) {
+                    cur_layer = inside.trim()
+                }
+            }
+            continue
+        }
+        if t.starts_with("isHidden=true") || t.starts_with("hidden=true") {
+            layer_hidden = true
+        } else if t.starts_with("isSecure=true") || t.starts_with("secure=true") {
+            layer_secure = true
+        } else if t.starts_with("layerFlags=") || t.starts_with("flags=") {
+            if has_flag_word(t, "HIDDEN") || hex_flags_has_bit(t, "layerFlags=", 0x01u64) || hex_flags_has_bit(t, "flags=", 0x01u64) {
+                layer_hidden = true
+            }
+            if has_flag_word(t, "SECURE") || hex_flags_has_bit(t, "layerFlags=", 0x80u64) || hex_flags_has_bit(t, "flags=", 0x80u64) {
+                layer_secure = true
+            }
+        } else if t.contains("|") {
+            let cols = t.split("|")
+            if cols.len() >= 2 {
+                let name = cols[0].trim()
+                let row_sec = false
+                let row_hid = false
+                for ci in 1..cols.len() {
+                    if has_flag_word(cols[ci], "SECURE") { row_sec = true }
+                    if has_flag_word(cols[ci], "HIDDEN") { row_hid = true }
+                }
+                if row_sec && !row_hid && !name.is_empty() {
+                    return FlagSecureState {
+                        flag_secure: true,
+                        window_name: name,
+                        reason: "surfaceflinger:table_SECURE",
+                    }
+                }
+            }
+        }
+    }
+    if layer_secure && !layer_hidden && !cur_layer.is_empty() {
+        return FlagSecureState {
+            flag_secure: true,
+            window_name: cur_layer,
+            reason: "surfaceflinger:SECURE",
+        }
+    }
+
+    FlagSecureState { flag_secure: false, window_name: "", reason: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Auth / Keyguard / BiometricPrompt state
+// ---------------------------------------------------------------------------
+
+priv fn has_keyguard_showing_block(dump: str) -> bool {
+    let in_block = false
+    let base_indent: u64 = 0
+    for line in dump.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let indent = leading_indent(line)
+        if t.starts_with("KeyguardStateMonitor") || t.starts_with("KeyguardServiceDelegate") {
+            in_block = true
+            base_indent = indent
+            if t.contains("mIsShowing=true") || t.contains("showing=true") { return true }
+            continue
+        }
+        if in_block {
+            if indent <= base_indent {
+                in_block = false
+                continue
+            }
+            if t.contains("mIsShowing=true") || t.contains("showing=true") { return true }
+        }
+    }
+    false
+}
+
+priv fn parse_credential_type_inner(text: str) -> str {
+    for line in text.lines() {
+        let low = ascii_lower(line.trim())
+        if low.contains("credentialtype") || low.contains("credential type") {
+            if low.contains("password") || low.ends_with("=2") || low.ends_with(": 2") || low.ends_with("=4") || low.ends_with(": 4") {
+                return "PASSWORD"
+            }
+            if low.contains("pin") || low.ends_with("=3") || low.ends_with(": 3") {
+                return "PIN"
+            }
+            if low.contains("pattern") || low.ends_with("=1") || low.ends_with(": 1") {
+                return "PATTERN"
+            }
+            if low.contains("none") || low.ends_with("=-1") || low.ends_with(": -1") {
+                return "NONE"
+            }
+        }
+    }
+    ""
+}
+
+/// Detect Keyguard lock, BiometricPrompt overlay, and credential type from combined `dumpsys` output.
+pub fn parse_auth_state(text: str) -> AuthState {
+    let keyguard_locked = text.contains("isStatusBarKeyguard=true")
+        || text.contains("mShowingLockscreen=true")
+        || text.contains("mDreamingLockscreen=true")
+        || text.contains("isKeyguardLocked=true")
+        || text.contains("isDeviceLocked=true")
+        || text.contains("deviceLocked=true")
+        || text.contains("deviceLocked=1")
+        || text.contains("mKeyguardShowing=true")
+        || has_keyguard_showing_block(text)
+
+    let low = ascii_lower(text)
+    let biometric_prompt = text.contains("isAuthenticating=true")
+        || low.contains("state=authenticating")
+        || low.contains("biometricprompt")
+        || low.contains("authcontainerview")
+        || low.contains("confirmdevicecredential")
+        || low.contains("com.samsung.android.biometrics")
+        || low.contains("keyguardbouncer")
+
+    let credential_type = parse_credential_type_inner(text)
+    AuthState { keyguard_locked, biometric_prompt, credential_type }
+}
+
+/// Detect whether `dumpsys power` reports the device as Awake.
+pub fn parse_wakefulness_awake(text: str) -> bool {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.contains("mWakefulness=") || t.contains("mWakefulnessRaw=") || t.contains("getWakefulnessLocked()=") {
+            let low = ascii_lower(t)
+            if low.contains("=awake") { return true }
+            if low.contains("=asleep") || low.contains("=dozing") || low.contains("=dreaming") { return false }
+        }
+    }
+    false
+}
+
+/// Detect whether soft keyboard (IME) is visible from `dumpsys input_method`.
+pub fn parse_ime_shown(text: str) -> bool {
+    text.contains("mInputShown=true") || text.contains("isInputShown=true")
+}
+
+// ---------------------------------------------------------------------------
+// Call state
+// ---------------------------------------------------------------------------
+
+/// Detect cellular or VoIP call state from `dumpsys telephony.registry` and/or `dumpsys telecom`.
+pub fn parse_call_state(text: str) -> CallState {
+    let ringing = false
+    let offhook = false
+    let in_calls = false
+
+    for line in text.lines() {
+        let t = line.trim()
+        if find_u32_after(t, "mCallState=") is .Some(v) {
+            if v == 1u32 { ringing = true }
+            else if v == 2u32 { offhook = true }
+        }
+        if t.starts_with("mCalls:") {
+            in_calls = true
+            continue
+        }
+        if in_calls {
+            if t.is_empty() || leading_indent(line) == 0 {
+                in_calls = false
+                continue
+            }
+            if has_flag_word(t, "RINGING") { ringing = true }
+            if has_flag_word(t, "ACTIVE") || has_flag_word(t, "DIALING") || has_flag_word(t, "CONNECTING") {
+                offhook = true
+            }
+        }
+    }
+
+    let in_call = ringing || offhook
+    let state_name = if ringing { "ringing" } else if offhook { "offhook" } else { "idle" }
+    CallState { in_call, ringing, state_name }
+}
+
+// ---------------------------------------------------------------------------
+// Banner & Notifications
+// ---------------------------------------------------------------------------
+
+priv fn extract_notif_extra(block: [str], key: str) -> str {
+    let prefix = "${key}="
+    for line in block {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let bs: [u8] = t
+            let rest = slice_str(bs, prefix.len(), bs.len).trim()
+            if rest == "null" { return "" }
+            if split_once_byte(rest, '(') is .Some((type_part, after_paren)) {
+                let tp = type_part.trim()
+                if rest.ends_with(")") && !tp.is_empty() {
+                    let abs: [u8] = after_paren
+                    if abs.len > 0 {
+                        return slice_str(abs, 0, abs.len - 1)
+                    }
+                }
+            }
+            return rest
+        }
+    }
+    ""
+}
+
+/// Detect floating heads-up notification banners from `dumpsys notification` / `dumpsys window`.
+pub fn parse_banner_state(text: str) -> BannerState {
+    let has_banner = text.contains("hasPinnedHeadsUp=true") || text.contains("mHasPinnedNotification=true")
+    let pkg = ""
+    let title = ""
+    let body = ""
+
+    for line in text.lines() {
+        let t = line.trim()
+        let low = ascii_lower(t)
+        if (low.contains("headsup") || low.contains("briefpopup")) && t.contains("Window{") {
+            has_banner = true
+            if title.is_empty() {
+                title = extract_window_title_from_focus(t) ?? ""
+            }
+        }
+    }
+
+    if has_banner {
+        let notifs = parse_notifications(text)
+        if !notifs.is_empty() {
+            pkg = notifs[0].package_name.clone()
+            if title.is_empty() { title = notifs[0].title.clone() }
+            body = notifs[0].text.clone()
+        }
+    }
+
+    BannerState { has_banner, package_name: pkg, title, text: body }
+}
+
+/// Parse posted notifications from `dumpsys notification --noredact`.
+pub fn parse_notifications(text: str) -> Vec<NotificationEntry> {
+    let lines = text.lines()
+    let entries: Vec<NotificationEntry> = []
+    let n = lines.len()
+    let idx: u64 = 0
+
+    while idx < n {
+        let header = lines[idx]
+        if !header.contains("NotificationRecord(") {
+            idx += 1
+            continue
+        }
+        let header_indent = leading_indent(header)
+        let end = idx + 1
+        while end < n {
+            let line = lines[end]
+            if line.contains("NotificationRecord(") { break }
+            if !line.trim().is_empty() && leading_indent(line) <= header_indent { break }
+            end += 1
+        }
+
+        let block = lines.view_of()[idx..end]
+        idx = end
+
+        let package_name = extract_kv_token(header, "pkg=")
+        let key = ""
+        for bi in 1..block.len {
+            let bt = block[bi].trim()
+            if bt.starts_with("key=") {
+                let bbs: [u8] = bt
+                key = slice_str(bbs, 4, bbs.len).trim()
+                break
+            }
+        }
+        if key.is_empty() {
+            key = extract_kv_token(header, "key=")
+            if key.ends_with(":") {
+                let kbs: [u8] = key
+                key = slice_str(kbs, 0, kbs.len - 1)
+            }
+        }
+        let title = extract_notif_extra(block, "android.title")
+        let body = extract_notif_extra(block, "android.text")
+        if body.is_empty() {
+            body = extract_notif_extra(block, "android.bigText")
+        }
+
+        let dup = false
+        for e in entries {
+            if !key.is_empty() {
+                if e.key == key { dup = true; break }
+            } else if e.package_name == package_name && e.title == title && e.text == body {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            entries.push(NotificationEntry { key, package_name, title, text: body })
+        }
+    }
+    entries
+}
+
+priv fn extract_kv_token(line: str, prefix: str) -> str {
+    let pos = try { line.find(prefix)? } catch { NotFound { .. } => return "" }
+    let bs: [u8] = line
+    let start = pos + prefix.len()
+    let i = start
+    while i < bs.len && !is_ascii_ws(bs[i]) && bs[i] != ')' && bs[i] != '}' && bs[i] != ',' {
+        i += 1
+    }
+    slice_str(bs, start, i)
+}
+
+/// Parse 64-bit SurfaceFlinger physical display IDs from `dumpsys SurfaceFlinger --display-id` or `dumpsys display`.
+pub fn parse_surfaceflinger_display_ids(text: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("Display ") {
+            let toks = split_ws(t)
+            if toks.len() >= 2 {
+                let id_tok = toks[1]
+                let bs: [u8] = id_tok
+                let end = bs.len
+                while end > 0 && !is_ascii_digit(bs[end - 1]) { end -= 1 }
+                if end > 0 {
+                    let clean = slice_str(bs, 0, end)
+                    let all_digits = true
+                    let cbs: [u8] = clean
+                    for b in cbs {
+                        if !is_ascii_digit(b) { all_digits = false; break }
+                    }
+                    if all_digits {
+                        push_unique_str(mut ids, clean)
+                    }
+                }
+            }
+        }
+        if t.contains("local:") {
+            let pos = try { t.find("local:")? } catch { NotFound { .. } => 0 }
+            let bs: [u8] = t
+            let start = pos + 6
+            let i = start
+            while i < bs.len && is_ascii_digit(bs[i]) { i += 1 }
+            if i > start {
+                push_unique_str(mut ids, slice_str(bs, start, i))
+            }
+        }
+    }
+    ids
+}

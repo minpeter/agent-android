@@ -1,0 +1,732 @@
+/// Core JSON-RPC 2.0 protocol types, error codes, typed identifiers, and borrowed views.
+///
+/// Transport-independent (no framing, no I/O, `caps: []`, zero `unsafe`). Designed for both
+/// zero-allocation borrowed hot paths (`RequestView`, `ResponseView`, `IdView`) and ergonomic
+/// owned envelopes (`Request`, `Notification`, `Response`, `Message`), reusable by `compiler/lsp`
+/// and general JSON-RPC 2.0 servers and clients.
+namespace jsonrpc
+
+/// Required JSON-RPC 2.0 protocol version string.
+pub const VERSION: str = "2.0";
+
+/// Standard JSON-RPC 2.0 error codes (Section 5.1).
+pub const ERR_PARSE_ERROR: i32 = -32700i32;
+pub const ERR_INVALID_REQUEST: i32 = -32600i32;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601i32;
+pub const ERR_INVALID_PARAMS: i32 = -32602i32;
+pub const ERR_INTERNAL_ERROR: i32 = -32603i32;
+
+/// Inclusive bounds of implementation-defined server error codes (Section 5.1).
+pub const ERR_SERVER_ERROR_MIN: i32 = -32099i32;
+pub const ERR_SERVER_ERROR_MAX: i32 = -32000i32;
+
+/// Default maximum serialized payload size accepted by decoders (16 MiB).
+pub const DEFAULT_MAX_PAYLOAD_BYTES: u64 = 16_777_216u64;
+
+/// Default maximum number of elements accepted in a single JSON-RPC 2.0 batch.
+pub const DEFAULT_MAX_BATCH_LEN: u64 = 1_024u64;
+
+/// Default maximum number of simultaneous in-flight requests tracked by `Client`.
+pub const DEFAULT_MAX_PENDING: u64 = 4_096u64;
+
+/// Per-call decode and validation limits for JSON-RPC 2.0 payloads.
+@derive(Copy, std.Eq, std.Show)
+pub struct Options {
+    pub max_payload_bytes: u64 = DEFAULT_MAX_PAYLOAD_BYTES,
+    pub max_batch_len: u64 = DEFAULT_MAX_BATCH_LEN,
+}
+
+/// Returns the default `Options` (`16 MiB` max payload, `1024` max batch items).
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// Returns a copy of `o` with `max_payload_bytes` set.
+pub fn Options.with_max_payload_bytes(o: Options, max_payload_bytes: u64) -> Options {
+    Options { max_payload_bytes, ..o }
+}
+
+/// Returns a copy of `o` with `max_batch_len` set.
+pub fn Options.with_max_batch_len(o: Options, max_batch_len: u64) -> Options {
+    Options { max_batch_len, ..o }
+}
+
+/// Typed JSON-RPC 2.0 request/response identifier: signed 64-bit integer, UTF-8 string, or `null`.
+///
+/// Preserves the wire distinction between integer `1` (`Id.Int`) and string `"1"` (`Id.Str`),
+/// and lets envelopes distinguish an omitted `"id"` member (`Option.None`, notification) from an
+/// explicit `"id": null` (`Option.Some(Id.Null)`).
+@derive(std.Eq, std.Hash, std.Show)
+pub enum Id {
+    Int { value: i64 },
+    Str { value: str },
+    Null,
+}
+
+/// Constructs an integer `Id`.
+@inline
+pub fn Id.int(value: i64) -> Id {
+    Id.Int { value }
+}
+
+/// Constructs a string `Id`.
+@inline
+pub fn Id.str(move value: str) -> Id {
+    Id.Str { value }
+}
+
+/// Constructs a `null` `Id`.
+@inline
+pub fn Id.null() -> Id {
+    Id.Null
+}
+
+/// Reports whether `id` is `Id.Null`.
+@inline
+pub fn Id.is_null(id: Id) -> bool {
+    id is Id.Null
+}
+
+/// Returns the integer value when `id` is `Id.Int`, or `.None`.
+@inline
+pub fn Id.as_i64(id: Id) -> Option<i64> {
+    match id {
+        Id.Int { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Returns a borrowed byte view of the string value when `id` is `Id.Str`, or `.None`.
+@inline
+pub fn Id.as_str_bytes(id: Id) -> Option<[u8]> from { id } {
+    match id {
+        Id.Str { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// Zero-allocation borrowed view of a JSON-RPC 2.0 identifier inside an input byte slice.
+///
+/// `RawStr` holds the validated unquoted raw JSON string body (which may contain JSON escapes),
+/// allowing zero-copy echoing into outgoing responses without unescaping or copying.
+@derive(Copy, std.Eq)
+pub enum IdView {
+    Int { value: i64 },
+    RawStr { raw: [u8] },
+    Null,
+}
+
+/// Reports whether `v` is `IdView.Null`.
+@inline
+pub fn IdView.is_null(v: IdView) -> bool {
+    v is IdView.Null
+}
+
+/// Converts a borrowed `IdView` into an owned `Id`.
+///
+/// Zero heap allocations for `Int`, `Null`, and unescaped strings up to 23 bytes.
+pub fn IdView.to_id(v: IdView) -> Id fails { Error } {
+    match v {
+        IdView.Int { value } => Id.Int { value },
+        IdView.Null => Id.Null,
+        IdView.RawStr { raw } => {
+            let s: str = try {
+                std.json.key_str(raw)?
+            } catch {
+                std.json.Bad { at, .. } => fail parse_err("invalid string id", at),
+            }
+            Id.Str { value: s }
+        },
+    }
+}
+
+/// Zero-allocation equality check between a borrowed `IdView` and an owned `Id`.
+@inline
+pub fn IdView.eq_id(v: IdView, id: Id) -> bool {
+    match v {
+        IdView.Int { value } => match id {
+            Id.Int { value: iv } => value == iv,
+            _ => false,
+        },
+        IdView.Null => id is Id.Null,
+        IdView.RawStr { raw } => match id {
+            Id.Str { value } => std.json.key_eq(raw, value),
+            _ => false,
+        },
+    }
+}
+
+/// JSON-RPC 2.0 error object (Section 5.1).
+///
+/// `data` holds optional raw JSON text representing any single valid JSON value.
+@derive(std.Eq, std.Show)
+pub struct RpcError {
+    pub code: i32,
+    pub message: str,
+    pub data: Option<str> = .None,
+}
+
+/// Builds an `RpcError` without `data`.
+@inline
+pub fn RpcError.new(code: i32, move message: str) -> RpcError {
+    RpcError { code, message, data: .None }
+}
+
+/// Builds an `RpcError` carrying a validated raw JSON `data` value.
+pub fn RpcError.with_data_raw(code: i32, move message: str, move data_json: str) -> RpcError fails { Error } {
+    validate_json_value_bytes(data_json)?
+    RpcError { code, message, data: .Some(data_json) }
+}
+
+/// Builds an `RpcError` carrying a typed `std.Json` value encoded into `data`.
+pub fn RpcError.with_data<T: std.Json>(code: i32, move message: str, data: T) -> RpcError {
+    RpcError { code, message, data: .Some(std.json.encode<T>(data)) }
+}
+
+/// Standard `-32700` Parse error.
+@inline
+pub fn RpcError.parse_error() -> RpcError {
+    RpcError { code: ERR_PARSE_ERROR, message: "Parse error", data: .None }
+}
+
+/// Standard `-32600` Invalid Request error.
+@inline
+pub fn RpcError.invalid_request() -> RpcError {
+    RpcError { code: ERR_INVALID_REQUEST, message: "Invalid Request", data: .None }
+}
+
+/// Standard `-32600` Invalid Request error with a custom message.
+@inline
+pub fn RpcError.invalid_request_msg(move message: str) -> RpcError {
+    RpcError { code: ERR_INVALID_REQUEST, message, data: .None }
+}
+
+/// Standard `-32601` Method not found error.
+@inline
+pub fn RpcError.method_not_found() -> RpcError {
+    RpcError { code: ERR_METHOD_NOT_FOUND, message: "Method not found", data: .None }
+}
+
+/// Standard `-32601` Method not found error naming `method`.
+pub fn RpcError.method_not_found_name(method: str) -> RpcError {
+    RpcError { code: ERR_METHOD_NOT_FOUND, message: "Method not found: ${method}", data: .None }
+}
+
+/// Standard `-32602` Invalid params error.
+@inline
+pub fn RpcError.invalid_params(move message: str) -> RpcError {
+    RpcError { code: ERR_INVALID_PARAMS, message, data: .None }
+}
+
+/// Standard `-32603` Internal error.
+@inline
+pub fn RpcError.internal_error(move message: str) -> RpcError {
+    RpcError { code: ERR_INTERNAL_ERROR, message, data: .None }
+}
+
+/// Decodes `e.data` as `T`, returning `.None` when `data` is absent.
+pub fn RpcError.decode_data<T: std.Json>(e: RpcError) -> Option<T> fails { std.json.Bad } {
+    match e.data {
+        .None => .None,
+        .Some(raw) => .Some(std.json.decode<T>(raw)?),
+    }
+}
+
+/// Classification of protocol, codec, and client errors returned by `pkg/jsonrpc`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorKind {
+    ParseError,
+    InvalidRequest,
+    InvalidResponse,
+    InvalidMessage,
+    InvalidParams,
+    InvalidData,
+    PayloadTooLarge,
+    BatchEmpty,
+    BatchTooLarge,
+    DuplicateId,
+    UnknownId,
+    PendingLimitExceeded,
+    RemoteError,
+}
+
+/// Protocol, codec, or client error returned via `fails { Error }`.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub code: i32 = 0i32,
+    pub message: str,
+    pub data: Option<str> = .None,
+    pub at: u64 = 0u64,
+}
+
+priv fn parse_err(move message: str, at: u64) -> Error {
+    Error { kind: .ParseError, code: ERR_PARSE_ERROR, message, data: .None, at }
+}
+
+priv fn invalid_req_err(move message: str, at: u64) -> Error {
+    Error { kind: .InvalidRequest, code: ERR_INVALID_REQUEST, message, data: .None, at }
+}
+
+priv fn invalid_resp_err(move message: str, at: u64) -> Error {
+    Error { kind: .InvalidResponse, code: ERR_INVALID_REQUEST, message, data: .None, at }
+}
+
+priv fn invalid_msg_err(move message: str, at: u64) -> Error {
+    Error { kind: .InvalidMessage, code: ERR_INVALID_REQUEST, message, data: .None, at }
+}
+
+/// Converts a remote `RpcError` into a client-side `Error` (`ErrorKind.RemoteError`).
+pub fn Error.from_rpc_error(move e: RpcError) -> Error {
+    Error {
+        kind: .RemoteError,
+        code: e.code,
+        message: e.message,
+        data: e.data,
+        at: 0u64,
+    }
+}
+
+/// Owned JSON-RPC 2.0 Request object (always carries an `id`, including `Id.Null`).
+@derive(std.Eq, std.Show)
+pub struct Request {
+    pub id: Id,
+    pub method: str,
+    /// Raw JSON text of `params` (must be a JSON array or object when `.Some`).
+    pub params: Option<str> = .None,
+}
+
+/// Builds a `Request` without parameters.
+@inline
+pub fn Request.new(move id: Id, move method: str) -> Request {
+    Request { id, method, params: .None }
+}
+
+/// Builds a `Request` with typed parameters encoded via `std.Json`.
+///
+/// Fails with `ErrorKind.InvalidParams` if `params` does not encode as a JSON array or object.
+pub fn Request.with_params<P: std.Json>(move id: Id, move method: str, params: P) -> Request fails { Error } {
+    let raw: str = std.json.encode<P>(params)
+    validate_params_bytes(raw)?
+    Request { id, method, params: .Some(raw) }
+}
+
+/// Builds a `Request` with pre-encoded raw JSON `params` (validated as a JSON array or object).
+pub fn Request.with_params_raw(move id: Id, move method: str, move params_json: str) -> Request fails { Error } {
+    validate_params_bytes(params_json)?
+    Request { id, method, params: .Some(params_json) }
+}
+
+/// Decodes `r.params` as `P`, failing with `-32602` (`ERR_INVALID_PARAMS`) if missing or invalid.
+pub fn Request.decode_params<P: std.Json>(r: Request) -> P fails { RpcError } {
+    match r.params {
+        .None => fail RpcError.invalid_params("missing params"),
+        .Some(raw) => try {
+            std.json.decode<P>(raw)?
+        } catch {
+            std.json.Bad { .. } => fail RpcError.invalid_params("invalid params"),
+        },
+    }
+}
+
+/// Owned JSON-RPC 2.0 Notification object (no `id` member; server must not reply).
+@derive(std.Eq, std.Show)
+pub struct Notification {
+    pub method: str,
+    /// Raw JSON text of `params` (must be a JSON array or object when `.Some`).
+    pub params: Option<str> = .None,
+}
+
+/// Builds a `Notification` without parameters.
+@inline
+pub fn Notification.new(move method: str) -> Notification {
+    Notification { method, params: .None }
+}
+
+/// Builds a `Notification` with typed parameters encoded via `std.Json`.
+pub fn Notification.with_params<P: std.Json>(move method: str, params: P) -> Notification fails { Error } {
+    let raw: str = std.json.encode<P>(params)
+    validate_params_bytes(raw)?
+    Notification { method, params: .Some(raw) }
+}
+
+/// Builds a `Notification` with pre-encoded raw JSON `params` (validated as a JSON array or object).
+pub fn Notification.with_params_raw(move method: str, move params_json: str) -> Notification fails { Error } {
+    validate_params_bytes(params_json)?
+    Notification { method, params: .Some(params_json) }
+}
+
+/// Decodes `n.params` as `P`, failing with `-32602` (`ERR_INVALID_PARAMS`) if missing or invalid.
+pub fn Notification.decode_params<P: std.Json>(n: Notification) -> P fails { RpcError } {
+    match n.params {
+        .None => fail RpcError.invalid_params("missing params"),
+        .Some(raw) => try {
+            std.json.decode<P>(raw)?
+        } catch {
+            std.json.Bad { .. } => fail RpcError.invalid_params("invalid params"),
+        },
+    }
+}
+
+/// Outcome carried by a JSON-RPC 2.0 Response: mutually exclusive `result` or `error`.
+@derive(std.Eq, std.Show)
+pub enum Outcome {
+    Result { raw: str },
+    Error { error: RpcError },
+}
+
+/// Owned JSON-RPC 2.0 Response object (`id` plus either `result` or `error`, never both).
+@derive(std.Eq, std.Show)
+pub struct Response {
+    pub id: Id,
+    pub outcome: Outcome,
+}
+
+/// Builds a successful `Response` carrying pre-encoded raw JSON `result_json`.
+pub fn Response.ok_raw(move id: Id, move result_json: str) -> Response fails { Error } {
+    validate_json_value_bytes(result_json)?
+    Response { id, outcome: Outcome.Result { raw: result_json } }
+}
+
+/// Builds a successful `Response` whose `result` is JSON `null`.
+@inline
+pub fn Response.ok_null(move id: Id) -> Response {
+    Response { id, outcome: Outcome.Result { raw: "null" } }
+}
+
+/// Builds a successful `Response` by encoding `value` with `std.Json`.
+pub fn Response.ok<T: std.Json>(move id: Id, value: T) -> Response {
+    Response { id, outcome: Outcome.Result { raw: std.json.encode<T>(value) } }
+}
+
+/// Builds an error `Response` carrying `error`.
+@inline
+pub fn Response.err(move id: Id, move error: RpcError) -> Response {
+    Response { id, outcome: Outcome.Error { error } }
+}
+
+/// Reports whether `r` holds a success `result`.
+@inline
+pub fn Response.is_ok(r: Response) -> bool {
+    r.outcome is Outcome.Result { .. }
+}
+
+/// Reports whether `r` holds an `error`.
+@inline
+pub fn Response.is_err(r: Response) -> bool {
+    r.outcome is Outcome.Error { .. }
+}
+
+/// Decodes a successful `Response`'s `result` as `T`.
+///
+/// Fails with `ErrorKind.RemoteError` when `r` is an error response, or `ErrorKind.InvalidResponse`
+/// when `result` cannot be decoded as `T`.
+pub fn Response.decode_result<T: std.Json>(r: Response) -> T fails { Error } {
+    match r.outcome {
+        Outcome.Result { raw } => try {
+            std.json.decode<T>(raw)?
+        } catch {
+            std.json.Bad { at, .. } => fail invalid_resp_err("failed to decode response result", at),
+        },
+        Outcome.Error { error } => fail Error.from_rpc_error(error.clone()),
+    }
+}
+
+/// Returns a cloned `RpcError` when `r` is an error response, or `.None`.
+pub fn Response.error(r: Response) -> Option<RpcError> {
+    match r.outcome {
+        Outcome.Error { error } => .Some(error.clone()),
+        Outcome.Result { .. } => .None,
+    }
+}
+
+/// Unified bidirectional JSON-RPC 2.0 message (for peers such as LSP servers/clients).
+@derive(std.Eq, std.Show)
+pub enum Message {
+    Request { request: Request },
+    Notification { notification: Notification },
+    Response { response: Response },
+}
+
+/// One element of an incoming server payload (single or batch).
+@derive(std.Eq, std.Show)
+pub enum IncomingItem {
+    Request { request: Request },
+    Notification { notification: Notification },
+    Invalid { id: Id, error: RpcError },
+}
+
+/// Owned server-side representation of one decoded JSON-RPC 2.0 payload (single or batch).
+@derive(std.Eq, std.Show)
+pub enum Incoming {
+    Single { item: IncomingItem },
+    Batch { items: Vec<IncomingItem> },
+}
+
+/// Owned client-side representation of one decoded JSON-RPC 2.0 response payload (single or batch).
+@derive(std.Eq, std.Show)
+pub enum ResponsePacket {
+    Single { response: Response },
+    Batch { responses: Vec<Response> },
+}
+
+/// Zero-allocation borrowed view of one incoming JSON-RPC 2.0 request or notification.
+pub struct RequestView {
+    /// `.Some(id)` for a Request; `.None` for a Notification.
+    pub id: Option<IdView>,
+    /// Unquoted raw JSON bytes of `method` (may contain JSON escapes).
+    pub method_raw: [u8],
+    /// Validated raw JSON bytes of `params` (array or object), or empty slice when omitted.
+    pub params_raw: [u8],
+    pub has_params: bool,
+}
+
+/// Reports whether `v` is a Notification (omitted `id`).
+@inline
+pub fn RequestView.is_notification(v: RequestView) -> bool {
+    v.id is .None
+}
+
+/// Zero-allocation method name comparison against `want` (handles JSON string escapes).
+@inline(always)
+pub fn RequestView.method_eq(v: RequestView, want: str) -> bool {
+    std.json.key_eq(v.method_raw, want)
+}
+
+/// Decodes `v.method_raw` into an owned `str` (zero-alloc for plain ASCII <= 23 bytes).
+pub fn RequestView.method_str(v: RequestView) -> str fails { Error } {
+    try {
+        std.json.key_str(v.method_raw)?
+    } catch {
+        std.json.Bad { at, .. } => fail parse_err("invalid string in method", at),
+    }
+}
+
+/// Decodes `v.params_raw` directly as `P` without allocating an intermediate `str`.
+///
+/// Fails with `-32602` (`ERR_INVALID_PARAMS`) when `params` is omitted or fails `std.Json` decode.
+pub fn RequestView.decode_params<P: std.Json>(v: RequestView) -> P fails { RpcError } {
+    if !v.has_params {
+        fail RpcError.invalid_params("missing params")
+    }
+    try {
+        std.json.decode_bytes<P>(v.params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.invalid_params("invalid params"),
+    }
+}
+
+/// Decodes optional `v.params_raw` as `Option<P>`, returning `.None` when omitted.
+pub fn RequestView.decode_opt_params<P: std.Json>(v: RequestView) -> Option<P> fails { RpcError } {
+    if !v.has_params {
+        return .None
+    }
+    let parsed: P = try {
+        std.json.decode_bytes<P>(v.params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail RpcError.invalid_params("invalid params"),
+    }
+    .Some(parsed)
+}
+
+/// Copies UTF-8 bytes into an owned `str` using exact-fit buffer allocation for payloads larger
+/// than Blood's 4096-byte TLS cache ceiling (`std.bytes.to_str` rounds `> 4096` B up to the next
+/// power of two, whereas `Bytes.with_capacity(n)` + `into_str` allocates `n + 8` B).
+@inline
+priv fn owned_utf8_exact(raw: [u8], msg: str) -> str fails { Error } {
+    if raw.len() <= 4_096u64 {
+        return try {
+            std.bytes.to_str(raw)?
+        } catch {
+            std.Malformed { at } => fail parse_err(msg.clone(), at),
+        }
+    }
+    owned_utf8_exact_large(raw, msg)?
+}
+
+@cold
+priv fn owned_utf8_exact_large(raw: [u8], msg: str) -> str fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    buf.push_bytes(raw)
+    try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { at } => fail parse_err(msg.clone(), at),
+    }
+}
+
+/// Converts a borrowed `RequestView` into an owned `IncomingItem` (`Request` or `Notification`).
+pub fn RequestView.to_incoming_item(v: RequestView) -> IncomingItem fails { Error } {
+    let method: str = v.method_str()?
+    let params: Option<str> = if v.has_params {
+        let p: str = owned_utf8_exact(v.params_raw, "invalid UTF-8 in params")?
+        .Some(p)
+    } else {
+        .None
+    }
+    match v.id {
+        .Some(idv) => {
+            let id: Id = idv.to_id()?
+            IncomingItem.Request { request: Request { id, method, params } }
+        },
+        .None => IncomingItem.Notification { notification: Notification { method, params } },
+    }
+}
+
+/// One element yielded by zero-allocation incoming payload parsing.
+pub enum IncomingViewItem {
+    Call { call: RequestView },
+    Invalid { id: IdView, code: i32 },
+}
+
+/// Zero-allocation borrowed view of one decoded JSON-RPC 2.0 Response object.
+pub struct ResponseView {
+    pub id: IdView,
+    pub is_error: bool,
+    pub result_raw: [u8],
+    pub error_code: i32,
+    pub error_message_raw: [u8],
+    pub error_data_raw: [u8],
+    pub has_error_data: bool,
+}
+
+/// Decodes a successful `ResponseView`'s `result_raw` directly into `T` with zero intermediate copy.
+pub fn ResponseView.decode_result<T: std.Json>(v: ResponseView) -> T fails { Error } {
+    if v.is_error {
+        let err: RpcError = v.to_rpc_error()?
+        fail Error.from_rpc_error(move err)
+    }
+    try {
+        std.json.decode_bytes<T>(v.result_raw)?
+    } catch {
+        std.json.Bad { at, .. } => fail invalid_resp_err("failed to decode response result", at),
+    }
+}
+
+/// Materializes the `RpcError` carried by an error `ResponseView`.
+pub fn ResponseView.to_rpc_error(v: ResponseView) -> RpcError fails { Error } {
+    let message: str = try {
+        std.json.key_str(v.error_message_raw)?
+    } catch {
+        std.json.Bad { at, .. } => fail parse_err("invalid string in error.message", at),
+    }
+    let data: Option<str> = if v.has_error_data {
+        let d: str = owned_utf8_exact(v.error_data_raw, "invalid UTF-8 in error.data")?
+        .Some(d)
+    } else {
+        .None
+    }
+    RpcError { code: v.error_code, message, data }
+}
+
+/// Converts a borrowed `ResponseView` into an owned `Response`.
+pub fn ResponseView.to_response(v: ResponseView) -> Response fails { Error } {
+    let id: Id = v.id.to_id()?
+    if v.is_error {
+        let error: RpcError = v.to_rpc_error()?
+        Response { id, outcome: Outcome.Error { error } }
+    } else {
+        let raw: str = owned_utf8_exact(v.result_raw, "invalid UTF-8 in result")?
+        Response { id, outcome: Outcome.Result { raw } }
+    }
+}
+
+impl std.Json for Id {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            Id.Int { value } => std.Json.to_json(value, mut out, mut at),
+            Id.Str { value } => std.json.put_str(mut out, mut at, value),
+            Id.Null => std.json.put(mut out, mut at, "null"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Id fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Id fails { std.json.Bad } {
+        let p: u64 = std.json.skip_ws(bytes, at)
+        if p >= bytes.len() {
+            fail std.json.Bad { at: p, field: .None, expected: "jsonrpc.Id", found: std.json.Token.End }
+        }
+        let b: u8 = bytes[p]
+        if b == '"' {
+            let pull: std.json.Pull = std.json.Pull.with_surrogates(bytes[p..bytes.len()], .Reject)
+            let s: str = try {
+                pull.read_str()?
+            } catch {
+                std.json.Bad { at: off, field, expected, found } => fail std.json.Bad { at: p + off, field, expected, found },
+            }
+            at = p + pull.offset()
+            return Id.Str { value: s }
+        }
+        if b == 'n' {
+            let after: u64 = p
+            let tok: std.json.Token = std.json.lex(bytes, mut after)
+            if tok is std.json.Token.Null {
+                at = after
+                return Id.Null
+            }
+        }
+        if b == '-' || std.text.is_ascii_digit(b) {
+            let cur: u64 = p
+            let n: i64 = std.Json.from_json_at(bytes, mut cur, 0u64)?
+            at = cur
+            return Id.Int { value: n }
+        }
+        let after: u64 = p
+        fail std.json.Bad { at: p, field: .None, expected: "jsonrpc.Id", found: std.json.lex(bytes, mut after) }
+    }
+    fn absent() -> Id fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "jsonrpc.Id", found: std.json.Token.Missing }
+    }
+}
+
+impl std.Json for RpcError {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"code\":")
+        std.Json.to_json(x.code, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"message\":")
+        std.json.put_str(mut out, mut at, x.message)
+        match x.data {
+            .Some(raw) => {
+                std.json.put(mut out, mut at, ",\"data\":")
+                std.json.put_raw_or_null(mut out, mut at, raw)
+            },
+            .None => (),
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RpcError fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RpcError fails { std.json.Bad } {
+        let start: u64 = std.json.skip_ws(bytes, at)
+        let end: u64 = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let sub: [u8] = bytes[start..end]
+        let p: std.json.Pull = std.json.Pull.with_surrogates(sub, .Reject)
+        let sp: ErrorObjectSpan = try {
+            parse_error_object_span_pull(mut p)?
+        } catch {
+            ParseFail { at: off, .. } => fail std.json.Bad { at: start + off, field: .None, expected: "jsonrpc.RpcError", found: std.json.Token.Other },
+        }
+        if !sp.valid {
+            fail std.json.Bad { at: start, field: .None, expected: "jsonrpc.RpcError", found: std.json.Token.Other }
+        }
+        let message: str = std.json.key_str(slice_span(sub, sp.message_span))?
+        let data: Option<str> = if sp.has_data {
+            let d: str = try {
+                owned_utf8_exact(slice_span(sub, sp.data_span), "invalid UTF-8 in error.data")?
+            } catch {
+                Error { .. } => fail std.json.Bad { at: start, field: .Some("data"), expected: "json", found: std.json.Token.Other },
+            }
+            .Some(d)
+        } else {
+            .None
+        }
+        at = end
+        RpcError { code: sp.code, message, data }
+    }
+    fn absent() -> RpcError fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "jsonrpc.RpcError", found: std.json.Token.Missing }
+    }
+}

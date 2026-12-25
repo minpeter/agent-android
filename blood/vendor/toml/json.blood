@@ -1,0 +1,494 @@
+/// Writes a `Value` as RFC 8259 JSON. `encode_json` with `tagged: false` writes compact
+/// JSON: tables keep document order, date-times are their source text, and non-finite floats are
+/// `"nan"`, `"inf"` or `"-inf"`. With `tagged: true`, writes the `toml-test` shape: plain JSON
+/// objects/arrays for containers and `{"type":"<kind>","value":"<text>"}` for every scalar.
+namespace toml;
+
+pub fn encode_json(v: Value, tagged: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_json_into(v, tagged, mut out)
+    out.into_str() ?? ""
+}
+
+/// Append one JSON value without a newline, leaving the caller's prefix intact.
+pub fn encode_json_into(v: Value, tagged: bool, mut out: std.bytes.Bytes) {
+    let est: u64 = json_encoded_len(v, tagged, false)
+    let cap: u64 = est + (est >> 3u64) + 64u64
+    let saved: u64 = out.len()
+    let ok: bool = false
+    let _: u64 = out.write_spare(cap, { mut w: std.bytes.SpareWriter =>
+        ok = json_write_fast(v, tagged, mut w)
+    })
+    if ok { return }
+    out.truncate(saved)
+    let exact: u64 = json_encoded_len(v, tagged, true)
+    let _: u64 = out.write_spare(exact, { mut w: std.bytes.SpareWriter =>
+        ok = json_write_fast(v, tagged, mut w)
+    })
+    if ok { return }
+    out.truncate(saved)
+    let cursor = JsonCursor.new(tagged)
+    let _ = cursor.fill_slow(v, std.u64.MAX, mut out)
+}
+
+/// Resume serialization of the same immutable value after flushing `out`.
+/// Only interrupted containers need stack entries, in innermost-first order.
+pub struct JsonCursor {
+    priv tagged: bool,
+    priv path: Vec<u64> = [],
+}
+
+pub fn JsonCursor.new(tagged: bool) -> JsonCursor { JsonCursor { tagged } }
+
+/// Append complete tokens until the next member would start at or beyond
+/// `threshold` bytes. Returns true when done. Pass a positive threshold and
+/// clear `out` between calls; a single scalar or key may exceed the threshold.
+pub fn JsonCursor.fill(mut c: JsonCursor, v: Value, threshold: u64, mut out: std.bytes.Bytes) -> bool {
+    if threshold == std.u64.MAX && c.path.len() == 0u64 {
+        encode_json_into(v, c.tagged, mut out)
+        return true
+    }
+    let tagged: bool = c.tagged
+    loop {
+        let cur: u64 = out.len()
+        let chunk: u64 = if threshold > cur {
+            let want: u64 = threshold - cur
+            if want < 262144u64 { want + 512u64 } else { 262656u64 }
+        } else {
+            256u64
+        }
+        // status: 0 = finished whole value, 1 = hit threshold, 2 = need more spare
+        let status: u8 = 0u8
+        let need: u64 = 0u64
+        let _: u64 = out.write_spare(chunk, { mut w: std.bytes.SpareWriter =>
+            status = json_cursor_spare(mut c, v, tagged, threshold, mut w, mut need)
+        })
+        if status == 0u8 { return true }
+        if status == 1u8 { return false }
+        // Retry the pending step with exactly the space it reported needing; the first spare
+        // window may simply have been narrowed by earlier tokens in the same call.
+        if need > 0u64 {
+            let _: u64 = out.write_spare(need, { mut w: std.bytes.SpareWriter =>
+                status = json_cursor_spare(mut c, v, tagged, threshold, mut w, mut need)
+            })
+            if status == 0u8 { return true }
+            if status == 1u8 { return false }
+        }
+        // Fallback if a single step still couldn't fit (e.g. heavily escaped huge string).
+        return c.fill_slow(v, threshold, mut out)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn swar_has_json_esc(x: u64) -> bool {
+    let hi: u64 = 0x8080_8080_8080_8080u64
+    let lt32: u64 = (x - 0x2020_2020_2020_2020u64) & (x ^ 0xffff_ffff_ffff_ffffu64) & hi
+    let q: u64 = x ^ 0x2222_2222_2222_2222u64
+    let eq_q: u64 = (q - 0x0101_0101_0101_0101u64) & (q ^ 0xffff_ffff_ffff_ffffu64) & hi
+    let b: u64 = x ^ 0x5c5c_5c5c_5c5c_5c5cu64
+    let eq_b: u64 = (b - 0x0101_0101_0101_0101u64) & (b ^ 0xffff_ffff_ffff_ffffu64) & hi
+    (lt32 | eq_q | eq_b) != 0u64
+}
+
+@inline(always) @overflow(wrap)
+priv fn json_esc_free(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    if n < 8u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let c: u8 = bytes[i]
+            if c < 32u8 || c == '"' || c == '\\' { return false }
+            i += 1u64
+        }
+        return true
+    }
+    if n <= 16u64 {
+        return !swar_has_json_esc(std.bytes.load_u64_le(bytes, 0u64))
+            && !swar_has_json_esc(std.bytes.load_u64_le(bytes, n - 8u64))
+    }
+    if n <= 32u64 {
+        let v0: simd<u8, 16> = std.simd.u8x16.load(bytes, 0u64)
+        let v1: simd<u8, 16> = std.simd.u8x16.load(bytes, n - 16u64)
+        let h0: simd<bool, 16> = (v0 < 32u8) | (v0 == 34u8) | (v0 == 92u8)
+        let h1: simd<bool, 16> = (v1 < 32u8) | (v1 == 34u8) | (v1 == 92u8)
+        return (h0 | h1).bitmask() == 0u32
+    }
+    if n <= 64u64 {
+        let v0: simd<u8, 32> = std.simd.u8x32.load(bytes, 0u64)
+        let v1: simd<u8, 32> = std.simd.u8x32.load(bytes, n - 32u64)
+        let h0: simd<bool, 32> = (v0 < 32u8) | (v0 == 34u8) | (v0 == 92u8)
+        let h1: simd<bool, 32> = (v1 < 32u8) | (v1 == 34u8) | (v1 == 92u8)
+        return (h0 | h1).bitmask() == 0u32
+    }
+    std.json.find_escape(bytes, 0u64) == n
+}
+
+@inline(always) @overflow(wrap)
+priv fn write_json_str_spare(mut w: std.bytes.SpareWriter, bytes: [u8]) -> bool {
+    let n: u64 = bytes.len
+    if n <= 64u64 && json_esc_free(bytes) {
+        if w.remaining() < n + 2u64 { return false }
+        w.push('"')
+        w.push_bytes(bytes)
+        w.push('"')
+        return true
+    }
+    std.json.try_push_str_bytes_spare(mut w, bytes)
+}
+
+@inline(always) @overflow(wrap)
+priv fn write_tagged_str_spare(mut w: std.bytes.SpareWriter, prefix: [u8], val: [u8]) -> bool {
+    if w.remaining() < prefix.len + val.len + 3u64 { return false }
+    w.push_bytes(prefix)
+    if !write_json_str_spare(mut w, val) { return false }
+    if w.remaining() < 1u64 { return false }
+    w.push('}')
+    true
+}
+
+@inline @overflow(wrap)
+priv fn write_scalar_spare(mut w: std.bytes.SpareWriter, v: Value, tagged: bool) -> bool {
+    match v {
+        Value.Str { v: s } => {
+            if tagged { write_tagged_str_spare(mut w, b"{\"type\":\"string\",\"value\":", s) }
+            else { write_json_str_spare(mut w, s) }
+        },
+        Value.Int { v: n } => {
+            let ibuf: [u8; 24] = [0u8; 24]
+            let k: u64 = std.text.write_i64(mut ibuf, 0u64, n)
+            if tagged {
+                if w.remaining() < k + 29u64 { return false }
+                w.push_bytes(b"{\"type\":\"integer\",\"value\":\"")
+                w.push_bytes(ibuf[0u64..k])
+                w.push_bytes(b"\"}")
+                true
+            } else {
+                if w.remaining() < k { return false }
+                w.push_bytes(ibuf[0u64..k])
+                true
+            }
+        },
+        Value.Float { v: x } => match nonfinite_text(x) {
+            .Some(label) => if tagged {
+                write_tagged_str_spare(mut w, b"{\"type\":\"float\",\"value\":", label)
+            } else {
+                if w.remaining() < label.len + 2u64 { return false }
+                w.push_bytes(b"\"")
+                w.push_bytes(label)
+                w.push_bytes(b"\"")
+                true
+            },
+            .None => {
+                let fbuf: str = ""
+                fbuf.push_f64_shortest(x)
+                let fb: [u8] = fbuf
+                if tagged {
+                    if w.remaining() < fb.len + 27u64 { return false }
+                    w.push_bytes(b"{\"type\":\"float\",\"value\":\"")
+                    w.push_bytes(fb)
+                    w.push_bytes(b"\"}")
+                    true
+                } else {
+                    if w.remaining() < fb.len { return false }
+                    w.push_bytes(fb)
+                    true
+                }
+            },
+        },
+        Value.Bool { v: b } => {
+            if tagged {
+                let lit: [u8] = if b { b"{\"type\":\"bool\",\"value\":\"true\"}" } else { b"{\"type\":\"bool\",\"value\":\"false\"}" }
+                if w.remaining() < lit.len { return false }
+                w.push_bytes(lit)
+                true
+            } else if b {
+                if w.remaining() < 4u64 { return false }
+                w.push_bytes(b"true")
+                true
+            } else {
+                if w.remaining() < 5u64 { return false }
+                w.push_bytes(b"false")
+                true
+            }
+        },
+        Value.DateTime { raw, kind } => {
+            if tagged {
+                let prefix: [u8] = match kind {
+                    DateKind.OffsetDateTime => b"{\"type\":\"datetime\",\"value\":",
+                    DateKind.LocalDateTime => b"{\"type\":\"datetime-local\",\"value\":",
+                    DateKind.LocalDate => b"{\"type\":\"date-local\",\"value\":",
+                    DateKind.LocalTime => b"{\"type\":\"time-local\",\"value\":",
+                }
+                write_tagged_str_spare(mut w, prefix, raw)
+            } else {
+                write_json_str_spare(mut w, raw)
+            }
+        },
+        Value.Array { .. } | Value.Table { .. } => true,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn json_val_len(v: Value, tagged: bool, exact: bool) -> u64 {
+    match v {
+        .Str(s) => (if exact { std.json.bytes_encoded_len(s) } else { s.len + 2u64 }) + (if tagged { 28u64 } else { 0u64 }) + (if tagged && exact { 2u64 } else { 0u64 }),
+        .Int { .. } => if tagged { if exact { 52u64 } else { 50u64 } } else if exact { 22u64 } else { 21u64 },
+        .Float { .. } => if tagged { if exact { 58u64 } else { 56u64 } } else if exact { 30u64 } else { 28u64 },
+        .Bool { .. } => if tagged { if exact { 34u64 } else { 33u64 } } else if exact { 6u64 } else { 5u64 },
+        .DateTime { raw, .. } => (if exact { std.json.bytes_encoded_len(raw) } else { raw.len + 2u64 }) + (if tagged { 34u64 } else { 0u64 }) + (if tagged && exact { 2u64 } else { 0u64 }),
+        _ => json_encoded_len(v, tagged, exact),
+    }
+}
+
+@overflow(wrap)
+priv fn json_encoded_len(v: Value, tagged: bool, exact: bool) -> u64 {
+    match v {
+        .Array(items) => {
+            let n: u64 = items.len()
+            let total: u64 = 2u64 + n
+            let i: u64 = 0u64
+            while i < n {
+                total += json_val_len(items[i], tagged, exact)
+                i += 1u64
+            }
+            total
+        },
+        .Table(entries) => {
+            let n: u64 = entries.len()
+            let total: u64 = 2u64 + n * (if exact { 2u64 } else { 4u64 })
+            let i: u64 = 0u64
+            while i < n {
+                let klen: u64 = if exact { std.json.bytes_encoded_len(entries[i].key) } else { entries[i].key.len }
+                total += klen + json_val_len(entries[i].value, tagged, exact)
+                i += 1u64
+            }
+            total
+        },
+        _ => json_val_len(v, tagged, exact),
+    }
+}
+
+@overflow(wrap)
+priv fn json_write_fast(v: Value, tagged: bool, mut w: std.bytes.SpareWriter) -> bool {
+    match v {
+        .Array(items) => {
+            if w.remaining() < 2u64 { return false }
+            w.push('[')
+            let n: u64 = items.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 {
+                    if w.remaining() < 1u64 { return false }
+                    w.push(',')
+                }
+                if !tagged && items[i] is .Str(s) {
+                    if !write_json_str_spare(mut w, s) { return false }
+                } else if !json_write_fast(items[i], tagged, mut w) {
+                    return false
+                }
+                i += 1u64
+            }
+            if w.remaining() < 1u64 { return false }
+            w.push(']')
+            true
+        },
+        .Table(entries) => {
+            if w.remaining() < 2u64 { return false }
+            w.push('{')
+            let n: u64 = entries.len()
+            let i: u64 = 0u64
+            while i < n {
+                let kb: [u8] = entries[i].key
+                if kb.len <= 64u64 && json_esc_free(kb) {
+                    if w.remaining() < kb.len + 4u64 { return false }
+                    if i > 0u64 { w.push(',') }; w.push('"'); w.push_bytes(kb); w.push('"'); w.push(':')
+                } else {
+                    if (i > 0u64 && (w.remaining() < 1u64 || { w.push(','); false })) || !std.json.try_push_str_bytes_spare(mut w, kb) || w.remaining() < 1u64 { return false }
+                    w.push(':')
+                }
+                match entries[i].value {
+                    .Str(s) => if !tagged { if !write_json_str_spare(mut w, s) { return false } } else if !write_tagged_str_spare(mut w, TAG_STR_PFX, s) { return false },
+                    .Array { .. } | .Table { .. } => if !json_write_fast(entries[i].value, tagged, mut w) { return false },
+                    _ => if !write_scalar_spare(mut w, entries[i].value, tagged) { return false },
+                }
+                i += 1u64
+            }
+            if w.remaining() < 1u64 { return false }
+            w.push('}')
+            true
+        },
+        _ => write_scalar_spare(mut w, v, tagged),
+    }
+}
+
+
+priv fn json_str_need(s: [u8]) -> u64 {
+    if json_esc_free(s) { s.len + 2u64 } else { std.json.bytes_encoded_len(s) }
+}
+
+priv fn json_scalar_need(v: Value, tagged: bool) -> u64 {
+    match v {
+        .Str(s) => json_str_need(s) + (if tagged { 28u64 } else { 0u64 }),
+        .Int { .. } => if tagged { 52u64 } else { 22u64 },
+        .Float { .. } => if tagged { 58u64 } else { 30u64 },
+        .Bool { .. } => if tagged { 34u64 } else { 6u64 },
+        .DateTime { raw, .. } => json_str_need(raw) + (if tagged { 36u64 } else { 0u64 }),
+        .Array { .. } | .Table { .. } => 0u64,
+    }
+}
+
+/// Returns: 0 = done, 1 = paused at threshold, 2 = paused because `w.remaining()` was too small.
+@overflow(wrap)
+priv fn json_cursor_spare(
+    mut c: JsonCursor,
+    v: Value,
+    tagged: bool,
+    threshold: u64,
+    mut w: std.bytes.SpareWriter,
+    mut need: u64,
+) -> u8 {
+    match v {
+        .Array(items) => {
+            let start: u64 = if c.path.len() > 0u64 {
+                c.path.pop() ?? 0u64
+            } else {
+                if w.remaining() < 1u64 { need = 64u64; return 2u8 }
+                w.push('[')
+                0u64
+            }
+            let n: u64 = items.len()
+            let i: u64 = start
+            while i < n {
+                if c.path.len() == 0u64 && i > 0u64 {
+                    // Check room for comma + first token (at least 1 byte for container, full need for scalar).
+                    let sn: u64 = json_scalar_need(items[i], tagged)
+                    let req: u64 = 1u64 + (if sn > 0u64 { sn } else { 1u64 })
+                    if w.remaining() < req { need = req; c.path.push(i); return 2u8 }
+                    w.push(',')
+                }
+                let rc: u8 = json_cursor_spare(mut c, items[i], tagged, threshold, mut w, mut need)
+                if rc != 0u8 {
+                    c.path.push(i)
+                    return rc
+                }
+                if w.total_len() >= threshold {
+                    c.path.push(i + 1u64)
+                    return 1u8
+                }
+                i += 1u64
+            }
+            if w.remaining() < 1u64 { need = 1u64; c.path.push(n); return 2u8 }
+            w.push(']')
+            0u8
+        },
+        .Table(entries) => {
+            let start: u64 = if c.path.len() > 0u64 {
+                c.path.pop() ?? 0u64
+            } else {
+                if w.remaining() < 1u64 { need = 64u64; return 2u8 }
+                w.push('{')
+                0u64
+            }
+            let n: u64 = entries.len()
+            let i: u64 = start
+            while i < n {
+                if c.path.len() == 0u64 {
+                    let kbytes: [u8] = entries[i].key
+                    let kn: u64 = json_str_need(kbytes)
+                    let sn: u64 = json_scalar_need(entries[i].value, tagged)
+                    let req: u64 = kn + 2u64 + (if sn > 0u64 { sn } else { 1u64 })
+                    if w.remaining() < req { need = req; c.path.push(i); return 2u8 }
+                    if i > 0u64 { w.push(',') }
+                    let key_ok: bool = write_json_str_spare(mut w, kbytes)
+                    assert key_ok
+                    w.push(':')
+                }
+                let rc: u8 = json_cursor_spare(mut c, entries[i].value, tagged, threshold, mut w, mut need)
+                if rc != 0u8 {
+                    c.path.push(i)
+                    return rc
+                }
+                if w.total_len() >= threshold {
+                    c.path.push(i + 1u64)
+                    return 1u8
+                }
+                i += 1u64
+            }
+            if w.remaining() < 1u64 { need = 1u64; c.path.push(n); return 2u8 }
+            w.push('}')
+            0u8
+        },
+        _ => {
+            let req: u64 = json_scalar_need(v, tagged)
+            if w.remaining() < req { need = req; return 2u8 }
+            let val_ok: bool = write_scalar_spare(mut w, v, tagged)
+            assert val_ok
+            0u8
+        },
+    }
+}
+
+@cold
+priv fn JsonCursor.fill_slow(mut c: JsonCursor, v: Value, threshold: u64, mut out: std.bytes.Bytes) -> bool {
+    match v {
+        .Array(items) => {
+            let start: u64 = c.path.pop() ?? { out.push_byte('['); 0u64 }
+            for i in start..items.len() {
+                if c.path.len() == 0 && i > 0 { out.push_byte(',') }
+                if !json_child_slow(mut c, items[i], i, threshold, mut out) { return false }
+            }
+            out.push_byte(']')
+        },
+        .Table(entries) => {
+            let start: u64 = c.path.pop() ?? { out.push_byte('{'); 0u64 }
+            for i in start..entries.len() {
+                if c.path.len() == 0 {
+                    if i > 0 { out.push_byte(',') }
+                    write_json_str(mut out, entries[i].key)
+                    out.push_byte(':')
+                }
+                if !json_child_slow(mut c, entries[i].value, i, threshold, mut out) { return false }
+            }
+            out.push_byte('}')
+        },
+        _ => write_scalar(mut out, v, c.tagged),
+    }
+    true
+}
+
+/// An interrupted child has already emitted its key. Revisit it without
+/// repeating the separator; otherwise resume at the following member.
+@inline
+priv fn json_child_slow(mut c: JsonCursor, v: Value, i: u64, threshold: u64, mut out: std.bytes.Bytes) -> bool {
+    if !c.fill_slow(v, threshold, mut out) {
+        c.path.push(i)
+        return false
+    }
+    if out.len() >= threshold {
+        c.path.push(i + 1)
+        return false
+    }
+    true
+}
+
+/// Writes a scalar `Value` in plain or `toml-test` tagged JSON (no-op on containers).
+pub fn write_scalar(mut out: std.bytes.Bytes, v: Value, tagged: bool) {
+    let need: u64 = json_scalar_need(v, tagged)
+    if need == 0u64 { return }
+    let _: u64 = out.write_spare(need, { mut w: std.bytes.SpareWriter =>
+        let _ = write_scalar_spare(mut w, v, tagged)
+    })
+}
+
+@inline
+priv fn nonfinite_text(x: f64) -> Option<str> {
+    if x != x { .Some("nan") }
+    else if x == 1.0 / 0.0 { .Some("inf") }
+    else if x == -1.0 / 0.0 { .Some("-inf") }
+    else { .None }
+}
+
+/// Quote a TOML string as JSON using the standard library's SIMD escaper.
+pub fn write_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}

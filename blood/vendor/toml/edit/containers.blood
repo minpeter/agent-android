@@ -1,0 +1,686 @@
+/// Line-span helpers and CST array/inline-table element insertion, update, and deletion.
+namespace toml;
+
+/// Start of the line containing byte offset `pos`.
+priv fn line_start_of(src: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    let lo: u64 = if i > 16u64 { i - 16u64 } else { 0u64 }
+    while i > lo {
+        if src[i - 1u64] == '\n' { return i }
+        i -= 1u64
+    }
+    if i == 0u64 { return 0u64 }
+    match std.bytes.rfind_byte(src[0u64..i], '\n') {
+        .Some(k) => k + 1u64,
+        .None => 0u64,
+    }
+}
+
+/// End of the line containing byte offset `pos` (including its `\n` or `\r\n`).
+priv fn line_end_of(src: [u8], pos: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = pos
+    if i >= n { return i }
+    let hi: u64 = if n - i > 16u64 { i + 16u64 } else { n }
+    while i < hi {
+        if src[i] == '\n' { return i + 1u64 }
+        i += 1u64
+    }
+    if i >= n { return n }
+    let hit: u64 = std.bytes.find_byte(src, i, n, '\n')
+    if hit < n { hit + 1u64 } else { n }
+}
+
+/// True if `src[from..to]` contains only horizontal spaces/tabs.
+priv const HWS_SET: std.bytes.ByteSet = std.bytes.ByteSet.from_bitmap([0x0000000100000200u64, 0u64, 0u64, 0u64])
+
+priv fn only_hws(src: [u8], from: u64, to: u64) -> bool {
+    if from >= to { return true }
+    let n: u64 = to - from
+    if n >= 24u64 { return HWS_SET.find_first_not(src[from..to], 0u64) is Option.None }
+    for i in from..to {
+        if src[i] != ' ' && src[i] != '\t' { return false }
+    }
+    true
+}
+
+priv fn strip_line_ending(src: [u8], end: u64) -> u64 {
+    if end >= 2 && src[end - 2] == '\r' && src[end - 1] == '\n' { end - 2 }
+    else if end >= 1 && src[end - 1] == '\n' { end - 1 }
+    else { end }
+}
+
+priv fn prev_blank_line_start(src: [u8], end: u64) -> Option<u64> {
+    let ce = strip_line_ending(src, end)
+    let ps = if ce < end { line_start_of(src, ce) } else { end }
+    if ps < end && only_hws(src, ps, ce) { .Some(ps) } else { .None }
+}
+
+/// Check if deleting a line range `[start..end)` leaves a double blank line, and if so expand the
+/// deletion to absorb one redundant blank line without touching comments.
+priv fn expand_blank_around_line(src: [u8], start: u64, end: u64) -> ByteRange {
+    // If the line immediately before `start` is blank AND the line at `end` is also blank,
+    // absorb the blank line at `end` so we don't leave two consecutive blank lines.
+    if start > 0 && end < src.len {
+        let next_end: u64 = line_end_of(src, end)
+        if prev_blank_line_start(src, start) is .Some
+            && end < next_end && only_hws(src, end, strip_line_ending(src, next_end)) {
+            return ByteRange { start, end: next_end }
+        }
+    }
+    ByteRange { start, end }
+}
+
+/// Determine end of an array/inline-table item (including its comma and inline comment on the same line).
+priv fn container_item_line_end(
+    src: [u8],
+    value_end: u64,
+    comma_span: Option<Span>,
+    inline_comment: Option<Span>,
+) -> u64 {
+    let tail: u64 = value_end
+    if comma_span is .Some(sp) && sp.end > tail { tail = sp.end }
+    if inline_comment is .Some(sp) && sp.end > tail { tail = sp.end }
+    line_end_of(src, tail)
+}
+
+/// End of the content of the line containing `pos`, before its `\n` or `\r\n`.
+priv fn line_content_end(src: [u8], pos: u64) -> u64 {
+    let le: u64 = line_end_of(src, pos)
+    if le >= 2 && src[le - 2] == '\r' && src[le - 1] == '\n' {
+        le - 2
+    } else if le >= 1 && src[le - 1] == '\n' {
+        le - 1
+    } else {
+        le
+    }
+}
+
+/// Byte length of the horizontal indentation of the line containing `pos`.
+priv fn line_indent_len(src: [u8], pos: u64) -> u64 {
+    let ls: u64 = line_start_of(src, pos)
+    let i: u64 = ls
+    while i < src.len() && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    i - ls
+}
+
+priv fn max_end(at: u64, sp: Option<Span>) -> u64 {
+    match sp {
+        .Some(s) => if s.end > at { s.end } else { at },
+        .None => at,
+    }
+}
+
+/// Bytes to remove so the run `[from..to)` of a multiline container (an element, or its comma)
+/// disappears cleanly: its whole line(s) when it owns them, otherwise the run plus the horizontal
+/// whitespace it would leave dangling. A run sitting right before the closing delimiter keeps only
+/// the indentation of the line holding the opening delimiter (`close_indent` bytes) in front of it.
+priv fn container_run_range(src: [u8], from: u64, to: u64, close_pos: u64, close_indent: u64) -> ByteRange {
+    let ls: u64 = line_start_of(src, from)
+    let ce: u64 = line_content_end(src, to)
+    let owns_start: bool = only_hws(src, ls, from)
+    if only_hws(src, to, ce) {
+        if owns_start { return ByteRange { start: ls, end: line_end_of(src, to) } }
+        let s: u64 = from
+        while s > ls && (src[s - 1] == ' ' || src[s - 1] == '\t') { s -= 1 }
+        return ByteRange { start: s, end: ce }
+    }
+    let e: u64 = to
+    while e < ce && (src[e] == ' ' || src[e] == '\t') { e += 1 }
+    if owns_start && e == close_pos {
+        let keep: u64 = if from - ls < close_indent { from - ls } else { close_indent }
+        return ByteRange { start: ls + keep, end: e }
+    }
+    ByteRange { start: from, end: e }
+}
+
+/// Spans of one array element or inline-table entry, from its value (or key) to its inline comment.
+priv struct ElemSpans {
+    priv start: u64,
+    priv value_end: u64,
+    priv same_line_pre_comma: Option<Span>,
+    priv pre_comma_comment: bool,
+    priv comma: Option<Span>,
+    priv inline_comment: Option<Span>,
+}
+
+priv fn array_item_spans(item: CstArrayItem) -> ElemSpans {
+    ElemSpans {
+        start: item.value_span.start,
+        value_end: item.value_span.end,
+        same_line_pre_comma: item.same_line_pre_comma,
+        pre_comma_comment: trivia_has_comment(item.pre_comma_trivia.view_of()),
+        comma: item.comma_span,
+        inline_comment: item.inline_comment,
+    }
+}
+
+priv fn inline_entry_spans(entry: CstInlineEntry) -> ElemSpans {
+    ElemSpans {
+        start: entry.key_span.start,
+        value_end: entry.value_span.end,
+        same_line_pre_comma: entry.same_line_pre_comma,
+        pre_comma_comment: trivia_has_comment(entry.pre_comma_trivia.view_of()),
+        comma: entry.comma_span,
+        inline_comment: entry.inline_comment,
+    }
+}
+
+/// Remove element `idx` of `n` from an array or inline table. Multiline containers only ever lose
+/// the element's own bytes (value, its comma and same-line comments): sibling inline comments,
+/// standalone comment lines, and comments between the value and its comma all survive.
+priv fn delete_container_elem(
+    src: [u8],
+    container_span: Span,
+    multiline: bool,
+    n: u64,
+    idx: u64,
+    elem: ElemSpans,
+    prev_comma: Option<Span>,
+    next_start: Option<u64>,
+    has_other_comments: bool,
+) -> std.bytes.Bytes {
+    let value_tail: u64 = max_end(elem.value_end, elem.same_line_pre_comma)
+    let tail: u64 = max_end(max_end(value_tail, elem.comma), elem.inline_comment)
+
+    if !multiline {
+        if n == 1 { return splice_one(src, container_span.start + 1, container_span.end - 1, b"") }
+        if idx + 1 < n {
+            if next_start is .Some(ns) { return splice_one(src, elem.start, ns, b"") }
+            return splice_one(src, elem.start, tail, b"")
+        }
+        // Last element: remove from the previous element's comma through this element.
+        let del_start: u64 = match prev_comma {
+            .Some(sp) => sp.start,
+            .None => elem.start,
+        }
+        return splice_one(src, del_start, tail, b"")
+    }
+
+    let close_pos: u64 = container_span.end - 1
+    let close_indent: u64 = line_indent_len(src, container_span.start)
+    // Comments between the value and its comma belong to the container: drop the value and the
+    // comma as two separate runs so those comment lines survive.
+    if elem.pre_comma_comment {
+        if elem.comma is .Some(csp) {
+            let ranges: Vec<ByteRange> = [
+                container_run_range(src, elem.start, value_tail, close_pos, close_indent),
+                container_run_range(src, csp.start, max_end(csp.end, elem.inline_comment), close_pos, close_indent),
+            ]
+            return delete_ranges(src, move ranges)
+        }
+    }
+    if n == 1 && !has_other_comments {
+        return splice_one(src, container_span.start + 1, close_pos, b"")
+    }
+    // Last element on the same line as the previous comma (`1, 2]`): drop that comma with it.
+    // When the comma owns the start of its line (`  , 2]`), route through `container_run_range`
+    // so the whole line disappears (or a shared closing delimiter aligns to `close_indent`).
+    if n > 1 && idx + 1 == n {
+        if prev_comma is .Some(pc) {
+            if only_hws(src, pc.end, elem.start) {
+                if only_hws(src, line_start_of(src, pc.start), pc.start) {
+                    let r: ByteRange = container_run_range(src, pc.start, tail, close_pos, close_indent)
+                    return splice_one(src, r.start, r.end, b"")
+                }
+                return splice_one(src, pc.start, tail, b"")
+            }
+        }
+    }
+    let r: ByteRange = container_run_range(src, elem.start, tail, close_pos, close_indent)
+    splice_one(src, r.start, r.end, b"")
+}
+
+@derive(Copy)
+priv struct LineSpan {
+    priv start: u64,
+    priv first_non_hws: u64,
+    priv last_non_hws: u64,
+    priv content_end: u64,
+    priv end: u64,
+}
+
+/// Resolve the line span containing `pos`, caching the previous line so left-to-right scans stay
+/// linear even when many inline-table entries share one line.
+priv fn line_span_at(src: [u8], pos: u64, mut cache: LineSpan) -> LineSpan {
+    if cache.end > 0 && pos >= cache.start && pos < cache.end {
+        return cache
+    }
+    let ls: u64 = if cache.end > 0 && pos == cache.end { cache.end } else { line_start_of(src, pos) }
+    let le: u64 = line_end_of(src, pos)
+    let ce: u64 = if le >= 2 && src[le - 2] == '\r' && src[le - 1] == '\n' {
+        le - 2
+    } else if le >= 1 && src[le - 1] == '\n' {
+        le - 1
+    } else {
+        le
+    }
+    let first: u64 = ls
+    while first < ce && (src[first] == ' ' || src[first] == '\t') { first += 1 }
+    let last: u64 = ce
+    while last > first && (src[last - 1] == ' ' || src[last - 1] == '\t') { last -= 1 }
+    cache = LineSpan { start: ls, first_non_hws: first, last_non_hws: last, content_end: ce, end: le }
+    cache
+}
+
+@derive(Copy)
+priv struct RawRun {
+    priv start: u64,
+    priv end: u64,
+    priv keep_after_ws: bool,
+}
+
+/// Append `[start..end)` to `runs`, coalescing adjacent runs separated only by horizontal
+/// whitespace so consecutive deleted siblings on one line clean up as a single run.
+priv fn push_raw_run(src: [u8], mut runs: Vec<RawRun>, start: u64, end: u64, keep_after_ws: bool) {
+    if start >= end { return }
+    let count: u64 = runs.len()
+    if count > 0 {
+        let last: u64 = count - 1
+        let prev: RawRun = runs[last]
+        if start >= prev.end && only_hws(src, prev.end, start) {
+            if end > prev.end {
+                runs[last].end = end
+            }
+            return
+        }
+    }
+    runs.push(RawRun { start, end, keep_after_ws })
+}
+
+/// Expand a coalesced deleted run using cached `LineSpan`s for its endpoints.
+priv fn container_run_range_at(
+    src: [u8],
+    from: u64,
+    to: u64,
+    keep_after_ws: bool,
+    start_line: LineSpan,
+    end_line: LineSpan,
+    close_pos: u64,
+    close_indent: u64,
+) -> ByteRange {
+    let ls: u64 = start_line.start
+    let ce: u64 = end_line.content_end
+    let owns_start: bool = from <= start_line.first_non_hws
+    if keep_after_ws && !owns_start {
+        return ByteRange { start: from, end: to }
+    }
+    if to >= end_line.last_non_hws {
+        if owns_start { return ByteRange { start: ls, end: end_line.end } }
+        let s: u64 = from
+        while s > ls && (src[s - 1] == ' ' || src[s - 1] == '\t') { s -= 1 }
+        return ByteRange { start: s, end: ce }
+    }
+    let e: u64 = to
+    while e < ce && (src[e] == ' ' || src[e] == '\t') { e += 1 }
+    if owns_start && e == close_pos {
+        let keep: u64 = if from - ls < close_indent { from - ls } else { close_indent }
+        return ByteRange { start: ls + keep, end: e }
+    }
+    ByteRange { start: from, end: e }
+}
+
+/// Largest entry index in `0..n` absent from strictly increasing `match_idxs`.
+priv fn last_kept_index(n: u64, match_idxs: [u64]) -> Option<u64> {
+    let k: u64 = match_idxs.len()
+    if k >= n { return .None }
+    let j: u64 = n - 1
+    let mi: u64 = k
+    while mi > 0 && match_idxs[mi - 1] == j {
+        mi -= 1
+        j -= 1
+    }
+    .Some(j)
+}
+
+/// Remove every entry listed in strictly increasing `match_idxs` from `tbl` in one splice,
+/// preserving unrelated entries, whitespace, line endings, and standalone or pre-comma comments.
+priv fn delete_inline_entries(
+    src: [u8],
+    tbl: CstInlineTable,
+    match_idxs: [u64],
+) -> std.bytes.Bytes {
+    let n: u64 = tbl.entries.len()
+    let k: u64 = match_idxs.len()
+    if tbl.span.end == 0 || tbl.span.end > src.len || tbl.span.start >= tbl.span.end - 1 || k == 0 {
+        return delete_ranges(src, [])
+    }
+    for mi in 0..k {
+        if match_idxs[mi] >= n { return delete_ranges(src, []) }
+    }
+    let close_pos: u64 = tbl.span.end - 1
+    let last_kept: Option<u64> = last_kept_index(n, match_idxs)
+
+    if !tbl.multiline {
+        let .Some(lk) = last_kept else {
+            return splice_one(src, tbl.span.start + 1, close_pos, b"")
+        }
+        let ranges: Vec<ByteRange> = Vec.with_capacity(k)
+        for mi in 0..k {
+            let idx: u64 = match_idxs[mi]
+            if idx < lk {
+                ranges.push(ByteRange {
+                    start: tbl.entries[idx].key_span.start,
+                    end: tbl.entries[idx + 1].key_span.start,
+                })
+            }
+        }
+        if lk + 1 < n {
+            let del_start: u64 = match tbl.entries[lk].comma_span {
+                .Some(sp) => sp.start,
+                .None => tbl.entries[lk + 1].key_span.start,
+            }
+            let last_elem: ElemSpans = inline_entry_spans(tbl.entries[n - 1])
+            let last_tail: u64 = max_end(
+                max_end(max_end(last_elem.value_end, last_elem.same_line_pre_comma), last_elem.comma),
+                last_elem.inline_comment,
+            )
+            ranges.push(ByteRange { start: del_start, end: last_tail })
+        }
+        return delete_ranges(src, move ranges)
+    }
+
+    if last_kept is .None {
+        let has_comments: bool = trivia_has_comment(tbl.trailing.view_of())
+        if !has_comments {
+            for i in 0..n {
+                if trivia_has_comment(tbl.entries[i].leading.view_of())
+                    || trivia_has_comment(tbl.entries[i].pre_comma_trivia.view_of())
+                {
+                    has_comments = true
+                    break
+                }
+            }
+        }
+        if !has_comments {
+            return splice_one(src, tbl.span.start + 1, close_pos, b"")
+        }
+    }
+
+    let trailing_prev_idx: Option<u64> = match last_kept {
+        .Some(lk) => if lk + 1 < n { .Some(lk) } else { .None },
+        .None => .None,
+    }
+    let runs: Vec<RawRun> = Vec.with_capacity(k)
+    for mi in 0..k {
+        let idx: u64 = match_idxs[mi]
+        let elem: ElemSpans = inline_entry_spans(tbl.entries[idx])
+        let value_tail: u64 = max_end(elem.value_end, elem.same_line_pre_comma)
+        if elem.pre_comma_comment {
+            if elem.comma is .Some(csp) {
+                push_raw_run(src, mut runs, elem.start, value_tail, false)
+                push_raw_run(src, mut runs, csp.start, max_end(csp.end, elem.inline_comment), false)
+                continue
+            }
+        }
+        if trailing_prev_idx is .Some(lk) && idx == lk + 1 {
+            if tbl.entries[lk].comma_span is .Some(pc) {
+                if only_hws(src, pc.end, elem.start) {
+                    push_raw_run(src, mut runs, pc.start, pc.end, true)
+                }
+            }
+        }
+        let tail: u64 = max_end(max_end(value_tail, elem.comma), elem.inline_comment)
+        push_raw_run(src, mut runs, elem.start, tail, false)
+    }
+
+    let close_indent: u64 = line_indent_len(src, tbl.span.start)
+    let cache = LineSpan { start: 0, first_non_hws: 0, last_non_hws: 0, content_end: 0, end: 0 }
+    let ranges: Vec<ByteRange> = Vec.with_capacity(runs.len())
+    for ri in 0..runs.len() {
+        let run: RawRun = runs[ri]
+        let start_line: LineSpan = line_span_at(src, run.start, mut cache)
+        let end_line: LineSpan = line_span_at(src, run.end, mut cache)
+        ranges.push(container_run_range_at(
+            src, run.start, run.end, run.keep_after_ws, start_line, end_line, close_pos, close_indent,
+        ))
+    }
+    delete_ranges(src, move ranges)
+}
+
+// ── Recursive value-level SET and DEL (arrays & inline tables) ──────────────────────────────
+
+priv fn collect_key_names(segs: [PathSeg], path: str) -> Vec<str> fails { EditError } {
+    let names: Vec<str> = Vec.with_capacity(segs.len)
+    for seg in segs {
+        match seg {
+            .Key(name) => names.push(name.clone()),
+            .Index(idx) => fail EditError.Conflict {
+                path: path.clone(),
+                msg: "cannot create array element [$idx] under non-existent container",
+            },
+        }
+    }
+    names
+}
+
+priv fn insert_into_inline_table(
+    src: [u8],
+    tbl: CstInlineTable,
+    rem: [PathSeg],
+    val_bytes: [u8],
+    crlf: bool,
+    path: str,
+) -> std.bytes.Bytes fails { EditError } {
+    let names: Vec<str> = collect_key_names(rem, path)?
+    let kv = std.bytes.Bytes.with_capacity(val_bytes.len + 32)
+    write_toml_key_path(mut kv, names.view_of())
+    kv.push_str(" = ")
+    kv.push_bytes(val_bytes)
+    let eol: [u8] = eol_bytes(crlf)
+
+    if tbl.entries.len() == 0 {
+        if !tbl.multiline {
+            let repl = std.bytes.Bytes.with_capacity(kv.len() + 2)
+            repl.push_byte(' ')
+            repl.push_bytes(kv.view_of())
+            repl.push_byte(' ')
+            return splice_one(src, tbl.span.start + 1, tbl.span.end - 1, repl.view_of())
+        }
+        // Multiline empty inline table (may contain comments): insert line right before closing '}' line,
+        // indented one level past the line holding `{` (matching the non-empty branch below).
+        let open_ls: u64 = line_start_of(src, tbl.span.start)
+        let open_indent_len: u64 = line_indent_len(src, tbl.span.start)
+        let close_ls: u64 = line_start_of(src, tbl.span.end - 1)
+        let line = std.bytes.Bytes.with_capacity(kv.len() + open_indent_len + 8)
+        if open_indent_len > 0 { line.push_bytes(src[open_ls..open_ls + open_indent_len]) }
+        line.push_str("  ")
+        line.push_bytes(kv.view_of())
+        line.push_byte(',')
+        line.push_bytes(eol)
+        return splice_one(src, close_ls, close_ls, line.view_of())
+    }
+
+    let last_idx: u64 = tbl.entries.len() - 1
+    let last_val_end: u64 = tbl.entries[last_idx].value_span.end
+    let last_comma: Option<Span> = tbl.entries[last_idx].comma_span
+    let last_inline: Option<Span> = tbl.entries[last_idx].inline_comment
+    if !tbl.multiline {
+        match last_comma {
+            .Some(csp) => {
+                let repl = std.bytes.Bytes.with_capacity(kv.len() + 2)
+                repl.push_byte(' ')
+                repl.push_bytes(kv.view_of())
+                repl.push_byte(',')
+                return splice_one(src, csp.end, csp.end, repl.view_of())
+            },
+            .None => {
+                let repl = std.bytes.Bytes.with_capacity(kv.len() + 2)
+                repl.push_str(", ")
+                repl.push_bytes(kv.view_of())
+                return splice_one(src, last_val_end, last_val_end, repl.view_of())
+            },
+        }
+    }
+    // Multiline TOML 1.1 inline table: match previous entry's indent, add comma if missing.
+    let last_kstart: u64 = tbl.entries[last_idx].key_span.start
+    let last_ls: u64 = line_start_of(src, last_kstart)
+    let open_ls: u64 = line_start_of(src, tbl.span.start)
+    let open_indent_end: u64 = open_ls + line_indent_len(src, tbl.span.start)
+    let indent_end: u64 = last_ls
+    while indent_end < last_kstart && (src[indent_end] == ' ' || src[indent_end] == '\t') { indent_end += 1 }
+    let entry_line = std.bytes.Bytes.with_capacity(kv.len() + 16)
+    if last_ls == open_ls {
+        // The last entry shares the `{` line: indent one level past that line.
+        entry_line.push_bytes(src[open_ls..open_indent_end])
+        entry_line.push_str("  ")
+    } else if indent_end > last_ls {
+        entry_line.push_bytes(src[last_ls..indent_end])
+    } else {
+        entry_line.push_str("  ")
+    }
+    entry_line.push_bytes(kv.view_of())
+    entry_line.push_byte(',')
+
+    let close_brace: u64 = tbl.span.end - 1
+    let insert_at: u64 = container_item_line_end(src, last_val_end, last_comma, last_inline)
+    let out = std.bytes.Bytes.with_capacity(src.len() + entry_line.len() + 16)
+    out.push_bytes(src[0..last_val_end])
+    if last_comma is .None { out.push_byte(',') }
+    if insert_at > close_brace {
+        // `}` shares the last entry's line (`  a = 1 }`): splicing after that line would land
+        // outside the table. Put the new entry on its own line before `}`, and move `}` onto
+        // its own line at the indentation of the line holding `{`.
+        let ws: u64 = close_brace
+        while ws > last_val_end && (src[ws - 1] == ' ' || src[ws - 1] == '\t') { ws -= 1 }
+        out.push_bytes(src[last_val_end..ws])
+        out.push_bytes(eol)
+        out.push_bytes(entry_line.view_of())
+        out.push_bytes(eol)
+        out.push_bytes(src[open_ls..open_indent_end])
+        out.push_bytes(src[close_brace..src.len()])
+        return out
+    }
+    out.push_bytes(src[last_val_end..insert_at])
+    out.push_bytes(entry_line.view_of())
+    out.push_bytes(eol)
+    if insert_at < src.len() { out.push_bytes(src[insert_at..src.len()]) }
+    out
+}
+
+/// How an individual edit op is resolved against the currently parsed CST.
+@derive(Copy)
+priv enum ApplyMode {
+    /// Materialize the splice immediately (single-op, final op with empty batch, or sequential replay).
+    Immediate,
+    /// Defer batch-safe edits while executing structural edits and missing `if_exists` deletes immediately.
+    BatchFresh,
+    /// Defer batch-safe edits; return `.Fallback` for structural edits so the caller flushes pending splices first.
+    Batch,
+}
+
+priv enum ValueSet {
+    Replace { span: Span },
+    Applied { bytes: std.bytes.Bytes },
+    Fallback,
+}
+
+priv fn set_in_value(
+    src: [u8],
+    val: CstValue,
+    rem: [PathSeg],
+    val_bytes: [u8],
+    crlf: bool,
+    path: str,
+    mode: ApplyMode,
+) -> ValueSet fails { EditError } {
+    match val {
+        .Scalar { .. } => fail EditError.Conflict {
+            path: path.clone(),
+            msg: "cannot traverse through scalar value",
+        },
+        .Array(arr) => {
+            let idx: u64 = seg_as_array_index(rem[0], arr.items.len(), path)?
+            if rem.len == 1 {
+                return .Replace(arr.items[idx].value_span)
+            }
+            set_in_value(src, arr.items[idx].value, rem[1..rem.len], val_bytes, crlf, path, mode)?
+        },
+        .InlineTable(tbl) => {
+            if rem[0] is .Index { .. } {
+                fail EditError.Conflict { path: path.clone(), msg: "cannot index inline table as an array" }
+            }
+            for i in 0..tbl.entries.len() {
+                let ek: [KeySegment] = tbl.entries[i].keys.view_of()
+                if ek.len == rem.len && keys_match_prefix(ek, rem) {
+                    return .Replace(tbl.entries[i].value_span)
+                }
+                if ek.len < rem.len && keys_match_prefix(ek, rem) {
+                    return set_in_value(src, tbl.entries[i].value, rem[ek.len..rem.len], val_bytes, crlf, path, mode)?
+                }
+                if rem.len < ek.len && segs_match_key_prefix(rem, ek) {
+                    fail EditError.Conflict {
+                        path: path.clone(),
+                        msg: "cannot overwrite dotted sub-table inside an inline table directly",
+                    }
+                }
+            }
+            if mode is .Batch { return .Fallback }
+            .Applied(insert_into_inline_table(src, tbl, rem, val_bytes, crlf, path)?)
+        },
+    }
+}
+
+priv fn del_in_value(
+    src: [u8],
+    val: CstValue,
+    rem: [PathSeg],
+    path: str,
+) -> Option<std.bytes.Bytes> {
+    match val {
+        .Scalar { .. } => .None,
+        .Array(arr) => {
+            let idx: u64 = try_seg_as_array_index(rem[0], arr.items.len()) ?? return .None
+            if rem.len() == 1 {
+                let n: u64 = arr.items.len()
+                let prev_comma: Option<Span> = if idx > 0 { arr.items[idx - 1].comma_span } else { .None }
+                let next_start: Option<u64> = if idx + 1 < n { .Some(arr.items[idx + 1].value_span.start) } else { .None }
+                let has_comments: bool = trivia_has_comment(arr.trailing.view_of())
+                    || trivia_has_comment(arr.items[idx].leading.view_of())
+                    || trivia_has_comment(arr.items[idx].pre_comma_trivia.view_of())
+                return .Some(delete_container_elem(
+                    src, arr.span, arr.multiline, n, idx,
+                    array_item_spans(arr.items[idx]),
+                    prev_comma,
+                    next_start,
+                    has_comments,
+                ))
+            }
+            del_in_value(src, arr.items[idx].value, rem[1..rem.len()], path)
+        },
+        .InlineTable(tbl) => {
+            if rem[0] is .Index { .. } { return .None }
+            let n: u64 = tbl.entries.len()
+            let match_idxs: Vec<u64> = []
+            for i in 0..n {
+                let ek: [KeySegment] = tbl.entries[i].keys.view_of()
+                if ek.len() == rem.len() && keys_match_prefix(ek, rem) {
+                    let prev_comma: Option<Span> = if i > 0 { tbl.entries[i - 1].comma_span } else { .None }
+                    let next_start: Option<u64> = if i + 1 < n { .Some(tbl.entries[i + 1].key_span.start) } else { .None }
+                    let has_comments: bool = trivia_has_comment(tbl.trailing.view_of())
+                        || trivia_has_comment(tbl.entries[i].leading.view_of())
+                        || trivia_has_comment(tbl.entries[i].pre_comma_trivia.view_of())
+                    return .Some(delete_container_elem(
+                        src, tbl.span, tbl.multiline, n, i,
+                        inline_entry_spans(tbl.entries[i]),
+                        prev_comma,
+                        next_start,
+                        has_comments,
+                    ))
+                }
+                if ek.len() < rem.len() && keys_match_prefix(ek, rem) {
+                    return del_in_value(src, tbl.entries[i].value, rem[ek.len()..rem.len()], path)
+                }
+                if rem.len() < ek.len() && segs_match_key_prefix(rem, ek) {
+                    match_idxs.push(i)
+                }
+            }
+            if match_idxs.len() > 0 {
+                return .Some(delete_inline_entries(src, tbl, match_idxs.view_of()))
+            }
+            .None
+        },
+    }
+}
+
+// ── Section-level INSERT helpers ────────────────────────────────────────────────────────────

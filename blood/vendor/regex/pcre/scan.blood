@@ -1,0 +1,679 @@
+/// Pre-parse pattern scanning (literal newline/CR break offsets, escape/octal/hex decoders,
+/// and `needs_pcre` / `pcre_only_semantics` detection) for `pkg/regex/pcre.blood`.
+namespace regex
+
+/// The first literal `\n` (10) and `\r` (13) a PCRE pattern spells outside negated classes and
+/// `(?x)` whitespace/comments. `\Q...\E` is quoted text, `[...]` nests with set operators, and a
+/// class range (`[\x0b-\x0f]`) names every scalar between its ends. `apps/bgrep` asks this for the
+/// PCRE-only syntax `pkg/regex` refuses to parse, instead of re-reading pattern text itself.
+@derive(Copy)
+pub struct PcreBreaks {
+    pub nl: Option<u64>,
+    pub cr: Option<u64>,
+}
+
+/// The first literal `\n` in a PCRE-only `pattern`: the line searcher refuses one.
+pub fn pcre_literal_nl_at(pattern: str) -> Option<u64> {
+    let breaks: PcreBreaks = pcre_literal_breaks(pattern)
+    breaks.nl
+}
+
+/// The first literal `\r` in a PCRE-only `pattern`: `--crlf` refuses one.
+pub fn pcre_literal_cr_at(pattern: str) -> Option<u64> {
+    let breaks: PcreBreaks = pcre_literal_breaks(pattern)
+    breaks.cr
+}
+
+/// Up to three octal digits starting at `start`, including the leading zero if present.
+priv fn pcre_octal(pat: str, start: u64) -> (u64, u64) {
+    let at = start
+    let v: u64 = 0
+    while at < pat.len && at - start < 3 {
+        let b = pat.byte(at)
+        if b < '0' || b > '7' { break }
+        v = v * 8 + (b - '0').to_u64()
+        at += 1
+    }
+    (at, v)
+}
+
+/// Saved group frame while scanning a PCRE pattern for literal line breaks.
+@derive(Copy)
+priv struct PcreScanFrame {
+    priv x_mode: bool,
+    priv is_branch_reset: bool,
+    priv base_caps: u64,
+    priv max_caps: u64,
+}
+
+/// Scalar and next byte of a backslash sequence. Outside classes, nonzero digits
+/// follow `parse.blood`'s octal-vs-backreference rule against `captures`.
+priv fn pcre_escape_scalar(pat: str, bs: u64, in_class: bool, captures: u64) -> (u64, Option<u32>) {
+    if bs + 1 >= pat.len { return (pat.len, Option.None) }
+    let e: u8 = pat.byte(bs + 1)
+    if e == '0' || (in_class && e >= '1' && e <= '7') {
+        let (next, v) = pcre_octal(pat, bs + 1)
+        return (next, .Some(v.to_u32()))
+    }
+    if e >= '1' && e <= '9' {
+        let k: u64 = bs + 1
+        let n: u64 = 0
+        let over: bool = false
+        while k < pat.len && pat.byte(k) >= '0' && pat.byte(k) <= '9' {
+            let d: u64 = (pat.byte(k) - '0').to_u64()
+            if n > 65535 || n * 10 + d > 65535 { over = true } else { n = n * 10 + d }
+            k += 1
+        }
+        if n < 10 || e >= '8' || (!over && n <= captures) {
+            return (k, Option.None)
+        }
+        let (next, v) = pcre_octal(pat, bs + 1)
+        return (next, .Some(v.to_u32()))
+    }
+    if e == 'r' { return (bs + 2, Option.Some(13u32)) }
+    if e == 'n' { return (bs + 2, Option.Some(10u32)) }
+    if e == 't' { return (bs + 2, Option.Some(9u32)) }
+    if e == 'f' { return (bs + 2, Option.Some(12u32)) }
+    if e == 'v' { return (bs + 2, Option.Some(11u32)) }
+    if e == 'a' { return (bs + 2, Option.Some(7u32)) }
+    if e == 'x' || e == 'u' || e == 'U' {
+        if bs + 2 < pat.len && pat.byte(bs + 2) == '{' {
+            if pcre_braced_hex(pat, bs + 2) is .Some(pair) {
+                let (nxt, v) = pair
+                return (nxt, Option.Some(v))
+            }
+            return (bs + 2, Option.None)
+        }
+        let n: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }
+        if pcre_hex_run(pat, bs + 2, n) is .Some(v) {
+            return (bs + 2 + n, Option.Some(v))
+        }
+        return (bs + 2, Option.None)
+    }
+    if e == 'p' || e == 'P' {
+        if bs + 2 < pat.len && pat.byte(bs + 2) == '{' {
+            let k: u64 = bs + 3
+            while k < pat.len && pat.byte(k) != '}' { k += 1 }
+            return (if k < pat.len { k + 1 } else { pat.len }, Option.None)
+        }
+        return (if bs + 3 <= pat.len { bs + 3 } else { pat.len }, Option.None)
+    }
+    if e >= 128u8 { return (bs + 1 + std.text.scalar_len(e), Option.None) }
+    if !std.text.is_ascii_alpha(e) && !std.text.is_ascii_digit(e) && e != 95u8 {
+        return (bs + 2, Option.Some(e.to_u32()))
+    };
+    (bs + 2, Option.None)
+}
+
+/// The scalar of a braced hex escape (`\x{1F600}`, `\u{5c}`) and the byte after its `}`.
+priv fn pcre_braced_hex(pat: str, brace_at: u64) -> Option<(u64, u32)> {
+    let k: u64 = brace_at + 1
+    let v: u32 = 0u32
+    let saw: bool = false
+    while k < pat.len && pat.byte(k) != '}' {
+        let .Some(hv) = std.enc.hex_nibble(pat.byte(k)) else { return .None }
+        saw = true
+        if v <= 0x10FFFFu32 { v = (v << 4u32) | hv.to_u32() }
+        k += 1
+    }
+    if !saw || k >= pat.len { return .None }
+    .Some((k + 1, v))
+}
+
+/// The scalar of a fixed-width hex escape (`\x41`, `\u005c`, `\U0000005c`).
+priv fn pcre_hex_run(pat: str, start: u64, count: u64) -> Option<u32> {
+    if start + count > pat.len { return .None }
+    let v: u32 = 0u32
+    for i in 0..count {
+        let c: u8 = pat.byte(start + i)
+        let .Some(hv) = std.enc.hex_nibble(c) else { return .None }
+        v = (v << 4u32) | hv.to_u32()
+    }
+    .Some(v)
+}
+
+priv fn pcre_literal_breaks(pat: str) -> PcreBreaks {
+    let nl: Option<u64> = .None
+    let cr: Option<u64> = .None
+    let cls_neg: Vec<bool> = Vec.new()
+    let cls_first: Vec<bool> = Vec.new()
+    let cls_prev: Option<u32> = .None
+    let x_mode: bool = false
+    let x_stack: Vec<PcreScanFrame> = Vec.new()
+    let captures: u64 = 0
+    let i: u64 = 0
+    while i < pat.len {
+        let c: u8 = pat.byte(i)
+        let depth: u64 = cls_neg.len()
+        if depth > 0 {
+            let is_neg: bool = cls_neg[depth - 1]
+            let is_first: bool = cls_first[depth - 1]
+            if c == ']' && !is_first {
+                let _ = try cls_neg.pop()
+                let _ = try cls_first.pop()
+                cls_prev = Option.None
+                i += 1
+                continue
+            }
+            cls_first[depth - 1] = false
+            if c == '[' && i + 1 < pat.len {
+                let nb: u8 = pat.byte(i + 1)
+                if nb == ':' || nb == '.' || nb == '=' {
+                    let j: u64 = i + 2
+                    while j + 1 < pat.len && !(pat.byte(j) == nb && pat.byte(j + 1) == ']') { j += 1 }
+                    if j + 1 < pat.len {
+                        cls_prev = Option.None
+                        i = j + 2
+                        continue
+                    }
+                }
+                // PCRE2 has no nested character classes: an unclaimed `[` inside `[...]` is literal.
+                cls_prev = Option.Some(91u32)
+                i += 1
+                continue
+            }
+            if c == '\\' && i + 1 < pat.len && pat.byte(i + 1) == 'Q' {
+                // Inside `[...]` PCRE quotes metacharacters until `\E`: `[\Q]\E]` is a class
+                // holding one `]`, and `[\Q\r\E]` holds a backslash and an `r`, never a CR.
+                // Empty `\Q\E` emits no item, so `cls_first` and `cls_prev` stay unchanged.
+                let emitted: bool = false
+                i += 2
+                while i < pat.len {
+                    if pat.byte(i) == '\\' && i + 1 < pat.len && pat.byte(i + 1) == 'E' { i += 2; break }
+                    let qb: u8 = pat.byte(i)
+                    let qsc: u32 = if qb >= 128u8 { pat.scalar_at(i) } else { qb.to_u32() }
+                    if !is_neg {
+                        if qb == 10u8 && (nl is .None) { nl = Option.Some(i) }
+                        if qb == 13u8 && (cr is .None) { cr = Option.Some(i) }
+                    }
+                    cls_prev = Option.Some(qsc)
+                    emitted = true
+                    i += if qb >= 128u8 { std.text.scalar_len(qb) } else { 1 }
+                }
+                if !emitted { cls_first[depth - 1] = is_first }
+                continue
+            }
+            if c == '\\' && i + 1 < pat.len && pat.byte(i + 1) == 'E' {
+                // Stray `\E` inside `[...]` is zero-width in `pat_class_gap`.
+                cls_first[depth - 1] = is_first
+                i += 2
+                continue
+            }
+            if c == '-' && (cls_prev is .Some(_)) && i + 1 < pat.len && pat.byte(i + 1) != ']' {
+                let (nxt, hi_opt): (u64, Option<u32>) = if pat.byte(i + 1) == '\\' {
+                    pcre_escape_scalar(pat, i + 1, true, captures)
+                } else if pat.byte(i + 1) >= 128u8 {
+                    (i + 1 + std.text.scalar_len(pat.byte(i + 1)), Option.Some(pat.scalar_at(i + 1)))
+                } else {
+                    (i + 2, Option.Some(pat.byte(i + 1).to_u32()))
+                }
+                if !is_neg {
+                    if cls_prev is .Some(lo) {
+                        if hi_opt is .Some(hi) {
+                            if lo <= 13u32 && 13u32 <= hi && (cr is .None) { cr = Option.Some(i) }
+                            if lo <= 10u32 && 10u32 <= hi && (nl is .None) { nl = Option.Some(i) }
+                        }
+                    }
+                }
+                cls_prev = Option.None
+                i = nxt
+                continue
+            }
+            if c == '\\' {
+                let (nxt, sc_opt): (u64, Option<u32>) = pcre_escape_scalar(pat, i, true, captures)
+                if !is_neg {
+                    if (sc_opt is .Some(10u32)) && (nl is .None) { nl = Option.Some(i) }
+                    if (sc_opt is .Some(13u32)) && (cr is .None) { cr = Option.Some(i) }
+                }
+                cls_prev = sc_opt
+                i = nxt
+                continue
+            }
+            if c == '\n' {
+                if !is_neg && (nl is .None) { nl = Option.Some(i) }
+                cls_prev = Option.Some(10u32)
+                i += 1
+                continue
+            }
+            if c == '\r' {
+                if !is_neg && (cr is .None) { cr = Option.Some(i) }
+                cls_prev = Option.Some(13u32)
+                i += 1
+                continue
+            }
+            if c >= 128u8 {
+                cls_prev = Option.Some(pat.scalar_at(i))
+                i += std.text.scalar_len(c)
+            } else {
+                cls_prev = Option.Some(c.to_u32())
+                i += 1
+            }
+            continue
+        }
+        if x_mode {
+            if c == '#' {
+                let k: u64 = i + 1
+                while k < pat.len && pat.byte(k) != '\n' { k += 1 }
+                i = if k < pat.len { k + 1 } else { pat.len }
+                continue
+            }
+            if c == ' ' || c == '\t' || c == '\n' || c == 11u8 || c == 12u8 || c == '\r' { i += 1; continue }
+        }
+        if c == '\\' {
+            if i + 1 < pat.len && pat.byte(i + 1) == 'Q' {
+                i += 2
+                while i < pat.len {
+                    if pat.byte(i) == '\\' && i + 1 < pat.len && pat.byte(i + 1) == 'E' { i += 2; break }
+                    if pat.byte(i) == '\n' && (nl is .None) { nl = Option.Some(i) }
+                    if pat.byte(i) == '\r' && (cr is .None) { cr = Option.Some(i) }
+                    i += 1
+                }
+                continue
+            }
+            let (nxt, sc_opt): (u64, Option<u32>) = pcre_escape_scalar(pat, i, false, captures)
+            if (sc_opt is .Some(10u32)) && (nl is .None) { nl = Option.Some(i) }
+            if (sc_opt is .Some(13u32)) && (cr is .None) { cr = Option.Some(i) }
+            i = nxt
+            continue
+        }
+        if c == '\n' {
+            if nl is .None { nl = Option.Some(i) }
+            i += 1
+            continue
+        }
+        if c == '\r' {
+            if cr is .None { cr = Option.Some(i) }
+            i += 1
+            continue
+        }
+        if c == '[' {
+            let nxt: u64 = i + 1
+            let nneg: bool = false
+            if nxt < pat.len && pat.byte(nxt) == '^' { nneg = true; nxt += 1 }
+            cls_neg.push(nneg)
+            cls_first.push(true)
+            cls_prev = Option.None
+            i = nxt
+            continue
+        }
+        if c == '(' {
+            if i + 2 < pat.len && pat.byte(i + 1) == '?' && pat.byte(i + 2) == '#' {
+                i += 3
+                while i < pat.len {
+                    let cb: u8 = pat.byte(i)
+                    if cb == '\\' && i + 1 < pat.len { i += 2 }
+                    else if cb == ')' { i += 1; break }
+                    else { i += 1 }
+                }
+                continue
+            }
+            if i + 1 < pat.len && pat.byte(i + 1) == '?' {
+                if i + 2 < pat.len && pat.byte(i + 2) == '|' {
+                    x_stack.push(PcreScanFrame { x_mode, is_branch_reset: true, base_caps: captures, max_caps: captures })
+                    i += 3
+                    continue
+                }
+                if i + 2 < pat.len && pat.byte(i + 2) == '<' {
+                    if i + 3 < pat.len {
+                        let after: u8 = pat.byte(i + 3)
+                        if after != '=' && after != '!' { captures += 1 }
+                    }
+                    x_stack.push(PcreScanFrame { x_mode, is_branch_reset: false, base_caps: 0, max_caps: 0 })
+                    i += 3
+                    continue
+                }
+                if i + 2 < pat.len && pat.byte(i + 2) == 'P' && i + 3 < pat.len {
+                    let pk: u8 = pat.byte(i + 3)
+                    if pk == '<' {
+                        captures += 1
+                        x_stack.push(PcreScanFrame { x_mode, is_branch_reset: false, base_caps: 0, max_caps: 0 })
+                        i += 4
+                        continue
+                    }
+                    if pk == '=' {
+                        let k: u64 = i + 4
+                        while k < pat.len && pat.byte(k) != ')' { k += 1 }
+                        i = if k < pat.len { k + 1 } else { pat.len }
+                        continue
+                    }
+                }
+                let k: u64 = i + 2
+                let next_x: bool = x_mode
+                let neg_f: bool = false
+                let valid_f: bool = true
+                let saw_f: bool = false
+                while k < pat.len {
+                    let fc: u8 = pat.byte(k)
+                    if fc == ':' || fc == ')' { break }
+                    if fc == '-' { neg_f = true; saw_f = true; }
+                    else if fc == 'x' { next_x = !neg_f; saw_f = true; }
+                    else if fc == 'i' || fc == 'm' || fc == 's' || fc == 'U' || fc == 'u' || fc == 'R' { saw_f = true; }
+                    else { valid_f = false; break }
+                    k += 1
+                }
+                if valid_f && saw_f && k < pat.len && pat.byte(k) == ')' {
+                    x_mode = next_x
+                    i = k + 1
+                    continue
+                }
+                if valid_f && saw_f && k < pat.len && pat.byte(k) == ':' {
+                    x_stack.push(PcreScanFrame { x_mode, is_branch_reset: false, base_caps: 0, max_caps: 0 })
+                    x_mode = next_x
+                    i = k + 1
+                    continue
+                }
+                x_stack.push(PcreScanFrame { x_mode, is_branch_reset: false, base_caps: 0, max_caps: 0 })
+                i += 1
+                continue
+            }
+            captures += 1
+            x_stack.push(PcreScanFrame { x_mode, is_branch_reset: false, base_caps: 0, max_caps: 0 })
+            i += 1
+            continue
+        }
+        if c == '|' {
+            let slen: u64 = x_stack.len()
+            if slen > 0 {
+                let top: PcreScanFrame = x_stack[slen - 1]
+                if top.is_branch_reset {
+                    if captures > top.max_caps {
+                        top.max_caps = captures
+                        x_stack[slen - 1] = top
+                    }
+                    captures = top.base_caps
+                }
+            }
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if (try x_stack.pop()) is .Ok(prev) {
+                x_mode = prev.x_mode
+                if prev.is_branch_reset && prev.max_caps > captures {
+                    captures = prev.max_caps
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    PcreBreaks { nl, cr }
+}
+
+priv fn needs_pcre_skip_x(pattern: str, at: u64, x_mode: bool) -> u64 {
+    if !x_mode { return at }
+    let n: u64 = pattern.len
+    let k: u64 = at
+    while k < n {
+        let c: u8 = pattern.byte(k)
+        if c == '#' {
+            while k < n && pattern.byte(k) != '\n' { k += 1 }
+            if k < n { k += 1 }
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8 {
+            k += 1
+        } else {
+            break
+        }
+    }
+    k
+}
+
+/// Whether a possessive quantifier (`*+`, `++`, `?+`, or `{m,n}+`) immediately follows at `at`.
+priv fn needs_pcre_possessive_after(pattern: str, at: u64, x_mode: bool) -> bool {
+    let n: u64 = pattern.len
+    let k0: u64 = needs_pcre_skip_x(pattern, at, x_mode)
+    if k0 >= n { return false }
+    let q: u8 = pattern.byte(k0)
+    if q == '*' || q == '+' || q == '?' {
+        let k1: u64 = needs_pcre_skip_x(pattern, k0 + 1, x_mode)
+        return k1 < n && pattern.byte(k1) == '+'
+    }
+    if q == '{' {
+        let k: u64 = k0 + 1
+        let d0: u64 = k
+        while k < n && pattern.byte(k) >= '0' && pattern.byte(k) <= '9' { k += 1 }
+        if k == d0 { return false }
+        if k < n && pattern.byte(k) == ',' {
+            k += 1
+            while k < n && pattern.byte(k) >= '0' && pattern.byte(k) <= '9' { k += 1 }
+        }
+        if k < n && pattern.byte(k) == '}' {
+            let k1: u64 = needs_pcre_skip_x(pattern, k + 1, x_mode)
+            return k1 < n && pattern.byte(k1) == '+'
+        }
+    }
+    false
+}
+
+/// Whether `pattern` uses PCRE-only syntax: lookahead (`(?=...)`, `(?!...)`), lookbehind
+/// (`(?<=...)`, `(?<!...)`), atomic groups (`(?>...)`), backreferences (`\1`..`\99`, `\g<10>`,
+/// `\g{-1}`, `\g{name}`, `\k<name>`, `\k'name'`, `\k{name}`, `(?P=name)`), `\K`, `\Z`, or group possessive
+/// quantifiers (`(?:ab)++`), ignoring escapes, nested `[...]` character classes, `(?#...)`
+/// comments, and `(?x)` `#` comments.
+pub fn needs_pcre(pattern: str) -> bool {
+    needs_pcre_scan(pattern, false)
+}
+
+/// Whether `pattern` requires `PcreMatcher` when `-P` is explicitly active (either because Rust
+/// `regex-syntax` refuses it or because PCRE2 assigns different semantics, e.g. UCP `[[:...:]]`,
+/// `\v`/`\V`, `\<`/`\>`, `\p{...}`, or `[...]` set operators).
+pub fn pcre_only_semantics(pattern: str) -> bool {
+    needs_pcre_scan(pattern, true)
+}
+
+priv fn pcre_is_rust_brace_quant(text: str, at: u64, x_mode: bool) -> bool {
+    let k: u64 = needs_pcre_skip_x(text, at + 1, x_mode)
+    let d0: u64 = k
+    while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 }
+    if k == d0 { return false }
+    k = needs_pcre_skip_x(text, k, x_mode)
+    if k < text.len && text.byte(k) == ',' {
+        k = needs_pcre_skip_x(text, k + 1, x_mode)
+        while k < text.len && text.byte(k) >= '0' && text.byte(k) <= '9' { k += 1 }
+        k = needs_pcre_skip_x(text, k, x_mode)
+    }
+    k < text.len && text.byte(k) == '}'
+}
+
+priv fn needs_pcre_scan(pattern: str, explicit_pcre: bool) -> bool {
+    let (found, nested) = needs_pcre_scan_mode(pattern, explicit_pcre, false)
+    if found { return true }
+    // `[` nested inside `[...]` is Rust's class syntax, but PCRE2 reads it literally. When the
+    // Rust reading leaves a class open the text is not a Rust regex at all, so re-read it flat and
+    // still see a trailing `\1` such as the one in `([a[])\1`.
+    if !explicit_pcre && nested {
+        let (flat_found, _) = needs_pcre_scan_mode(pattern, explicit_pcre, true)
+        return flat_found
+    }
+    false
+}
+
+/// The scan itself: `flat` reads `[` inside `[...]` as an ordinary member (PCRE2's rule) instead
+/// of opening Rust's nested class, and the second return says whether a nested class was opened
+/// and left unclosed.
+priv fn needs_pcre_scan_mode(pattern: str, explicit_pcre: bool, flat: bool) -> (bool, bool) {
+    let n: u64 = pattern.len
+    let i: u64 = 0
+    let cls_first: Vec<bool> = Vec.new()
+    let x_mode: bool = false
+    let x_stack: Vec<bool> = Vec.new()
+    let saw_nested: bool = false
+    while i < n {
+        let b: u8 = pattern.byte(i)
+        let depth: u64 = cls_first.len()
+        if depth > 0 {
+            let first: bool = cls_first[depth - 1]
+            if b == '\\' && i + 1 < n {
+                let esc: u8 = pattern.byte(i + 1)
+                if esc == 'Q' || esc == 'E' || esc == 'h' || esc == 'H' {
+                    return (true, saw_nested)
+                }
+                if explicit_pcre && (esc == 'v' || esc == 'V' || esc == '<' || esc == '>' || esc == 'p' || esc == 'P' || esc == 'w' || esc == 'W' || (esc >= '0' && esc <= '9')) {
+                    return (true, saw_nested)
+                }
+                i += 2
+                cls_first[depth - 1] = false
+                continue
+            }
+            if b == '[' && i + 1 < n {
+                if explicit_pcre { return (true, saw_nested) }
+                let nb: u8 = pattern.byte(i + 1)
+                if nb == ':' || nb == '.' || nb == '=' {
+                    let j: u64 = i + 2
+                    while j + 1 < n && !(pattern.byte(j) == nb && pattern.byte(j + 1) == ']') {
+                        j += 1
+                    }
+                    if j + 1 < n {
+                        i = j + 2
+                        cls_first[depth - 1] = false
+                        continue
+                    }
+                }
+                cls_first[depth - 1] = false
+                i += 1
+                if flat { continue }
+                saw_nested = true
+                if i < n && pattern.byte(i) == '^' { i += 1 }
+                cls_first.push(true)
+                continue
+            }
+            if explicit_pcre && (b == '&' || b == '-' || b == '~') && i + 1 < n && pattern.byte(i + 1) == b {
+                return (true, saw_nested)
+            }
+            if b == ']' && !first {
+                let _ = try cls_first.pop()
+                i += 1
+                continue
+            }
+            cls_first[depth - 1] = false
+            i += 1
+            continue
+        }
+        if x_mode && b == '#' {
+            i += 1
+            while i < n && pattern.byte(i) != '\n' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if explicit_pcre && b == '$' {
+            // PCRE2's `$` matches before one final newline, unlike Rust's end-of-text anchor.
+            return (true, saw_nested)
+        }
+        if b == '\\' {
+            if i + 1 < n {
+                let nb: u8 = pattern.byte(i + 1)
+                if (nb >= '1' && nb <= '9')
+                    || nb == 'K' || nb == 'Z' || nb == 'Q' || nb == 'E'
+                    || nb == 'h' || nb == 'H' || nb == 'R' || nb == 'X' || nb == 'G'
+                {
+                    return (true, saw_nested)
+                }
+                if explicit_pcre && (nb == 'v' || nb == 'V' || nb == '<' || nb == '>' || nb == 'p' || nb == 'P' || nb == 'w' || nb == 'W' || nb == 'b' || nb == 'B') {
+                    return (true, saw_nested)
+                }
+                if nb == 'k' && i + 2 < n {
+                    let d: u8 = pattern.byte(i + 2)
+                    if d == '<' || d == '\'' || d == '{' { return (true, saw_nested) }
+                }
+                if nb == 'g' && i + 2 < n {
+                    let d: u8 = pattern.byte(i + 2)
+                    if (d >= '0' && d <= '9') || d == '+' || d == '-' || d == '{' || d == '<' || d == '\'' { return (true, saw_nested) }
+                }
+                if explicit_pcre && nb == '0' && i + 2 < n {
+                    let d: u8 = pattern.byte(i + 2)
+                    if d >= '0' && d <= '7' { return (true, saw_nested) }
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == '{' {
+            if explicit_pcre || !pcre_is_rust_brace_quant(pattern, i, x_mode) { return (true, saw_nested) }
+        }
+        if explicit_pcre && (b == '*' || b == '+' || b == '?') {
+            let k1: u64 = needs_pcre_skip_x(pattern, i + 1, x_mode)
+            if k1 < n && pattern.byte(k1) == '+' { return (true, saw_nested) }
+        }
+        if b == '[' {
+            i += 1
+            if i < n && pattern.byte(i) == '^' { i += 1 }
+            cls_first.push(true)
+            continue
+        }
+        if b == '(' {
+            if i + 2 < n && pattern.byte(i + 1) == '?' {
+                let c2: u8 = pattern.byte(i + 2)
+                if c2 == '=' || c2 == '!' || c2 == '>' || c2 == '|' { return (true, saw_nested) }
+                if c2 == '<' && i + 3 < n {
+                    let c3: u8 = pattern.byte(i + 3)
+                    if c3 == '=' || c3 == '!' { return (true, saw_nested) }
+                }
+                if c2 == 'P' && i + 3 < n && pattern.byte(i + 3) == '=' { return (true, saw_nested) }
+                if c2 == '#' {
+                    i += 3
+                    while i < n {
+                        let cb: u8 = pattern.byte(i)
+                        if cb == '\\' && i + 1 < n {
+                            i += 2
+                        } else if cb == ')' {
+                            i += 1
+                            break
+                        } else {
+                            i += 1
+                        }
+                    }
+                    continue
+                }
+                let k: u64 = i + 2
+                let next_x: bool = x_mode
+                let neg_f: bool = false
+                let valid_f: bool = true
+                let saw_f: bool = false
+                while k < n {
+                    let fc: u8 = pattern.byte(k)
+                    if fc == ':' || fc == ')' { break }
+                    if fc == '-' { neg_f = true; saw_f = true; }
+                    else if fc == 'x' { next_x = !neg_f; saw_f = true; }
+                    else if fc == 'R' {
+                        // `R` is the regular dialect's CRLF flag; under `-P` it is `(?R)` recursion,
+                        // which the PCRE compiler must see itself so it can refuse it.
+                        if explicit_pcre { return (true, saw_nested) }
+                        saw_f = true
+                    }
+                    else if fc == 'i' || fc == 'm' || fc == 's' || fc == 'U' || fc == 'u' { saw_f = true; }
+                    else { valid_f = false; break }
+                    k += 1
+                }
+                if valid_f && saw_f && k < n && pattern.byte(k) == ')' {
+                    x_mode = next_x
+                    i = k + 1
+                    continue
+                }
+                if valid_f && saw_f && k < n && pattern.byte(k) == ':' {
+                    if explicit_pcre && x_stack.len() + 1 >= PAT_DEPTH { return (true, saw_nested) }
+                    if !explicit_pcre && x_stack.len() + 1 >= PCRE_MAX_DEPTH { return (true, saw_nested) }
+                    x_stack.push(x_mode)
+                    x_mode = next_x
+                    i = k + 1
+                    continue
+                }
+            }
+            if explicit_pcre && x_stack.len() + 1 >= PAT_DEPTH { return (true, saw_nested) }
+            if !explicit_pcre && x_stack.len() + 1 >= PCRE_MAX_DEPTH { return (true, saw_nested) }
+            x_stack.push(x_mode)
+            i += 1
+            continue
+        }
+        if b == ')' {
+            if (try x_stack.pop()) is .Ok(prev_x) { x_mode = prev_x }
+            if needs_pcre_possessive_after(pattern, i + 1, x_mode) { return (true, saw_nested) }
+            i += 1
+            continue
+        }
+        i += 1
+    };
+    (false, saw_nested && cls_first.len() > 0)
+}

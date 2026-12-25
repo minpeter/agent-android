@@ -1,0 +1,77 @@
+namespace aa_ffi;
+
+test "openssl sha256 and sha1 vectors" {
+    provide { aa_ffi.Native } {
+        let h256 = sha256_hex("hello")?
+        assert h256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        let h1 = hex_lower(sha1("hello")?)
+        assert h1 == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+    }
+}
+
+test "openssl hkdf and aes256-gcm roundtrip and tamper rejection" {
+    provide { aa_ffi.Native } {
+        let key = hkdf_sha256("ikm-secret", "salt-123", "adb-pairing-auth-v1", 32)?
+        assert key.len() == 32
+        let nonce = rand_bytes(12)?
+        let aad: [u8] = "header-aad"
+        let pt: [u8] = "agent-android-payload-0123456789"
+        let ct = aes256_gcm_seal(key, nonce, aad, pt)?
+        assert ct.len() == pt.len() + 16
+        let dec = aes256_gcm_open(key, nonce, aad, ct)?
+        assert dec.len() == pt.len()
+        assert dec[0] == pt[0]
+        assert dec[dec.len() - 1] == pt[pt.len() - 1]
+
+        // Flip a ciphertext bit -> must fail authentication
+        let bad = ct.clone()
+        bad[0] = bad[0] ^ 0x01u8
+        let tampered = try {
+            let _ = aes256_gcm_open(key, nonce, aad, bad)?
+            false
+        } catch {
+            FfiError.CryptoFailed { .. } => true,
+            _ => false,
+        }
+        assert tampered
+    }
+}
+
+test "openssl rsa2048 adb keygen sign and android pubkey 524 bytes" {
+    provide { aa_ffi.Native } {
+        let pem = rsa2048_generate_pem()?
+        assert pem.len() > 1500
+        let pubkey = rsa_android_pubkey(pem)?
+        assert pubkey.len() == 524
+        // First u32 LE must be 64 (2048 / 32)
+        assert pubkey[0] == 64u8
+        assert pubkey[1] == 0u8
+        // Last u32 LE is public exponent 65537 (0x00010001)
+        assert pubkey[520] == 1u8
+        assert pubkey[521] == 0u8
+        assert pubkey[522] == 1u8
+        assert pubkey[523] == 0u8
+
+        let tok = rand_bytes(20)?
+        let sig = rsa_sign_adb_token(pem, tok)?
+        assert sig.len() == 256
+    }
+}
+
+test "libusb and libavcodec native version and h264 lifecycle" {
+    provide { aa_ffi.Native } {
+        let uv = Native.usb_version()
+        assert uv >= 0x00010000u32
+        let adb_json = usb_discover_adb_json()?
+        assert adb_json.starts_with("[")
+        assert adb_json.ends_with("]")
+        let aoa_json = usb_discover_aoa_json()?
+        assert aoa_json.starts_with("[")
+
+        let av = Native.video_avcodec_version()
+        assert av > 0u32
+        let dec = Native.video_h264_decoder_new()
+        assert dec != 0u64
+        Native.video_h264_decoder_free(dec)
+    }
+}

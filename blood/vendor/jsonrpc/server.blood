@@ -1,0 +1,393 @@
+/// Transport-independent, sans-I/O JSON-RPC 2.0 server and zero-allocation response writer.
+///
+/// `Server<H>` owns a user `Handler` implementation and a reusable batch parse scratch buffer.
+/// Single-request calls parse directly onto the stack and write straight into the caller's
+/// `std.bytes.Bytes` buffer with zero heap allocations.
+namespace jsonrpc
+
+/// Scoped result sink passed to `Handler.call`.
+///
+/// Writes exactly one JSON `result` value directly into the server's outgoing response buffer.
+/// If a handler writes nothing and returns normally, the server emits `"result":null`. If a
+/// handler fails with `RpcError`, the server rolls back any partial bytes written to the buffer
+/// and emits the JSON-RPC error object instead.
+pub struct ResultWriter {
+    priv out: std.bytes.Bytes,
+    priv wrote: bool,
+}
+
+/// Writes JSON `null` as the call's result.
+@inline
+pub fn ResultWriter.null(mut w: ResultWriter) {
+    if !w.wrote {
+        w.out.push_str("null")
+        w.wrote = true
+    }
+}
+
+/// Writes a JSON boolean as the call's result.
+@inline
+pub fn ResultWriter.bool(mut w: ResultWriter, v: bool) {
+    if !w.wrote {
+        if v { w.out.push_str("true") } else { w.out.push_str("false") }
+        w.wrote = true
+    }
+}
+
+/// Writes a JSON signed 64-bit integer as the call's result.
+@inline
+pub fn ResultWriter.i64(mut w: ResultWriter, v: i64) {
+    if !w.wrote {
+        write_i64_into(v, mut w.out)
+        w.wrote = true
+    }
+}
+
+/// Writes a JSON unsigned 64-bit integer as the call's result.
+@inline
+pub fn ResultWriter.u64(mut w: ResultWriter, v: u64) {
+    if !w.wrote {
+        w.out.push_u64(v)
+        w.wrote = true
+    }
+}
+
+/// Writes a JSON `f64` as the call's result (`NaN`/infinity write `null` per `std.json.put_f64`).
+@inline
+pub fn ResultWriter.f64(mut w: ResultWriter, v: f64) {
+    if !w.wrote {
+        let scratch: [u8; 32] = [0u8; 32]
+        let at: u64 = 0u64
+        std.json.put_f64(mut scratch, mut at, v)
+        w.out.push_bytes(scratch[0u64..at])
+        w.wrote = true
+    }
+}
+
+/// Writes an escaped JSON string as the call's result.
+@inline
+pub fn ResultWriter.str(mut w: ResultWriter, v: str) {
+    if !w.wrote {
+        std.json.push_str(mut w.out, v)
+        w.wrote = true
+    }
+}
+
+/// Writes any `std.Json` value directly into the response buffer without an intermediate `str`.
+@inline
+pub fn ResultWriter.value<T: std.Json>(mut w: ResultWriter, v: T) {
+    if !w.wrote {
+        write_json_value_into<T>(v, mut w.out)
+        w.wrote = true
+    }
+}
+
+/// Validates and writes a raw JSON value string directly as the call's result.
+pub fn ResultWriter.raw(mut w: ResultWriter, json: str) fails { Error } {
+    w.raw_bytes(json)?
+}
+
+/// Validates and writes raw JSON value bytes directly as the call's result.
+pub fn ResultWriter.raw_bytes(mut w: ResultWriter, json: [u8]) fails { Error } {
+    if !w.wrote {
+        validate_json_value_bytes(json)?
+        w.out.push_bytes(json)
+        w.wrote = true
+    }
+}
+
+/// Writes a JSON value using a streaming `std.json.Writer` callback directly into the response
+/// buffer with automatic rollback if `body` fails.
+@inline
+pub fn ResultWriter.with_json_writer(
+    mut w: ResultWriter,
+    body: |mut std.json.Writer| -> () fails E,
+) fails E {
+    if w.wrote {
+        return
+    }
+    let start: u64 = w.out.len()
+    let taken: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut w.out, std.bytes.Bytes.new())
+    let jw: std.json.Writer = std.json.Writer.from_bytes(move taken)
+    let committed: bool = false
+    defer {
+        let back: std.bytes.Bytes = jw.finish_bytes()
+        if !committed {
+            back.truncate(start)
+        } else if back.len() > start {
+            w.wrote = true
+        }
+        w.out = move back
+    }
+    body(mut jw)?
+    committed = true
+}
+
+/// Synchronous, transport-independent JSON-RPC 2.0 server handler.
+///
+/// `call` handles requests (with an `id`) by writing a result into `mut out` or failing with
+/// `RpcError`. `notify` handles notifications (without an `id`); any response is suppressed.
+pub trait Handler {
+    fn call(mut h: Self, req: RequestView, mut out: ResultWriter) fails { RpcError };
+    fn notify(mut h: Self, req: RequestView);
+}
+
+/// Configuration for `Server<H>`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Server.Config {
+    pub limits: Options = Options.default(),
+}
+
+/// Returns the default `Server.Config`.
+pub fn Server.Config.default() -> Server.Config {
+    Server.Config {}
+}
+
+/// Transport-independent sans-I/O JSON-RPC 2.0 server owning handler `H` and reusable parse scratch.
+pub struct Server<H: Handler> {
+    priv handler: H,
+    priv config: Server.Config,
+    priv batch_scratch: Vec<IncomingSpanItem>,
+}
+
+/// Creates a `Server<H>` with default limits (`16 MiB` max payload, `1024` max batch items).
+pub fn Server.new<H: Handler>(move handler: H) -> Server<H> {
+    Server.with_config<H>(move handler, Server.Config.default())
+}
+
+/// Creates a `Server<H>` with explicit `config`.
+pub fn Server.with_config<H: Handler>(move handler: H, config: Server.Config) -> Server<H> {
+    Server<H> {
+        handler,
+        config,
+        batch_scratch: [],
+    }
+}
+
+/// Borrows the inner handler `H`.
+@inline
+pub fn Server.handler<H: Handler>(s: Server<H>) -> view H {
+    s.handler
+}
+
+/// Consumes `s` and returns the inner handler `H`.
+@inline
+pub fn Server.into_handler<H: Handler>(move s: Server<H>) -> H {
+    let Server { handler, .. } = move s
+    handler
+}
+
+/// Dispatches one parsed `IncomingViewItem` that produces a response (a Request or Invalid item),
+/// appending its JSON response to `out`.
+priv fn dispatch_response_item<H: Handler>(
+    mut handler: H,
+    item: IncomingViewItem,
+    mut out: std.bytes.Bytes,
+) {
+    match item {
+        IncomingViewItem.Invalid { id, code } => {
+            let err: RpcError = if code == ERR_PARSE_ERROR {
+                RpcError.parse_error()
+            } else {
+                RpcError.invalid_request()
+            }
+            encode_error_view_into(id, err, mut out)
+        },
+        IncomingViewItem.Call { call } => match call.id {
+            .None => (),
+            .Some(id) => {
+                let mark: u64 = out.len()
+                out.push_str("{\"jsonrpc\":\"2.0\",\"result\":")
+                let rw_buf: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new())
+                let rw: ResultWriter = ResultWriter { out: move rw_buf, wrote: false }
+                let call_res: Option<RpcError> = try {
+                    handler.call(call, mut rw)?
+                    .None
+                } catch {
+                    RpcError { code, message, data } => .Some(RpcError { code, message, data }),
+                }
+                let ResultWriter { out: back, wrote } = move rw
+                out = move back
+                match call_res {
+                    .None => {
+                        if !wrote {
+                            out.push_str("null")
+                        }
+                        encode_id_view_suffix_into(id, mut out)
+                    },
+                    .Some(err) => {
+                        out.truncate(mark)
+                        encode_error_view_into(id, err, mut out)
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// Handles one incoming JSON-RPC 2.0 payload (single request, notification, or batch), appending
+/// the outgoing JSON response bytes into `out`.
+///
+/// Returns `true` if a response was written to `out`, or `false` if no response must be sent
+/// (a single valid notification or a batch containing only valid notifications). When returning
+/// `false`, `out` is left completely untouched; a single notification also allocates nothing,
+/// while a batch notification may allocate or grow `s.batch_scratch` during parsing.
+///
+/// Single-object payloads parse strictly on the stack without touching `s.batch_scratch` and run
+/// with zero heap allocations when `out` has sufficient capacity.
+pub fn Server.handle_into<H: Handler>(
+    mut s: Server<H>,
+    payload: [u8],
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if payload.len() > effective_max_payload(s.config.limits) {
+        if out.cap() == 0u64 { out.reserve(96u64) }
+        encode_error_view_into(IdView.Null, RpcError.invalid_request_msg("payload exceeds maximum size"), mut out)
+        return true
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(payload, .Reject)
+    let top_kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => {
+            if out.cap() == 0u64 { out.reserve(96u64) }
+            encode_error_view_into(IdView.Null, RpcError.parse_error(), mut out)
+            return true
+        },
+    }
+    if top_kind is .Object {
+        let item_opt: Option<IncomingSpanItem> = try {
+            let item: IncomingSpanItem = parse_request_object_span_pull(mut p)?
+            if !p.at_end() {
+                fail ParseFail { kind: .Parse, at: p.offset() }
+            }
+            .Some(item)
+        } catch {
+            ParseFail { .. } => .None,
+        }
+        return match item_opt {
+            .Some(sp) => {
+                match incoming_span_to_view(payload, sp) {
+                    IncomingViewItem.Call { call } => match call.id {
+                        .None => {
+                            s.handler.notify(call)
+                            false
+                        },
+                        .Some(_) => {
+                            if out.cap() == 0u64 { out.reserve(128u64) }
+                            dispatch_response_item<H>(mut s.handler, IncomingViewItem.Call { call }, mut out)
+                            true
+                        },
+                    },
+                    IncomingViewItem.Invalid { id, code } => {
+                        if out.cap() == 0u64 { out.reserve(96u64) }
+                        dispatch_response_item<H>(mut s.handler, IncomingViewItem.Invalid { id, code }, mut out)
+                        true
+                    },
+                }
+            },
+            .None => {
+                if out.cap() == 0u64 { out.reserve(96u64) }
+                encode_error_view_into(IdView.Null, RpcError.parse_error(), mut out)
+                true
+            },
+        }
+    }
+    if top_kind is .Array {
+        let parsed_err: Option<ParseFail> = try {
+            let _ = parse_incoming_spans_into(payload, s.config.limits, mut s.batch_scratch)?
+            .None
+        } catch {
+            ParseFail { kind, at } => .Some(ParseFail { kind, at }),
+        }
+        match parsed_err {
+            .Some(f) => {
+                if out.cap() == 0u64 { out.reserve(96u64) }
+                let rpc_err: RpcError = match f.kind {
+                    .Parse => RpcError.parse_error(),
+                    .BatchTooLarge => RpcError.invalid_request_msg("batch exceeds maximum length"),
+                    _ => RpcError.invalid_request(),
+                }
+                encode_error_view_into(IdView.Null, rpc_err, mut out)
+                return true
+            },
+            .None => (),
+        }
+        let emitted: u64 = 0u64
+        let count: u64 = s.batch_scratch.len()
+        for i in 0u64..count {
+            let sp: IncomingSpanItem = s.batch_scratch[i]
+            match sp {
+                IncomingSpanItem.Call { call } => {
+                    if call.id is .None {
+                        let rv: RequestView = RequestView {
+                            id: .None,
+                            method_raw: slice_span(payload, call.method_span),
+                            params_raw: slice_span(payload, call.params_span),
+                            has_params: call.has_params,
+                        }
+                        s.handler.notify(rv)
+                        continue
+                    }
+                },
+                IncomingSpanItem.Invalid { .. } => (),
+            }
+            if emitted == 0u64 {
+                if out.cap() == 0u64 {
+                    let est: u64 = count * 48u64
+                    out.reserve(if est > 4_096u64 { 4_096u64 } else if est < 128u64 { 128u64 } else { est })
+                }
+                out.push_byte('[')
+            } else {
+                out.push_byte(',')
+            }
+            dispatch_response_item<H>(mut s.handler, incoming_span_to_view(payload, sp), mut out)
+            emitted += 1u64
+        }
+        if emitted == 0u64 {
+            return false
+        }
+        out.push_byte(']')
+        return true
+    }
+    // Valid JSON scalar at top level -> Invalid Request; invalid JSON -> Parse error.
+    let valid_scalar: bool = try {
+        p.skip_value()?
+        p.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if out.cap() == 0u64 { out.reserve(96u64) }
+    if valid_scalar {
+        encode_error_view_into(IdView.Null, RpcError.invalid_request(), mut out)
+    } else {
+        encode_error_view_into(IdView.Null, RpcError.parse_error(), mut out)
+    }
+    true
+}
+
+/// Handles one incoming JSON-RPC 2.0 byte payload, returning `.Some(bytes)` when a response
+/// should be sent or `.None` for notification-only inputs, without allocating a response buffer
+/// (single-object notifications allocate nothing; batch notifications may allocate or grow
+/// `s.batch_scratch` during parsing).
+pub fn Server.handle_bytes<H: Handler>(mut s: Server<H>, payload: [u8]) -> Option<std.bytes.Bytes> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.handle_into(payload, mut out) {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Handles one incoming JSON-RPC 2.0 UTF-8 string payload, returning `.Some(json)` when a
+/// response should be sent or `.None` for notification-only inputs, without allocating a response
+/// buffer (single-object notifications allocate nothing; batch notifications may allocate or grow
+/// `s.batch_scratch` during parsing).
+pub fn Server.handle_str<H: Handler>(mut s: Server<H>, payload: str) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if s.handle_into(payload, mut out) {
+        .Some(bytes_into_valid_str(move out))
+    } else {
+        .None
+    }
+}

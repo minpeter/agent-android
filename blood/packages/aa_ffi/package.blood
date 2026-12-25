@@ -1,0 +1,57 @@
+/// `aa_ffi`: Audited C-FFI boundary for `agent-android` in Blood.
+///
+/// Links ONLY battle-tested native C libraries via narrow C11 shims (`aa_ffi_shim.c`):
+/// - OpenSSL (`libcrypto`, `libssl`): SHA-256, SHA-1, CSPRNG, RSA-2048 ADB keygen/sign/pubkey,
+///   AES-256-GCM, HKDF-SHA256, ECDSA P-256 (ES256) verify, and TLS 1.3 client connections.
+///   Zero unaudited Blood `std.crypto` / `pkg/tls` is ever used.
+/// - `libusb-1.0`: USB ADB (0xFF/0x42/0x01) and AOA OTG discovery, control & bulk transfers.
+/// - `libavcodec` (FFmpeg): H.264 Annex-B decoding to YUV420p / RGB24 frames.
+Package {
+    name: "aa_ffi"
+    src: "."
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "aa_crypto_sha256",
+            "aa_crypto_sha1",
+            "aa_crypto_rand_bytes",
+            "aa_crypto_hkdf_sha256",
+            "aa_crypto_aes256_gcm_seal",
+            "aa_crypto_aes256_gcm_open",
+            "aa_crypto_rsa2048_generate",
+            "aa_crypto_rsa_sign_adb_token",
+            "aa_crypto_rsa_android_pubkey",
+            "aa_crypto_ecdsa_p256_verify",
+            "aa_tls_client_connect",
+            "aa_tls_export_keying_material",
+            "aa_tls_read",
+            "aa_tls_write",
+            "aa_tls_close",
+            "aa_usb_version",
+            "aa_usb_discover_adb_json",
+            "aa_usb_discover_aoa_json",
+            "aa_usb_open_device",
+            "aa_usb_close_device",
+            "aa_usb_bulk_transfer",
+            "aa_usb_control_transfer",
+            "aa_video_avcodec_version",
+            "aa_video_h264_decoder_new",
+            "aa_video_h264_decoder_free",
+            "aa_video_h264_decode_rgb24",
+        ]
+        linux: Link {
+            c_sources: ["aa_ffi_shim.c"]
+            c_flags: [
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unused-parameter",
+                "-Wno-deprecated-declarations",
+                "-I/usr/include/libusb-1.0",
+                "-I/usr/include/x86_64-linux-gnu",
+            ]
+            libs: ["ssl", "crypto", "dl"]
+        }
+    }
+}

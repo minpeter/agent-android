@@ -1,0 +1,944 @@
+/// The scalar sets a pattern's atoms name: half-open `Chars` ranges, the algebra that unions,
+/// complements and normalizes them, case-folding closure, and the pinned Unicode tables behind
+/// `\p{..}`, `\s`, `\d` and `\w`. The reader that builds the tree is `engine/parse_tree.blood`,
+/// and the parse entry is `regex_parse.blood`.
+namespace regex
+
+/// Every scalar, and the code point after the last: the class map covers U+0000..U+10FFFF,
+/// surrogates included because a reader never produces one.
+priv const PAT_SCALARS: u64 = 1114112;
+
+/// Virtual code points `PAT_RAW_BASE..PAT_RAW_END` representing raw bytes `0x80..=0xFF`
+/// under `(?-u)` in runtime byte mode (disjoint from Unicode scalars `0..PAT_SCALARS`).
+priv const PAT_RAW_BASE: u64 = 1114112;
+priv const PAT_RAW_END: u64 = 1114240;
+
+/// The scalars in one page of the reader's two-stage map (`scalar >> 8`).
+priv const PAT_PAGE: u64 = 256;
+
+/// How many pages cover every scalar.
+priv const PAT_PAGES: u64 = PAT_SCALARS / PAT_PAGE;
+
+/// The most symbols a pattern may name, end of input included: a mask is one word.
+priv const PAT_CLASSES: u64 = 64;
+
+/// Maximum pattern length in bytes under const-bounded and runtime budgets.
+priv const PAT_BYTES: u64 = 4096;
+priv const PAT_RUNTIME_BYTES: u64 = 1_048_576;
+
+/// The most distinct scalar sets a pattern may name (after deduplication).
+priv const PAT_ATOMS: u64 = 512;
+
+/// The most distinct scalar sets a runtime-budget pattern may name (after deduplication).
+priv const PAT_RUNTIME_ATOMS: u64 = 16384;
+
+/// How deep groups may nest: one frame per group, bounded so a hostile pattern can't grow one.
+priv const PAT_DEPTH: u64 = 32;
+
+/// The widest `{m,n}` span a pattern may unroll (a bound or a `max - min`). The copies are
+/// emitted one at a time, so `pat_node_cost <= MAX_NODES` is what actually keeps the unrolled
+/// program small; this only says which bounds are expressible, and `{1,4096}` must be.
+priv const PAT_UNROLL: u64 = 4096;
+
+/// Maximum explicit capture groups per pattern (1-based indices `1..=PAT_CAPTURES`).
+priv const PAT_CAPTURES: u64 = 64;
+
+/// Maximum explicit capture groups per runtime-budget pattern (1-based indices `1..=PAT_RUNTIME_CAPTURES`).
+priv const PAT_RUNTIME_CAPTURES: u64 = 16384;
+
+/// The pinned Unicode files a pattern's atoms resolve against: `DerivedGeneralCategory.txt` for
+/// `\p{..}`, `PropList.txt` for `\s`, and `CaseFolding.txt` for `(?i:)`. The caller pins the
+/// version, so the same text against the same files is the same scanner everywhere.
+pub struct Unicode {
+    pub general: buf<u8>,
+    pub properties: buf<u8>,
+    pub folding: buf<u8>,
+}
+
+/// A pattern the subset cannot compile: the bytes of its text, and why. `pattern` fails with
+/// this, so the `const` that reads it with `?` reports it under the text those bytes spell.
+@derive(std.Eq, std.Show)
+pub struct Refused {
+    pub from: u64,
+    pub to: u64,
+    pub why: str,
+}
+
+/// A scalar range, `lo` up to but not including `hi`.
+@derive(Copy)
+pub struct Chars {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// The scalars one atom matches, as sorted disjoint ranges.
+priv struct Set {
+    priv ranges: buf<Chars>,
+}
+
+/// One node of the parse tree; `kids` are indices into the same `parts`.
+priv enum Part {
+    /// An empty alternative, which matches nothing.
+    Nothing,
+    /// One atom: a class of scalars.
+    Sym { set: u64 },
+    /// `$` / `\z`: the input ends here.
+    AtEnd,
+    /// `^` / `\A`: the match starts at byte 0.
+    AtStart,
+    /// `(?m)^` and `(?m)$` accept a line edge. `R` treats CRLF as one break.
+    LineStart { crlf: bool },
+    LineEnd { crlf: bool },
+    /// `a b c`, in order.
+    Series { kids: buf<u64> },
+    /// `a|b|c`, the first that matches first.
+    Choice { kids: buf<u64> },
+    /// `a?`, `a*`, `a+`, `a{m,n}`, and their possessive / lazy spellings.
+    Repeat { body: u64, min: u64, max: u64, possessive: bool, lazy: bool },
+    /// `(...)`, `(?P<name>...)`, `(?<name>...)`: 1-based open-paren index (`name == ""` if unnamed).
+    Capture { idx: u64, name: str, body: u64 },
+    /// `(?!a)`: the next position is outside `set`, which end of input also satisfies.
+    /// `unicode` records `Flags.unicode` when `a` was parsed; when true and the pattern permits
+    /// strict checks, a non-empty assertion rejects an ill-formed UTF-8 byte at that position.
+    Not { set: u64, unicode: bool },
+    /// `\b`, `\B`, `\<`, `\>`, or `\b{start}` / `\b{end}` / `\b{start-half}` /
+    /// `\b{end-half}` against word `set`.
+    WordBound { set: u64, kind: WordBoundKind },
+    /// Only PCRE mode admits these. The regular parser rejects them before NFA lowering.
+    StartSearch,
+    /// `$` in PCRE mode and `\Z`: the text ends here, optionally before one final newline
+    /// (`\r\n` as one break when `crlf` is set).
+    EndTextOptNl { crlf: bool },
+    Atomic { body: u64 },
+    Look { kind: PcreLookKind, body: u64 },
+    Backref { idx: u32, icase: bool, unicode: bool },
+    ResetStart,
+    Grapheme,
+}
+
+/// Lookaround assertion kind.
+@derive(Copy)
+priv enum PcreLookKind {
+    PosAhead,
+    NegAhead,
+    PosBehind,
+    NegBehind,
+}
+
+/// Which word-boundary relation to assert between the preceding and following scalars. `Start`
+/// and `End` are the `\<` / `\>` half-boundaries rg spells `\b{start}` / `\b{end}`;
+/// `StartHalf` (`\b{start-half}`) asserts only that the preceding scalar is not a word scalar, and
+/// `EndHalf` (`\b{end-half}`) only that the following one is not (end of input counts).
+@derive(Copy)
+priv enum WordBoundKind {
+    Boundary,
+    NotBoundary,
+    Start,
+    End,
+    StartHalf,
+    EndHalf,
+}
+
+/// Inline parser flags scoped to a group or following atoms: `i`, `u`, `s`, `m`, `R`, `x`, `U`.
+@derive(Copy)
+priv struct Flags {
+    priv icase: bool,
+    priv unicode: bool,
+    priv dotall: bool = false,
+    priv multiline: bool = false,
+    priv crlf: bool = false,
+    priv extended: bool = false,
+    priv swap_greed: bool = false,
+}
+
+/// Open group frame kind on the parser stack.
+@derive(Copy)
+priv enum FrameKind {
+    Plain,
+    Not,
+    BranchReset { base_caps: u64, max_caps: u64 },
+    Capture { idx: u64 },
+    Atomic,
+    Look { kind: PcreLookKind },
+}
+
+/// One open group: the alternatives finished inside it, the one being built, and what to restore
+/// when its `)` arrives.
+priv struct Frame {
+    /// Maximum repeat nesting across the alternatives and siblings in this group.
+    priv repeat_depth: u64 = 0,
+    priv alts: buf<buf<u64>>,
+    priv outer: Flags,
+    priv open: u64,
+    priv kind: FrameKind,
+    /// `Flags.unicode` when this frame's latest single-symbol item was parsed.
+    priv sym_unicode: bool = false,
+    priv name: str = "",
+}
+
+/// The parse: the text, the byte it is at, the pinned Unicode rows (or builtin UCD 16.0.0 tables),
+/// and what the atoms and parts named so far.
+priv struct Parser {
+    priv text: str,
+    priv at: u64,
+    priv flags: Flags,
+    priv builtin: bool,
+    priv general: Option<Vec<regex.ucd.Range>>,
+    priv properties: Option<Vec<regex.ucd.Range>>,
+    priv folds: Option<buf<regex.ucd.Fold>>,
+    priv gc_table: Option<buf<u64>>,
+    priv gc_masks: buf<u64>,
+    priv gc_sets: buf<Set>,
+    priv space: Option<Set>,
+    priv word: Option<Set>,
+    priv digit: Option<Set>,
+    priv sets: buf<Set>,
+    priv set_hashes: buf<u64>,
+    /// Open-addressed hash table over `sets` (0 = empty, `id + 1` = index), allocated lazily
+    /// once `sets.len()` reaches `PAT_SET_INDEX_MIN` so small patterns pay zero overhead.
+    priv set_index: buf<u64>,
+    priv parts: buf<Part>,
+    priv has_upper: bool,
+    priv ascii_fast: bool,
+    priv has_lazy: bool,
+    priv has_choice: bool,
+    priv has_multiline: bool,
+    priv captures: u64,
+    priv capture_names: buf<str>,
+    priv capture_name_set: std.Set<str>,
+    priv in_neg_class: bool,
+    priv literal_newline_at: Option<u64>,
+    priv literal_cr_at: Option<u64>,
+    priv literal_nul_at: Option<u64>,
+    priv budget: BudgetMode = BudgetMode.ConstBounded,
+    priv pcre_mode: bool = false,
+    /// POSIX bracket classes name Unicode properties instead of their ASCII subsets: the
+    /// Oniguruma reading jq's regex builtins use, where the alpha class matches é. ripgrep keeps
+    /// the ASCII reading, so only callers that ask for it set this.
+    priv posix_ucp: bool = false,
+    /// Permit surrogate-escaped raw bytes (`\u{DC80}..=\u{DCFF}`) for ill-formed UTF-8 matching.
+    priv raw_ill: bool = false,
+    priv in_quote: bool = false,
+    priv pcre_word: Option<Set> = Option.None,
+}
+
+/// Whether parsing and DFA compilation enforce `const`-refinement ceilings or runtime search caps.
+@derive(Copy)
+pub enum BudgetMode {
+    ConstBounded,
+    Runtime,
+}
+
+/// Maximum pattern length in bytes permitted under `budget`.
+priv fn pat_max_bytes(budget: BudgetMode) -> u64 {
+    if budget is BudgetMode.Runtime { PAT_RUNTIME_BYTES } else { PAT_BYTES }
+}
+
+/// Maximum distinct deduplicated atom sets permitted under `budget`.
+priv fn pat_max_atoms(budget: BudgetMode) -> u64 {
+    if budget is BudgetMode.Runtime { PAT_RUNTIME_ATOMS } else { PAT_ATOMS }
+}
+
+/// Maximum explicit capture groups permitted under `budget`.
+priv fn pat_max_captures(budget: BudgetMode) -> u64 {
+    if budget is BudgetMode.Runtime { PAT_RUNTIME_CAPTURES } else { PAT_CAPTURES }
+}
+
+/// What `pat_peek` returns past the last byte: `0xFF` starts no valid UTF-8, so it never is one.
+priv const PAT_END: u8 = 255;
+
+priv fn pat_frame(open: u64, outer: Flags, kind: FrameKind) -> Frame {
+    Frame { alts: std.buf.one<buf<u64>>(std.buf.new<u64>()), outer, open, kind }
+}
+
+/// A parser over `text`, whose `(?i:)` groups fold through `folding` (or builtin UCD 16.0.0).
+priv fn pat_parser(text: str, builtin: bool) -> Parser {
+    Parser {
+        text: text.clone(),
+        at: 0,
+        flags: Flags { icase: false, unicode: true },
+        builtin,
+        general: Option.None,
+        properties: Option.None,
+        folds: Option.None,
+        gc_table: Option.None,
+        gc_masks: std.buf.new<u64>(),
+        gc_sets: std.buf.new<Set>(),
+        space: Option.None,
+        word: Option.None,
+        digit: Option.None,
+        sets: std.buf.new<Set>(),
+        set_hashes: std.buf.new<u64>(),
+        set_index: std.buf.new<u64>(),
+        parts: std.buf.new<Part>(),
+        has_upper: false,
+        ascii_fast: true,
+        has_lazy: false,
+        has_choice: false,
+        has_multiline: false,
+        captures: 0,
+        capture_names: std.buf.new<str>(),
+        capture_name_set: std.Set.new<str>(),
+        in_neg_class: false,
+        literal_newline_at: Option.None,
+        literal_cr_at: Option.None,
+        literal_nul_at: Option.None,
+    }
+}
+
+/// An empty `Unicode` value used when `Parser.builtin` supplies the pinned UCD 16.0.0 tables.
+priv fn empty_unicode() -> Unicode {
+    Unicode { general: std.buf.new<u8>(), properties: std.buf.new<u8>(), folding: std.buf.new<u8>() }
+}
+
+/// The byte at the cursor, or `PAT_END`.
+priv fn pat_peek(mut p: Parser) -> u8 {
+    if p.at < p.text.len { p.text.byte(p.at) } else { PAT_END }
+}
+
+/// The `Hex[..Hex] ; property` records of a pinned UCD range file.
+priv fn pat_rows(data: buf<u8>) -> Vec<regex.ucd.Range> fails { Refused } {
+    try { regex.ucd.ranges(data.slice_u8(0, data.len()))? } catch {
+        std.Malformed { at } => fail Refused { from: 0, to: 0, why: "malformed pinned Unicode range at table byte $at" },
+    }
+}
+
+/// The `C` and `S` records of a pinned `CaseFolding.txt`: its simple foldings, as a flat list so a
+/// lookup is a `buf` read and never fails.
+priv fn pat_pairs(data: buf<u8>) -> buf<regex.ucd.Fold> fails { Refused } {
+    let rows = try { regex.ucd.folds(data.slice_u8(0, data.len()))? } catch {
+        std.Malformed { at } => fail Refused { from: 0, to: 0, why: "malformed pinned Unicode fold at table byte $at" },
+    }
+    let pairs = std.buf.new<regex.ucd.Fold>()
+    for row in rows { pairs.push(row) }
+    pairs
+}
+
+/// Whether a pinned-table row property falls inside general-category bitmask `want`.
+priv fn pat_gc_row_matches(property: str, want: u64) -> bool {
+    (regex.ucd.gc_mask(property) & want) != 0
+}
+
+/// The general-category bitmask `name` names in the current dialect. PCRE2 takes only the 1- and
+/// 2-letter codes, matched without regard to case (UAX #44 LM3: `\p{lu}`, `\p{L&}`, `\p{cs}`);
+/// the regular dialect also takes long names, a `gc=`/`General_Category=` prefix, and `Is_`.
+priv fn pat_gc_mask(p: Parser, name: str) -> u64 {
+    if p.pcre_mode { return regex.ucd.gc_mask_fold(name) }
+    let mask: u64 = regex.ucd.gc_mask(name)
+    if mask != 0 { mask } else { regex.ucd.gc_mask_long(name) }
+}
+
+/// The set of scalars whose general category is `name`. `DerivedGeneralCategory.txt` groups its
+/// rows by category, not by scalar, so each category's rows are read as one sorted set and the
+/// categories are united: `\p{L}` is `Lu`, `Ll`, `Lt`, `Lm` and `Lo` in one.
+priv fn pat_general(mut p: Parser, name: str, u: Unicode) -> Set fails { Refused } {
+    if p.builtin {
+        let mask: u64 = pat_gc_mask(p, name)
+        if mask == 0 { return pat_none() }
+        for i in 0..p.gc_masks.len() {
+            if p.gc_masks.get(i) == mask {
+                return Set { ranges: p.gc_sets.get(i).ranges.clone() }
+            }
+        }
+        if p.gc_table is .None {
+            p.gc_table = Option.Some(regex.ucd.decode_gc())
+        }
+        let ranges: buf<Chars> = match p.gc_table {
+            .Some(tbl) => regex.ucd.general_ranges_from(tbl.slice(0, tbl.len()), mask),
+            .None => std.buf.new<Chars>(),
+        }
+        p.gc_masks.push(mask)
+        p.gc_sets.push(Set { ranges: ranges.clone() })
+        return Set { ranges }
+    }
+    if p.general is .None { p.general = .Some(pat_rows(u.general)?) }
+    let want: u64 = pat_gc_mask(p, name)
+    if want == 0 { return pat_none() }
+    match p.general {
+        .Some(rows) => pat_general_table(rows, want),
+        .None => pat_none(),
+    }
+}
+
+/// The set of scalars whose general category lies in `want`, over rows already parsed.
+priv fn pat_general_table(rows: Vec<regex.ucd.Range>, want: u64) -> Set {
+    let all: Set = pat_none()
+    let category: Set = pat_none()
+    let held: str = ""
+    let held_match: bool = false
+    for row in rows {
+        if row.property != held {
+            if held_match { all = pat_union(all, category) }
+            category = pat_none()
+            held = row.property.clone()
+            held_match = pat_gc_row_matches(held, want)
+        }
+        if held_match { pat_append(mut category.ranges, Chars { lo: row.lo, hi: row.hi + 1 }) }
+    }
+    if held_match { pat_union(all, category) } else { all }
+}
+
+/// The set of scalars whose `PropList.txt` property is `name` (`White_Space`). That file is one
+/// list in scalar order, so one property's rows are already sorted.
+priv fn pat_property(mut p: Parser, name: str, u: Unicode) -> Set fails { Refused } {
+    if p.properties is .None { p.properties = .Some(pat_rows(u.properties)?) }
+    match p.properties {
+        .Some(rows) => pat_property_table(rows, name),
+        .None => pat_none(),
+    }
+}
+
+/// The set of scalars whose `PropList.txt` property is `name`, over rows already parsed.
+priv fn pat_property_table(rows: Vec<regex.ucd.Range>, name: str) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    for row in rows {
+        if row.property == name { pat_append(mut out, Chars { lo: row.lo, hi: row.hi + 1 }) }
+    }
+    Set { ranges: out }
+}
+
+/// The builtin pinned UCD 16.0.0 set a property name names, and whether it came from a script:
+/// scripts, binary properties, `\p{Age=}` and the explicit `\p{scx=}` sets live only in those
+/// tables (a pinned `Unicode` carries general categories, `PropList` rows and folding), so a
+/// caller pinning ASCII rows still gets `\p{Greek}`/`\p{Han}`/`\p{Alphabetic}`. `pcre` reads a
+/// bare script name as `Script_Extensions`, the way PCRE2 does.
+priv fn pat_builtin_prop(prop: str, pcre: bool) -> (Set, bool) {
+    if !pcre {
+        // Rust `regex`'s extra properties: `\p{Age=3.0}` (cumulative) and the explicit
+        // `\p{scx=...}` / `\p{Script_Extensions=...}` sets; a bare name stays `Script`.
+        if regex.ucd.lookup_age_chars(prop) is .Some(ranges) {
+            return (Set { ranges }, false)
+        } else if regex.ucd.lookup_prefixed_script_ext_chars(prop) is .Some(ranges) {
+            return (Set { ranges }, true)
+        }
+    } else if regex.ucd.lookup_script_ext_chars(prop) is .Some(ranges) {
+        return (Set { ranges }, true)
+    }
+    match regex.ucd.lookup_script_chars(prop) {
+        .Some(ranges) => (Set { ranges }, true),
+        .None => (pat_none(), false),
+    }
+}
+
+/// ASCII `\s`: tab through carriage return (`0x09..0x0D`) and space (`0x20`).
+priv fn pat_ascii_space() -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    out.push(Chars { lo: 9, hi: 14 })
+    out.push(Chars { lo: 32, hi: 33 })
+    Set { ranges: out }
+}
+
+/// PCRE2 `\h` horizontal whitespace (Unicode or ASCII).
+priv fn pat_pcre_hspace(unicode: bool) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    out.push(Chars { lo: 9, hi: 10 })
+    out.push(Chars { lo: 32, hi: 33 })
+    if unicode {
+        out.push(Chars { lo: 160, hi: 161 })
+        out.push(Chars { lo: 5760, hi: 5761 })
+        out.push(Chars { lo: 6158, hi: 6159 })
+        out.push(Chars { lo: 8192, hi: 8203 })
+        out.push(Chars { lo: 8239, hi: 8240 })
+        out.push(Chars { lo: 8287, hi: 8288 })
+        out.push(Chars { lo: 12288, hi: 12289 })
+    }
+    Set { ranges: out }
+}
+
+/// PCRE2 `\v` vertical whitespace (Unicode or ASCII).
+priv fn pat_pcre_vspace(unicode: bool) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    out.push(Chars { lo: 10, hi: 14 })
+    if unicode {
+        out.push(Chars { lo: 133, hi: 134 })
+        out.push(Chars { lo: 8232, hi: 8234 })
+    }
+    Set { ranges: out }
+}
+
+/// ASCII `\d`: `0..9`.
+priv fn pat_ascii_digit() -> Set { pat_single(48, 58) }
+
+/// ASCII `\w`: `0..9`, `A..Z`, `_`, `a..z`.
+priv fn pat_ascii_word() -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    out.push(Chars { lo: 48, hi: 58 })
+    out.push(Chars { lo: 65, hi: 91 })
+    out.push(Chars { lo: 95, hi: 96 })
+    out.push(Chars { lo: 97, hi: 123 })
+    Set { ranges: out }
+}
+
+/// The scalars `\s` matches under the current `unicode` flag.
+priv fn pat_space(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    if !p.flags.unicode { return pat_ascii_space() }
+    if p.builtin {
+        if p.space is .None {
+            p.space = .Some(Set { ranges: regex.ucd.space_ranges() })
+        }
+        return match p.space {
+            .Some(sp) => Set { ranges: sp.ranges.clone() },
+            .None => pat_none(),
+        }
+    }
+    pat_property(mut p, "White_Space", u)?
+}
+
+/// The scalars `\d` matches under the current `unicode` flag.
+priv fn pat_digit(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    if !p.flags.unicode { return pat_ascii_digit() }
+    if p.builtin {
+        if p.digit is .None {
+            p.digit = .Some(Set { ranges: regex.ucd.digit_ranges() })
+        }
+        return match p.digit {
+            .Some(d) => Set { ranges: d.ranges.clone() },
+            .None => pat_none(),
+        }
+    }
+    pat_general(mut p, "Nd", u)?
+}
+
+/// Whether `p` is compiling raw-byte `(?-u)` semantics: the default engine's
+/// `regex::bytes::Regex` pattern, or a PCRE `-P` pattern under `(?-u)` (whole or scoped). Every
+/// atom then names bytes `0x00..=0xFF` — `0x80..=0xFF` as the virtual codes
+/// `PAT_RAW_BASE..PAT_RAW_END` — so dot, negated classes, ranges and `\xNN` step one raw byte
+/// instead of one UTF-8 scalar.
+priv fn pat_runtime_bytes(p: Parser) -> bool {
+    !p.flags.unicode && (p.pcre_mode || (p.budget is BudgetMode.Runtime))
+}
+
+/// The code a byte-mode atom stores for `v`: the byte itself below 128, else its virtual
+/// `PAT_RAW_BASE..PAT_RAW_END` code, so one raw `0x80..=0xFF` never reads as a Unicode scalar.
+priv fn pat_byte_to_raw_code(v: u64) -> u64 {
+    if v >= 128 { PAT_RAW_BASE + (v - 128) } else { v }
+}
+
+/// Convert an ASCII scalar (`0..128`) or virtual raw high byte (`PAT_RAW_BASE..PAT_RAW_END`) to `u8`.
+priv fn pat_raw_code_to_byte(c: u64) -> Option<u8> {
+    if c < 128 {
+        Option.Some(c.to_u8())
+    } else if c >= PAT_RAW_BASE && c < PAT_RAW_END {
+        Option.Some((c - PAT_RAW_BASE + 128).to_u8())
+    } else {
+        Option.None
+    }
+}
+
+/// Inclusive byte range `lo..=hi_incl` encoded in `(0..128) U (PAT_RAW_BASE..PAT_RAW_END)`.
+priv fn pat_byte_range(lo: u8, hi_incl: u8) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    let lo_u: u64 = lo.to_u64()
+    let hi_u: u64 = hi_incl.to_u64() + 1
+    if lo_u < 128 {
+        let a_hi: u64 = if hi_u < 128 { hi_u } else { 128 }
+        out.push(Chars { lo: lo_u, hi: a_hi })
+    }
+    if hi_u > 128 {
+        let r_lo: u64 = if lo_u > 128 { lo_u - 128 } else { 0 }
+        let r_hi: u64 = hi_u - 128
+        out.push(Chars { lo: PAT_RAW_BASE + r_lo, hi: PAT_RAW_BASE + r_hi })
+    }
+    Set { ranges: out }
+}
+
+/// All 256 raw bytes `0x00..=0xFF`.
+priv fn pat_byte_all() -> Set {
+    pat_byte_range(0u8, 255u8)
+}
+
+/// All 256 raw bytes not in `a` (`((0..128) \ a) U ((PAT_RAW_BASE..PAT_RAW_END) \ a)`).
+priv fn pat_byte_complement(a: Set) -> Set {
+    pat_union(pat_complement_to(a, 128), pat_difference(pat_single(PAT_RAW_BASE, PAT_RAW_END), a))
+}
+
+/// The scalars `\w` matches under the current `unicode` flag. Builtin default mode uses UCD 16.0.0
+/// Perl word (`L | M | Nd | Nl | Pc | Other_Alphabetic | Join_Control`) matching `ripgrep`;
+/// `-P` (`p.pcre_mode`) uses PCRE2 UCP word (`L | Mn | N | Pc`) matching PCRE2 10.45 / `rg -P`.
+priv fn pat_word(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    if !p.flags.unicode { return pat_ascii_word() }
+    if p.builtin && p.pcre_mode {
+        if p.pcre_word is .None {
+            if p.gc_table is .None {
+                p.gc_table = Option.Some(regex.ucd.decode_gc())
+            }
+            let mask: u64 = regex.ucd.gc_mask("L")
+                | regex.ucd.gc_mask("Mn")
+                | regex.ucd.gc_mask("N")
+                | regex.ucd.gc_mask("Pc")
+            let ranges: buf<Chars> = match p.gc_table {
+                .Some(tbl) => regex.ucd.general_ranges_from(tbl.slice(0, tbl.len()), mask),
+                .None => std.buf.new<Chars>(),
+            }
+            p.pcre_word = .Some(Set { ranges })
+        }
+        return match p.pcre_word {
+            .Some(w) => Set { ranges: w.ranges.clone() },
+            .None => pat_none(),
+        }
+    }
+    if p.builtin {
+        if p.word is .None {
+            p.word = .Some(Set { ranges: regex.ucd.word_ranges() })
+        }
+        return match p.word {
+            .Some(w) => Set { ranges: w.ranges.clone() },
+            .None => pat_none(),
+        }
+    }
+    let letters: Set = pat_general(mut p, "L", u)?
+    let numbers: Set = pat_general(mut p, "N", u)?
+    if p.pcre_mode {
+        let marks: Set = pat_general(mut p, "Mn", u)?
+        let conn: Set = pat_general(mut p, "Pc", u)?
+        return pat_union(pat_union(letters, marks), pat_union(numbers, conn))
+    }
+    pat_union(pat_union(letters, numbers), pat_one(95))
+}
+
+/// The one scalar range `lo..hi`.
+priv fn pat_single(lo: u64, hi: u64) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    out.push(Chars { lo, hi })
+    Set { ranges: out }
+}
+
+/// The empty set, which matches no scalar.
+priv fn pat_none() -> Set { Set { ranges: std.buf.new<Chars>() } }
+
+/// The one scalar `c`.
+priv fn pat_one(c: u64) -> Set { pat_single(c, c + 1) }
+
+/// Append `x`, merging it with the range before it when they touch or overlap.
+priv fn pat_append(mut out: buf<Chars>, x: Chars) {
+    let n: u64 = out.len()
+    if n > 0 && x.lo <= out.get(n - 1).hi {
+        let last: Chars = out.get(n - 1)
+        out.set(n - 1, Chars { lo: last.lo, hi: if x.hi > last.hi { x.hi } else { last.hi } })
+    } else {
+        out.push(x)
+    }
+}
+
+/// Whether every scalar in sorted, disjoint `needle` is contained in sorted, merged `hay`.
+priv fn pat_ranges_subset(hay: [Chars], needle: [Chars]) -> bool {
+    let hn: u64 = hay.len
+    let nn: u64 = needle.len
+    if nn == 0u64 { return true }
+    if hn == 0u64 { return false }
+    let first_lo: u64 = needle[0u64].lo
+    let last_hi: u64 = needle[nn - 1u64].hi
+    if first_lo >= hay[0u64].lo && last_hi <= hay[0u64].hi { return true }
+    if first_lo < hay[0u64].lo || last_hi > hay[hn - 1u64].hi { return false }
+    let i: u64 = 0u64
+    for j in 0..nn {
+        let r: Chars = needle[j]
+        while i < hn && hay[i].hi <= r.lo { i = i + 1u64 }
+        if i >= hn || hay[i].lo > r.lo || hay[i].hi < r.hi { return false }
+    }
+    true
+}
+
+/// Write the union of sorted, disjoint `a` and `b` into `out`, reusing its allocation.
+priv fn pat_union_into(a: [Chars], b: [Chars], mut out: buf<Chars>) {
+    out.clear()
+    let an: u64 = a.len
+    let bn: u64 = b.len
+    let need: u64 = if an > bn { an } else { bn }
+    if need > 0u64 { out.reserve(need) }
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < an || j < bn {
+        let from_a: bool = if j >= bn {
+            true
+        } else if i >= an {
+            false
+        } else {
+            a[i].lo <= b[j].lo
+        }
+        let x: Chars = if from_a { a[i] } else { b[j] }
+        if from_a { i = i + 1u64 } else { j = j + 1u64 }
+        pat_append(mut out, x)
+    }
+}
+
+/// `a` with `b`'s scalars added, both sorted and disjoint.
+priv fn pat_union(a: Set, b: Set) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    pat_union_into(a.ranges.view_of(), b.ranges.view_of(), mut out)
+    Set { ranges: out }
+}
+
+/// Scalars present in both `a` and `b`, both sorted and disjoint.
+priv fn pat_intersect(a: Set, b: Set) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.ranges.len() && j < b.ranges.len() {
+        let ra: Chars = a.ranges.get(i)
+        let rb: Chars = b.ranges.get(j)
+        let lo: u64 = if ra.lo > rb.lo { ra.lo } else { rb.lo }
+        let hi: u64 = if ra.hi < rb.hi { ra.hi } else { rb.hi }
+        if lo < hi { pat_append(mut out, Chars { lo, hi }) }
+        if ra.hi < rb.hi { i = i + 1 } else { j = j + 1 }
+    }
+    Set { ranges: out }
+}
+
+/// Scalars present in `a` but not in `b`, both sorted and disjoint (`a -- b`).
+priv fn pat_difference(a: Set, b: Set) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    let j: u64 = 0
+    for i in 0..a.ranges.len() {
+        let ra: Chars = a.ranges.get(i)
+        let cur: u64 = ra.lo
+        while j < b.ranges.len() && b.ranges.get(j).hi <= cur { j = j + 1 }
+        let k: u64 = j
+        while k < b.ranges.len() && cur < ra.hi {
+            let rb: Chars = b.ranges.get(k)
+            if rb.lo >= ra.hi { break }
+            if rb.lo > cur { pat_append(mut out, Chars { lo: cur, hi: rb.lo }) }
+            if rb.hi > cur { cur = rb.hi }
+            if rb.hi <= ra.hi { k = k + 1; j = k } else { break }
+        }
+        if cur < ra.hi { pat_append(mut out, Chars { lo: cur, hi: ra.hi }) }
+    }
+    Set { ranges: out }
+}
+
+/// Scalars present in exactly one of `a` or `b` (`a ~~ b`).
+priv fn pat_sym_difference(a: Set, b: Set) -> Set {
+    pat_union(pat_difference(a, b), pat_difference(b, a))
+}
+
+/// Every scalar in `0..limit` that `a` does not hold.
+priv fn pat_complement_to(a: Set, limit: u64) -> Set {
+    let out: buf<Chars> = std.buf.new<Chars>()
+    let at: u64 = 0
+    for i in 0..a.ranges.len() {
+        let x: Chars = a.ranges.get(i)
+        if x.lo >= limit { break }
+        if x.lo > at { out.push(Chars { lo: at, hi: x.lo }) }
+        let hi: u64 = if x.hi < limit { x.hi } else { limit }
+        if hi > at { at = hi }
+    }
+    if at < limit { out.push(Chars { lo: at, hi: limit }) }
+    Set { ranges: out }
+}
+
+/// Every scalar `a` does not hold.
+priv fn pat_complement(a: Set) -> Set { pat_complement_to(a, PAT_SCALARS) }
+
+/// `ranges` sorted and merged, taking ownership to avoid an extra clone on callers that already
+/// hold a fresh buffer. Uses `sort_by` (`O(n log n)`) above 16 ranges so broad character classes
+/// and case-fold closures never hit quadratic insertion-sort behavior.
+priv fn pat_normalize_owned(move ranges: buf<Chars>) -> Set {
+    let n: u64 = ranges.len()
+    if n <= 1u64 { return Set { ranges: move ranges } }
+    let list: buf<Chars> = move ranges
+    if n <= 16u64 {
+        for i in 1..n {
+            let x: Chars = list.get(i)
+            let j: u64 = loop (k: u64 = i) {
+                if k == 0 {
+                    break k
+                } else if list.get(k - 1).lo <= x.lo {
+                    break k
+                } else {
+                    list.set(k, list.get(k - 1))
+                    continue(k - 1)
+                }
+            }
+            list.set(j, x)
+        }
+        let out: buf<Chars> = std.buf.new<Chars>()
+        for i in 0..n { pat_append(mut out, list.get(i)) }
+        return Set { ranges: out }
+    }
+    let sorted: Vec<Chars> = Vec.with_capacity(n)
+    for i in 0..n { sorted.push(list.get(i)) }
+    sorted.sort_by({ (a: Chars, b: Chars) -> std.Ordering =>
+        if a.lo < b.lo {
+            std.Ordering.Less
+        } else if a.lo > b.lo {
+            std.Ordering.Greater
+        } else if a.hi < b.hi {
+            std.Ordering.Less
+        } else if a.hi > b.hi {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let out: buf<Chars> = std.buf.new<Chars>()
+    for i in 0..n { pat_append(mut out, sorted[i]) }
+    Set { ranges: out }
+}
+
+/// `ranges` sorted and merged, from the order a character class is written in.
+priv fn pat_normalize(ranges: buf<Chars>) -> Set {
+    pat_normalize_owned(ranges.clone())
+}
+
+/// Whether `s` holds the scalar `c`.
+priv fn pat_holds(s: Set, c: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = s.ranges.len()
+    loop {
+        if lo >= hi { break false }
+        let mid: u64 = (lo + hi) / 2
+        let x: Chars = s.ranges.get(mid)
+        if c < x.lo {
+            hi = mid
+            continue
+        } else if c >= x.hi {
+            lo = mid + 1
+            continue
+        }
+        break true
+    }
+}
+
+/// Whether sorted disjoint slice `rs` holds `c`.
+@inline
+@overflow(wrap)
+priv fn slice_holds(rs: [Chars], c: u64) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = rs.len
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        let x: Chars = rs[mid]
+        if c < x.lo {
+            hi = mid
+        } else if c >= x.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// One step of simple folding closure: any pair crossing `s`'s boundary.
+@overflow(wrap)
+priv fn pat_fold_step(s: Set, folds: buf<regex.ucd.Fold>) -> buf<Chars> {
+    let extra: buf<Chars> = std.buf.new<Chars>()
+    let n: u64 = s.ranges.len()
+    if n == 0 { return extra };
+    {
+        let fs: [regex.ucd.Fold] = folds.slice(0, folds.len())
+        let rs: [Chars] = s.ranges.slice(0, n)
+        if n == 1 {
+            let rlo: u64 = rs[0].lo
+            let rhi: u64 = rs[0].hi
+            for i in 0..fs.len {
+                let f: regex.ucd.Fold = fs[i]
+                let hp: bool = f.plain >= rlo && f.plain < rhi
+                let hf: bool = f.folded >= rlo && f.folded < rhi
+                if hp != hf {
+                    extra.push(Chars { lo: f.folded, hi: f.folded + 1 })
+                    extra.push(Chars { lo: f.plain, hi: f.plain + 1 })
+                }
+            }
+        } else {
+            let min_c: u64 = rs[0].lo
+            let max_c: u64 = rs[n - 1].hi
+            for i in 0..fs.len {
+                let f: regex.ucd.Fold = fs[i]
+                let hp: bool = f.plain >= min_c && f.plain < max_c && slice_holds(rs, f.plain)
+                let hf: bool = f.folded >= min_c && f.folded < max_c && slice_holds(rs, f.folded)
+                if hp != hf {
+                    extra.push(Chars { lo: f.folded, hi: f.folded + 1 })
+                    extra.push(Chars { lo: f.plain, hi: f.plain + 1 })
+                }
+            }
+        }
+    }
+    extra
+}
+
+/// `s` closed under ASCII-only case folding (`A..Z` <-> `a..z`), for `(?i-u)`.
+priv fn pat_fold_ascii(s: Set) -> Set {
+    if s.ranges.len() == 1u64 {
+        let r: Chars = s.ranges.get(0u64)
+        if r.hi <= 65u64 || r.lo >= 123u64 {
+            return Set { ranges: std.buf.one(r) }
+        }
+        if r.lo < 128u64 && r.hi == r.lo + 1u64 {
+            let c: u64 = r.lo
+            let up: u64 = if c >= 97u64 && c <= 122u64 { c - 32u64 } else { c }
+            if up >= 65u64 && up <= 90u64 {
+                let lo: u64 = up + 32u64
+                let out: buf<Chars> = std.buf.new<Chars>()
+                out.push(Chars { lo: up, hi: up + 1u64 })
+                out.push(Chars { lo, hi: lo + 1u64 })
+                return Set { ranges: move out }
+            }
+            return Set { ranges: std.buf.one(r) }
+        }
+    }
+    let extra: buf<Chars> = std.buf.new<Chars>()
+    for c: u64 in 65..91 {
+        let up: bool = pat_holds(s, c)
+        let lo: bool = pat_holds(s, c + 32)
+        if up != lo {
+            let add: u64 = if up { c + 32 } else { c }
+            extra.push(Chars { lo: add, hi: add + 1 })
+        }
+    }
+    if extra.len() == 0 { s } else { pat_union(s, pat_normalize(extra)) }
+}
+
+/// `s` closed transitively under simple folding so equivalence classes like `S`/`s`/`ſ` and
+/// `K`/`k`/`K` complete regardless of which member starts in `s`.
+priv fn pat_fold_close(mut p: Parser, s: Set, u: Unicode) -> Set fails { Refused } {
+    // Under built-in Unicode simple case folding, every ASCII scalar 0..128 is closed within ASCII
+    // except S/s (which also folds to U+017F) and K/k (which also folds to U+212A), matching
+    // `engine/literal.blood:68-71`. Skip loading and scanning the full ~1.5k simple-fold table.
+    if p.builtin && s.ranges.len() == 1u64 {
+        let r: Chars = s.ranges.get(0u64)
+        if r.hi <= 128u64 && r.hi - r.lo == 1u64 {
+            let c: u64 = r.lo
+            let up: u64 = if c >= 97u64 && c <= 122u64 { c - 32u64 } else { c }
+            if up >= 65u64 && up <= 90u64 {
+                let lo: u64 = up + 32u64
+                let out: buf<Chars> = std.buf.new<Chars>()
+                out.push(Chars { lo: up, hi: up + 1u64 })
+                out.push(Chars { lo, hi: lo + 1u64 })
+                if up == 83u64 { out.push(Chars { lo: 383u64, hi: 384u64 }) }
+                else if up == 75u64 { out.push(Chars { lo: 8490u64, hi: 8491u64 }) }
+                return Set { ranges: move out }
+            }
+            return Set { ranges: std.buf.one(r) }
+        }
+    }
+    if p.folds is .None {
+        let pairs: buf<regex.ucd.Fold> = if p.builtin { regex.ucd.simple_folds() } else { pat_pairs(u.folding)? }
+        p.folds = Option.Some(pairs)
+    }
+    match p.folds {
+        .Some(folds) => {
+            let first: buf<Chars> = pat_fold_step(s, folds)
+            if first.len() == 0 {
+                s
+            } else {
+                let cur: Set = pat_union(s, pat_normalize(first))
+                loop {
+                    let extra: buf<Chars> = pat_fold_step(cur, folds)
+                    if extra.len() == 0 { break cur }
+                    cur = pat_union(cur, pat_normalize(extra))
+                }
+            }
+        },
+        .None => s,
+    }
+}
+
+/// `s`, folded when the enclosing group is case-insensitive (Unicode when `u` is set, ASCII under `(?-u)`).
+priv fn pat_folded(mut p: Parser, s: Set, u: Unicode) -> Set fails { Refused } {
+    if p.flags.icase {
+        if !p.flags.unicode { pat_fold_ascii(s) } else { pat_fold_close(mut p, s, u)? }
+    } else {
+        s
+    }
+}

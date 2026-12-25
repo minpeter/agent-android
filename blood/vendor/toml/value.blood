@@ -1,0 +1,324 @@
+/// The value tree a TOML document reads into: every scalar is its own case, an array is a
+/// `Vec` of values, and a table is its entries in document order. A date-time keeps the source
+/// text and its RFC 3339 shape, so a writer can reproduce the value byte for byte.
+namespace toml;
+
+/// Which TOML specification version the parser validates against.
+@derive(Copy, Eq, std.Show)
+pub enum Spec {
+    V1_0,
+    V1_1,
+}
+
+/// Which RFC 3339 shape a date-time scalar has.
+@derive(Copy, Eq)
+pub enum DateKind {
+    OffsetDateTime,
+    LocalDateTime,
+    LocalDate,
+    LocalTime,
+}
+
+/// One table member, in the order the document wrote it.
+pub struct Entry {
+    pub key: str,
+    pub value: Value,
+}
+
+/// A TOML value. Tables and arrays own their children, so the tree is finite and bounded by the
+/// parser's nesting cap.
+pub enum Value {
+    Str { v: str },
+    Int { v: i64 },
+    Float { v: f64 },
+    Bool { v: bool },
+    DateTime { raw: str, kind: DateKind },
+    Array { items: Vec<Value> },
+    Table { entries: Vec<Entry> },
+}
+
+/// Where a document stopped, in one-based lines and Unicode scalar columns plus a zero-based byte offset.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub line: u64,
+    pub col: u64,
+    pub offset: u64,
+    pub msg: str,
+}
+
+@inline(always) @overflow(wrap)
+priv fn table_entry_idx(entries: Vec<Entry>, key: str) -> Option<u64> {
+    let kb: [u8] = key
+    let klen: u64 = kb.len
+    let n: u64 = entries.len()
+    if klen == 0u64 {
+        for i in 0..n {
+            let ek: [u8] = entries[i].key
+            if ek.len == 0u64 { return .Some(i) }
+        }
+        return .None
+    }
+    let k0: u8 = kb[0]
+    let kl: u8 = kb[klen - 1u64]
+    for i in 0..n {
+        let ek: [u8] = entries[i].key
+        if ek.len == klen && ek[0] == k0 && ek[klen - 1u64] == kl && std.bytes.eq(ek, kb) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The value under `key` in a table, or `None` when this is not a table or has no such member.
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    .Some(entries[i].value.clone())
+}
+
+/// The string under `key`, when it is one.
+pub fn Value.get_str(v: Value, key: str) -> Option<str> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is Value.Str { v: s } { .Some(s.clone()) } else { .None }
+}
+
+/// The integer under `key`, when it is one.
+pub fn Value.get_int(v: Value, key: str) -> Option<i64> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is Value.Int { v: n } { .Some(n) } else { .None }
+}
+
+/// The boolean under `key`, when it is one.
+pub fn Value.get_bool(v: Value, key: str) -> Option<bool> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is Value.Bool { v: b } { .Some(b) } else { .None }
+}
+
+/// The table under `key`, when it is one.
+pub fn Value.get_table(v: Value, key: str) -> Option<Value> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is Value.Table { .. } { .Some(entries[i].value.clone()) } else { .None }
+}
+
+/// The array under `key`, when it is one.
+pub fn Value.get_array(v: Value, key: str) -> Option<Vec<Value>> {
+    let Value.Table { entries } = v else { return .None }
+    let Option.Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is Value.Array { items } { .Some(items.clone()) } else { .None }
+}
+
+pub fn Value.get_float(v: Value, key: str) -> Option<f64> {
+    let .Table(entries) = v else { return .None }
+    let .Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is .Float(n) { .Some(n) } else { .None }
+}
+
+/// Return the exact source spelling alongside its RFC 3339 shape.
+pub fn Value.get_datetime(v: Value, key: str) -> Option<(str, DateKind)> {
+    let .Table(entries) = v else { return .None }
+    let .Some(i) = table_entry_idx(entries, key) else { return .None }
+    if entries[i].value is .DateTime { raw, kind } { .Some((raw.clone(), kind)) } else { .None }
+}
+
+/// One segment of a TOML query or edit path: a table key (which also indexes an array when
+/// written as a canonical unsigned decimal like `arr.0`) or an explicit bracket array index
+/// (`arr[0]`, `items[-1]`).
+@derive(std.Eq, std.Show)
+pub enum PathSeg {
+    Key { name: str },
+    Index { index: i64 },
+}
+
+/// Parse a bracketed integer index `[0]` or `[-1]` (canonical decimal, no leading zeros or `+`).
+priv fn parse_bracket_index(mut p: Parser, path: str) -> i64 fails { Error } {
+    let bytes: [u8] = path
+    p.at += 1 // skip '['
+    parser_skip_ws(mut p, path)
+    if p.at >= bytes.len { fail parser_bad(p, path, "expected an array index after '['") }
+    let neg: bool = bytes[p.at] == '-'
+    if neg {
+        p.at += 1
+        if p.at >= bytes.len { fail parser_bad(p, path, "expected a digit after '-' in array index") }
+    }
+    let start: u64 = p.at
+    if !is_digit(bytes[p.at]) { fail parser_bad(p, path, "expected an integer array index") }
+    let mag: u64 = 0u64
+    if bytes[p.at] == '0' {
+        p.at += 1
+        if neg { fail err_at(bytes, start - 1, "negative zero is not a valid array index") }
+        if p.at < bytes.len && is_digit(bytes[p.at]) {
+            fail err_at(bytes, start, "array index cannot have a leading zero")
+        }
+    } else {
+        while p.at < bytes.len && is_digit(bytes[p.at]) {
+            let d: u64 = (bytes[p.at] - '0').to_u64()
+            if mag > 1844674407370955161u64 || (mag == 1844674407370955161u64 && d > 5u64) {
+                fail err_at(bytes, start, "array index out of range")
+            }
+            mag = mag * 10u64 + d
+            p.at += 1
+        }
+    }
+    let idx: i64 = if neg {
+        if mag > 9223372036854775807u64 { fail err_at(bytes, start - 1, "array index out of range") }
+        0i64 - mag.to_i64()
+    } else {
+        if mag > 9223372036854775807u64 { fail err_at(bytes, start, "array index out of range") }
+        mag.to_i64()
+    }
+    parser_skip_ws(mut p, path)
+    if p.at >= bytes.len || bytes[p.at] != ']' { fail parser_bad(p, path, "expected ']' after array index") }
+    p.at += 1
+    idx
+}
+
+priv fn parse_segments_inner(path: str, spec: Spec) -> (Vec<PathSeg>, Option<u64>) fails { Error } {
+    let p = Parser { spec }
+    let segs: Vec<PathSeg> = []
+    let first_neg: Option<u64> = .None
+    let bytes: [u8] = path
+    loop {
+        parser_skip_ws(mut p, path)
+        // Keep signed dotted indices like `a.+0` as literal misses, not malformed paths.
+        if p.at + 1 < bytes.len && bytes[p.at] == '+' && is_digit(bytes[p.at + 1]) {
+            let start = p.at
+            p.at += 1
+            while p.at < bytes.len && is_digit(bytes[p.at]) { p.at += 1 }
+            segs.push(.Key(path[start..p.at].clone()))
+        } else {
+            segs.push(.Key(Lexeme.own(parser_key_part(mut p, path)?, path)?))
+        }
+        if segs.len() > MAX_DEPTH + 1 { fail parser_bad(p, path, "path is too deep") }
+        loop {
+            parser_skip_ws(mut p, path)
+            if p.at < bytes.len && bytes[p.at] == '[' {
+                let bracket_at: u64 = p.at
+                let idx: i64 = parse_bracket_index(mut p, path)?
+                if idx < 0i64 && first_neg is .None { first_neg = .Some(bracket_at) }
+                segs.push(.Index(idx))
+                if segs.len() > MAX_DEPTH + 1 { fail parser_bad(p, path, "path is too deep") }
+                continue
+            }
+            break
+        }
+        if p.at == bytes.len { return (segs, first_neg) }
+        if bytes[p.at] != '.' { fail parser_bad(p, path, "expected '.' between path segments") }
+        p.at += 1
+    }
+}
+
+/// Decode a query or edit path under `spec`, supporting dotted keys (`a.b.c`), TOML-quoted keys
+/// (`"a.b".x`, `'lit'.0`, `""`), and bracket array indices (`arr[0].name`, `items[-1]`).
+pub fn parse_segments_with(path: str, spec: Spec) -> Vec<PathSeg> fails { Error } {
+    let (segs, _) = parse_segments_inner(path, spec)?
+    segs
+}
+
+/// Decode a query or edit path under TOML 1.1.
+pub fn parse_segments(path: str) -> Vec<PathSeg> fails { Error } {
+    parse_segments_with(path, .V1_1)?
+}
+
+/// Resolve a signed array index (supporting negative indices from the end) against `len`.
+pub fn resolve_array_index(index: i64, len: u64) -> Option<u64> {
+    if index >= 0i64 {
+        let u: u64 = index.to_u64()
+        if u < len { .Some(u) } else { .None }
+    } else {
+        if index == std.i64.MIN { return .None }
+        let mag: u64 = (0i64 - index).to_u64()
+        if mag <= len { .Some(len - mag) } else { .None }
+    }
+}
+
+/// Decode a dotted query under `spec`, including TOML escapes, literal and empty keys, and
+/// non-negative bracket indices (`arr[0]`). Array indices are interpreted at lookup time, so `01`
+/// remains a valid table key.
+pub fn parse_path_with(path: str, spec: Spec) -> Vec<str> fails { Error } {
+    let (segs, first_neg) = parse_segments_inner(path, spec)?
+    if first_neg is .Some(at) {
+        fail err_at(path, at, "negative bracket index requires parse_segments")
+    }
+    let parts: Vec<str> = Vec.with_capacity(segs.len())
+    for seg in move segs {
+        match move seg {
+            .Key(name) => parts.push(move name),
+            .Index(index) => {
+                let s: str = ""
+                s.push_u64(index.to_u64())
+                parts.push(s)
+            },
+        }
+    }
+    parts
+}
+
+/// Decode a dotted query once under TOML 1.1, including TOML escapes, literal and empty keys.
+pub fn parse_path(path: str) -> Vec<str> fails { Error } {
+    parse_path_with(path, .V1_1)?
+}
+
+priv fn array_index(key: str) -> Option<u64> {
+    if key.len == 0 || !is_digit(key.byte(0)) || (key.len > 1 && key.byte(0) == '0') { return .None }
+    .Some(std.num.parse_u64(key) ?? return .None)
+}
+
+priv fn step_key(move v: Value, key: str, idx: Option<u64>) -> Option<Value> {
+    let next: Value = match move v {
+        .Array(items) => {
+            let i = idx?
+            items.swap_remove(i) ?? return .None
+        },
+        .Table(entries) => {
+            let i = table_entry_idx(entries, key)?
+            let entry: Entry = entries.swap_remove(i) ?? return .None
+            entry.value
+        },
+        _ => return .None,
+    }
+    .Some(move next)
+}
+
+priv fn step_index(move v: Value, idx: i64) -> Option<Value> {
+    let next: Value = match move v {
+        .Array(items) => {
+            let i = resolve_array_index(idx, items.len())?
+            items.swap_remove(i) ?? return .None
+        },
+        _ => return .None,
+    }
+    .Some(move next)
+}
+
+/// Consume a document and return just the chosen subtree, supporting both dotted keys and
+/// explicit bracket indices (including negative indices like `items[-1]`).
+pub fn Value.select_segments(move v: Value, segs: [PathSeg]) -> Option<Value> {
+    for seg in segs {
+        v = match seg {
+            .Key(key) => step_key(move v, key, array_index(key))?,
+            .Index(idx) => step_index(move v, idx)?,
+        }
+    }
+    .Some(move v)
+}
+
+/// Consume a document and return just the chosen subtree, with no deep copies.
+/// Array indices are zero-based canonical unsigned decimals; a numeric table
+/// key is always literal. An empty list selects the whole document.
+pub fn Value.select(move v: Value, parts: [str]) -> Option<Value> {
+    for key in parts {
+        v = step_key(move v, key, array_index(key))?
+    }
+    .Some(move v)
+}
+
+/// Parse a dotted or bracket-indexed path and keep only the selected subtree. Malformed paths
+/// fail with coordinates in `path`; absent keys or indices return `None`.
+pub fn Value.query(move v: Value, path: str) -> Option<Value> fails { Error } {
+    let segs = parse_segments(path)?
+    Value.select_segments(move v, segs)
+}

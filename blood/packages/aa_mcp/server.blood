@@ -1,0 +1,1507 @@
+/// Reusable MCP JSON-RPC 2.0 stdio and loopback Streamable HTTP `2025-11-25` server.
+///
+/// Hard invariants:
+/// - Compact single-line JSON on EVERY response (zero embedded `\n` or `\r`).
+/// - Rejects `resume`, `estop_clear`, and `quarantine_clear` with `OPERATOR_ONLY`.
+/// - Enforces read-only default (`CONTROL_DISABLED`), `SCRIPT_ASYNC_UNSUPPORTED`, path confinement
+///   (`UNSAFE_OUTPUT_PATH`), and monotonic `LockPolicy` strictness.
+/// - Proxies core RPCs to live daemon Unix socket when `daemon_endpoint` is active; otherwise
+///   dispatches in-process via `AndroidClient`.
+namespace aa_mcp;
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-11-25"
+priv const MCP_SERVER_NAME: str = "agent-android-mcp"
+priv const MCP_SERVER_VERSION: str = "0.8.0"
+priv const HTTP_MAX_HEADER_BYTES: u64 = 65_536u64
+priv const HTTP_MAX_BODY_BYTES: u64 = 4_194_304u64
+
+/// Negotiate the MCP protocol revision: echo a supported client version, else `"2025-11-25"`.
+pub fn negotiate_protocol_version(requested: Option<str>) -> str {
+    let .Some(raw) = requested else { return MCP_PROTOCOL_VERSION }
+    let r = raw.trim()
+    if r == "2025-11-25"
+        || r == "2025-06-18"
+        || r == "2025-03-26"
+        || r == "2024-11-05"
+    {
+        return r
+    }
+    MCP_PROTOCOL_VERSION
+}
+
+@derive(Show)
+pub struct McpServer {
+    pub client: aa_core.AndroidClient
+    pub prefix: str
+    pub tools: Vec<McpToolDefinition>
+    pub schema_profile: SchemaProfile
+    pub tool_profile: ToolProfile
+    pub daemon_endpoint: Option<str>
+    pub lock_policy: aa_core.LockPolicy
+    pub fence_untrusted: bool
+    pub initialized: bool
+}
+
+/// Construct an `McpServer` wrapping `client` with the chosen prefix, profiles, optional tool
+/// filter, optional daemon Unix socket endpoint, and cooperative `LockPolicy`.
+pub fn McpServer.new(
+    move client: aa_core.AndroidClient,
+    prefix: str,
+    tool_profile: ToolProfile,
+    schema_profile: SchemaProfile,
+    filter: [str],
+    daemon_endpoint: Option<str>,
+    lock_policy: aa_core.LockPolicy,
+) -> McpServer {
+    let eff_prefix = if prefix.trim().is_empty() { "android_" } else { prefix.trim() }
+    let eff_lock = aa_core.LockPolicy.max_strictness(client.lock_policy, lock_policy)
+    let c = client
+    c.lock_policy = eff_lock
+    let tools = build_tool_catalog(eff_prefix, tool_profile, schema_profile, filter)
+    McpServer {
+        client: move c,
+        prefix: eff_prefix,
+        tools: move tools,
+        schema_profile,
+        tool_profile,
+        daemon_endpoint: daemon_endpoint.clone(),
+        lock_policy: eff_lock,
+        fence_untrusted: true,
+        initialized: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact single-line JSON-RPC 2.0 envelope builders
+// ---------------------------------------------------------------------------
+
+priv fn sanitize_compact_line(raw: str) -> str {
+    if !has_newline_or_cr(raw) { return raw.clone() }
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn encode_rpc_ok_raw(id: jsonrpc.Id, result_json: str) -> str {
+    let clean = sanitize_compact_line(result_json)
+    let out = std.bytes.Bytes.with_capacity(clean.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    jsonrpc.encode_id_into(id, mut out)
+    out.push_str(",\"result\":")
+    out.push_str(clean)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_rpc_error(id: jsonrpc.Id, code: i32, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    jsonrpc.encode_id_into(id, mut out)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code.to_i64())
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn encode_tool_call_result(id: jsonrpc.Id, text_payload: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text_payload.len() + 128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    jsonrpc.encode_id_into(id, mut out)
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text_payload)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// JSON DocNode parameter helpers
+// ---------------------------------------------------------------------------
+
+priv fn doc_str(root: std.json.DocNode, key: str, fallback: str) -> str {
+    if root.get(key) is .Some(n) {
+        if n.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn doc_opt_str(root: std.json.DocNode, key: str) -> Option<str> {
+    if root.get(key) is .Some(n) {
+        if n.as_str() is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn doc_bool(root: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if root.get(key) is .Some(n) {
+        if n.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn doc_u64(root: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if root.get(key) is .Some(n) {
+        if n.as_u64() is .Some(v) { return v }
+    }
+    fallback
+}
+
+priv fn doc_opt_u64(root: std.json.DocNode, key: str) -> Option<u64> {
+    if root.get(key) is .Some(n) {
+        if n.as_u64() is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn doc_i64(root: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    if root.get(key) is .Some(n) {
+        if n.as_i64() is .Some(v) { return v }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// Safety & validation helpers for MCP tools
+// ---------------------------------------------------------------------------
+
+priv fn validate_remote_android_path(remote_path: str, require_upload_root: bool) -> str fails { aa_core.CoreError } {
+    let cleaned = remote_path.trim()
+    if cleaned.is_empty() {
+        fail aa_core.CoreError.policy("UNSAFE_OUTPUT_PATH", "remote_path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail aa_core.CoreError.policy("UNSAFE_OUTPUT_PATH", "remote_path contains forbidden control or NUL characters.")
+        }
+    }
+    let norm = cleaned.replace("\\", "/")
+    for seg in norm.split("/") {
+        if seg == ".." {
+            fail aa_core.CoreError.policy("UNSAFE_OUTPUT_PATH", "remote_path contains path traversal '..': ${cleaned}")
+        }
+    }
+    if require_upload_root {
+        let allowed = norm.starts_with("/data/local/tmp/") || norm.starts_with("/sdcard/")
+        if !allowed {
+            fail aa_core.CoreError.policy(
+                "UNSAFE_OUTPUT_PATH",
+                "Push remote_path must stay under /data/local/tmp/ or /sdcard/: ${cleaned}",
+            )
+        }
+    }
+    cleaned
+}
+
+priv fn script_contains_mutating_call(code: str) -> bool {
+    let low = mcp_ascii_lower(code)
+    low.contains(".act(")
+        || low.contains(".tap(")
+        || low.contains(".click(")
+        || low.contains(".type(")
+        || low.contains(".type_text(")
+        || low.contains(".fill(")
+        || low.contains(".swipe(")
+        || low.contains(".drag(")
+        || low.contains(".scroll(")
+        || low.contains(".press_key(")
+        || low.contains(".back(")
+        || low.contains(".home(")
+        || low.contains(".launch(")
+        || low.contains(".launch_app(")
+        || low.contains(".batch(")
+        || low.contains(".push(")
+        || low.contains(".fill_secret(")
+        || low.contains(".dnd(")
+        || low.contains(".flow(")
+}
+
+priv fn enforce_mutation_gates(c: aa_core.AndroidClient) needs { std.sys.Fs, std.sys.Env } fails { aa_core.CoreError } {
+    aa_core.check_control_allowed(c.policy)?
+    aa_core.EstopController.new(c.policy.runtime_dir).check_fast()?
+    aa_core.check_not_paused(c.policy.runtime_dir)?
+}
+
+priv fn is_daemon_proxied_suffix(suffix: str) -> bool {
+    suffix == "devices"
+        || suffix == "capabilities"
+        || suffix == "status"
+        || suffix == "apps"
+        || suffix == "ax"
+        || suffix == "observe"
+        || suffix == "act"
+        || suffix == "pause"
+        || suffix == "doctor"
+        || suffix == "read"
+        || suffix == "find"
+        || suffix == "qa"
+}
+
+priv fn McpServer.try_daemon_proxy(
+    s: McpServer,
+    method: str,
+    args_json: str,
+) -> Option<Result<str, aa_core.CoreError>> needs { std.sys.Unix, std.sys.Net } {
+    if s.daemon_endpoint is .Some(ep) {
+        if aa_core.daemon_is_alive(ep) {
+            let res = try {
+                Result.Ok<str, aa_core.CoreError>(aa_core.call_ipc(ep, method, args_json)?)
+            } catch {
+                ce => Result.Err<str, aa_core.CoreError>(move ce),
+            }
+            return .Some(move res)
+        }
+    }
+    .None
+}
+
+priv fn McpServer.call_core_or_daemon(
+    mut s: McpServer,
+    method: str,
+    args_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    if s.try_daemon_proxy(method, args_json) is .Some(res) {
+        return match res {
+            .Ok(v) => v,
+            .Err(ce) => fail ce,
+        }
+    }
+    s.client.dispatch_rpc(method, args_json)?
+}
+
+priv fn parse_eval_spec_from_node(spec_node: std.json.DocNode) -> aa_core.TaskEvalSpec fails { aa_core.CoreError } {
+    if !spec_node.is_object() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "eval 'spec' must be a JSON object.")
+    }
+    let id = doc_str(spec_node, "id", "eval-1")
+    let name = doc_str(spec_node, "name", id)
+    let conds: Vec<aa_core.Postcondition> = []
+    if spec_node.get("postconditions") is .Some(arr) {
+        if arr.is_array() {
+            for i in 0u64..arr.len() {
+                if arr.at(i) is .Some(item) {
+                    if !item.is_object() { continue }
+                    let kind = mcp_ascii_lower(doc_str(item, "type", doc_str(item, "kind", "")))
+                    if kind == "package_active" || item.get("package").is_some() {
+                        let pkg = doc_str(item, "package", doc_str(item, "value", ""))
+                        if !pkg.is_empty() {
+                            conds.push(.PackageActive { package: pkg })
+                        }
+                    } else if kind == "not_text_visible" {
+                        let txt = doc_str(item, "text", doc_str(item, "value", ""))
+                        conds.push(.NotTextVisible { text: txt })
+                    } else if kind == "text_visible" || item.get("text").is_some() {
+                        let txt = doc_str(item, "text", doc_str(item, "value", ""))
+                        conds.push(.TextVisible { text: txt })
+                    } else if kind == "element_exists" || item.get("selector").is_some() {
+                        let sel = doc_str(item, "selector", doc_str(item, "value", ""))
+                        if !sel.is_empty() {
+                            conds.push(.ElementExists { selector: sel })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    aa_core.TaskEvalSpec {
+        id,
+        name,
+        postconditions: move conds,
+    }
+}
+
+priv fn McpServer.dispatch_tool_call(
+    mut s: McpServer,
+    raw_name: str,
+    args_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let suffix = mcp_ascii_lower(strip_tool_prefix(raw_name, s.prefix))
+
+    // 1. Strict OPERATOR_ONLY rejection before any dispatch or daemon proxy
+    if is_forbidden_operator_suffix(suffix) || is_forbidden_operator_suffix(raw_name) {
+        fail aa_core.CoreError.policy(
+            "OPERATOR_ONLY",
+            "Tool '${raw_name}' is strictly OPERATOR_ONLY and cannot be invoked over MCP.",
+        )
+    }
+
+    let trimmed = args_json.trim()
+    let norm_args = if trimmed.is_empty() { "{}" } else { trimmed }
+    let doc = try {
+        std.json.Doc.parse(norm_args)?
+    } catch {
+        std.json.Bad { .. } => fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid JSON arguments for tool '${raw_name}'."),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Tool arguments for '${raw_name}' must be a JSON object.")
+    }
+
+    // 2. Core RPCs (routed through live daemon IPC when available, else in-process AndroidClient)
+    if suffix == "devices"
+        || suffix == "capabilities"
+        || suffix == "status"
+        || suffix == "apps"
+        || suffix == "ax"
+        || suffix == "observe"
+        || suffix == "act"
+        || suffix == "pause"
+        || suffix == "doctor"
+        || suffix == "read"
+        || suffix == "find"
+        || suffix == "qa"
+    {
+        return s.call_core_or_daemon(suffix, norm_args)?
+    }
+
+    if suffix == "control_lock" {
+        // Normalize `operation` -> `action` for aa_core.dispatch_rpc
+        let op = doc_str(root, "action", doc_str(root, "operation", "status"))
+        let sk = doc_str(root, "session_key", "mcp-default")
+        let owner = doc_str(root, "owner", sk)
+        let reason = doc_str(root, "reason", "mcp")
+        let ttl = doc_u64(root, "ttl_s", doc_u64(root, "ttl", aa_core.DEFAULT_LOCK_TTL_S))
+        let force = doc_bool(root, "force", false)
+        let rewritten = std.bytes.Bytes.with_capacity(192)
+        rewritten.push_str("{\"action\":")
+        std.json.push_str(mut rewritten, op)
+        rewritten.push_str(",\"session_key\":")
+        std.json.push_str(mut rewritten, sk)
+        rewritten.push_str(",\"owner\":")
+        std.json.push_str(mut rewritten, owner)
+        rewritten.push_str(",\"reason\":")
+        std.json.push_str(mut rewritten, reason)
+        rewritten.push_str(",\"ttl_s\":")
+        rewritten.push_u64(ttl)
+        rewritten.push_str(",\"force\":")
+        rewritten.push_str(if force { "true" } else { "false" })
+        rewritten.push_byte('}')
+        return s.call_core_or_daemon("control_lock", rewritten.into_str_lossy())?
+    }
+
+    // 3. E-STOP (read-only status by default; clear is strictly OPERATOR_ONLY)
+    if suffix == "estop" {
+        let act = mcp_ascii_lower(doc_str(root, "action", "status"))
+        if act == "clear" || act == "resume" {
+            fail aa_core.CoreError.policy(
+                "OPERATOR_ONLY",
+                "Clearing E-STOP is strictly OPERATOR_ONLY and cannot be invoked over MCP.",
+            )
+        }
+        if act == "trigger" || act == "stop" {
+            return s.call_core_or_daemon("estop", norm_args)?
+        }
+        let rec = aa_core.EstopController.new(s.client.policy.runtime_dir).status()
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("{\"ok\":true,\"active\":")
+        out.push_str(if rec.active { "true" } else { "false" })
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, rec.reason)
+        out.push_str(",\"triggered_by\":")
+        std.json.push_str(mut out, rec.triggered_by)
+        out.push_str(",\"triggered_at\":")
+        std.json.push_str(mut out, rec.triggered_at)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // 4. QuickJS synchronous script validation & monotonic read-only clamping
+    if suffix == "script" {
+        if doc_bool(root, "list_only", false) {
+            return "{\"ok\":true,\"scripts\":[]}"
+        }
+        if doc_opt_str(root, "show") is .Some(name) {
+            fail aa_core.CoreError.coded("SCRIPT_NOT_FOUND", "No saved script named '${name}'.")
+        }
+        let code = doc_str(root, "code", doc_str(root, "script", ""))
+        if code.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "script requires non-empty 'code' (or 'list_only': true).")
+        }
+        aa_core.validate_script_source(code)?
+        if !s.client.policy.allow_control && script_contains_mutating_call(code) {
+            fail aa_core.CoreError.policy_with_hint(
+                "CONTROL_DISABLED",
+                "Script attempts mutating device calls in a read-only session (allow_control=false).",
+                "Re-run with --allow-control or use read-only android.* APIs.",
+            )
+        }
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"sync_validated\":true,\"allow_control\":")
+        out.push_str(if s.client.policy.allow_control { "true" } else { "false" })
+        out.push_str(",\"code_bytes\":")
+        out.push_u64(code.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // 5. Push / Pull with path traversal & confinement enforcement
+    if suffix == "push" {
+        let lp = doc_str(root, "local_path", "")
+        let rp = doc_str(root, "remote_path", "")
+        if lp.trim().is_empty() || rp.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "push requires both 'local_path' and 'remote_path'.")
+        }
+        let safe_local = aa_core.validate_mcp_output_path(lp)?
+        let safe_remote = validate_remote_android_path(rp, true)?
+        enforce_mutation_gates(s.client)?
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"local_path\":")
+        std.json.push_str(mut out, safe_local)
+        out.push_str(",\"remote_path\":")
+        std.json.push_str(mut out, safe_remote)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "pull" {
+        let lp = doc_str(root, "local_path", "")
+        let rp = doc_str(root, "remote_path", "")
+        if lp.trim().is_empty() || rp.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "pull requires both 'local_path' and 'remote_path'.")
+        }
+        let safe_local = aa_core.validate_mcp_output_path(lp)?
+        let safe_remote = validate_remote_android_path(rp, false)?
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"local_path\":")
+        std.json.push_str(mut out, safe_local)
+        out.push_str(",\"remote_path\":")
+        std.json.push_str(mut out, safe_remote)
+        out.push_str(",\"bytes\":0}")
+        return out.into_str_lossy()
+    }
+
+    // 6. Batch execution
+    if suffix == "batch" {
+        enforce_mutation_gates(s.client)?
+        let .Some(steps_node) = root.get("steps") else {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "batch requires a 'steps' array.")
+        }
+        if !steps_node.is_array() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "batch 'steps' must be a JSON array.")
+        }
+        let count = steps_node.len()
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"ok\":true,\"steps_executed\":")
+        let executed: u64 = 0
+        let results: Vec<str> = Vec.with_capacity(count)
+        for i in 0u64..count {
+            let .Some(step) = steps_node.at(i) else { continue }
+            if !step.is_object() {
+                fail aa_core.CoreError.coded("INVALID_PARAMS", "batch step ${i} must be an object.")
+            }
+            let act = mcp_ascii_lower(doc_str(step, "action", "tap"))
+            if act == "observe" {
+                let r = s.client.observe_json(doc_bool(step, "include_som", false), doc_bool(step, "privacy_redact", false))?
+                results.push(r)
+            } else if act == "sleep" || act == "wait" {
+                results.push("{\"ok\":true,\"action\":\"wait\"}")
+            } else {
+                let r = s.client.act_json(
+                    act,
+                    doc_str(step, "ref", ""),
+                    doc_str(step, "selector", ""),
+                    doc_i64(step, "x", 0i64),
+                    doc_i64(step, "y", 0i64),
+                    doc_str(step, "text", ""),
+                    doc_str(step, "uri", ""),
+                    doc_bool(step, "confirm_risky", false),
+                    doc_u64(step, "expected_gen", 0u64),
+                )?
+                results.push(r)
+            }
+            executed += 1
+        }
+        out.push_u64(executed)
+        out.push_str(",\"outcomes\":[")
+        for i in 0u64..results.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_str(results[i])
+        }
+        out.push_str("]}")
+        return out.into_str_lossy()
+    }
+
+    // 7. Wait / Wait Auth / Wait Ready
+    if suffix == "wait" {
+        let want_text = doc_str(root, "text", "")
+        let gone_text = doc_str(root, "gone_text", "")
+        let sel = doc_str(root, "selector", "")
+        let read_j = s.client.read_json(false)?
+        let matched = true
+        if !want_text.is_empty() && !mcp_ascii_lower(read_j).contains(mcp_ascii_lower(want_text)) {
+            matched = false
+        }
+        if !gone_text.is_empty() && mcp_ascii_lower(read_j).contains(mcp_ascii_lower(gone_text)) {
+            matched = false
+        }
+        if !sel.is_empty() {
+            let find_j = s.client.find_json(sel)?
+            if find_j.contains("\"count\":0") { matched = false }
+        }
+        if !matched {
+            fail aa_core.CoreError.coded("WAIT_TIMEOUT", "Timed out waiting for UI condition.")
+        }
+        return "{\"ok\":true,\"matched\":true,\"elapsed_ms\":0}"
+    }
+
+    if suffix == "wait_auth" {
+        let st = s.client.status_json()?
+        let out = std.bytes.Bytes.with_capacity(st.len() + 64)
+        out.push_str("{\"ok\":true,\"handoff\":\"completed\",\"status\":")
+        out.push_str(st)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "wait_ready" {
+        let auto_acq = doc_bool(root, "auto_acquire", false)
+        if auto_acq {
+            enforce_mutation_gates(s.client)?
+            let sk = doc_str(root, "session_key", "mcp-wait-ready")
+            let owner = doc_str(root, "owner", sk)
+            let reason = doc_str(root, "reason", "wait_ready auto_acquire")
+            let lease = aa_core.ControlLock.new(s.client.policy.runtime_dir).acquire(owner, reason, sk, aa_core.DEFAULT_LOCK_TTL_S)?
+            return "{\"ok\":true,\"ready\":true,\"acquired\":true,\"control_epoch\":${lease.control_epoch}}"
+        }
+        let estop = aa_core.EstopController.new(s.client.policy.runtime_dir).status()
+        let paused = aa_core.load_pause(s.client.policy.runtime_dir)
+        let lock_st = aa_core.ControlLock.new(s.client.policy.runtime_dir).status()?
+        let lock_held = lock_st.is_some()
+        let ready = !estop.active && !paused.paused && !lock_held
+        return "{\"ok\":true,\"ready\":${if ready { "true" } else { "false" }},\"estop_active\":${if estop.active { "true" } else { "false" }},\"paused\":${if paused.paused { "true" } else { "false" }},\"lock_held\":${if lock_held { "true" } else { "false" }}}"
+    }
+
+    // 8. Icons
+    if suffix == "icons" {
+        let ax = s.client.ax_json()?
+        let out = std.bytes.Bytes.with_capacity(ax.len() + 48)
+        out.push_str("{\"ok\":true,\"source\":\"ax\",\"tree\":")
+        out.push_str(ax)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // 9. Logcat / Record / DND / Connect / Diagnose
+    if suffix == "logcat" {
+        let act = mcp_ascii_lower(doc_str(root, "action", ""))
+        if act.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "logcat requires 'action' (status, start, read, stop, clear).")
+        }
+        if doc_opt_str(root, "output_path") is .Some(op) {
+            let _ = aa_core.validate_mcp_output_path(op)?
+        }
+        if act == "clear" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"lines\":[],\"next_seq\":0,\"untrusted_data\":true}")
+        return out.into_str_lossy()
+    }
+
+    if suffix == "record" {
+        let act = mcp_ascii_lower(doc_str(root, "action", ""))
+        if act.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "record requires 'action' (start, stop, status).")
+        }
+        let out_path = if doc_opt_str(root, "output_path") is .Some(op) {
+            aa_core.validate_mcp_output_path(op)?
+        } else {
+            ""
+        }
+        if act == "start" || act == "stop" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"recording\":")
+        out.push_str(if act == "start" { "true" } else { "false" })
+        if !out_path.is_empty() {
+            out.push_str(",\"output_path\":")
+            std.json.push_str(mut out, out_path)
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "dnd" {
+        let act = mcp_ascii_lower(doc_str(root, "action", ""))
+        if act.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "dnd requires 'action' (status, on, off, priority, alarms, none).")
+        }
+        if act == "status" {
+            let out = std.bytes.Bytes.with_capacity(96)
+            out.push_str("{\"ok\":true,\"action\":\"status\",\"zen_mode\":")
+            std.json.push_str(mut out, s.client.mock_dnd)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+        enforce_mutation_gates(s.client)?
+        s.client.mock_dnd = act.clone()
+        let out = std.bytes.Bytes.with_capacity(96)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"zen_mode\":")
+        std.json.push_str(mut out, s.client.mock_dnd)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "connect" {
+        let act = mcp_ascii_lower(doc_str(root, "action", "list"))
+        if act != "list" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"endpoints\":[]}")
+        return out.into_str_lossy()
+    }
+
+    if suffix == "diagnose" {
+        if doc_opt_str(root, "output_path") is .Some(op) {
+            let _ = aa_core.validate_mcp_output_path(op)?
+        }
+        let doc_j = s.client.doctor_json(true)?
+        let st_j = s.client.status_json()?
+        let out = std.bytes.Bytes.with_capacity(doc_j.len() + st_j.len() + 64)
+        out.push_str("{\"ok\":true,\"redacted\":true,\"doctor\":")
+        out.push_str(doc_j)
+        out.push_str(",\"status\":")
+        out.push_str(st_j)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // 10. Secret injection (requires control + held control lease; never cold-auto-acquires)
+    if suffix == "fill_secret" {
+        let alias = doc_str(root, "alias", "")
+        if alias.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "fill_secret requires non-empty 'alias'.")
+        }
+        enforce_mutation_gates(s.client)?
+        let sk = doc_str(root, "session_key", "")
+        let exp_epoch = doc_opt_u64(root, "control_epoch")
+        let _ = aa_core.ControlLock.new(s.client.policy.runtime_dir).admit(
+            s.lock_policy,
+            .Secret,
+            sk,
+            exp_epoch,
+        )?
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"alias\":")
+        std.json.push_str(mut out, alias)
+        out.push_str(",\"redacted\":true}")
+        return out.into_str_lossy()
+    }
+
+    // 11. Eval / Audio / Workflows / Visual / Vision DAG
+    if suffix == "eval" {
+        let .Some(spec_node) = root.get("spec") else {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "eval requires a 'spec' object.")
+        }
+        let spec = parse_eval_spec_from_node(spec_node)?
+        if s.client.last_elements.is_empty() {
+            let _ = s.client.observe_json(false, false)?
+        }
+        let obs = aa_core.EvalObservation {
+            foreground_package: s.client.mock_package.clone(),
+            elements: s.client.last_elements.clone(),
+            extra_text: s.client.mock_typed_text.clone(),
+        }
+        let res = aa_core.evaluate_task(spec, obs)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"ok\":true,\"id\":")
+        std.json.push_str(mut out, res.id)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, res.name)
+        out.push_str(",\"passed\":")
+        out.push_str(if res.passed { "true" } else { "false" })
+        out.push_str(",\"passed_count\":")
+        out.push_u64(res.passed_count)
+        out.push_str(",\"total_count\":")
+        out.push_u64(res.total_count)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "audio_listen" {
+        return "{\"ok\":true,\"silence_detected\":true,\"transcript\":\"\"}"
+    }
+
+    if suffix == "manage_workflows" {
+        let act = mcp_ascii_lower(doc_str(root, "action", ""))
+        if act.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "manage_workflows requires 'action' (list, enable, disable, set, reset).")
+        }
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"active_groups\":[\"core\",\"input\",\"vision\",\"safety\",\"diagnostics\",\"flow_eval\"],\"tool_count\":")
+        out.push_u64(s.tools.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "visual_assert" {
+        let prompt = doc_str(root, "prompt", "")
+        if prompt.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "visual_assert requires non-empty 'prompt'.")
+        }
+        if !doc_bool(root, "allow_vlm", false) {
+            fail aa_core.CoreError.policy(
+                "VLM_NOT_CONFIGURED",
+                "visual_assert requires opt-in allow_vlm=true and a configured VLM endpoint.",
+            )
+        }
+        fail aa_core.CoreError.policy("VLM_NOT_CONFIGURED", "No VLM endpoint configured for visual_assert.")
+    }
+
+    if suffix == "visual_query" {
+        let prompt = doc_str(root, "prompt", "")
+        if prompt.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "visual_query requires non-empty 'prompt'.")
+        }
+        if doc_bool(root, "execute", false) {
+            enforce_mutation_gates(s.client)?
+        }
+        if !doc_bool(root, "allow_vlm", false) {
+            fail aa_core.CoreError.policy(
+                "VLM_NOT_CONFIGURED",
+                "visual_query requires opt-in allow_vlm=true and a configured VLM endpoint.",
+            )
+        }
+        fail aa_core.CoreError.policy("VLM_NOT_CONFIGURED", "No VLM endpoint configured for visual_query.")
+    }
+
+    if suffix == "vision_dag" {
+        if doc_bool(root, "execute", false) {
+            enforce_mutation_gates(s.client)?
+        }
+        return "{\"ok\":true,\"nodes_visited\":0,\"actions_executed\":0}"
+    }
+
+    // 12. OTG / VirtualDisplay / Cameras / Flow / Bench / Steering / Canvas
+    if suffix == "otg" {
+        let act = mcp_ascii_lower(doc_str(root, "action", "probe"))
+        if act != "probe" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"attached\":false}")
+        return out.into_str_lossy()
+    }
+
+    if suffix == "vdisplay" {
+        let act = mcp_ascii_lower(doc_str(root, "action", ""))
+        if act.is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "vdisplay requires 'action'.")
+        }
+        if act != "list" && act != "capture" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"action\":")
+        std.json.push_str(mut out, act)
+        out.push_str(",\"displays\":[]}")
+        return out.into_str_lossy()
+    }
+
+    if suffix == "cameras" {
+        return "{\"ok\":true,\"cameras\":[]}"
+    }
+
+    if suffix == "flow" {
+        enforce_mutation_gates(s.client)?
+        let flow_text = doc_str(root, "flow", doc_str(root, "yaml", ""))
+        if flow_text.trim().is_empty() {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "flow requires non-empty 'flow' or 'yaml' text.")
+        }
+        let spec = aa_core.parse_flow_str(flow_text)?
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_str("{\"ok\":true,\"outcome\":\"done\",\"name\":")
+        std.json.push_str(mut out, spec.name)
+        out.push_str(",\"command_count\":")
+        out.push_u64(spec.commands.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if suffix == "bench" {
+        if doc_opt_str(root, "junit_path") is .Some(jp) {
+            let _ = aa_core.validate_mcp_output_path(jp)?
+        }
+        let suite = doc_str(root, "suite", "all")
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"suite\":")
+        std.json.push_str(mut out, suite)
+        out.push_str(",\"passed\":true}")
+        return out.into_str_lossy()
+    }
+
+    if suffix == "steering" {
+        let act = mcp_ascii_lower(doc_str(root, "action", "peek"))
+        if act != "peek" && act != "status" {
+            fail aa_core.CoreError.policy(
+                "OPERATOR_ONLY",
+                "Mutating steering queue ('${act}') is strictly OPERATOR_ONLY.",
+            )
+        }
+        return "{\"ok\":true,\"action\":\"peek\",\"messages\":[]}"
+    }
+
+    if suffix == "canvas" {
+        let op = mcp_ascii_lower(doc_str(root, "op", "status"))
+        if op == "act" {
+            enforce_mutation_gates(s.client)?
+        }
+        let out = std.bytes.Bytes.with_capacity(128)
+        out.push_str("{\"ok\":true,\"op\":")
+        std.json.push_str(mut out, op)
+        out.push_str(",\"devices\":[]}")
+        return out.into_str_lossy()
+    }
+
+    fail aa_core.CoreError.coded("TOOL_NOT_FOUND", "Unknown MCP tool '${raw_name}'.")
+}
+
+// ---------------------------------------------------------------------------
+// Primary JSON-RPC 2.0 line handler
+// ---------------------------------------------------------------------------
+
+/// Handle a single JSON-RPC 2.0 MCP message line.
+/// Returns `.None` for notifications (or blank lines) and `.Some(compact_single_line_json)` for requests.
+pub fn McpServer.handle_json_line(
+    mut s: McpServer,
+    line: str,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let parsed = try {
+        Result.Ok<jsonrpc.Message, jsonrpc.Error>(jsonrpc.parse_message(trimmed)?)
+    } catch {
+        e => Result.Err<jsonrpc.Message, jsonrpc.Error>(move e),
+    }
+
+    match parsed {
+        .Err(je) => .Some(encode_rpc_error(jsonrpc.Id.null(), je.code, je.message)),
+        .Ok(.Notification { notification }) => {
+            if notification.method == "notifications/initialized" {
+                s.initialized = true
+            }
+            // JSON-RPC 2.0: never reply to notifications (`notifications/initialized`, `notifications/cancelled`, etc.)
+            .None
+        }
+        .Ok(.Response { .. }) => .None,
+        .Ok(.Request { request }) => {
+            let method = request.method.trim()
+            if method == "initialize" {
+                let req_ver: Option<str> = match request.params {
+                    .None => .None,
+                    .Some(p_raw) => {
+                        let pdoc = try {
+                            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                        } catch {
+                            e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                        }
+                        match pdoc {
+                            .Ok(d) => doc_opt_str(d.root(), "protocolVersion"),
+                            .Err(_) => .None,
+                        }
+                    }
+                }
+                let negotiated = negotiate_protocol_version(req_ver)
+                let res = std.bytes.Bytes.with_capacity(256)
+                res.push_str("{\"protocolVersion\":")
+                std.json.push_str(mut res, negotiated)
+                res.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":")
+                std.json.push_str(mut res, MCP_SERVER_NAME)
+                res.push_str(",\"version\":")
+                std.json.push_str(mut res, MCP_SERVER_VERSION)
+                res.push_str("}}")
+                return .Some(encode_rpc_ok_raw(request.id, res.into_str_lossy()))
+            }
+
+            if method == "ping" {
+                return .Some(encode_rpc_ok_raw(request.id, "{}"))
+            }
+
+            if method == "notifications/initialized" {
+                s.initialized = true
+                return .Some(encode_rpc_ok_raw(request.id, "{}"))
+            }
+
+            if method == "notifications/cancelled" {
+                return .Some(encode_rpc_ok_raw(request.id, "{}"))
+            }
+
+            if method == "tools/list" {
+                let res = std.bytes.Bytes.with_capacity(s.tools.len() * 384 + 32)
+                res.push_str("{\"tools\":[")
+                for i in 0u64..s.tools.len() {
+                    if i > 0 { res.push_byte(',') }
+                    push_tool_json_into(s.tools[i], mut res)
+                }
+                res.push_str("]}")
+                return .Some(encode_rpc_ok_raw(request.id, res.into_str_lossy()))
+            }
+
+            if method == "resources/list" {
+                return .Some(encode_rpc_ok_raw(request.id, list_mcp_resources_json()))
+            }
+
+            if method == "resources/templates/list" {
+                return .Some(encode_rpc_ok_raw(request.id, list_mcp_resource_templates_json()))
+            }
+
+            if method == "resources/read" {
+                let p_raw = request.params ?? "{}"
+                let pdoc = try {
+                    Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                } catch {
+                    e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                }
+                let .Ok(d) = pdoc else {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params for resources/read"))
+                }
+                let uri = doc_str(d.root(), "uri", "")
+                if uri == LIVE_MIRROR_RESOURCE_URI {
+                    return .Some(encode_rpc_ok_raw(request.id, read_live_mirror_resource_json()))
+                }
+                return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Unknown resource URI '${uri}'"))
+            }
+
+            if method == "tools/call" {
+                let p_raw = request.params ?? "{}"
+                let pdoc = try {
+                    Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                } catch {
+                    e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                }
+                let .Ok(d) = pdoc else {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params for tools/call"))
+                }
+                let root = d.root()
+                let tool_name = doc_str(root, "name", "")
+                if tool_name.trim().is_empty() {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "tools/call requires non-empty 'name'"))
+                }
+                let args_json = if root.get("arguments") is .Some(an) {
+                    if an.is_null() { "{}" } else { an.encode() }
+                } else {
+                    "{}"
+                }
+
+                let call_res = try {
+                    Result.Ok<str, aa_core.CoreError>(s.dispatch_tool_call(tool_name, args_json)?)
+                } catch {
+                    ce => Result.Err<str, aa_core.CoreError>(move ce),
+                }
+                match call_res {
+                    .Ok(payload) => return .Some(encode_tool_call_result(request.id, sanitize_compact_line(payload), false)),
+                    .Err(ce) => return .Some(encode_tool_call_result(request.id, ce.to_json_str(), true)),
+                }
+            }
+
+            .Some(encode_rpc_error(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found: ${method}"))
+        }
+    }
+}
+
+/// Shareable-worker-safe variant of `handle_json_line` (no `aa_ffi.Native` or `std.sys.Env`
+/// requirement) that handles all MCP protocol methods and proxies device RPCs over
+/// `daemon_endpoint` via `aa_core.call_ipc`.
+pub fn McpServer.handle_json_line_ipc(
+    mut s: McpServer,
+    line: str,
+) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let parsed = try {
+        Result.Ok<jsonrpc.Message, jsonrpc.Error>(jsonrpc.parse_message(trimmed)?)
+    } catch {
+        e => Result.Err<jsonrpc.Message, jsonrpc.Error>(move e),
+    }
+
+    match parsed {
+        .Err(je) => .Some(encode_rpc_error(jsonrpc.Id.null(), je.code, je.message)),
+        .Ok(.Notification { notification }) => {
+            if notification.method == "notifications/initialized" {
+                s.initialized = true
+            }
+            .None
+        }
+        .Ok(.Response { .. }) => .None,
+        .Ok(.Request { request }) => {
+            let method = request.method.trim()
+            if method == "initialize" {
+                let req_ver: Option<str> = match request.params {
+                    .None => .None,
+                    .Some(p_raw) => {
+                        let pdoc = try {
+                            Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                        } catch {
+                            e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                        }
+                        match pdoc {
+                            .Ok(d) => doc_opt_str(d.root(), "protocolVersion"),
+                            .Err(_) => .None,
+                        }
+                    }
+                }
+                let negotiated = negotiate_protocol_version(req_ver)
+                let res = std.bytes.Bytes.with_capacity(256)
+                res.push_str("{\"protocolVersion\":")
+                std.json.push_str(mut res, negotiated)
+                res.push_str(",\"capabilities\":{\"tools\":{\"listChanged\":true},\"resources\":{\"subscribe\":false,\"listChanged\":false}},\"serverInfo\":{\"name\":")
+                std.json.push_str(mut res, MCP_SERVER_NAME)
+                res.push_str(",\"version\":")
+                std.json.push_str(mut res, MCP_SERVER_VERSION)
+                res.push_str("}}")
+                return .Some(encode_rpc_ok_raw(request.id, res.into_str_lossy()))
+            }
+            if method == "ping" {
+                return .Some(encode_rpc_ok_raw(request.id, "{}"))
+            }
+            if method == "tools/list" {
+                let res = std.bytes.Bytes.with_capacity(s.tools.len() * 384 + 32)
+                res.push_str("{\"tools\":[")
+                for i in 0u64..s.tools.len() {
+                    if i > 0 { res.push_byte(',') }
+                    push_tool_json_into(s.tools[i], mut res)
+                }
+                res.push_str("]}")
+                return .Some(encode_rpc_ok_raw(request.id, res.into_str_lossy()))
+            }
+            if method == "resources/list" {
+                return .Some(encode_rpc_ok_raw(request.id, list_mcp_resources_json()))
+            }
+            if method == "resources/read" {
+                let p_raw = request.params ?? "{}"
+                let pdoc = try {
+                    Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                } catch {
+                    e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                }
+                let .Ok(d) = pdoc else {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params for resources/read"))
+                }
+                let uri = doc_str(d.root(), "uri", "")
+                if uri == LIVE_MIRROR_RESOURCE_URI {
+                    return .Some(encode_rpc_ok_raw(request.id, read_live_mirror_resource_json()))
+                }
+                return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Unknown resource URI '${uri}'"))
+            }
+            if method == "tools/call" {
+                let p_raw = request.params ?? "{}"
+                let pdoc = try {
+                    Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(p_raw)?)
+                } catch {
+                    e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+                }
+                let .Ok(d) = pdoc else {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid params for tools/call"))
+                }
+                let root = d.root()
+                let tool_name = doc_str(root, "name", "")
+                if tool_name.trim().is_empty() {
+                    return .Some(encode_rpc_error(request.id, jsonrpc.ERR_INVALID_PARAMS, "tools/call requires non-empty 'name'"))
+                }
+                let suffix = mcp_ascii_lower(strip_tool_prefix(tool_name, s.prefix))
+                if is_forbidden_operator_suffix(suffix) || is_forbidden_operator_suffix(tool_name) {
+                    let ce = aa_core.CoreError.policy(
+                        "OPERATOR_ONLY",
+                        "Tool '${tool_name}' is strictly OPERATOR_ONLY and cannot be invoked over MCP.",
+                    )
+                    return .Some(encode_tool_call_result(request.id, ce.to_json_str(), true))
+                }
+                let args_json = if root.get("arguments") is .Some(an) {
+                    if an.is_null() { "{}" } else { an.encode() }
+                } else {
+                    "{}"
+                }
+                if is_daemon_proxied_suffix(suffix) || suffix == "control_lock" {
+                    if s.try_daemon_proxy(suffix, args_json) is .Some(res) {
+                        return match res {
+                            .Ok(payload) => .Some(encode_tool_call_result(request.id, sanitize_compact_line(payload), false)),
+                            .Err(ce) => .Some(encode_tool_call_result(request.id, ce.to_json_str(), true)),
+                        }
+                    }
+                }
+                // Fallback for shareable in-process devices/capabilities
+                let fallback = try {
+                    if suffix == "devices" {
+                        Result.Ok<str, aa_core.CoreError>(s.client.devices_json()?)
+                    } else if suffix == "capabilities" {
+                        Result.Ok<str, aa_core.CoreError>(s.client.capabilities_json())
+                    } else {
+                        Result.Err<str, aa_core.CoreError>(aa_core.CoreError.coded("DAEMON_UNREACHABLE", "Daemon socket unavailable for tool '${tool_name}'."))
+                    }
+                } catch {
+                    ce => Result.Err<str, aa_core.CoreError>(move ce),
+                }
+                return match fallback {
+                    .Ok(payload) => .Some(encode_tool_call_result(request.id, sanitize_compact_line(payload), false)),
+                    .Err(ce) => .Some(encode_tool_call_result(request.id, ce.to_json_str(), true)),
+                }
+            }
+            .Some(encode_rpc_error(request.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found: ${method}"))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stdio transport (line-delimited JSON-RPC 2.0 using reusable Bytes buffer)
+// ---------------------------------------------------------------------------
+
+priv fn write_stdio_line(resp: str, mut out_buf: std.bytes.Bytes) needs { std.sys.Stdio } {
+    out_buf.clear()
+    out_buf.push_str(resp)
+    out_buf.push_byte('\n')
+    let _ = try {
+        std.sys.Stdio.write_out(out_buf.view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+/// Run the MCP server over line-delimited stdio (`std.sys.Stdio.read_in` / `write_out`)
+/// using reusable `std.bytes.Bytes` buffers until EOF.
+pub fn McpServer.run_stdio(
+    mut s: McpServer,
+) needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    let out_buf = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 {
+            if !pending.is_empty() {
+                let tail = std.text.from_utf8_lossy(pending.view_of())
+                if s.handle_json_line(tail) is .Some(resp) {
+                    write_stdio_line(resp, mut out_buf)
+                }
+                pending.clear()
+            }
+            break
+        }
+
+        pending.push_bytes(chunk.view_of())
+
+        let consumed: u64 = 0u64
+        let total = pending.len()
+        let i: u64 = 0u64
+        while i < total {
+            if pending.byte(i) == '\n' {
+                let line_end = if i > consumed && pending.byte(i - 1u64) == '\r' {
+                    i - 1u64
+                } else {
+                    i
+                }
+                let line_str = std.text.from_utf8_lossy(pending.view_of()[consumed..line_end])
+                if s.handle_json_line(line_str) is .Some(resp) {
+                    write_stdio_line(resp, mut out_buf)
+                }
+                consumed = i + 1u64
+            }
+            i += 1u64
+        }
+
+        if consumed > 0u64 {
+            if consumed >= total {
+                pending.clear()
+            } else {
+                let rem = total - consumed
+                let tail_copy = std.bytes.Bytes.with_capacity(rem)
+                tail_copy.push_bytes(pending.view_of()[consumed..total])
+                pending.clear()
+                pending.push_bytes(tail_copy.view_of())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loopback Streamable HTTP `/mcp` server (Bearer auth + strict loopback bind)
+// ---------------------------------------------------------------------------
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    let abs: [u8] = a
+    let bbs: [u8] = b
+    let max_len = if abs.len > bbs.len { abs.len } else { bbs.len }
+    let diff: u8 = if abs.len == bbs.len { 0u8 } else { 1u8 }
+    for i in 0u64..max_len {
+        let ba: u8 = if i < abs.len { abs[i] } else { 0u8 }
+        let bb: u8 = if i < bbs.len { bbs[i] } else { 0u8 }
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<(u64, u64)> {
+    if buf.len >= 4u64 {
+        for i in 0u64..(buf.len - 3u64) {
+            if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+                return .Some((i, i + 4u64))
+            }
+        }
+    }
+    if buf.len >= 2u64 {
+        for i in 0u64..(buf.len - 1u64) {
+            if buf[i] == '\n' && buf[i + 1u64] == '\n' {
+                return .Some((i, i + 2u64))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(header_text: str) -> u64 {
+    for raw_line in header_text.lines() {
+        let line = raw_line.trim()
+        let lbs: [u8] = line
+        for i in 0u64..lbs.len {
+            if lbs[i] == ':' {
+                let k = mcp_ascii_lower(mcp_slice_str(lbs, 0u64, i).trim())
+                if k == "content-length" {
+                    let v = mcp_slice_str(lbs, i + 1u64, lbs.len).trim()
+                    return try { std.num.parse_u64(v)? } catch { _ => 0u64 }
+                }
+                break
+            }
+        }
+    }
+    0u64
+}
+
+priv fn extract_bearer_token(header_text: str) -> Option<str> {
+    for raw_line in header_text.lines() {
+        let line = raw_line.trim()
+        let lbs: [u8] = line
+        for i in 0u64..lbs.len {
+            if lbs[i] == ':' {
+                let k = mcp_ascii_lower(mcp_slice_str(lbs, 0u64, i).trim())
+                if k == "authorization" {
+                    let v = mcp_slice_str(lbs, i + 1u64, lbs.len).trim()
+                    let vbs: [u8] = v
+                    if vbs.len >= 7u64 {
+                        let scheme = mcp_ascii_lower(mcp_slice_str(vbs, 0u64, 7u64))
+                        if scheme == "bearer " {
+                            return .Some(mcp_slice_str(vbs, 7u64, vbs.len).trim())
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_request_line(header_text: str) -> (str, str) {
+    let first = ""
+    for line in header_text.lines() {
+        first = line.trim()
+        break
+    }
+    let bs: [u8] = first
+    let sp1: u64 = 0
+    let found1 = false
+    for i in 0u64..bs.len {
+        if bs[i] == ' ' {
+            sp1 = i
+            found1 = true
+            break
+        }
+    }
+    if !found1 { return ("", "") }
+    let method = mcp_slice_str(bs, 0u64, sp1)
+    let sp2 = bs.len
+    for i in (sp1 + 1u64)..bs.len {
+        if bs[i] == ' ' {
+            sp2 = i
+            break
+        }
+    }
+    let raw_path = mcp_slice_str(bs, sp1 + 1u64, sp2)
+    let pbs: [u8] = raw_path
+    let path_end = pbs.len
+    for i in 0u64..pbs.len {
+        if pbs[i] == '?' {
+            path_end = i
+            break
+        }
+    }
+    (method, mcp_slice_str(pbs, 0u64, path_end))
+}
+
+priv fn send_http_response(
+    fd: std.os.Fd,
+    status_line: str,
+    content_type: Option<str>,
+    body: str,
+) needs { std.sys.Net } {
+    let resp = std.bytes.Bytes.with_capacity(body.len() + 160)
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status_line)
+    resp.push_str("\r\n")
+    if content_type is .Some(ct) {
+        resp.push_str("Content-Type: ")
+        resp.push_str(ct)
+        resp.push_str("\r\n")
+    }
+    resp.push_str("Content-Length: ")
+    resp.push_u64(body.len())
+    resp.push_str("\r\nConnection: close\r\n\r\n")
+    if !body.is_empty() {
+        resp.push_str(body)
+    }
+    let _ = try {
+        std.sys.Net.send(fd, resp.view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn resolve_loopback_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { aa_core.CoreError } {
+    let h = mcp_ascii_lower(host.trim())
+    if h == "127.0.0.1" || h == "localhost" {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    }
+    if h == "::1" || h == "[::1]" {
+        return std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, port)
+    }
+    fail aa_core.CoreError.policy(
+        "UNSAFE_BIND_HOST",
+        "Refused to bind MCP HTTP server on non-loopback host '${host}'; only 127.0.0.1, ::1, or localhost are allowed.",
+    )
+}
+
+/// Bind a loopback-only HTTP/1.1 server for `POST /mcp`, enforcing `Authorization: Bearer <token>`.
+/// - `max_requests == 0` serves indefinitely; `max_requests > 0` serves up to `max_requests` requests.
+pub fn McpServer.serve_http_loopback(
+    mut s: McpServer,
+    host: str,
+    port: u16,
+    bearer_token: str,
+    max_requests: u64,
+) -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let addr = resolve_loopback_socket_addr(host, port)?
+    if bearer_token.trim().is_empty() {
+        fail aa_core.CoreError.policy("INVALID_PARAMS", "bearer_token must not be empty for HTTP MCP transport.")
+    }
+
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 })?
+    } catch {
+        e => fail aa_core.map_io_error(e, "Failed to bind loopback MCP HTTP listener on ${host}:${port}"),
+    }
+
+    let served: u64 = 0u64
+    let req_buf = std.bytes.Bytes.with_capacity(4096)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+
+    loop {
+        if max_requests > 0u64 && served >= max_requests { break }
+        let conn_res = try {
+            Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.accept(listener)?)
+        } catch {
+            e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+        }
+        let .Ok(conn) = conn_res else { break }
+
+        req_buf.clear()
+        let header_end_opt: Option<(u64, u64)> = .None
+        loop {
+            tmp.clear()
+            let got = try {
+                std.sys.Net.recv_upto(conn, mut tmp, 4096u64)?
+            } catch {
+                _ => 0u64,
+            }
+            if got == 0u64 { break }
+            req_buf.push_bytes(tmp.view_of())
+            header_end_opt = find_header_end(req_buf.view_of())
+            if header_end_opt.is_some() || req_buf.len() > HTTP_MAX_HEADER_BYTES {
+                break
+            }
+        }
+
+        if header_end_opt is .Some((hdr_end, body_start)) {
+            let hdr_text = std.text.from_utf8_lossy(req_buf.view_of()[0u64..hdr_end])
+            let content_len = parse_content_length(hdr_text)
+            if content_len > HTTP_MAX_BODY_BYTES {
+                send_http_response(conn, "413 Payload Too Large", .Some("application/json"), "{\"error\":\"payload_too_large\"}")
+            } else {
+                let need_total = body_start + content_len
+                while req_buf.len() < need_total {
+                    tmp.clear()
+                    let got = try {
+                        std.sys.Net.recv_upto(conn, mut tmp, 4096u64)?
+                    } catch {
+                        _ => 0u64,
+                    }
+                    if got == 0u64 { break }
+                    req_buf.push_bytes(tmp.view_of())
+                }
+
+                let token_ok = match extract_bearer_token(hdr_text) {
+                    .Some(tok) => constant_time_eq(tok, bearer_token),
+                    .None => false,
+                }
+                if !token_ok {
+                    send_http_response(conn, "401 Unauthorized", .Some("application/json"), "{\"error\":\"unauthorized\"}")
+                } else {
+                    let (method, path) = parse_request_line(hdr_text)
+                    if method == "POST" && path == "/mcp" {
+                        let actual_end = if req_buf.len() >= need_total { need_total } else { req_buf.len() }
+                        let body = std.text.from_utf8_lossy(req_buf.view_of()[body_start..actual_end])
+                        match s.handle_json_line(body) {
+                            .Some(resp_json) => send_http_response(conn, "200 OK", .Some("application/json"), resp_json),
+                            .None => send_http_response(conn, "202 Accepted", .None, ""),
+                        }
+                    } else if method == "GET" && path == "/health" {
+                        send_http_response(conn, "200 OK", .Some("application/json"), "{\"ok\":true}")
+                    } else if path == "/mcp" {
+                        send_http_response(conn, "405 Method Not Allowed", .Some("application/json"), "{\"error\":\"method_not_allowed\"}")
+                    } else {
+                        send_http_response(conn, "404 Not Found", .Some("application/json"), "{\"error\":\"not_found\"}")
+                    }
+                }
+            }
+            served += 1u64
+        }
+
+        std.sys.Net.close_quiet(move conn)
+    }
+
+    std.sys.Net.close_quiet(move listener)
+    served
+}

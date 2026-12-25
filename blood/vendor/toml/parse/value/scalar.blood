@@ -1,0 +1,473 @@
+/// `ScalarToken`, datetime/number scanning, and scalar JSON/check emission.
+namespace toml;
+
+/// Check mode needs neither float conversion nor an owned timestamp.
+/// A zero insert_at means no missing seconds.
+@derive(Copy)
+enum ScalarToken {
+    Bool { value: bool },
+    Integer { value: i64, raw: bool },
+    Special { value: f64 },
+    Decimal { underscores: bool },
+    Time { kind: DateKind, insert_at: u64 },
+}
+
+@overflow(wrap)
+fn scan_scalar(mut at: u64, s: [u8], spec: Spec) -> ScalarToken fails { ValueFault } {
+    let c = s[at]
+    if is_digit(c) {
+        let insert_at: u64 = 0
+        if at + 4 < s.len() && s[at + 4] == '-'
+            && is_digit(s[at + 1]) && is_digit(s[at + 2]) && is_digit(s[at + 3])
+        {
+            let kind = scan_datetime(mut at, s, spec, mut insert_at)?
+            return .Time { kind, insert_at }
+        }
+        if starts_time_b(s, at, spec) {
+            let _ = scan_time_body(mut at, s, spec, mut insert_at)?
+            return .Time { kind: .LocalTime, insert_at }
+        }
+        return scan_number(mut at, s)?
+    }
+    if c == 't' && matches_word(s, at, "true") {
+        at += 4
+        return .Bool(true)
+    }
+    if c == 'f' && matches_word(s, at, "false") {
+        at += 5
+        return .Bool(false)
+    }
+    let signed = c == '+' || c == '-'
+    let word = if signed { at + 1 } else { at }
+    if matches_word(s, word, "inf") {
+        at = word + 3
+        return .Special(if c == '-' { -1.0 / 0.0 } else { 1.0 / 0.0 })
+    }
+    if matches_word(s, word, "nan") {
+        at = word + 3
+        return .Special(0.0 / 0.0)
+    }
+    if signed { return scan_number(mut at, s)? }
+    fail ValueFault.ExpectedValue(at)
+}
+
+@inline @overflow(wrap)
+priv fn starts_time_b(sb: [u8], at: u64, spec: Spec) -> bool {
+    let hm: bool = at + 4 < sb.len()
+        && sb[at + 2] == ':'
+        && is_digit(sb[at])
+        && is_digit(sb[at + 1])
+        && is_digit(sb[at + 3])
+        && is_digit(sb[at + 4])
+    if !hm { return false }
+    if spec is .V1_1 { return true }
+    at + 5 < sb.len() && sb[at + 5] == ':'
+}
+
+@inline(always) @overflow(wrap)
+fn scan_fixed2(mut at: u64, s: [u8]) -> u64 fails { ValueFault } {
+    let n: u64 = s.len()
+    let i: u64 = at
+    if i >= n || !is_digit(s[i]) { fail ValueFault.DateDigit(i) }
+    let d0: u64 = (s[i] - '0').to_u64()
+    if i + 1 >= n || !is_digit(s[i + 1]) { fail ValueFault.DateDigit(i + 1) }
+    let d1: u64 = (s[i + 1] - '0').to_u64()
+    at = i + 2
+    d0 * 10 + d1
+}
+
+@inline(always)
+priv fn month_days(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// RFC 3339 §5.7: a positive leap second can occur only at the end of a UTC month.
+@inline @overflow(wrap)
+priv fn leap_position_raw(day: u64, last: u64, minute: i64, east: i64) -> bool {
+    if east == 10000 { return day == last || day == 1 }
+    let utc: i64 = minute - east
+    (day == last && utc == 1439) || (day == 1 && utc == -1)
+}
+
+@inline(always) @overflow(wrap)
+fn scan_time_body(mut at: u64, s: [u8], spec: Spec, mut insert_at: u64) -> i64 fails { ValueFault } {
+    let n: u64 = s.len
+    let i: u64 = at
+    if i + 8u64 <= n && s[i + 2u64] == ':' && s[i + 5u64] == ':' {
+        let (h0, h1, m0, m1, s0, s1): (u8, u8, u8, u8, u8, u8) = (s[i] - '0', s[i + 1u64] - '0', s[i + 3u64] - '0', s[i + 4u64] - '0', s[i + 6u64] - '0', s[i + 7u64] - '0')
+        if h0 <= 9u8 && h1 <= 9u8 && m0 <= 9u8 && m1 <= 9u8 && s0 <= 9u8 && s1 <= 9u8
+            && h0 * 10u8 + h1 <= 23u8 && m0 * 10u8 + m1 <= 59u8 && s0 * 10u8 + s1 <= 59u8
+        {
+            i += 8u64
+            if i < n && s[i] == '.' {
+                i += 1u64
+                if i >= n || !is_digit(s[i]) { fail ValueFault.FractionDigit(i) }
+                i += 1u64
+                while i < n && is_digit(s[i]) { i += 1u64 }
+            }
+            at = i; return -1i64
+        }
+    }
+    let hour: u64 = scan_fixed2(mut i, s)?
+    if hour > 23 { fail ValueFault.Hour(i - 2) }
+    if i >= n || s[i] != ':' { fail ValueFault.TimeColon(i) }
+    i += 1
+    let minute: u64 = scan_fixed2(mut i, s)?
+    if minute > 59 { fail ValueFault.Minute(i - 2) }
+    if i >= n || s[i] != ':' {
+        if spec is .V1_1 {
+            if i < n && s[i] == '.' {
+                fail ValueFault.FractionWithoutSeconds(i)
+            }
+            insert_at = i
+            at = i
+            return -1
+        }
+        fail ValueFault.SecondsColon(i)
+    }
+    i += 1
+    let second: u64 = scan_fixed2(mut i, s)?
+    if second > 60 { fail ValueFault.Second(i - 2) }
+    if i < n && s[i] == '.' {
+        i += 1
+        if i >= n || !is_digit(s[i]) { fail ValueFault.FractionDigit(i) }
+        while i < n && is_digit(s[i]) { i += 1 }
+    }
+    at = i
+    if second == 60 { (hour * 60 + minute).to_i64() } else { -1 }
+}
+
+/// Minutes east of UTC, `10000` when absent.
+@inline(always) @overflow(wrap)
+fn scan_offset(mut at: u64, s: [u8]) -> i64 fails { ValueFault } {
+    let n: u64 = s.len()
+    let i: u64 = at
+    if i >= n { return 10000 }
+    let sign: u8 = s[i]
+    if sign == 'Z' || sign == 'z' {
+        at = i + 1
+        return 0
+    }
+    if sign != '+' && sign != '-' { return 10000 }
+    if i + 6u64 <= n && s[i + 3u64] == ':' {
+        let (h0, h1, m0, m1): (u8, u8, u8, u8) = (s[i + 1u64] - '0', s[i + 2u64] - '0', s[i + 4u64] - '0', s[i + 5u64] - '0')
+        let (hh, mm): (u8, u8) = (h0 * 10u8 + h1, m0 * 10u8 + m1)
+        if h0 <= 9u8 && h1 <= 9u8 && m0 <= 9u8 && m1 <= 9u8 && hh <= 23u8 && mm <= 59u8 {
+            at = i + 6u64; let total: i64 = hh.to_i64() * 60 + mm.to_i64()
+            return if sign == '-' { 0 - total } else { total }
+        }
+    }
+    i += 1
+    let hour: u64 = scan_fixed2(mut i, s)?
+    if hour > 23 { fail ValueFault.OffsetHour(i - 2) }
+    if i >= n || s[i] != ':' { fail ValueFault.OffsetColon(i) }
+    i += 1
+    let minute: u64 = scan_fixed2(mut i, s)?
+    if minute > 59 { fail ValueFault.OffsetMinute(i - 2) }
+    at = i
+    let total: i64 = (hour * 60 + minute).to_i64()
+    if sign == '-' { 0 - total } else { total }
+}
+
+@overflow(wrap)
+fn scan_datetime(mut at: u64, s: [u8], spec: Spec, mut insert_at: u64) -> DateKind fails { ValueFault } {
+    let n: u64 = s.len()
+    let i: u64 = at
+    let (year, month, day, last, fast_date): (u64, u64, u64, u64, bool) = (0u64, 0u64, 0u64, 0u64, false)
+    if n - i >= 10u64 && s[i + 4u64] == '-' && s[i + 7u64] == '-' {
+        let (y0, y1, y2, y3): (u8, u8, u8, u8) = (s[i] - '0', s[i + 1u64] - '0', s[i + 2u64] - '0', s[i + 3u64] - '0')
+        let (m0, m1, d0, d1): (u8, u8, u8, u8) = (s[i + 5u64] - '0', s[i + 6u64] - '0', s[i + 8u64] - '0', s[i + 9u64] - '0')
+        if y0 <= 9u8 && y1 <= 9u8 && y2 <= 9u8 && y3 <= 9u8 && m0 <= 9u8 && m1 <= 9u8 && d0 <= 9u8 && d1 <= 9u8 {
+            let (mm, dd): (u64, u64) = ((m0 * 10u8 + m1).to_u64(), (d0 * 10u8 + d1).to_u64())
+            if mm >= 1u64 && mm <= 12u64 && dd >= 1u64 {
+                let yy: u64 = (y0 * 10u8 + y1).to_u64() * 100u64 + (y2 * 10u8 + y3).to_u64()
+                let md: u64 = if dd <= 28u64 { 0u64 } else { month_days(yy, mm) }
+                if dd <= 28u64 || dd <= md { year = yy; month = mm; day = dd; last = md; i += 10u64; fast_date = true }
+            }
+        }
+    }
+    if !fast_date {
+        let y_hi: u64 = scan_fixed2(mut i, s)?
+        let y_lo: u64 = scan_fixed2(mut i, s)?
+        year = y_hi * 100 + y_lo
+        if i >= n || s[i] != '-' { fail ValueFault.DateDash(i) }
+        i += 1
+        month = scan_fixed2(mut i, s)?
+        if month < 1 || month > 12 { fail ValueFault.Month(i - 2) }
+        if i >= n || s[i] != '-' { fail ValueFault.DateDash(i) }
+        i += 1
+        day = scan_fixed2(mut i, s)?
+        last = month_days(year, month)
+        if day < 1 || day > last { fail ValueFault.Day(i - 2) }
+    }
+    let kind: DateKind = .LocalDate
+    if i < n {
+        let c: u8 = s[i]
+        if c == 'T' || c == 't' || (c == ' ' && starts_time_b(s, i + 1, spec)) {
+            i += 1
+            let seconds: u64 = i + 6
+            let leap: i64 = scan_time_body(mut i, s, spec, mut insert_at)?
+            let east: i64 = scan_offset(mut i, s)?
+            if leap >= 0 {
+                let lm: u64 = if last != 0u64 { last } else { month_days(year, month) }
+                if !leap_position_raw(day, lm, leap, east) { fail ValueFault.LeapSecond(seconds) }
+            }
+            kind = if east != 10000 { .OffsetDateTime } else { .LocalDateTime }
+        }
+    }
+    at = i
+    kind
+}
+
+@inline @overflow(wrap)
+priv fn scan_mag_dec(mut at: u64, s: [u8], mut over: bool, mut has_under: bool) -> u64 fails { ValueFault } {
+    let n: u64 = s.len()
+    let start: u64 = at
+    let i: u64 = start
+    let v: u64 = 0
+    while i < n && i - start < 19 && is_digit(s[i]) {
+        v = v * 10 + (s[i] - '0').to_u64()
+        i += 1
+    }
+    while i < n {
+        let b: u8 = s[i]
+        if b == '_' {
+            if i + 1 >= n || !is_digit(s[i + 1]) {
+                fail ValueFault.Underscore(i)
+            }
+            has_under = true
+        } else if is_digit(b) {
+            let digit: u64 = (b - '0').to_u64()
+            if v > DEC_MAX_DIV10 || (v == DEC_MAX_DIV10 && digit > 5) { over = true }
+            v = v * 10 + digit
+        } else { break }
+        i += 1
+    }
+    at = i
+    v
+}
+
+priv const HEX_VAL: [u8; 256] = [
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,  0, 1, 2, 3, 4, 5, 6, 7, 8, 9,99,99,99,99,99,99,
+    99,10,11,12,13,14,15,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,10,11,12,13,14,15,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+    99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99, 99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,99,
+]
+
+@overflow(wrap)
+fn scan_mag_pow2(mut at: u64, sb: [u8], base: u64, shift: u64, mut over: bool) -> u64 fails { ValueFault } {
+    let n: u64 = sb.len()
+    let max_pre: u64 = std.u64.MAX >> shift
+    let i: u64 = at
+    let v: u64 = 0
+    let any: bool = false
+    while i < n {
+        let b: u8 = sb[i]
+        let d: u64 = HEX_VAL[b.to_u64()].to_u64()
+        if d < base {
+            if v > max_pre { over = true } else { v = (v << shift) | d }
+            any = true
+            i += 1
+            continue
+        }
+        if b == '_' {
+            if !any { fail ValueFault.InitialUnderscore(i) }
+            if i + 1 >= n || HEX_VAL[sb[i + 1].to_u64()].to_u64() >= base {
+                fail ValueFault.Underscore(i)
+            }
+            i += 1
+            continue
+        }
+        break
+    }
+    at = i
+    if !any { fail ValueFault.Digit(i) }
+    v
+}
+
+@inline @overflow(wrap)
+fn scan_frac_digits(mut at: u64, s: [u8], mut has_under: bool) fails { ValueFault } {
+    let n: u64 = s.len()
+    let i: u64 = at
+    if i >= n || !is_digit(s[i]) { fail ValueFault.Digit(i) }
+    i += 1
+    while i < n {
+        let b: u8 = s[i]
+        if is_digit(b) {
+            i += 1
+        } else if b == '_' {
+            if i + 1 >= n || !is_digit(s[i + 1]) {
+                fail ValueFault.Underscore(i)
+            }
+            has_under = true
+            i += 1
+        } else { break }
+    }
+    at = i
+}
+
+@inline
+priv fn finish_int_i64(end: u64, mag: u64, neg: bool, over: bool) -> i64 fails { ValueFault } {
+    let limit: u64 = if neg { 9223372036854775808 } else { 9223372036854775807 }
+    if over || mag > limit { fail ValueFault.IntegerRange(end) }
+    if neg {
+        if mag == 9223372036854775808 { std.i64.MIN }
+        else { 0 - mag.to_i64() }
+    } else {
+        mag.to_i64()
+    }
+}
+
+@overflow(wrap)
+fn scan_number(mut at: u64, s: [u8]) -> ScalarToken fails { ValueFault } {
+    let n: u64 = s.len()
+    let start: u64 = at
+    let first: u8 = s[start]
+    let neg: bool = first == '-'
+    let signed: bool = neg || first == '+'
+    let i: u64 = if signed { start + 1 } else { start }
+    if i >= n { fail ValueFault.ExpectedNumber(i) }
+    let c0: u8 = s[i]
+    if !signed && c0 == '0' && i + 1 < n {
+        let nx: u8 = s[i + 1]
+        if nx == 'x' || nx == 'o' || nx == 'b' {
+            i += 2
+            let over: bool = false
+            let base: u64 = if nx == 'x' { 16 } else if nx == 'o' { 8 } else { 2 }
+            let shift: u64 = if nx == 'x' { 4 } else if nx == 'o' { 3 } else { 1 }
+            let mag: u64 = scan_mag_pow2(mut i, s, base, shift, mut over)?
+            let value = finish_int_i64(i, mag, false, over)?
+            at = i
+            return .Integer { value, raw: false }
+        }
+    }
+    let mag: u64 = 0
+    let over: bool = false
+    let has_under: bool = false
+    if c0 == '0' {
+        i += 1
+        if i < n && (is_digit(s[i]) || s[i] == '_') {
+            fail ValueFault.LeadingZero(i)
+        }
+    } else {
+        if !is_digit(c0) { fail ValueFault.InvalidNumber(i) }
+        mag = scan_mag_dec(mut i, s, mut over, mut has_under)?
+    }
+    let is_float: bool = false
+    if i < n && s[i] == '.' {
+        if i + 1 >= n || !is_digit(s[i + 1]) {
+            fail ValueFault.DecimalPoint(i)
+        }
+        i += 1
+        is_float = true
+        scan_frac_digits(mut i, s, mut has_under)?
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        is_float = true
+        i += 1
+        if i < n && (s[i] == '+' || s[i] == '-') { i += 1 }
+        scan_frac_digits(mut i, s, mut has_under)?
+    }
+    at = i
+    if is_float { return .Decimal(has_under) }
+    let value = finish_int_i64(i, mag, neg, over)?
+    let raw = !has_under && (!signed || (neg && c0 != '0'))
+    .Integer { value, raw }
+}
+
+fn capture_time_src(s: [u8], src: str, start: u64, end: u64, insert_at: u64, mode: Mode) -> str fails { Error } {
+    if mode is .Check { return "" }
+    if insert_at == 0 { return slice_or_decode(s, src, start, end)? }
+    let out = std.bytes.Bytes.with_capacity(end - start + 3)
+    push_time(mut out, s, start, end, insert_at)
+    decode_bytes_owned(move out)?
+}
+
+@inline(always) @overflow(wrap)
+fn push_time(mut out: std.bytes.Bytes, s: [u8], start: u64, end: u64, insert_at: u64) {
+    if insert_at == 0 {
+        push_slice_fast(mut out, s, start, end - start)
+    } else {
+        push_slice_fast(mut out, s, start, insert_at - start)
+        out.push_str(":00")
+        push_slice_fast(mut out, s, insert_at, end - insert_at)
+    }
+}
+
+fn scan_float_value(s: [u8], start: u64, end: u64, has_under: bool) -> f64 fails { ValueFault } {
+    try {
+        if has_under {
+            let clean = strip_underscores(s, start, end)
+            std.num.parse_f64_bytes(clean.view_of())?
+        } else {
+            std.num.parse_f64_bytes(s[start..end])?
+        }
+    } catch {
+        std.Malformed { .. } => fail ValueFault.Float(end),
+    }
+}
+
+@inline @overflow(wrap)
+priv fn emit_float_parsed(x: f64, tagged: bool, mut out: std.bytes.Bytes) {
+    if x != x { if tagged { out.push_bytes(b"{\"type\":\"float\",\"value\":\"nan\"}") } else { out.push_bytes(b"\"nan\"") }; return }
+    if x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+        let lbl: [u8] = if x < 0.0 { b"-inf" } else { b"inf" }
+        if tagged { emit_tagged_val(mut out, TAG_FLT_PFX, lbl) } else { emit_quoted_span(mut out, lbl, false) }
+        return
+    }
+    let fs: str = ""
+    fs.push_f64_shortest(x)
+    if tagged { emit_tagged_val(mut out, TAG_FLT_PFX, fs) } else { out.push_str(fs) }
+}
+
+@inline(always)
+priv fn emit_quoted_span(mut out: std.bytes.Bytes, inner: [u8], tagged: bool) {
+    let extra: u64 = if tagged { TAG_STR_PFX.len + 3u64 } else { 2u64 }
+    let _: u64 = out.write_spare(inner.len + extra, { mut w: std.bytes.SpareWriter =>
+        if tagged { w.push_bytes(TAG_STR_PFX) }
+        w.push_bytes(b"\""); w.push_bytes(inner)
+        if tagged { w.push_bytes(b"\"}") } else { w.push_bytes(b"\"") }
+    })
+}
+
+@inline(always) @overflow(wrap)
+priv fn emit_time_span(kind: DateKind, s: [u8], start: u64, end: u64, insert_at: u64, tagged: bool, mut out: std.bytes.Bytes) {
+    if !tagged && insert_at == 0u64 { emit_quoted_span(mut out, s[start..end], false); return }
+    let pfx: [u8] = if !tagged { b"\"" } else {
+        match kind {
+            DateKind.OffsetDateTime => b"{\"type\":\"datetime\",\"value\":\"",
+            DateKind.LocalDateTime => b"{\"type\":\"datetime-local\",\"value\":\"",
+            DateKind.LocalDate => b"{\"type\":\"date-local\",\"value\":\"",
+            DateKind.LocalTime => b"{\"type\":\"time-local\",\"value\":\"",
+        }
+    }
+    out.reserve(pfx.len + (end - start) + 6u64)
+    out.push_bytes(pfx)
+    push_time(mut out, s, start, end, insert_at)
+    if tagged { out.push_bytes(b"\"}") } else { out.push_byte('"') }
+}
+
+@inline @overflow(wrap)
+fn emit_scalar(token: ScalarToken, s: [u8], start: u64, end: u64, tagged: bool, mut out: std.bytes.Bytes) fails { ValueFault } {
+    match token {
+        .Bool(b) => if tagged { out.push_bytes(if b { TAG_TRUE } else { TAG_FALSE }) }
+            else if b { out.push_u32_le(0x65757274u32) } else { out.push_str("false") },
+        .Integer { value, raw } => if tagged {
+            if raw { emit_tagged_val(mut out, TAG_INT_PFX, s[start..end]) }
+            else { out.push_bytes(TAG_INT_PFX); out.push_i64(value); out.push_bytes(b"\"}") }
+        } else if raw { push_slice_fast(mut out, s, start, end - start) } else { out.push_i64(value) },
+        .Special(x) => emit_float_parsed(x, tagged, mut out),
+        .Decimal(underscores) => emit_float_parsed(scan_float_value(s, start, end, underscores)?, tagged, mut out),
+        .Time { kind, insert_at } => emit_time_span(kind, s, start, end, insert_at, tagged, mut out),
+    }
+}

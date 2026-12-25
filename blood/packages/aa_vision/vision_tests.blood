@@ -1,0 +1,590 @@
+/// Comprehensive test suite for `aa_vision` (22 unit & pixel-verified integration tests).
+namespace aa_vision;
+
+priv fn make_solid_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> fails { image.Error } {
+    let npix = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(npix * 4)
+    for _ in 0u64..npix {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+    }
+    let img = image.Image { w, h, pixels: move px }
+    image.png_encode(img)?
+}
+
+priv fn make_noisy_png(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let npix = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(npix * 4)
+    let state: u64 = 0x123456789ABCDEF0u64
+    for _ in 0u64..npix {
+        // Deterministic LCG with masking to avoid overflow traps
+        state = ((state & 0xFFFFFFFFu64) * 1664525u64 + 1013904223u64) & 0xFFFFFFFFu64
+        let r = (state & 0xFFu64).to_u8()
+        let g = ((state >> 8) & 0xFFu64).to_u8()
+        let b = ((state >> 16) & 0xFFu64).to_u8()
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+    }
+    let img = image.Image { w, h, pixels: move px }
+    image.png_encode(img)?
+}
+
+priv fn mk_el(ref_id: str, label: str, role: str, x: i64, y: i64, w: i64, h: i64, clickable: bool) -> UiElement {
+    UiElement {
+        ref_id: ref_id.clone(),
+        label: label.clone(),
+        role: role.clone(),
+        bounds: BBox { x, y, width: w, height: h },
+        source: "ax",
+        confidence: 1.0,
+        clickable,
+        enabled: true,
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+test "bbox geometry area center contains intersects and iou" {
+    let a = BBox.new(10, 20, 100, 50)
+    assert a.area() == 5000
+    assert a.center_x() == 60
+    assert a.center_y() == 45
+    assert a.contains(10, 20)
+    assert a.contains(109, 69)
+    assert !a.contains(110, 45)
+    assert !a.contains(9, 20)
+
+    let b = BBox.new(60, 20, 100, 50)
+    assert BBox.intersects(a, b)
+    // Intersection = 50*50 = 2500; Union = 5000 + 5000 - 2500 = 7500 => IoU = 1/3
+    let u = BBox.iou(a, b)
+    assert abs_f64(u - (1.0 / 3.0)) < 1e-6
+
+    let disjoint = BBox.new(300, 300, 20, 20)
+    assert !BBox.intersects(a, disjoint)
+    assert BBox.iou(a, disjoint) == 0.0
+}
+
+test "four orientation logical physical coordinate roundtrips" {
+    let rots = [0u32, 90u32, 180u32, 270u32]
+    for rot in rots {
+        let dims = ScreenDimensions {
+            logical_w: if rot == 90 || rot == 270 { 2400u32 } else { 1080u32 },
+            logical_h: if rot == 90 || rot == 270 { 1080u32 } else { 2400u32 },
+            physical_w: 1080u32,
+            physical_h: 2400u32,
+            rotation: rot,
+        }
+        let lx: i64 = 320
+        let ly: i64 = 480
+        let p = logical_to_physical_point(lx, ly, dims)
+        let back = physical_to_logical_point(p.0, p.1, dims)
+        assert back.0 == lx
+        assert back.1 == ly
+    }
+    // Verify Surface.ROTATION_90 (enum 1) matches 90 degrees
+    let d90 = ScreenDimensions { logical_w: 2400u32, logical_h: 1080u32, physical_w: 1080u32, physical_h: 2400u32, rotation: 90u32 }
+    let d1 = ScreenDimensions { logical_w: 2400u32, logical_h: 1080u32, physical_w: 1080u32, physical_h: 2400u32, rotation: 1u32 }
+    assert logical_to_physical_point(100, 200, d90) == logical_to_physical_point(100, 200, d1)
+}
+
+test "openssl frame sha256 hex matches known vector" {
+    provide { aa_ffi.Native } {
+        let digest = frame_sha256_hex("hello")?
+        assert digest == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    }
+}
+
+test "ax tree quality good degraded unusable and container exclusion" {
+    assert AxQuality.Good.as_str() == "good"
+    assert AxQuality.Degraded.as_str() == "degraded"
+    assert AxQuality.Unusable.as_str() == "unusable"
+
+    let empty: Vec<UiElement> = []
+    let q_empty = assess_ax_tree_quality(empty.view_of(), 1080u32, 2400u32)
+    assert q_empty.quality == .Unusable
+    assert q_empty.no_text
+    assert q_empty.blind_area_ratio == 1.0
+    assert q_empty.reasons.len() > 0
+
+    // Full coverage with overlapping root container excluded => Good
+    let good_els: Vec<UiElement> = [
+        mk_el("@e1", "Header", "text", 0, 0, 100, 40, false),
+        mk_el("@e2", "Body", "text", 0, 40, 100, 50, false),
+        mk_el("@e3", "OK", "button", 0, 90, 100, 10, true),
+        mk_el("@e4", "", "container", 0, 0, 100, 100, false),
+    ]
+    let q_good = assess_ax_tree_quality(good_els.view_of(), 100u32, 100u32)
+    assert q_good.quality == .Good
+    assert q_good.blind_area_ratio == 0.0
+    assert q_good.reasons.len() == 0
+
+    // Covers 80% (20% blind) => Degraded
+    let deg_els: Vec<UiElement> = [mk_el("@e1", "Panel", "button", 0, 0, 100, 80, true)]
+    let q_deg = assess_ax_tree_quality(deg_els.view_of(), 100u32, 100u32)
+    assert q_deg.quality == .Degraded
+    assert abs_f64(q_deg.blind_area_ratio - 0.20) < 1e-6
+
+    // Covers 10% (90% blind) => Unusable
+    let bad_els: Vec<UiElement> = [mk_el("@e1", "Tiny", "button", 0, 0, 100, 10, true)]
+    let q_bad = assess_ax_tree_quality(bad_els.view_of(), 100u32, 100u32)
+    assert q_bad.quality == .Unusable
+}
+
+test "systemui chrome filtering preserves app elements and full shade" {
+    let status = UiElement {
+        ref_id: "@e1",
+        label: "12:00",
+        role: "text",
+        bounds: BBox { x: 10, y: 10, width: 100, height: 50 },
+        package_name: "com.android.systemui",
+    }
+    let nav = UiElement {
+        ref_id: "@e2",
+        label: "Back",
+        role: "button",
+        bounds: BBox { x: 10, y: 1940, width: 100, height: 50 },
+        package_name: "com.android.systemui",
+    }
+    let shade = UiElement {
+        ref_id: "@e3",
+        label: "Notification Shade",
+        role: "panel",
+        bounds: BBox { x: 0, y: 0, width: 1080, height: 2000 },
+        package_name: "com.android.systemui",
+    }
+    let app_btn = UiElement {
+        ref_id: "@e4",
+        label: "Settings",
+        role: "button",
+        bounds: BBox { x: 20, y: 20, width: 200, height: 50 },
+        package_name: "com.example.app",
+    }
+    assert is_systemui_chrome(status, 2000u32)
+    assert is_systemui_chrome(nav, 2000u32)
+    assert !is_systemui_chrome(shade, 2000u32)
+    assert !is_systemui_chrome(app_btn, 2000u32)
+    assert !is_systemui_chrome(status, 0u32)
+
+    let all: Vec<UiElement> = [status, nav, shade, app_btn]
+    let kept = filter_systemui_chrome(all.view_of(), 2000u32)
+    assert kept.len() == 2
+}
+
+test "canonical diff detects state change and ignores ticking chrome" {
+    let a1 = mk_el("@e1", "Wi-Fi", "button", 50, 200, 200, 60, true)
+    let a2 = mk_el("@e2", "Bluetooth", "button", 50, 300, 200, 60, true)
+    let b1 = UiElement { enabled: false, ..a1.clone() }
+    let b3 = mk_el("@e3", "Display", "button", 50, 400, 200, 60, true)
+
+    let before: Vec<UiElement> = [a1.clone(), a2.clone()]
+    let after: Vec<UiElement> = [b1, a2.clone(), b3]
+    let d = diff_elements(before.view_of(), after.view_of())
+    assert d.changed
+    assert d.unchanged_count == 1
+    assert d.added.len() == 2
+    assert d.removed.len() == 1
+
+    // Structural skeleton ignores ticking clock text
+    let t1: Vec<UiElement> = [mk_el("@e1", "12:00:01", "text", 10, 10, 100, 40, false)]
+    let t2: Vec<UiElement> = [mk_el("@e1", "12:00:02", "text", 10, 10, 100, 40, false)]
+    assert structural_skeleton_equal(t1.view_of(), t2.view_of())
+
+    // Chrome-ignoring diff suppresses clock tick in status bar
+    let clk1 = UiElement {
+        ref_id: "@e9", label: "12:00", role: "text",
+        bounds: BBox { x: 0, y: 10, width: 100, height: 50 },
+        package_name: "com.android.systemui",
+    }
+    let clk2 = UiElement { label: "12:01", ..clk1.clone() }
+    let s1: Vec<UiElement> = [clk1, a1.clone()]
+    let s2: Vec<UiElement> = [clk2, a1]
+    assert diff_elements(s1.view_of(), s2.view_of()).changed
+    assert !diff_elements_ignoring_chrome(s1.view_of(), s2.view_of(), 2000u32).changed
+}
+
+test "frame diff ratio over real encoded pngs" {
+    let white = make_solid_png(32u32, 32u32, 240u8, 240u8, 240u8, 255u8)?
+    let black = make_solid_png(32u32, 32u32, 10u8, 10u8, 10u8, 255u8)?
+
+    let same_ratio = frame_diff_ratio(white.view_of(), white.view_of())?
+    assert same_ratio == 0.0
+
+    let full_ratio = frame_diff_ratio(white.view_of(), black.view_of())?
+    assert full_ratio == 1.0
+
+    // Half white, half red => 0.5 diff against all-white
+    let half_px: Vec<u8> = Vec.filled(32u64 * 32u64 * 4u64, 240u8)
+    for y in 0u64..16u64 {
+        for x in 0u64..32u64 {
+            let idx = (y * 32 + x) * 4
+            half_px[idx] = 255u8
+            half_px[idx + 1] = 0u8
+            half_px[idx + 2] = 0u8
+            half_px[idx + 3] = 255u8
+        }
+    }
+    for y in 16u64..32u64 {
+        for x in 0u64..32u64 {
+            let idx = (y * 32 + x) * 4
+            half_px[idx + 3] = 255u8
+        }
+    }
+    let half_png = image.png_encode(image.Image { w: 32u32, h: 32u32, pixels: move half_px })?
+    let half_ratio = frame_diff_ratio(white.view_of(), half_png.view_of())?
+    assert abs_f64(half_ratio - 0.5) < 0.001
+}
+
+test "is blank rgb24 detects dark vs visible frames" {
+    let black: Vec<u8> = Vec.filled(64u64 * 64u64 * 3u64, 0u8)
+    assert is_blank_rgb24(black.view_of(), 64u32, 64u32)
+
+    let dim: Vec<u8> = Vec.filled(64u64 * 64u64 * 3u64, 7u8)
+    assert is_blank_rgb24(dim.view_of(), 64u32, 64u32)
+
+    let visible: Vec<u8> = Vec.filled(64u64 * 64u64 * 3u64, 8u8)
+    assert !is_blank_rgb24(visible.view_of(), 64u32, 64u32)
+
+    let empty: Vec<u8> = []
+    assert !is_blank_rgb24(empty.view_of(), 0u32, 0u32)
+    assert !is_blank_rgb24(black.view_of(), 128u32, 128u32)
+}
+
+test "is blank screenshot detects black transparent flat vs content" {
+    let black = make_solid_png(64u32, 64u32, 0u8, 0u8, 0u8, 255u8)?
+    assert is_blank_screenshot(black.view_of())?
+
+    let transparent = make_solid_png(64u32, 64u32, 180u8, 90u8, 30u8, 0u8)?
+    assert is_blank_screenshot(transparent.view_of())?
+
+    let flat_white = make_solid_png(64u32, 64u32, 255u8, 255u8, 255u8, 255u8)?
+    assert is_blank_screenshot(flat_white.view_of())?
+
+    // Frame with visible UI block in center => not blank
+    let px: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 255u8)
+    let pview = px.slice_mut(0u64, px.len())
+    fill_rect(mut pview, 64u32, 64u32, 16i64, 16i64, 32i64, 32i64, [20u8, 80u8, 220u8, 255u8])
+    let content_png = image.png_encode(image.Image { w: 64u32, h: 64u32, pixels: move px })?
+    assert !is_blank_screenshot(content_png.view_of())?
+}
+
+test "visual top banner hint detects high contrast notification card" {
+    // 200x400 dark canvas with bright floating card in y=18..64, x=14..186
+    let px: Vec<u8> = Vec.filled(200u64 * 400u64 * 4u64, 255u8)
+    {
+        let pview = px.slice_mut(0u64, px.len())
+        fill_rect(mut pview, 200u32, 400u32, 0i64, 0i64, 200i64, 400i64, [20u8, 20u8, 25u8, 255u8])
+    }
+    let plain_png = image.png_encode(image.Image { w: 200u32, h: 400u32, pixels: px.clone() })?
+    assert !visual_top_banner_hint(plain_png.view_of())?
+
+    {
+        let pview2 = px.slice_mut(0u64, px.len())
+        fill_rect(mut pview2, 200u32, 400u32, 12i64, 16i64, 176i64, 52i64, [245u8, 245u8, 250u8, 255u8])
+    }
+    let banner_png = image.png_encode(image.Image { w: 200u32, h: 400u32, pixels: move px })?
+    assert visual_top_banner_hint(banner_png.view_of())?
+}
+
+test "mask png regions paints opaque privacy box and preserves outside pixels" {
+    let px: Vec<u8> = Vec.filled(100u64 * 100u64 * 4u64, 255u8)
+    {
+        let pview = px.slice_mut(0u64, px.len())
+        fill_rect(mut pview, 100u32, 100u32, 0i64, 0i64, 100i64, 100i64, [240u8, 240u8, 240u8, 255u8])
+        fill_rect(mut pview, 100u32, 100u32, 25i64, 25i64, 10i64, 10i64, [255u8, 0u8, 0u8, 255u8])
+    }
+    let src_png = image.png_encode(image.Image { w: 100u32, h: 100u32, pixels: move px })?
+
+    let boxes: Vec<BBox> = [BBox { x: 20, y: 20, width: 30, height: 20 }]
+    let masked = mask_png_regions(src_png.view_of(), boxes.view_of())?
+    let dec = image.decode(masked.view_of(), image.Caps.default())?
+    // Inside masked box (30, 30) must be opaque dark fill [20, 24, 34, 255]
+    let inside = (30u64 * 100 + 30) * 4
+    assert dec.pixels[inside] == 20u8
+    assert dec.pixels[inside + 1] == 24u8
+    assert dec.pixels[inside + 2] == 34u8
+    assert dec.pixels[inside + 3] == 255u8
+    // Outside pixel (5, 5) must remain [240, 240, 240]
+    let outside = (5u64 * 100 + 5) * 4
+    assert dec.pixels[outside] == 240u8
+    assert dec.pixels[outside + 1] == 240u8
+    assert dec.pixels[outside + 2] == 240u8
+}
+
+test "base64 len and enforce image budget downscale within limit" {
+    assert base64_len(0) == 0
+    assert base64_len(1) == 4
+    assert base64_len(2) == 4
+    assert base64_len(3) == 4
+    assert base64_len(4) == 8
+    assert base64_len(6) == 8
+
+    // Noisy 256x256 PNG downscaled and JPEG-encoded to fit tight 6000-byte budget
+    let noisy = make_noisy_png(256u32, 256u32)?
+    assert noisy.len() > 6000
+    let cfg = ImageBudgetConfig {
+        max_bytes: 6000u64,
+        max_dim: 128u32,
+        prefer_jpeg: true,
+        jpeg_quality: 75u8,
+    }
+    let out = enforce_image_budget(noisy.view_of(), cfg)?
+    assert out.format == "jpeg"
+    assert out.bytes.len() <= 6000
+    assert out.base64_size == base64_len(out.bytes.len())
+    assert out.downscaled
+    assert out.width <= 128 && out.height <= 128
+
+    // Impossible budget (10 bytes) returns BudgetExceeded
+    let impossible = ImageBudgetConfig { max_bytes: 10u64, max_dim: 64u32, prefer_jpeg: true, jpeg_quality: 50u8 }
+    let exceeded = try {
+        let _ = enforce_image_budget(noisy.view_of(), impossible)?
+        false
+    } catch {
+        VisionError.BudgetExceeded { .. } => true,
+        _ => false,
+    }
+    assert exceeded
+}
+
+test "cobalt som markup draws 3a5cff outlines switch colors and badges" {
+    let base = make_solid_png(160u32, 160u32, 250u8, 250u8, 250u8, 255u8)?
+    let btn = mk_el("@e1", "Submit", "button", 20, 20, 60, 30, true)
+    let sw_on = UiElement {
+        ref_id: "@e2", label: "Wi-Fi", role: "switch",
+        bounds: BBox { x: 20, y: 80, width: 60, height: 30 },
+        clickable: true, checked: true,
+    }
+    let els: Vec<UiElement> = [btn, sw_on]
+    let opts = SomOptions { max_dim: 0u32, draw_labels: true, draw_grid: false, grid_step: 50u32 }
+    let out = draw_som_markup(base.view_of(), els.view_of(), opts)?
+    let dec = image.decode(out.view_of(), image.Caps.default())?
+    assert dec.w == 160 && dec.h == 160
+
+    // Bottom edge of button (x=50, y=49) must be Cobalt #3A5CFF
+    let edge = (49u64 * 160 + 50) * 4
+    assert dec.pixels[edge] == SOM_COBALT_R
+    assert dec.pixels[edge + 1] == SOM_COBALT_G
+    assert dec.pixels[edge + 2] == SOM_COBALT_B
+
+    // Bottom edge of ON switch (x=50, y=109) must be SOM_SWITCH_ON
+    let sw_edge = (109u64 * 160 + 50) * 4
+    assert dec.pixels[sw_edge] == SOM_SWITCH_ON[0]
+    assert dec.pixels[sw_edge + 1] == SOM_SWITCH_ON[1]
+    assert dec.pixels[sw_edge + 2] == SOM_SWITCH_ON[2]
+}
+
+test "draw coordinate grid overlays lines at step intervals" {
+    let base = make_solid_png(120u32, 120u32, 255u8, 255u8, 255u8, 255u8)?
+    let gridded = draw_coordinate_grid(base.view_of(), 40u32)?
+    let dec = image.decode(gridded.view_of(), image.Caps.default())?
+    // Vertical grid line at x=40, y=100 must differ from pure white (blended with Cobalt)
+    let on_line = (100u64 * 120 + 40) * 4
+    assert dec.pixels[on_line] < 200u8
+    // Non-grid interior pixel (x=20, y=100) stays pure white
+    let off_line = (100u64 * 120 + 20) * 4
+    assert dec.pixels[off_line] == 255u8
+}
+
+test "wireframe rendering masks sensitive elements identically regardless of value" {
+    let normal = mk_el("@e1", "Continue", "button", 20, 40, 160, 40, true)
+    let sens_a = UiElement {
+        ref_id: "@e2",
+        label: "abcd1239",
+        role: "edittext",
+        bounds: BBox { x: 20, y: 100, width: 160, height: 40 },
+        password: true,
+    }
+    let sens_b = UiElement {
+        label: "example-test-placeholder",
+        ..sens_a.clone()
+    }
+    let els_a: Vec<UiElement> = [normal.clone(), sens_a]
+    let els_b: Vec<UiElement> = [normal, sens_b]
+    let png_a = render_ax_wireframe_png(220u32, 180u32, els_a.view_of(), "SECURE MODE")?
+    let png_b = render_ax_wireframe_png(220u32, 180u32, els_b.view_of(), "SECURE MODE")?
+
+    // Privacy invariant: changing the hidden value produces byte-identical PNG!
+    assert png_a.len() == png_b.len()
+    for i in 0u64..png_a.len() {
+        assert png_a[i] == png_b[i]
+    }
+    let dec = image.decode(png_a.view_of(), image.Caps.default())?
+    assert dec.w == 220 && dec.h == 180
+    // Top banner (x=2, y=2) is Cobalt #3A5CFF
+    let ban = (2u64 * 220 + 2) * 4
+    assert dec.pixels[ban] == 0x3Au8
+    assert dec.pixels[ban + 1] == 0x5Cu8
+    assert dec.pixels[ban + 2] == 0xFFu8
+}
+
+test "sensitive wireframe element detection handles words and avoids false positives" {
+    let otp = UiElement { resource_id: "com.app:id/inputOtpCode", ..mk_el("@e1", "Enter", "edit", 0, 0, 10, 10, true) }
+    let kr = mk_el("@e2", "비밀번호 입력", "edit", 0, 0, 10, 10, true)
+    let spin = mk_el("@e3", "Spinning Wheel", "text", 0, 0, 10, 10, false)
+    let opinion = mk_el("@e4", "Your Opinion", "text", 0, 0, 10, 10, false)
+
+    assert is_sensitive_wireframe_element(otp)
+    assert is_sensitive_wireframe_element(kr)
+    assert !is_sensitive_wireframe_element(spin)
+    assert !is_sensitive_wireframe_element(opinion)
+}
+
+test "parse rgb spec supports hex csv and rgb function" {
+    let c1 = parse_rgb_spec("#3A5CFF")
+    assert c1 == .Some((58u8, 92u8, 255u8))
+    let c2 = parse_rgb_spec("#3AF")
+    assert c2 == .Some((0x33u8, 0xAAu8, 0xFFu8))
+    let c3 = parse_rgb_spec("58, 92, 255")
+    assert c3 == .Some((58u8, 92u8, 255u8))
+    let c4 = parse_rgb_spec("rgb(10, 20, 30)")
+    assert c4 == .Some((10u8, 20u8, 30u8))
+    assert parse_rgb_spec("not-a-color").is_none()
+    assert parse_rgb_spec("256,0,0").is_none()
+}
+
+test "color distance metrics euclidean redmean and oklab" {
+    assert rgb_euclidean_distance(10u8, 20u8, 30u8, 10u8, 20u8, 30u8) == 0.0
+    assert abs_f64(rgb_euclidean_distance(0u8, 0u8, 0u8, 3u8, 4u8, 0u8) - 5.0) < 1e-9
+
+    assert rgb_redmean_distance(50u8, 50u8, 50u8, 50u8, 50u8, 50u8) == 0.0
+    assert rgb_redmean_distance(0u8, 0u8, 0u8, 255u8, 255u8, 255u8) > 400.0
+
+    // OKLab: black -> L ~ 0, white -> L ~ 1, distance(black, white) ~ 1.0
+    let black_lab = rgb_to_oklab(0u8, 0u8, 0u8)
+    let white_lab = rgb_to_oklab(255u8, 255u8, 255u8)
+    assert abs_f64(black_lab.0) < 1e-6
+    assert abs_f64(white_lab.0 - 1.0) < 1e-4
+    assert abs_f64(oklab_distance(0u8, 0u8, 0u8, 255u8, 255u8, 255u8) - 1.0) < 1e-3
+    assert oklab_distance(58u8, 92u8, 255u8, 58u8, 92u8, 255u8) < 1e-9
+}
+
+test "match color regions png finds distinct blobs sorted by size" {
+    let px: Vec<u8> = Vec.filled(80u64 * 80u64 * 4u64, 255u8)
+    let pview = px.slice_mut(0u64, px.len())
+    fill_rect(mut pview, 80u32, 80u32, 0i64, 0i64, 80i64, 80i64, [240u8, 240u8, 240u8, 255u8])
+    // Small Cobalt blob: 6x6 = 36 pixels at (5, 5)
+    fill_rect(mut pview, 80u32, 80u32, 5i64, 5i64, 6i64, 6i64, SOM_COBALT)
+    // Large Cobalt blob: 12x10 = 120 pixels at (40, 30)
+    fill_rect(mut pview, 80u32, 80u32, 40i64, 30i64, 12i64, 10i64, SOM_COBALT)
+    let png = image.png_encode(image.Image { w: 80u32, h: 80u32, pixels: move px })?
+
+    let matches = match_color_regions_png(png.view_of(), SOM_COBALT_R, SOM_COBALT_G, SOM_COBALT_B, 5.0, 20u64)?
+    assert matches.len() == 2
+    // Largest blob first
+    assert matches[0].x == 40 && matches[0].y == 30 && matches[0].width == 12 && matches[0].height == 10
+    assert matches[0].score > 0.99
+    assert matches[1].x == 5 && matches[1].y == 5 && matches[1].width == 6 && matches[1].height == 6
+}
+
+test "match template png locates patterned needle inside haystack" {
+    // Build 12x12 patterned needle
+    let npx: Vec<u8> = Vec.filled(12u64 * 12u64 * 4u64, 255u8)
+    let npv = npx.slice_mut(0u64, npx.len())
+    fill_rect(mut npv, 12u32, 12u32, 0i64, 0i64, 12i64, 12i64, [30u8, 40u8, 50u8, 255u8])
+    fill_rect(mut npv, 12u32, 12u32, 2i64, 2i64, 8i64, 4i64, [240u8, 60u8, 20u8, 255u8])
+    fill_rect(mut npv, 12u32, 12u32, 4i64, 7i64, 6i64, 3i64, [20u8, 220u8, 120u8, 255u8])
+    let needle_png = image.png_encode(image.Image { w: 12u32, h: 12u32, pixels: npx.clone() })?
+
+    // Place needle at (27, 19) inside 64x64 haystack
+    let hpx: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 255u8)
+    let hpv = hpx.slice_mut(0u64, hpx.len())
+    fill_rect(mut hpv, 64u32, 64u32, 0i64, 0i64, 64i64, 64i64, [200u8, 205u8, 210u8, 255u8])
+    for ny in 0u64..12u64 {
+        for nx in 0u64..12u64 {
+            let si = (ny * 12 + nx) * 4
+            let di = ((19 + ny) * 64 + (27 + nx)) * 4
+            hpx[di] = npx[si]
+            hpx[di + 1] = npx[si + 1]
+            hpx[di + 2] = npx[si + 2]
+            hpx[di + 3] = 255u8
+        }
+    }
+    let hay_png = image.png_encode(image.Image { w: 64u32, h: 64u32, pixels: move hpx })?
+
+    let found = match_template_png(hay_png.view_of(), needle_png.view_of(), 0.95)?
+    let .Some(m) = found else { assert false }
+    assert m.x == 27 && m.y == 19 && m.width == 12 && m.height == 12
+    assert m.score > 0.99
+
+    // Solid blank haystack should not match patterned needle
+    let blank_hay = make_solid_png(64u32, 64u32, 200u8, 200u8, 200u8, 255u8)?
+    let missing = match_template_png(blank_hay.view_of(), needle_png.view_of(), 0.8)?
+    assert missing.is_none()
+}
+
+test "parse tesseract tsv fuse ax and vision and select best candidate" {
+    let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t20\t40\t100\t30\t95\tNetwork\n5\t1\t1\t1\t1\t2\t130\t40\t90\t30\t85\tSettings\n5\t1\t2\t1\t1\t1\t20\t120\t80\t30\t92\tBattery\n5\t1\t2\t1\t1\t2\t20\t160\t80\t30\t-1\tSkipMe"
+    let ocr_els = parse_tesseract_tsv(tsv, 1080u32, 2400u32)
+    assert ocr_els.len() == 2
+    assert ocr_els[0].label == "Network Settings"
+    assert ocr_els[0].bounds.x == 20 && ocr_els[0].bounds.width == 200
+    assert abs_f64(ocr_els[0].confidence - 0.90) < 1e-6
+    assert ocr_els[1].label == "Battery"
+
+    // AX overlaps "Network Settings" (IoU = 1.0) => deduped; "Battery" survives
+    let ax: Vec<UiElement> = [mk_el("@e9", "Network & Internet", "button", 20, 40, 200, 30, true)]
+    let fused = fuse_ax_and_vision(ax.view_of(), ocr_els.view_of(), 0.45)
+    assert fused.len() == 2
+    assert fused[0].ref_id == "@e1" && fused[0].label == "Network & Internet"
+    assert fused[1].ref_id == "@e2" && fused[1].label == "Battery"
+
+    let best = select_best_vision_candidate(fused.view_of(), "battery")
+    let .Some(hit) = best else { assert false }
+    assert hit.ref_id == "@e2"
+    assert select_best_vision_candidate(fused.view_of(), "nonexistent").is_none()
+}
+
+test "execute vision dag multi step branching and max steps guard" {
+    let els: Vec<UiElement> = [
+        mk_el("@e1", "Accept Cookies", "button", 10, 10, 100, 40, true),
+        mk_el("@e2", "Home Feed", "text", 10, 80, 200, 40, false),
+    ]
+    let nodes: Vec<VisionNode> = [
+        VisionNode {
+            id: "check_modal",
+            recognition: RecognitionSpec.TextContains { needle: "accept" },
+            action: DagAction.TapMatch,
+            next_on_match: "verify_home",
+            next_on_miss: "fail_node",
+        },
+        VisionNode {
+            id: "verify_home",
+            recognition: RecognitionSpec.RoleEquals { role: "text" },
+            action: DagAction.StopSuccess,
+        },
+        VisionNode {
+            id: "fail_node",
+            recognition: RecognitionSpec.Always,
+            action: DagAction.StopFail { reason: "modal missing" },
+        },
+    ]
+    let dag = VisionDag { entry: "check_modal", nodes: move nodes, max_steps: 8u64 }
+    let res = execute_vision_dag(dag, els.view_of())
+    assert res.succeeded
+    assert res.steps == 2
+    assert res.terminal_node == "verify_home"
+    assert res.trace.len() == 2
+    assert res.trace[0].matched && res.trace[0].matched_ref == "@e1"
+    assert res.trace[1].matched && res.trace[1].action_taken == "stop_success"
+
+    // Cyclic DAG must stop cleanly at max_steps
+    let cycle_nodes: Vec<VisionNode> = [
+        VisionNode {
+            id: "loop",
+            recognition: RecognitionSpec.Always,
+            action: DagAction.Back,
+            next_on_match: "loop",
+        },
+    ]
+    let cyc = VisionDag { entry: "loop", nodes: move cycle_nodes, max_steps: 3u64 }
+    let cyc_res = execute_vision_dag(cyc, els.view_of())
+    assert !cyc_res.succeeded
+    assert cyc_res.steps == 3
+}

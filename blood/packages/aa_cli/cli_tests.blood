@@ -1,0 +1,105 @@
+namespace aa_cli;
+
+test "cli version and help return exit 0" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        provide { std.sys.Stdio.Capture } {
+            let code_v = run_cli(["--version"])
+            assert code_v == 0u8
+            let out_v = std.sys.Stdio.Capture.stdout_text()?
+            assert out_v.contains("agent-android ")
+            assert out_v.contains("(blood)")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let code_h = run_cli(["--help"])
+            assert code_h == 0u8
+            let out_h = std.sys.Stdio.Capture.stdout_text()?
+            assert out_h.contains("read-only by default")
+        }
+    }
+}
+
+test "cli mock status observe and read-only act policy exit 3" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-ro-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "status"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"mode\":\"mock\"")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "observe"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"elements\"")
+        }
+
+        // Without --allow-control, act must fail closed with EXIT_POLICY (3)
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--lock-policy", "advisory", "act", "tap", "--x", "10", "--y", "10"])
+            assert c3 == 3u8
+        }
+    }
+}
+
+test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_mcp_binary(["--print-tools", "--profile", "full"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"tool_count\":41")
+            assert !o1.contains("android_resume")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_mcp_binary(["--print-tools", "--profile", "compact"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"tool_count\":5")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c3 = run_mcp_binary(["--print-tools", "--profile", "compact", "--lock-policy", "strict"])
+            assert c3 == 3u8
+        }
+    }
+}
+
+test "cli stop and operator resume latch flow" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-halt-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        provide { std.sys.Stdio.Capture } {
+            let c1 = run_cli(["--runtime-dir", dir.clone(), "stop", "--reason", "drill"])
+            assert c1 == 0u8
+            let o1 = std.sys.Stdio.Capture.stdout_text()?
+            assert o1.contains("\"halted\":true")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c2 = run_cli(["--runtime-dir", dir.clone(), "resume"])
+            assert c2 == 0u8
+            let o2 = std.sys.Stdio.Capture.stdout_text()?
+            assert o2.contains("\"resumed\":true")
+        }
+    }
+}
+
+test "cli script rejects async source with SCRIPT_ASYNC_UNSUPPORTED" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        provide { std.sys.Stdio.Capture } {
+            let c = run_cli(["script", "--code", "async function f() {}"])
+            assert c == 1u8
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("SCRIPT_ASYNC_UNSUPPORTED")
+        }
+    }
+}

@@ -1,0 +1,708 @@
+/// PCRE bytecode compiler (`PcreCompiler`, `PendingSub`, instruction/literal emission,
+/// AST lowering, sorted Unicode case folds, and `pcre_compile_ast`) for `pkg/regex/pcre.blood`.
+namespace regex
+
+/// Convert a deduplicated `Set` into a fast ASCII-bitmask + sorted-wide-ranges `PcreSet`.
+priv fn pcre_build_set(s: Set) -> PcreSet {
+    let ascii = set_to_mask(s)
+    let wide: Vec<Chars> = Vec.new()
+    for i in 0..s.ranges.len() {
+        let r = s.ranges.get(i)
+        if r.hi > 128 {
+            let wlo: u64 = if r.lo > 128 { r.lo } else { 128 }
+            wide.push(Chars { lo: wlo, hi: r.hi })
+        }
+    }
+    PcreSet { ascii_lo: ascii.lo, ascii_hi: ascii.hi, wide }
+}
+
+/// Deferred lookaround sub-program queued for lowering after the main program.
+@derive(Copy)
+priv struct PendingSub {
+    priv sub_idx: u16,
+    priv kind: PcreLookKind,
+    priv body: u64,
+}
+
+/// Bytecode compiler accumulator.
+priv struct PcreCompiler {
+    priv ops: Vec<PcreOp>,
+    priv lit_pool: Vec<u8>,
+    priv keep_cap: Vec<bool>,
+    priv subs: Vec<PcreSub>,
+    priv pending: Vec<PendingSub>,
+    priv loop_slots: u64,
+    priv atom_slots: u64,
+    priv text_len: u64,
+}
+
+priv fn pcre_emit(mut cc: PcreCompiler, op: PcreOp) -> u32 fails { Refused } {
+    let idx: u64 = cc.ops.len()
+    if idx >= PCRE_MAX_OPS {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern exceeds the 32768 instruction budget" }
+    }
+    cc.ops.push(op)
+    idx.to_u32()
+}
+
+priv fn pcre_add_lit(mut cc: PcreCompiler, bytes: [u8]) -> (u32, u16) fails { Refused } {
+    let off: u64 = cc.lit_pool.len()
+    if bytes.len > 65535 || off + bytes.len > 1_048_576 {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern literal pool exceeds budget" }
+    }
+    for i in 0..bytes.len { cc.lit_pool.push(bytes[i]); };
+    (off.to_u32(), bytes.len.to_u16())
+}
+
+/// Lower `node_id` forward into `cc.ops`, applying sound auto-possessification via `follow`.
+priv fn pcre_lower(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    node_id: u64,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    if depth >= PCRE_MAX_AST_DEPTH {
+        fail Refused { from: 0, to: cc.text_len, why: "pattern nests too deeply" }
+    }
+    match ast.nodes.get(node_id) {
+        .Nothing => (),
+        .Sym { set } => {
+            match literal_scalar(p.sets.get(set)) {
+                .Some(c) => {
+                    if c < 128 {
+                        let _ = pcre_emit(mut cc, .Byte { b: c.to_u8() })?
+                    } else {
+                        let _ = pcre_emit(mut cc, .Char { ch: c.to_u32() })?
+                    }
+                },
+                .None => {
+                    // A byte-mode class of one high byte is one `Byte`, not a set to decode.
+                    match pcre_raw_byte(p.sets.get(set)) {
+                        .Some(b) => { let _ = pcre_emit(mut cc, .Byte { b })?; },
+                        .None => { let _ = pcre_emit(mut cc, .Set { id: set.to_u32() })?; },
+                    }
+                },
+            }
+        },
+        .AtStart => { let _ = pcre_emit(mut cc, .Anchor(.StartText))? },
+        .AtEnd => { let _ = pcre_emit(mut cc, .Anchor(.EndText))? },
+        .StartSearch => { let _ = pcre_emit(mut cc, .Anchor(.StartSearch))? },
+        .EndTextOptNl { crlf } => { let _ = pcre_emit(mut cc, .Anchor(.EndTextOptNl { crlf }))? },
+        .LineStart(crlf) => {
+            let kind: PcreAnchor = if crlf { .StartLineCrlf } else { .StartLine }
+            let _ = pcre_emit(mut cc, .Anchor(kind))?
+        },
+        .LineEnd(crlf) => {
+            let kind: PcreAnchor = if crlf { .EndLineCrlf } else { .EndLine }
+            let _ = pcre_emit(mut cc, .Anchor(kind))?
+        },
+        .Not { .. } => fail Refused { from: 0, to: cc.text_len, why: "unexpected single-symbol assertion in PCRE" },
+        .WordBound { set, kind } => {
+            let negate = kind is .NotBoundary
+            let _ = pcre_emit(mut cc, .WordBound { set_id: set.to_u32(), negate })?
+        },
+        .Series { kids } => {
+            let n: u64 = kids.len()
+            let i: u64 = 0
+            let run_b: Vec<u8> = Vec.new()
+            let tmp_b: Vec<u8> = Vec.new()
+            let cache_until: u64 = 0u64
+            let cache_kf: FollowInfo = follow
+            while i < n {
+                run_b.clear()
+                let rj: u64 = i
+                while rj < n {
+                    tmp_b.clear()
+                    let exact_ok: bool = pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), kids.get(rj), depth + 1, mut tmp_b)
+                    if exact_ok && run_b.len() + tmp_b.len() <= 4096 {
+                        for bk in 0..tmp_b.len() { run_b.push(tmp_b[bk]); }
+                        rj += 1
+                    } else {
+                        break
+                    }
+                }
+                if rj > i {
+                    if run_b.len() == 1 {
+                        let _ = pcre_emit(mut cc, .Byte { b: run_b[0] })?
+                    } else if run_b.len() >= 2 {
+                        let (off, len): (u32, u16) = pcre_add_lit(mut cc, run_b.view_of())?
+                        let _ = pcre_emit(mut cc, .Bytes { off, len })?
+                    }
+                    i = rj
+                    continue
+                }
+                let kf: FollowInfo = if i < cache_until {
+                    cache_kf
+                } else {
+                    let found: FollowInfo = follow
+                    let j: u64 = i + 1
+                    while j < n {
+                        let kj: u64 = kids.get(j)
+                        if pcre_is_follow_transparent(ast, kj) {
+                            j += 1
+                            continue
+                        }
+                        if ast.nodes.get(kj) is .Look { kind, body } {
+                            if kind is .PosAhead {
+                                let f: FollowInfo = pcre_follow_of(ast, body, 0, true, depth + 1)
+                                if !(f is .Any) {
+                                    found = f
+                                    break
+                                }
+                            }
+                            j += 1
+                            continue
+                        }
+                        found = pcre_follow_of(ast, kj, 0, true, depth + 1)
+                        break
+                    }
+                    cache_until = j
+                    cache_kf = found
+                    found
+                }
+                pcre_lower(mut cc, mut p, u, ast, kids.get(i), kf, depth + 1)?
+                i += 1
+            }
+        },
+        .Choice { kids } => {
+            pcre_lower_alt(mut cc, mut p, u, ast, kids, follow, depth + 1)?
+        },
+        .Capture { idx, body, .. } => {
+            let gu: u64 = idx
+            let keep: bool = gu < cc.keep_cap.len() && cc.keep_cap[gu]
+            if keep {
+                let g: u16 = idx.to_u16()
+                let _ = pcre_emit(mut cc, .CapOpen { group: g })?
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?
+                let _ = pcre_emit(mut cc, .CapClose { group: g })?
+            } else {
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?
+            }
+        },
+        .Atomic { body } => {
+            let exact_b: Vec<u8> = Vec.new()
+            if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut exact_b) {
+                if exact_b.len() == 1 {
+                    let _ = pcre_emit(mut cc, .Byte { b: exact_b[0] })?
+                } else if exact_b.len() >= 2 {
+                    let (off, len): (u32, u16) = pcre_add_lit(mut cc, exact_b.view_of())?
+                    let _ = pcre_emit(mut cc, .Bytes { off, len })?
+                }
+            } else {
+                let aid: u64 = cc.atom_slots
+                if aid >= 65535 {
+                    fail Refused { from: 0, to: cc.text_len, why: "too many atomic groups or possessive quantifiers" }
+                }
+                cc.atom_slots += 1
+                let atom_slot: u16 = aid.to_u16()
+                let _ = pcre_emit(mut cc, .AtomSave { slot: atom_slot })?
+                pcre_lower(mut cc, mut p, u, ast, body, follow, depth + 1)?
+                let _ = pcre_emit(mut cc, .AtomCut { slot: atom_slot })?
+            }
+        },
+        .Repeat { body, min, max, lazy, possessive } => {
+            pcre_lower_repeat(mut cc, mut p, u, ast, body, min, max, lazy, possessive, follow, depth + 1)?
+        },
+        .Backref { idx, icase, unicode } => {
+            let _ = pcre_emit(mut cc, .Backref { group: idx.to_u16(), icase, unicode })?
+        },
+        .ResetStart => {
+            let _ = pcre_emit(mut cc, .Save { slot: 0u16 })?
+        },
+        .Grapheme => {
+            // `\X` reads raw bytes exactly where it was parsed inside a `(?-u)` scope; the flags
+            // left at the end of the pattern say nothing about this node's mode.
+            let _ = pcre_emit(mut cc, .Grapheme { unicode: !pcre_is_raw_grapheme(ast, node_id) })?
+        },
+        .Look { kind, body } => {
+            let min_w: u64 = 0
+            let max_w: u64 = 0
+            let byte_units: bool = false
+            if kind is .PosBehind | .NegBehind {
+                let wb: WidthBounds = pcre_width(ast, p.sets, body, .Scalars, 0, depth + 1)
+                if !wb.bounded || wb.max > PCRE_MAX_LOOKBEHIND {
+                    fail Refused {
+                        from: 0,
+                        to: cc.text_len,
+                        why: "lookbehind must have a bounded width of at most 256 scalars",
+                    }
+                }
+                min_w = wb.min
+                max_w = wb.max
+                if pcre_ast_raw_bytes(ast, p.sets, body, 0, depth + 1) {
+                    // Bytes, not scalars: `(?-u)(?<=..)a` steps two bytes back from `a`, even
+                    // where those two bytes spell one `é`, and `(?<=a?\xa9)b` tries both byte starts.
+                    let bb: WidthBounds = pcre_width(ast, p.sets, body, .Bytes, 0, depth + 1)
+                    if !bb.bounded {
+                        fail Refused {
+                            from: 0,
+                            to: cc.text_len,
+                            why: "lookbehind over raw bytes must have a bounded byte width",
+                        }
+                    }
+                    byte_units = true
+                    min_w = bb.min
+                    max_w = bb.max
+                }
+            }
+            let lit_b: Vec<u8> = Vec.new()
+            let is_exact: bool = pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut lit_b)
+            if is_exact && lit_b.len() == 0 && (kind is .PosAhead | .PosBehind) {
+                return
+            }
+            if is_exact && lit_b.len() >= 1 && lit_b.len() <= 65535 {
+                let (off, len): (u32, u16) = pcre_add_lit(mut cc, lit_b.view_of())?
+                if kind is .PosAhead | .NegAhead {
+                    let _ = pcre_emit(mut cc, .LookAheadLit { off, len, positive: kind is .PosAhead })?
+                } else {
+                    let _ = pcre_emit(mut cc, .LookBehindLit { off, len, positive: kind is .PosBehind })?
+                }
+                return
+            }
+            if kind is .PosAhead | .NegAhead {
+                let ahead_set: Option<u32> = pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1)
+                if ahead_set is .None {
+                    if ast.nodes.get(body) is .Repeat { body: rbody, min: rmin, max: rmax, .. } {
+                        if rmin == 1 && rmax >= 1 {
+                            ahead_set = pcre_unwrap_sym(ast, cc.keep_cap.view_of(), rbody, depth + 1)
+                        }
+                    }
+                }
+                if ahead_set is .Some(set_id) {
+                    let _ = pcre_emit(mut cc, .LookAheadSet { set_id, positive: kind is .PosAhead })?
+                    return
+                }
+            }
+            if kind is .PosBehind | .NegBehind {
+                if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set_id) {
+                    let _ = pcre_emit(mut cc, .LookBehindSet { set_id, positive: kind is .PosBehind })?
+                    return
+                }
+            }
+            let sub_idx: u64 = cc.subs.len()
+            if sub_idx >= 65535 {
+                fail Refused { from: 0, to: cc.text_len, why: "too many lookarounds in pattern" }
+            }
+            cc.subs.push(PcreSub {
+                kind, entry: 0u32, min_width: min_w, max_width: max_w, arms_off: 0u32, arms_len: 0u16, byte_units,
+            })
+            cc.pending.push(PendingSub { sub_idx: sub_idx.to_u16(), kind, body })
+            let _ = pcre_emit(mut cc, .Look { sub_idx: sub_idx.to_u16() })?
+        },
+    }
+}
+
+priv fn pcre_lower_alt(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    kids: buf<u64>,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    let n: u64 = kids.len()
+    if n == 0 { return }
+    if n == 1 {
+        pcre_lower(mut cc, mut p, u, ast, kids.get(0), follow, depth)?
+        return
+    }
+    let end_jumps: Vec<u32> = Vec.new()
+    for i in 0..n - 1 {
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+        let arm_pc: u32 = cc.ops.len().to_u32()
+        pcre_lower(mut cc, mut p, u, ast, kids.get(i), follow, depth)?
+        let jmp_pc: u32 = pcre_emit(mut cc, .Jump { to: 0u32 })?
+        end_jumps.push(jmp_pc)
+        let next_pc: u32 = cc.ops.len().to_u32()
+        cc.ops[split_pc.to_u64()] = .Split { first: arm_pc, second: next_pc }
+    }
+    pcre_lower(mut cc, mut p, u, ast, kids.get(n - 1), follow, depth)?
+    let exit_pc: u32 = cc.ops.len().to_u32()
+    for i in 0..end_jumps.len() {
+        cc.ops[end_jumps[i].to_u64()] = .Jump { to: exit_pc }
+    }
+}
+
+priv fn pcre_alloc_loop(mut cc: PcreCompiler) -> u16 fails { Refused } {
+    let id: u64 = cc.loop_slots
+    if id >= 65535 {
+        fail Refused { from: 0, to: cc.text_len, why: "too many loops in pattern" }
+    }
+    cc.loop_slots += 1
+    id.to_u16()
+}
+
+priv fn pcre_lower_repeat(
+    mut cc: PcreCompiler,
+    mut p: Parser,
+    u: Unicode,
+    ast: PcreAst,
+    body: u64,
+    min: u64,
+    max: u64,
+    lazy: bool,
+    possessive: bool,
+    follow: FollowInfo,
+    depth: u64,
+) fails { Refused } {
+    if min == 0 && max == 0 { return }
+    if min == max && min <= 64 {
+        let fixed_b: Vec<u8> = Vec.new()
+        if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut fixed_b) {
+            if fixed_b.len() == 0 { return }
+            if min * fixed_b.len() <= 4096 {
+                let tot: Vec<u8> = Vec.with_capacity(min * fixed_b.len())
+                for _r in 0..min {
+                    for j in 0..fixed_b.len() { tot.push(fixed_b[j]); }
+                }
+                if tot.len() == 1 {
+                    let _ = pcre_emit(mut cc, .Byte { b: tot[0] })?
+                } else {
+                    let (off, len): (u32, u16) = pcre_add_lit(mut cc, tot.view_of())?
+                    let _ = pcre_emit(mut cc, .Bytes { off, len })?
+                }
+                return
+            }
+        }
+    }
+    let eff_lazy: bool = lazy && min != max
+    if min <= 65535 && (max == std.u64.MAX || max <= 65535) {
+        if !eff_lazy {
+            if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set) {
+                let auto_poss: bool = possessive || min == max || pcre_follow_disjoint(mut p, u, set, follow)?
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() }
+                let _ = pcre_emit(mut cc, .RepSet { set_id: set, min: min.to_u32(), max: max_u32, possessive: auto_poss })?
+                return
+            }
+            let rep_b: Vec<u8> = Vec.new()
+            if pcre_try_exact_bytes(ast, p, cc.keep_cap.view_of(), body, depth + 1, mut rep_b) && rep_b.len() >= 2 && rep_b.len() <= 65535 {
+                // A unit starting above ASCII is one raw `(?-u)` byte run or the UTF-8 bytes of a
+                // scalar, so both readings must be disjoint from `follow` before possessing.
+                let (c0, w0): (u64, u64) = pcre_decode_utf8(rep_b.view_of(), 0)
+                let b0: u8 = rep_b[0]
+                let raw_ok: bool = b0 < 128u8
+                    || pcre_scalar_disjoint_follow(mut p, u, pat_byte_to_raw_code(b0.to_u64()), follow)?
+                let auto_poss: bool = possessive || min == max
+                    || (w0 > 0 && raw_ok && pcre_scalar_disjoint_follow(mut p, u, c0, follow)?)
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() }
+                let (off, len): (u32, u16) = pcre_add_lit(mut cc, rep_b.view_of())?
+                let _ = pcre_emit(mut cc, .RepBytes { off, len, min: min.to_u32(), max: max_u32, possessive: auto_poss })?
+                return
+            }
+        } else if !possessive {
+            if pcre_unwrap_sym(ast, cc.keep_cap.view_of(), body, depth + 1) is .Some(set) {
+                let max_u32: u32 = if max == std.u64.MAX { std.u32.MAX } else { max.to_u32() }
+                let _ = pcre_emit(mut cc, .RepSetLazy { set_id: set, min: min.to_u32(), max: max_u32 })?
+                return
+            }
+        }
+    }
+    let atom_slot: u16 = 0u16
+    if possessive {
+        let aid: u64 = cc.atom_slots
+        if aid >= 65535 {
+            fail Refused { from: 0, to: cc.text_len, why: "too many possessive quantifiers" }
+        }
+        cc.atom_slots += 1
+        atom_slot = aid.to_u16()
+        let _ = pcre_emit(mut cc, .AtomSave { slot: atom_slot })?
+    }
+    let body_follow: FollowInfo = if max == 1 { follow } else { .Any }
+    if min == 0 && max == 1 {
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+        let body_pc: u32 = cc.ops.len().to_u32()
+        pcre_lower(mut cc, mut p, u, ast, body, body_follow, depth)?
+        let exit_pc: u32 = cc.ops.len().to_u32()
+        cc.ops[split_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: body_pc }
+        } else {
+            .Split { first: body_pc, second: exit_pc }
+        }
+    } else if min == 0 && max == std.u64.MAX {
+        let lslot: u16 = pcre_alloc_loop(mut cc)?
+        let loop_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+        let body_pc: u32 = cc.ops.len().to_u32()
+        let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?
+        pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?
+        let lc_pc: u32 = pcre_emit(mut cc, .LoopCheck { slot: lslot, exit: 0u32 })?
+        let _ = pcre_emit(mut cc, .Jump { to: loop_pc })?
+        let exit_pc: u32 = cc.ops.len().to_u32()
+        cc.ops[lc_pc.to_u64()] = .LoopCheck { slot: lslot, exit: exit_pc }
+        cc.ops[loop_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: body_pc }
+        } else {
+            .Split { first: body_pc, second: exit_pc }
+        }
+    } else if min == 1 && max == std.u64.MAX {
+        let lslot: u16 = pcre_alloc_loop(mut cc)?
+        let body_pc: u32 = cc.ops.len().to_u32()
+        let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?
+        pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?
+        let split_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+        let again_pc: u32 = cc.ops.len().to_u32()
+        let lc_pc: u32 = pcre_emit(mut cc, .LoopCheck { slot: lslot, exit: 0u32 })?
+        let _ = pcre_emit(mut cc, .Jump { to: body_pc })?
+        let exit_pc: u32 = cc.ops.len().to_u32()
+        cc.ops[lc_pc.to_u64()] = .LoopCheck { slot: lslot, exit: exit_pc }
+        cc.ops[split_pc.to_u64()] = if lazy {
+            .Split { first: exit_pc, second: again_pc }
+        } else {
+            .Split { first: again_pc, second: exit_pc }
+        }
+    } else {
+        for _i in 0..min {
+            pcre_lower(mut cc, mut p, u, ast, body, body_follow, depth)?
+        }
+        if max == std.u64.MAX {
+            let lslot: u16 = pcre_alloc_loop(mut cc)?
+            let loop_pc: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+            let body_pc: u32 = cc.ops.len().to_u32()
+            let _ = pcre_emit(mut cc, .LoopEnter { slot: lslot })?
+            pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?
+            let lc_pc: u32 = pcre_emit(mut cc, .LoopCheck { slot: lslot, exit: 0u32 })?
+            let _ = pcre_emit(mut cc, .Jump { to: loop_pc })?
+            let exit_pc: u32 = cc.ops.len().to_u32()
+            cc.ops[lc_pc.to_u64()] = .LoopCheck { slot: lslot, exit: exit_pc }
+            cc.ops[loop_pc.to_u64()] = if lazy {
+                .Split { first: exit_pc, second: body_pc }
+            } else {
+                .Split { first: body_pc, second: exit_pc }
+            }
+        } else {
+            let extra: u64 = max - min
+            let splits: Vec<u32> = Vec.new()
+            for _i in 0..extra {
+                let sp: u32 = pcre_emit(mut cc, .Split { first: 0u32, second: 0u32 })?
+                splits.push(sp)
+                pcre_lower(mut cc, mut p, u, ast, body, .Any, depth)?
+            }
+            let exit_pc: u32 = cc.ops.len().to_u32()
+            for i in 0..splits.len() {
+                let sp: u32 = splits[i]
+                let body_pc: u32 = sp + 1u32
+                cc.ops[sp.to_u64()] = if lazy {
+                    .Split { first: exit_pc, second: body_pc }
+                } else {
+                    .Split { first: body_pc, second: exit_pc }
+                }
+            }
+        }
+    }
+    if possessive {
+        let _ = pcre_emit(mut cc, .AtomCut { slot: atom_slot })?
+    }
+}
+
+/// Return the simple case-folding table sorted by `plain` for Unicode case-insensitive
+/// backreferences. `UCD_FOLD` is decoded in strictly increasing `plain` order (all 1,484 pairs).
+priv fn pcre_sorted_folds() -> Vec<regex.ucd.Fold> {
+    Vec { items: regex.ucd.simple_folds() }
+}
+
+/// Whether any atom `p` parsed names a raw `(?-u)` byte (`PAT_RAW_BASE..PAT_RAW_END`), the way
+/// `Parsed.raw_bytes` answers for the default engine.
+priv fn pcre_parser_raw_bytes(p: Parser) -> bool {
+    for i in 0..p.sets.len() {
+        if pcre_set_has_raw_bytes(p.sets.get(i)) { return true }
+    }
+    false
+}
+
+/// Compile parsed AST + deduplicated `Set`s into a `PcreMatcher`.
+priv fn pcre_compile_ast(mut p: Parser, u: Unicode, move ast: PcreAst, root: u64, need_captures: bool) -> PcreMatcher fails { Refused } {
+    let sets: Vec<PcreSet> = Vec.with_capacity(p.sets.len())
+    for i in 0..p.sets.len() {
+        sets.push(pcre_build_set(p.sets.get(i)))
+    }
+    let keep_cap: Vec<bool> = Vec.filled(p.captures + 1, need_captures)
+    let active_captures: u64 = if need_captures { p.captures } else { 0 }
+    if !need_captures && p.captures > 0 {
+        for i in 0..ast.nodes.len() {
+            if ast.nodes.get(i) is .Backref { idx, .. } {
+                let g: u64 = idx.to_u64()
+                if g <= p.captures {
+                    keep_cap[g] = true
+                    if g > active_captures { active_captures = g }
+                }
+            }
+        }
+    }
+    let cc: PcreCompiler = PcreCompiler {
+        ops: Vec.new(),
+        lit_pool: Vec.new(),
+        keep_cap: move keep_cap,
+        subs: Vec.new(),
+        pending: Vec.new(),
+        loop_slots: 0,
+        atom_slots: 0,
+        text_len: p.text.len,
+    }
+    pcre_lower(mut cc, mut p, u, ast, root, .Any, 0)?
+    let _ = pcre_emit(mut cc, .Match)?
+    let look_arms: Vec<PcreLookArm> = Vec.new()
+    let qi: u64 = 0
+    while qi < cc.pending.len() {
+        let sub: PendingSub = cc.pending[qi]
+        qi += 1
+        let prev: PcreSub = cc.subs[sub.sub_idx.to_u64()]
+        let handled_multi: bool = false
+        if (sub.kind is .PosBehind | .NegBehind) && prev.min_width != prev.max_width && pcre_is_look_top_alt(ast, sub.body) {
+            if ast.nodes.get(sub.body) is .Choice { kids } {
+                if kids.len() >= 2 && look_arms.len() + kids.len() <= 65535 {
+                    let arms_off: u32 = look_arms.len().to_u32()
+                    let arms_len: u16 = kids.len().to_u16()
+                    for k in 0..kids.len() {
+                        let kid: u64 = kids.get(k)
+                        let unit: WidthUnit = if prev.byte_units { .Bytes } else { .Scalars }
+                        let wb: WidthBounds = pcre_width(ast, p.sets, kid, unit, 0, 0)
+                        let arm_entry: u32 = cc.ops.len().to_u32()
+                        pcre_lower(mut cc, mut p, u, ast, kid, .Any, 0)?
+                        let _ = pcre_emit(mut cc, .MatchAtTarget)?
+                        look_arms.push(PcreLookArm {
+                            entry: arm_entry,
+                            min_width: wb.min.to_u16(),
+                            max_width: wb.max.to_u16(),
+                        })
+                    }
+                    cc.subs[sub.sub_idx.to_u64()] = PcreSub {
+                        kind: prev.kind,
+                        entry: 0u32,
+                        min_width: prev.min_width,
+                        max_width: prev.max_width,
+                        arms_off,
+                        arms_len,
+                        byte_units: prev.byte_units,
+                    }
+                    handled_multi = true
+                }
+            }
+        }
+        if !handled_multi {
+            let entry: u32 = cc.ops.len().to_u32()
+            cc.subs[sub.sub_idx.to_u64()] = PcreSub {
+                kind: prev.kind,
+                entry,
+                min_width: prev.min_width,
+                max_width: prev.max_width,
+                arms_off: 0u32,
+                arms_len: 0u16,
+                byte_units: prev.byte_units,
+            }
+            pcre_lower(mut cc, mut p, u, ast, sub.body, .Any, 0)?
+            if sub.kind is .PosBehind | .NegBehind {
+                let _ = pcre_emit(mut cc, .MatchAtTarget)?
+            } else {
+                let _ = pcre_emit(mut cc, .Match)?
+            }
+        }
+    }
+    let anchored: bool = pcre_is_anchored(ast, root, 0)
+    let anchored_search: bool = pcre_is_anchored_search(ast, root, 0)
+    let plan: PcrePlan = pcre_extract_plan(ast, p.sets, sets, root, anchored)
+    if !ast.has_reset_start && !ast.has_start_search {
+        plan.anchor = pcre_extract_run_anchor(cc.ops, cc.lit_pool, sets)
+    }
+    let is_linear: bool = !ast.has_reset_start
+        && active_captures == 0
+        && cc.loop_slots == 0
+        && cc.atom_slots == 0
+        && cc.subs.len() == 0
+    let pc0_targeted: bool = false
+    for i in 0..cc.ops.len() {
+        match cc.ops[i] {
+            .Jump { to } => {
+                is_linear = false
+                if to == 0u32 { pc0_targeted = true }
+            },
+            .Split { first, second } => {
+                is_linear = false
+                if first == 0u32 || second == 0u32 { pc0_targeted = true }
+            },
+            .RepSet { possessive, .. } | .RepBytes { possessive, .. } => {
+                if !possessive { is_linear = false }
+            },
+            .Byte { .. } | .Bytes { .. } | .Char { .. } | .Set { .. }
+            | .Anchor { .. } | .WordBound { .. }
+            | .LookAheadLit { .. } | .LookBehindLit { .. } | .LookAheadSet { .. } | .LookBehindSet { .. }
+            | .Match => (),
+            // `\X` walks a whole cluster, so its cost per instruction is not fixed: it needs the
+            // budgeted VM, and it has no run-skip the straight-line search could use.
+            _ => { is_linear = false; },
+        }
+    }
+    let lit_covers_masks: bool = false
+    let lit_skip_pc: u32 = 0u32
+    let lit_skip_bytes: u64 = 0
+    if !anchored && !anchored_search && !ast.has_start_search {
+        if plan.start_scan is .Lit { lit, behind_shift } {
+            let lv: [u8] = lit.bytes.view_of()
+            if behind_shift == 0 && !lit.any_fold && lv.len > 0 {
+                if lv.len >= plan.pos_masks.len.to_u64()
+                    && plan.start_mask.allows(lv[0])
+                    && pcre_pos_masks_ok(plan.pos_masks, lv, 0)
+                {
+                    lit_covers_masks = true
+                }
+                if !pc0_targeted && cc.ops.len() > 0 {
+                    match cc.ops[0] {
+                        .Byte { b } => {
+                            if lv[0] == b {
+                                lit_skip_pc = 1u32
+                                lit_skip_bytes = 1
+                            }
+                        },
+                        .Bytes { off, len } => {
+                            let o: u64 = off.to_u64()
+                            let l: u64 = len.to_u64()
+                            if l <= lv.len && pcre_exact_holds(lv, 0, cc.lit_pool.view_of()[o..o + l]) {
+                                lit_skip_pc = 1u32
+                                lit_skip_bytes = l
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    let folds: Vec<regex.ucd.Fold> = if ast.has_icase_u_backref {
+        pcre_sorted_folds()
+    } else {
+        Vec.new()
+    }
+    // A raw-mode `\X` names no set, so it never reaches `pcre_parser_raw_bytes`: a pattern that
+    // holds one still tests candidate starts at every byte, so `(?-u:\X)` finds the second byte of
+    // `é` at offset 1 instead of aligning past it.
+    let raw_bytes: bool = pcre_parser_raw_bytes(p) || ast.raw_graphemes.len() > 0
+    PcreMatcher {
+        ops: move cc.ops,
+        lit_pool: move cc.lit_pool,
+        sets: move sets,
+        subs: move cc.subs,
+        look_arms: move look_arms,
+        folds: move folds,
+        capture_names: pike_clone_names(p.capture_names),
+        cap_aliases: move ast.cap_aliases,
+        captures: p.captures,
+        active_captures,
+        loop_slots: cc.loop_slots,
+        atom_slots: cc.atom_slots,
+        lit_skip_pc,
+        lit_skip_bytes,
+        anchored,
+        anchored_search,
+        has_start_search: ast.has_start_search,
+        has_reset_start: ast.has_reset_start,
+        is_linear,
+        // A pattern holding any raw `(?-u)` byte tests candidate starts at every byte, never only
+        // at UTF-8 scalar boundaries, so a scoped `(?-u:...)` group inside a Unicode pattern can
+        // still match bytes that begin inside a scalar.
+        unicode: p.flags.unicode && !raw_bytes,
+        lit_covers_masks,
+        plan,
+    }
+}

@@ -1,0 +1,429 @@
+/// Accessibility-tree quality assessment, SystemUI chrome filtering, canonical Myers/LCS
+/// element diffing, structural skeleton comparison, and PNG frame pixel diffing.
+namespace aa_vision;
+
+pub const BLIND_AREA_DEGRADED_RATIO: f64 = 0.20
+pub const BLIND_AREA_UNUSABLE_RATIO: f64 = 0.80
+priv const CONTAINER_AREA_RATIO: f64 = 0.90
+priv const MAX_COVERAGE_ELEMENTS: u64 = 2048
+
+pub const SYSTEMUI_PACKAGE: str = "com.android.systemui"
+pub const CHROME_TOP_RATIO: f64 = 0.05
+pub const CHROME_BOTTOM_RATIO: f64 = 0.035
+
+@derive(Copy, Eq, Show)
+pub enum AxQuality {
+    Good
+    Degraded
+    Unusable
+}
+
+pub fn AxQuality.as_str(q: AxQuality) -> str {
+    match q {
+        .Good => "good",
+        .Degraded => "degraded",
+        .Unusable => "unusable",
+    }
+}
+
+@derive(Show)
+pub struct AxTreeQuality {
+    quality: AxQuality,
+    element_count: u64,
+    clickable_count: u64,
+    unlabeled_controls: u64,
+    no_text: bool,
+    blind_area_ratio: f64,
+    reasons: Vec<str>,
+}
+
+@derive(Copy, Eq)
+priv struct ClippedRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+}
+
+@derive(Copy, Eq)
+priv struct Span {
+    y0: i64,
+    y1: i64,
+}
+
+priv fn clip_bbox(b: BBox, w: i64, h: i64) -> Option<ClippedRect> {
+    if b.width <= 0 || b.height <= 0 {
+        return .None
+    }
+    let x0 = std.num.clamp<i64>(b.x, 0i64, w)
+    let y0 = std.num.clamp<i64>(b.y, 0i64, h)
+    let x1 = std.num.clamp<i64>(b.x + b.width, 0i64, w)
+    let y1 = std.num.clamp<i64>(b.y + b.height, 0i64, h)
+    if x1 > x0 && y1 > y0 {
+        .Some(ClippedRect { x0, y0, x1, y1 })
+    } else {
+        .None
+    }
+}
+
+priv fn union_area_rects(rects: [ClippedRect]) -> i64 {
+    if rects.len() == 0 {
+        return 0i64
+    }
+    let xs: Vec<i64> = Vec.with_capacity(rects.len() * 2)
+    for r in rects {
+        xs.push(r.x0)
+        xs.push(r.x1)
+    }
+    xs.sort()
+    // Deduplicate sorted x coordinates
+    let uniq: Vec<i64> = Vec.with_capacity(xs.len())
+    for x in xs {
+        if uniq.len() == 0 || uniq[uniq.len() - 1] != x {
+            uniq.push(x)
+        }
+    }
+    if uniq.len() < 2 {
+        return 0i64
+    }
+    let total: i64 = 0
+    for i in 0u64..(uniq.len() - 1) {
+        let x0 = uniq[i]
+        let x1 = uniq[i + 1]
+        let spans: Vec<Span> = []
+        for r in rects {
+            if r.x0 <= x0 && r.x1 >= x1 {
+                spans.push(Span { y0: r.y0, y1: r.y1 })
+            }
+        }
+        if spans.len() == 0 {
+            continue
+        }
+        spans.sort_by({ (a: Span, b: Span) -> std.Ordering =>
+            if a.y0 < b.y0 { .Less }
+            else if a.y0 > b.y0 { .Greater }
+            else if a.y1 < b.y1 { .Less }
+            else if a.y1 > b.y1 { .Greater }
+            else { .Equal }
+        })
+        let covered: i64 = 0
+        let has_cur = false
+        let cur_end: i64 = 0
+        for s in spans {
+            let start = if has_cur && cur_end > s.y0 { cur_end } else { s.y0 }
+            if s.y1 > start {
+                covered += s.y1 - start
+                cur_end = s.y1
+                has_cur = true
+            }
+        }
+        total += covered * (x1 - x0)
+    }
+    total
+}
+
+/// Assess how trustworthy an AX snapshot is for a `screen_w x screen_h` screen.
+pub fn assess_ax_tree_quality(elements: [UiElement], screen_w: u32, screen_h: u32) -> AxTreeQuality {
+    let w = screen_w.to_i64()
+    let h = screen_h.to_i64()
+    let screen_area = w * h
+    let element_count = elements.len()
+    let clickable_count: u64 = 0
+    let unlabeled_controls: u64 = 0
+    let any_text = false
+    let informative: u64 = 0
+    let rects: Vec<ClippedRect> = []
+
+    for el in elements {
+        let lbl = effective_label(el)
+        let has_label = !lbl.is_empty()
+        if has_label {
+            any_text = true
+        }
+        if el.clickable {
+            clickable_count += 1
+            if !has_label {
+                unlabeled_controls += 1
+            }
+        }
+        if el.clickable || has_label {
+            informative += 1
+            if screen_area > 0 && rects.len() < MAX_COVERAGE_ELEMENTS {
+                if clip_bbox(el.bounds, w, h) is .Some(r) {
+                    let area = (r.x1 - r.x0) * (r.y1 - r.y0)
+                    if area.to_f64() < CONTAINER_AREA_RATIO * screen_area.to_f64() {
+                        rects.push(r)
+                    }
+                }
+            }
+        }
+    }
+
+    let no_text = !any_text
+    let raw_blind = if screen_area <= 0 {
+        1.0
+    } else {
+        let covered = union_area_rects(rects.view_of()).to_f64()
+        let ratio = 1.0 - covered / screen_area.to_f64()
+        std.f64.max(0.0, std.f64.min(1.0, ratio))
+    }
+    let blind_area_ratio = (raw_blind * 10000.0).round() / 10000.0
+
+    let reasons: Vec<str> = []
+    if element_count == 0 {
+        reasons.push("AX tree is empty")
+    }
+    if element_count > 0 && informative == 0 {
+        reasons.push("no labeled or clickable elements")
+    }
+    if element_count > 0 && no_text {
+        reasons.push("no element carries text or a content description")
+    }
+    if unlabeled_controls > 0 {
+        reasons.push("${unlabeled_controls}/${clickable_count} clickable controls are unlabeled")
+    }
+    if blind_area_ratio >= BLIND_AREA_DEGRADED_RATIO {
+        let pct = (blind_area_ratio * 100.0).round().to_u64()
+        reasons.push("${pct}% of the screen is not covered by any AX element")
+    }
+
+    let unlabeled_heavy = unlabeled_controls > 0 && unlabeled_controls * 10 >= clickable_count * 3
+    let quality = if element_count == 0
+        || informative == 0
+        || no_text
+        || blind_area_ratio >= BLIND_AREA_UNUSABLE_RATIO
+    {
+        AxQuality.Unusable
+    } else if blind_area_ratio >= BLIND_AREA_DEGRADED_RATIO || unlabeled_heavy {
+        AxQuality.Degraded
+    } else {
+        AxQuality.Good
+    }
+
+    let final_reasons: Vec<str> = if quality == .Good { [] } else { move reasons }
+
+    AxTreeQuality {
+        quality,
+        element_count,
+        clickable_count,
+        unlabeled_controls,
+        no_text,
+        blind_area_ratio,
+        reasons: move final_reasons,
+    }
+}
+
+/// Returns `true` when `el` is `com.android.systemui` status-bar or navigation-bar chrome.
+pub fn is_systemui_chrome(el: UiElement, screen_h: u32) -> bool {
+    if screen_h == 0 || el.package_name != SYSTEMUI_PACKAGE {
+        return false
+    }
+    let h = screen_h.to_f64()
+    let top_band = h * CHROME_TOP_RATIO
+    let bottom_band = h * CHROME_BOTTOM_RATIO
+    let cy = el.bounds.y.to_f64() + el.bounds.height.to_f64() / 2.0
+    let eh = el.bounds.height.to_f64()
+    (cy < top_band && eh <= top_band * 2.0)
+        || (cy >= h - bottom_band && eh <= bottom_band * 2.0)
+}
+
+/// Remove `com.android.systemui` status/navigation bar chrome elements.
+pub fn filter_systemui_chrome(elements: [UiElement], screen_h: u32) -> Vec<UiElement> {
+    let out: Vec<UiElement> = Vec.with_capacity(elements.len())
+    for el in elements {
+        if !is_systemui_chrome(el, screen_h) {
+            out.push(el.clone())
+        }
+    }
+    out
+}
+
+priv fn escape_line_text(raw: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 10u8 {
+            buf.push_str("\\n")
+        } else if b == 13u8 {
+            buf.push_str("\\r")
+        } else if b == 9u8 {
+            buf.push_byte(32u8)
+        } else if b < 32u8 || b == 127u8 {
+            // Strip control bytes
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Canonical comparable key capturing role, label, resource_id, state markers, and 16px-quantized bounds.
+pub fn canonical_element_key(el: UiElement) -> str {
+    let label = escape_line_text(effective_label(el))
+    let rid = el.resource_id.trim()
+    let bx = (el.bounds.x / 16) * 16
+    let by = (el.bounds.y / 16) * 16
+    let bw = (el.bounds.width / 16) * 16
+    let bh = (el.bounds.height / 16) * 16
+    let c = if el.clickable { "C" } else { "-" }
+    let e = if el.enabled { "E" } else { "-" }
+    let f = if el.focused { "F" } else { "-" }
+    let k = if el.checked { "K" } else { "-" }
+    let p = if el.password { "P" } else { "-" }
+    "${el.role} \"${label}\" id=${rid} [${c}${e}${f}${k}${p}] @(${bx},${by},${bw},${bh})"
+}
+
+/// Structural skeleton signature (ignoring ticking text and transient state flags) for 2-tier AX settle.
+pub fn structural_skeleton_key(el: UiElement) -> str {
+    let rid = el.resource_id.trim()
+    let bx = (el.bounds.x / 24) * 24
+    let by = (el.bounds.y / 24) * 24
+    let clk = if el.clickable { "true" } else { "false" }
+    "${el.role} id=${rid} clickable=${clk} @(${bx},${by})"
+}
+
+/// Returns `true` when two element lists have identical structural skeletons.
+pub fn structural_skeleton_equal(a: [UiElement], b: [UiElement]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if structural_skeleton_key(a[i]) != structural_skeleton_key(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Show)
+pub struct ObservationDiff {
+    added: Vec<str>,
+    removed: Vec<str>,
+    unchanged_count: u64,
+    changed: bool,
+}
+
+/// Compute a deterministic LCS/Myers diff over canonical element keys.
+pub fn diff_elements(before: [UiElement], after: [UiElement]) -> ObservationDiff {
+    let n = before.len()
+    let m = after.len()
+    let prev_keys: Vec<str> = Vec.with_capacity(n)
+    for el in before {
+        prev_keys.push(canonical_element_key(el))
+    }
+    let curr_keys: Vec<str> = Vec.with_capacity(m)
+    for el in after {
+        curr_keys.push(canonical_element_key(el))
+    }
+
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let unchanged_count: u64 = 0
+
+    if n * m > 250000 {
+        let prev_set: Set<str> = Set.new()
+        for k in prev_keys {
+            let _ = prev_set.insert(k.clone())
+        }
+        let curr_set: Set<str> = Set.new()
+        for k in curr_keys {
+            let _ = curr_set.insert(k.clone())
+        }
+        for k in prev_keys {
+            if !curr_set.contains(k) {
+                removed.push(k.clone())
+            }
+        }
+        for k in curr_keys {
+            if prev_set.contains(k) {
+                unchanged_count += 1
+            } else {
+                added.push(k.clone())
+            }
+        }
+    } else {
+        let cols = m + 1
+        let dp: Vec<u32> = Vec.filled((n + 1) * cols, 0u32)
+        let i = n
+        while i > 0 {
+            i -= 1
+            let j = m
+            while j > 0 {
+                j -= 1
+                let idx = i * cols + j
+                if prev_keys[i] == curr_keys[j] {
+                    dp[idx] = dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    let down = dp[(i + 1) * cols + j]
+                    let right = dp[i * cols + (j + 1)]
+                    dp[idx] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let ii: u64 = 0
+        let jj: u64 = 0
+        while ii < n && jj < m {
+            if prev_keys[ii] == curr_keys[jj] {
+                unchanged_count += 1
+                ii += 1
+                jj += 1
+            } else if dp[(ii + 1) * cols + jj] >= dp[ii * cols + (jj + 1)] {
+                removed.push(prev_keys[ii].clone())
+                ii += 1
+            } else {
+                added.push(curr_keys[jj].clone())
+                jj += 1
+            }
+        }
+        while ii < n {
+            removed.push(prev_keys[ii].clone())
+            ii += 1
+        }
+        while jj < m {
+            added.push(curr_keys[jj].clone())
+            jj += 1
+        }
+    }
+
+    let changed = added.len() > 0 || removed.len() > 0
+    ObservationDiff {
+        added: move added,
+        removed: move removed,
+        unchanged_count,
+        changed,
+    }
+}
+
+/// `diff_elements` after removing `com.android.systemui` status/navigation chrome bands.
+pub fn diff_elements_ignoring_chrome(before: [UiElement], after: [UiElement], screen_h: u32) -> ObservationDiff {
+    let b = filter_systemui_chrome(before, screen_h)
+    let a = filter_systemui_chrome(after, screen_h)
+    diff_elements(b.view_of(), a.view_of())
+}
+
+/// Normalized pixel change ratio in `[0.0, 1.0]` between two PNG frames using `image.decode` + `image.diff`.
+pub fn frame_diff_ratio(png_a: [u8], png_b: [u8]) -> f64 fails { VisionError } {
+    let caps = image.Caps.default()
+    let img_a = try { image.decode(png_a, caps)? } catch {
+        err => fail map_image_error(err, "frame_diff_ratio decode A")
+    }
+    let img_b_raw = try { image.decode(png_b, caps)? } catch {
+        err => fail map_image_error(err, "frame_diff_ratio decode B")
+    }
+    let img_b = if img_a.w == img_b_raw.w && img_a.h == img_b_raw.h {
+        move img_b_raw
+    } else {
+        try { image.resample(img_b_raw, img_a.w, img_a.h, .Nearest)? } catch {
+            err => fail map_image_error(err, "frame_diff_ratio resample B")
+        }
+    }
+    let report = try { image.diff(img_a, img_b, image.DiffOptions.exact())? } catch {
+        err => fail map_image_error(err, "frame_diff_ratio diff")
+    }
+    let total = report.total_pixels()
+    if total == 0 {
+        return 0.0
+    }
+    let ratio = report.mismatched.to_f64() / total.to_f64()
+    (ratio * 10000.0).round() / 10000.0
+}

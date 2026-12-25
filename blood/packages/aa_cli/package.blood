@@ -1,0 +1,15 @@
+Package {
+    name: "aa_cli"
+    src: "."
+    entry: "aa_cli.main"
+    caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "aa_ffi", allow_ffi: true }
+        Dep { name: "aa_protocol", caps: [.Net, .Fs, .Process, .Env, .Clock], allow_ffi: true }
+        Dep { name: "aa_vision", caps: [.Fs, .Process], allow_ffi: true }
+        Dep { name: "aa_core", caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "aa_mcp", caps: [.Net, .Fs, .Process, .Env, .Clock, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "toml" }
+    ]
+}

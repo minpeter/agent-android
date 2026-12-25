@@ -1,0 +1,578 @@
+/// Array/inline whitespace helpers, exact/fast value scanners, and inline-table spilling.
+namespace toml;
+
+@inline(always) @overflow(wrap)
+priv fn skip_ws_lf(mut at: u64, s: [u8]) {
+    let n: u64 = s.len()
+    let i: u64 = at
+    while i < n && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    at = i
+}
+
+@inline @overflow(wrap)
+fn skip_array_ws(mut at: u64, s: [u8]) fails { ValueFault } {
+    let n: u64 = s.len()
+    let i: u64 = at
+    loop {
+        while i < n {
+            let b: u8 = s[i]
+            if b != ' ' && b != '\t' && b != '\n' { break }
+            i += 1
+        }
+        if i < n && s[i] == '#' {
+            i += 1
+            while i < n {
+                i = scan_ctrl_stop(s, i)
+                if i >= n { break }
+                let b: u8 = s[i]
+                if b == '\n' { break }
+                if b == '\t' { i += 1; continue }
+                fail ValueFault.CommentControl(i)
+            }
+            continue
+        }
+        break
+    }
+    at = i
+}
+
+@inline(always) @overflow(wrap)
+fn skip_inline_ws(mut at: u64, s: [u8], spec: Spec) fails { ValueFault } {
+    if spec is .V1_1 { skip_array_ws_fast(mut at, s)? } else { skip_ws_lf(mut at, s) }
+}
+
+@inline(always) @overflow(wrap)
+fn inline_sep(mut at: u64, s: [u8], spec: Spec) -> bool fails { ValueFault } {
+    let i: u64 = at
+    skip_inline_ws(mut i, s, spec)?
+    let n: u64 = s.len()
+    if i >= n { fail ValueFault.InlineEnd(i) }
+    let c: u8 = s[i]
+    if c == '}' {
+        at = i + 1
+        return true
+    }
+    if c != ',' {
+        if spec is .V1_1 { fail ValueFault.InlineSeparator(i) }
+        fail ValueFault.InlineLineEnd(i)
+    }
+    i += 1
+    skip_inline_ws(mut i, s, spec)?
+    if i < n && s[i] == '}' {
+        if spec is .V1_1 {
+            at = i + 1
+            return true
+        }
+        fail ValueFault.TrailingComma(i)
+    }
+    if i >= n { fail ValueFault.InlineEnd(i) }
+    if spec is .V1_0 && s[i] == '\n' { fail ValueFault.InlineNewline(i) }
+    at = i
+    false
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_array_ws_fast(mut at: u64, s: [u8]) fails { ValueFault } {
+    let n: u64 = s.len
+    let i: u64 = at
+    while i < n {
+        let b: u8 = s[i]
+        if b != ' ' && b != '\t' && b != '\n' { break }
+        i += 1u64
+    }
+    at = i
+    if i < n && s[i] == '#' {
+        skip_array_ws(mut at, s)?
+    }
+}
+
+/// Consume the opening bracket or the previous item's separator. A closing
+/// bracket ends the array both before and after a trailing comma.
+@inline(always) @overflow(wrap)
+fn array_next(mut at: u64, s: [u8], first: bool) -> bool fails { ValueFault } {
+    let n: u64 = s.len
+    if !first {
+        skip_array_ws_fast(mut at, s)?
+        if at >= n { fail ValueFault.ArrayEnd(at) }
+        let c: u8 = s[at]
+        if c == ']' {
+            at += 1
+            return false
+        }
+        if c != ',' { fail ValueFault.ArraySeparator(at) }
+    }
+    at += 1
+    if at < n && s[at] == ' ' { at += 1 }
+    skip_array_ws_fast(mut at, s)?
+    if at >= n { fail ValueFault.ArrayEnd(at) }
+    if s[at] != ']' { return true }
+    at += 1
+    false
+}
+
+@inline(always) @overflow(wrap)
+fn inline_start(mut at: u64, s: [u8], depth: u64, spec: Spec) -> bool fails { ValueFault } {
+    if depth >= MAX_DEPTH { fail ValueFault.Depth(at) }
+    at += 1
+    skip_inline_ws(mut at, s, spec)?
+    if at >= s.len() { fail ValueFault.InlineEnd(at) }
+    if s[at] != '}' { return true }
+    at += 1
+    false
+}
+
+fn inline_sep_exact(mut p: Parser, s: [u8]) -> bool fails { Error } {
+    inline_sep(mut p.at, s, p.spec) catch { e => fail e.diagnostic(s) }
+}
+
+/// Cold recovery after a speculative scan. Only JSON needs the parsed value.
+@cold
+fn value_exact(mut at: u64, s: [u8], depth: u64, spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let p = Parser { at, mode: if mode is .Check { .Check } else { .Parse }, spec, eol: .Lf }
+    let v = parser_value(mut p, s, depth)?
+    at = p.at
+    if !(mode is .Check) { encode_json_into(v, mode is .Tagged, mut out) }
+    if is_composite_val(v) { SHAPE_COMPOSITE } else { SHAPE_SCALAR }
+}
+
+@cold
+fn check_value_exact(mut at: u64, s: [u8], depth: u64, spec: Spec) -> u64 fails { Error } {
+    let unused = std.bytes.Bytes.new()
+    value_exact(mut at, s, depth, spec, .Check, mut unused)?
+}
+
+priv fn spill_inline_doc(
+    s: [u8],
+    depth: u64,
+    focus: Focus,
+    starts: [u64],
+    lens: [u64],
+    shapes: [u8],
+) -> Doc {
+    let count = starts.len()
+    let d: Doc = doc_with_hint(0u64, focus, .Keep)
+    d.header_depth = depth + 1u64
+    if count > 0u64 {
+        d.nodes[ROOT.raw].fields = Vec.with_capacity(count + 4u64)
+        for j in 0..count {
+            let tag: u64 = if shapes[j] == FAST_SCALAR { TAG_SEALED_SCALAR } else { TAG_SEALED_COMPOSITE }
+            let kr = KeyRef { from: starts[j], to: (starts[j] + lens[j]) | KEY_JSON_SAFE }
+            append_field(mut d.nodes[ROOT.raw], s, d.decoded.view_of(), kr, tag, 0u64)
+        }
+    }
+    d
+}
+
+/// Keep the validated prefix and resume in Doc at the first complex or excess key.
+/// In JSON mode only the remaining fields need to be appended.
+@cold
+fn spill_inline(
+    mut at: u64,
+    s: [u8],
+    depth: u64,
+    spec: Spec,
+    mode: Mode,
+    starts: [u64],
+    lens: [u64],
+    shapes: [u8],
+    saved: u64,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let emit: bool = !(mode is .Check)
+    let focus: Focus = if emit { .Json } else { .Skip }
+    let d = spill_inline_doc(s, depth, focus, starts, lens, shapes)
+    d.tagged = mode is .Tagged
+    let p = Parser { at, mode: if emit { .Parse } else { .Check }, spec, eol: .Lf }
+    let _ = parser_inline_table_rest(mut p, s, "", at, mut d) catch {
+        Error { .. } => {
+            if emit { out.truncate(saved) }
+            return false
+        },
+    }
+    if emit {
+        node_json_body(d, ROOT, mut out)
+        out.push_byte('}')
+    }
+    at = p.at
+    true
+}
+
+@inline(always)
+fn check_value_fast(mut at: u64, s: [u8], depth: u64, spec: Spec) -> u8 {
+    let unused = std.bytes.Bytes.new()
+    scan_value_fast(mut at, s, depth, spec, .Check, mut unused)
+}
+
+/// Check and JSON share one walk. On failure leave the cursor at the value;
+/// the caller rolls back any output before asking the exact parser for a diagnostic.
+@overflow(wrap)
+fn scan_value_fast(mut at: u64, s: [u8], depth: u64, spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> u8 {
+    if depth > MAX_DEPTH || at >= s.len() { return FAST_FAIL }
+    let i = at
+    let c = s[i]
+    if c == '[' {
+        if !scan_array_fast(mut i, s, depth, spec, mode, mut out) { return FAST_FAIL }
+        at = i
+        return FAST_COMPOSITE
+    }
+    if c == '{' {
+        if !scan_inline_fast(mut i, s, depth, spec, mode, mut out) { return FAST_FAIL }
+        at = i
+        return FAST_COMPOSITE
+    }
+    let n: u64 = s.len
+    let tagged: bool = mode is .Tagged
+    if c == '"' || c == '\'' {
+        let end: u64 = if c == '"' { scan_plain_str_at(s, i) } else { scan_plain_lit_at(s, i) }
+        if end > 0u64 {
+            if !(mode is .Check) {
+                if c == '"' {
+                    if tagged { emit_tagged_str_raw(mut out, s[i..end]) } else { push_slice_fast(mut out, s, i, end - i) }
+                } else {
+                    let inner: [u8] = s[i + 1u64..end - 1u64]
+                    if json_esc_free(inner) { emit_quoted_span(mut out, inner, tagged) }
+                    else { if tagged { out.push_bytes(TAG_STR_PFX) }; std.json.push_str_bytes(mut out, inner); if tagged { out.push_byte('}') } }
+                }
+            }
+            at = end; return FAST_SCALAR
+        }
+        if !scan_string_lf(mut i, s, spec, mode, mut out) { return FAST_FAIL }
+    } else if c == 't' && i + 4u64 <= n && s[i + 1u64] == 'r' && s[i + 2u64] == 'u' && s[i + 3u64] == 'e' {
+        if tagged { out.push_bytes(TAG_TRUE) } else if mode is .Parse { out.push_u32_le(0x65757274u32) }
+        i += 4u64
+    } else if c == 'f' && i + 5u64 <= n && s[i + 1u64] == 'a' && s[i + 2u64] == 'l' && s[i + 3u64] == 's' && s[i + 4u64] == 'e' {
+        if tagged { out.push_bytes(TAG_FALSE) } else if mode is .Parse { out.push_bytes(b"false") }
+        i += 5u64
+    } else {
+        let neg: bool = c == '-'
+        let p0: u64 = if neg { i + 1u64 } else { i }
+        if p0 < n && is_digit(s[p0]) {
+            let c0: u8 = s[p0]
+            let j: u64 = p0 + 1u64
+            if c0 != '0' { while j < n && is_digit(s[j]) { j += 1u64 } }
+            let ilen: u64 = j - p0
+            if j < n && s[j] == '.' {
+                let f0: u64 = j + 1u64
+                if f0 < n && is_digit(s[f0]) {
+                    let k: u64 = f0 + 1u64
+                    while k < n && is_digit(s[k]) { k += 1u64 }
+                    if k >= n || (s[k] != '_' && s[k] != 'e' && s[k] != 'E' && s[k] != '.' && s[k] != '-' && s[k] != ':') {
+                        if !(mode is .Check) {
+                            let trim: u64 = plain_float_trim(s, c0, ilen, f0, k)
+                            if trim > 0u64 {
+                                if tagged { emit_tagged_val(mut out, TAG_FLT_PFX, s[i..trim]) } else { push_slice_fast(mut out, s, i, trim - i) }
+                                at = k; return FAST_SCALAR
+                            }
+                            emit_float_parsed(scan_float_value(s, i, k, false) ?? return FAST_FAIL, tagged, mut out)
+                        }
+                        at = k; return FAST_SCALAR
+                    } else if s[k] == 'e' || s[k] == 'E' {
+                        let ep: u64 = k + 1u64
+                        let eneg: bool = ep < n && s[ep] == '-'
+                        let eplus: bool = ep < n && s[ep] == '+'
+                        if eneg || eplus { ep += 1u64 }
+                        let ed0: u64 = ep
+                        if ep < n && is_digit(s[ep]) {
+                            let ev: u64 = (s[ep] - '0').to_u64()
+                            ep += 1u64
+                            while ep < n && is_digit(s[ep]) {
+                                if ev < 1000u64 { ev = ev * 10u64 + (s[ep] - '0').to_u64() }
+                                ep += 1u64
+                            }
+                            if ep >= n || (s[ep] != '_' && s[ep] != '.' && s[ep] != '-' && s[ep] != ':' && s[ep] != 'e' && s[ep] != 'E') {
+                                if !(mode is .Check) {
+                                    // Canonical `[-]d.ddde[-]NN` matching `push_f64_shortest` scientific window (`<= 15` digits, exp in -300..-5 or 16..300).
+                                    if ilen == 1u64 && c0 != '0' && 1u64 + (k - f0) <= 15u64 && s[k - 1u64] != '0'
+                                        && s[k] == 'e' && !eplus && s[ed0] != '0' && ev <= 300u64
+                                        && ((eneg && ev >= 5u64) || (!eneg && ev >= 16u64))
+                                    {
+                                        if tagged { emit_tagged_val(mut out, TAG_FLT_PFX, s[i..ep]) } else { push_slice_fast(mut out, s, i, ep - i) }
+                                    } else {
+                                        emit_float_parsed(scan_float_value(s, i, ep, false) ?? return FAST_FAIL, tagged, mut out)
+                                    }
+                                }
+                                at = ep; return FAST_SCALAR
+                            }
+                        }
+                    }
+                }
+            } else if !neg && ilen == 4u64 && j < n && s[j] == '-' {
+                let ins: u64 = 0u64
+                let kind: DateKind = scan_datetime(mut i, s, spec, mut ins) ?? return FAST_FAIL
+                if !(mode is .Check) { emit_time_span(kind, s, at, i, ins, tagged, mut out) }
+                at = i; return FAST_SCALAR
+            } else if !neg && ilen == 2u64 && j < n && s[j] == ':' {
+                let ins: u64 = 0u64
+                let _ = scan_time_body(mut i, s, spec, mut ins) ?? return FAST_FAIL
+                if !(mode is .Check) { emit_time_span(.LocalTime, s, at, i, ins, tagged, mut out) }
+                at = i; return FAST_SCALAR
+            } else if !neg && c0 == '0' && j < n && (s[j] == 'x' || s[j] == 'o' || s[j] == 'b') {
+                let nx: u8 = s[j]
+                let ri: u64 = j + 1u64
+                let over: bool = false
+                let base: u64 = if nx == 'x' { 16u64 } else if nx == 'o' { 8u64 } else { 2u64 }
+                let shift: u64 = if nx == 'x' { 4u64 } else if nx == 'o' { 3u64 } else { 1u64 }
+                let mag: u64 = scan_mag_pow2(mut ri, s, base, shift, mut over) ?? return FAST_FAIL
+                let val: i64 = finish_int_i64(ri, mag, false, over) ?? return FAST_FAIL
+                if mode is .Parse { out.push_i64(val) } else if tagged { out.push_bytes(TAG_INT_PFX); out.push_i64(val); out.push_bytes(b"\"}") }
+                at = ri; return FAST_SCALAR
+            } else if (c0 != '0' || !neg) && ilen <= 18u64 && (j >= n || (s[j] != '-' && s[j] != ':' && s[j] != '_' && s[j] != 'e' && s[j] != 'E' && !(c0 == '0' && is_digit(s[j])))) {
+                if mode is .Parse { push_slice_fast(mut out, s, i, j - i) } else if tagged { emit_tagged_val(mut out, TAG_INT_PFX, s[i..j]) }
+                at = j; return FAST_SCALAR
+            }
+        }
+        let token = scan_scalar(mut i, s, spec) ?? return FAST_FAIL
+        if !(mode is .Check) { emit_scalar(token, s, at, i, tagged, mut out) ?? return FAST_FAIL }
+    }
+    at = i
+    FAST_SCALAR
+}
+
+/// If a plain `<= 15`-digit decimal float (`s[i..k]`, fraction `s[f0..k]`) matches `push_f64_shortest`'s
+/// plain window, returns its trimmed end offset; otherwise `0`.
+@inline(always) @overflow(wrap)
+priv fn plain_float_trim(s: [u8], c0: u8, ilen: u64, f0: u64, k: u64) -> u64 {
+    if ilen + (k - f0) > 15u64 { return 0u64 }
+    let trim: u64 = k
+    while trim > f0 + 1u64 && s[trim - 1u64] == '0' { trim -= 1u64 }
+    if c0 == '0' && s[trim - 1u64] != '0' {
+        let lz: u64 = f0
+        while lz < trim && s[lz] == '0' { lz += 1u64 }
+        if lz - f0 > 3u64 { return 0u64 }
+    }
+    trim
+}
+
+/// Scans an un-underscored decimal integer (`<= 18` digits, excluding `-0`) or canonical plain float
+/// (`<= 15` digits). Returns scan end offset (caller checks the delimiter byte) or `0` to bail.
+/// Sets `vkind` to `1` (int) or `4` (float), and `emit_end` to the trimmed output end.
+@inline(always) @overflow(wrap)
+priv fn scan_plain_num_fast(s: [u8], i: u64, mut emit_end: u64, mut vkind: u8) -> u64 {
+    let n: u64 = s.len
+    let neg: bool = s[i] == '-'
+    let p0: u64 = if neg { i + 1u64 } else { i }
+    if p0 >= n || !is_digit(s[p0]) { return 0u64 }
+    let c0: u8 = s[p0]
+    let j: u64 = p0 + 1u64
+    if c0 != '0' { while j < n && is_digit(s[j]) { j += 1u64 } }
+    let ilen: u64 = j - p0
+    if j < n && s[j] == '.' {
+        let f0: u64 = j + 1u64
+        if f0 >= n || !is_digit(s[f0]) { return 0u64 }
+        let k: u64 = f0 + 1u64
+        while k < n && is_digit(s[k]) { k += 1u64 }
+        let trim: u64 = plain_float_trim(s, c0, ilen, f0, k)
+        if trim == 0u64 { return 0u64 }
+        emit_end = trim; vkind = 4u8
+        return k
+    }
+    if (c0 == '0' && neg) || ilen > 18u64 { return 0u64 }
+    emit_end = j; vkind = 1u8
+    j
+}
+
+@inline(always)
+priv fn is_arr_delim(b: u8) -> bool { b == ',' || b == ']' || b == ' ' || b == '\t' || b == '\n' }
+
+@inline(always) @overflow(wrap)
+priv fn try_scan_arr_dt(s: [u8], i: u64, spec: Spec, no_ins: bool) -> u64 {
+    let n: u64 = s.len
+    let (dt, ins): (u64, u64) = (i, 0u64)
+    if n - i > 4u64 && s[i + 4u64] == '-' && is_digit(s[i + 1u64]) && is_digit(s[i + 2u64]) && is_digit(s[i + 3u64]) {
+        let _ = scan_datetime(mut dt, s, spec, mut ins) ?? return 0u64
+    } else if n - i > 2u64 && s[i + 2u64] == ':' && is_digit(s[i + 1u64]) {
+        let _ = scan_time_body(mut dt, s, spec, mut ins) ?? return 0u64
+    } else { return 0u64 }
+    if (!no_ins || ins == 0u64) && (dt >= n || is_arr_delim(s[dt])) { dt } else { 0u64 }
+}
+
+/// Streams consecutive plain untagged-JSON array elements straight into `w`.
+/// Returns: 0 = non-plain at `at`, 1 = `]` emitted, 2 = need `next_chunk`, 3 = error, 4 = `#` at `at`.
+@overflow(wrap)
+priv fn scan_array_json_chunk(s: [u8], mut at: u64, mut first: bool, spec: Spec, mut w: std.bytes.SpareWriter, mut next_chunk: u64) -> u8 {
+    let (n, i): (u64, u64) = (s.len, at)
+    loop {
+        if i >= n { at = i; return 3u8 }
+        let c: u8 = s[i]
+        let (ve, es, ee, quote, vk): (u64, u64, u64, bool, u8) = (0u64, i, 0u64, false, 0u8)
+        if c == '"' {
+            ve = scan_plain_str_at(s, i)
+            if ve == 0u64 { ve = scan_json_basic_str(s, i) }
+            if ve == 0u64 { at = i; return 0u8 }
+            ee = ve
+        } else if is_digit(c) || c == '-' {
+            let dt: u64 = if c != '-' { try_scan_arr_dt(s, i, spec, true) } else { 0u64 }
+            if dt > 0u64 { ve = dt; ee = dt; quote = true }
+            else {
+                ve = scan_plain_num_fast(s, i, mut ee, mut vk)
+                if ve == 0u64 || (ve < n && !is_arr_delim(s[ve])) { at = i; return 0u8 }
+            }
+        } else if c == '\'' {
+            ve = scan_plain_lit_at(s, i)
+            if ve == 0u64 || !json_esc_free(s[i + 1u64..ve - 1u64]) { at = i; return 0u8 }
+            es = i + 1u64; ee = ve - 1u64; quote = true
+        } else if c == 't' && i + 4u64 <= n && s[i + 1u64] == 'r' && s[i + 2u64] == 'u' && s[i + 3u64] == 'e' && (i + 4u64 >= n || is_arr_delim(s[i + 4u64])) {
+            ve = i + 4u64; ee = ve
+        } else if c == 'f' && i + 5u64 <= n && s[i + 1u64] == 'a' && s[i + 2u64] == 'l' && s[i + 3u64] == 's' && s[i + 4u64] == 'e' && (i + 5u64 >= n || is_arr_delim(s[i + 5u64])) {
+            ve = i + 5u64; ee = ve
+        } else { at = i; return 0u8 }
+        let need: u64 = (ee - es) + 4u64
+        if w.remaining() < need { next_chunk = if need > 2048u64 { need } else { 2048u64 }; at = i; return 2u8 }
+        if !first { if quote { w.push_bytes(b",\"") } else { w.push_bytes(b",") } } else if quote { w.push_bytes(b"\"") }
+        w.push_bytes(s[es..ee])
+        if quote { w.push_bytes(b"\"") }
+        first = false; i = ve
+        while i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') { i += 1u64 }
+        if i >= n { at = i; return 3u8 }
+        let sep: u8 = s[i]
+        if sep == ',' {
+            i += 1u64
+            while i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') { i += 1u64 }
+            if i < n && s[i] == ']' { w.push_bytes(b"]"); at = i + 1u64; return 1u8 }
+            continue
+        }
+        if sep == ']' { w.push_bytes(b"]"); at = i + 1u64; return 1u8 }
+        at = i; return if sep == '#' { 4u8 } else { 3u8 }
+    }
+}
+
+priv fn scan_array_json_flat(s: [u8], mut at: u64, mut first: bool, spec: Spec, mut out: std.bytes.Bytes, mut chunk: u64) -> u8 {
+    loop {
+        let status: u8 = 0u8
+        let _: u64 = out.write_spare(chunk, { mut w: std.bytes.SpareWriter =>
+            status = scan_array_json_chunk(s, mut at, mut first, spec, mut w, mut chunk)
+        })
+        if status != 2u8 { return status }
+    }
+}
+
+@overflow(wrap)
+fn scan_array_fast(mut at: u64, s: [u8], depth: u64, spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> bool {
+    if depth >= MAX_DEPTH { return false }
+    let (emit, first, chunk, misses, n): (bool, bool, u64, u64, u64) = (!(mode is .Check), true, 128u64, 0u64, s.len)
+    if emit { out.push_byte('[') }
+    loop {
+        if !(array_next(mut at, s, first) ?? return false) { break }
+        if mode is .Parse && misses < 2u64 {
+            let prev: u64 = at
+            let st: u8 = scan_array_json_flat(s, mut at, mut first, spec, mut out, mut chunk)
+            if st == 1u8 { return true }
+            if st == 4u8 { misses = 0u64; continue }
+            if st == 3u8 { return false }
+            if at == prev { misses += 1u64 } else { misses = 0u64 }
+        } else if mode is .Check {
+            let c: u8 = if at < n { s[at] } else { 0u8 }
+            let end: u64 = 0u64
+            if c == '"' {
+                end = scan_plain_str_at(s, at)
+                if end == 0u64 { end = scan_json_basic_str(s, at) }
+            } else if c == '\'' {
+                end = scan_plain_lit_at(s, at)
+            } else if (is_digit(c) || c == '-') && misses < 2u64 {
+                end = if c != '-' { try_scan_arr_dt(s, at, spec, false) } else { 0u64 }
+                if end == 0u64 {
+                    let (ee, vk): (u64, u8) = (0u64, 0u8)
+                    let ke: u64 = scan_plain_num_fast(s, at, mut ee, mut vk)
+                    if ke > 0u64 && (ke >= n || is_arr_delim(s[ke])) { end = ke } else { misses += 1u64 }
+                }
+            }
+            if end > 0u64 { at = end; first = false; misses = 0u64; continue }
+        }
+        if !first && emit { out.push_byte(',') }
+        if scan_value_fast(mut at, s, depth + 1, spec, mode, mut out) == FAST_FAIL { return false }
+        first = false
+    }
+    if emit { out.push_byte(']') }
+    true
+}
+
+/// Leave the cursor on the original key when Doc must handle it.
+@inline(always) @overflow(wrap)
+fn scan_inline_key(mut at: u64, s: [u8]) -> Option<Span> {
+    let i = at
+    let key: Span = if is_bare(s[i]) {
+        i = scan_bare_end(s, i)
+        Span { start: at, end: i }
+    } else {
+        i = scan_plain_str(s, i)
+        if i == 0 { return .None }
+        Span { start: at + 1, end: i - 1 }
+    }
+    if i + 2 < s.len() && s[i] == ' ' && s[i + 1] == '=' && s[i + 2] == ' ' {
+        i += 3
+    } else {
+        skip_ws_lf(mut i, s)
+        if i >= s.len() || s[i] != '=' { return .None }
+        i += 1
+    }
+    skip_ws_lf(mut i, s)
+    at = i
+    .Some(key)
+}
+
+@overflow(wrap)
+fn scan_inline_fast(mut at: u64, s: [u8], depth: u64, spec: Spec, mode: Mode, mut out: std.bytes.Bytes) -> bool {
+    let more = inline_start(mut at, s, depth, spec) ?? return false
+    if !more {
+        if !(mode is .Check) { out.push_u16_le(0x7d7bu16) }
+        return true
+    }
+    let emit: bool = !(mode is .Check)
+    let tagged: bool = mode is .Tagged
+    let saved = out.len()
+    if emit { out.push_byte('{') }
+    let starts: [u64; 16] = [0u64; 16]
+    let lens: [u64; 16] = [0u64; 16]
+    let shapes: [u8; 16] = [0u8; 16]
+    let count: u64 = 0
+    loop {
+        let key: Option<Span> = if count < starts.len() { scan_inline_key(mut at, s) } else { .None }
+        let .Some(span) = key else {
+            return spill_inline(mut at, s, depth, spec, mode, starts[..count], lens[..count], shapes[..count], saved, mut out)
+        }
+        let klen = span.end - span.start
+        for j in 0..count {
+            if lens[j] == klen && bytes_eq_short(s[starts[j]..starts[j] + klen], s[span.start..span.end]) {
+                return false
+            }
+        }
+        let sh: u8 = FAST_SCALAR
+        let n: u64 = s.len
+        let vc: u8 = if at < n { s[at] } else { 0u8 }
+        let raw_end: u64 = 0u64
+        let next_at: u64 = 0u64
+        if !tagged {
+            if vc == '"' {
+                let end: u64 = scan_plain_str_at(s, at)
+                if end > 0u64 { raw_end = end; next_at = end }
+            } else if vc == 't' && at + 4u64 <= n && s[at + 1u64] == 'r' && s[at + 2u64] == 'u' && s[at + 3u64] == 'e' {
+                raw_end = at + 4u64; next_at = raw_end
+            } else if vc == 'f' && at + 5u64 <= n && s[at + 1u64] == 'a' && s[at + 2u64] == 'l' && s[at + 3u64] == 's' && s[at + 4u64] == 'e' {
+                raw_end = at + 5u64; next_at = raw_end
+            } else if is_digit(vc) || vc == '-' {
+                let ee: u64 = 0u64; let vk: u8 = 0u8
+                let ke: u64 = scan_plain_num_fast(s, at, mut ee, mut vk)
+                if ke > 0u64 && (ke >= n || s[ke] == ',' || s[ke] == '}' || s[ke] == ' ' || s[ke] == '\t' || s[ke] == '\n') {
+                    raw_end = ee; next_at = ke
+                }
+            }
+        }
+        if raw_end > 0u64 {
+            if emit { emit_kv_safe_raw(mut out, count > 0, s, span.start, span.end, at, raw_end) }
+            at = next_at
+        } else {
+            if emit { emit_safe_key(mut out, count > 0, s, span.start, span.end) }
+            sh = scan_value_fast(mut at, s, depth + 1, spec, mode, mut out)
+            if sh == FAST_FAIL { return false }
+        }
+        starts[count] = span.start
+        lens[count] = klen
+        shapes[count] = sh
+        count += 1
+        let done = inline_sep(mut at, s, spec) ?? return false
+        if done {
+            if emit { out.push_byte('}') }
+            return true
+        }
+    }
+}

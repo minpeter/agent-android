@@ -1,0 +1,203 @@
+/// Direct ADB wire framing, OpenSSL-backed RSA-2048 keys & HKDF/AES-256-GCM pairing cipher,
+/// and libusb ADB interface discovery (all crypto/USB via audited `aa_ffi`, zero unaudited Blood crypto).
+namespace aa_protocol;
+
+// ADB 24-byte wire protocol constants
+pub const A_SYNC: u32 = 0x434E_5953u32
+pub const A_CNXN: u32 = 0x4E58_4E43u32
+pub const A_OPEN: u32 = 0x4E45_504Fu32
+pub const A_OKAY: u32 = 0x5941_4B4Fu32
+pub const A_CLSE: u32 = 0x4553_4C43u32
+pub const A_WRTE: u32 = 0x4554_5257u32
+pub const A_AUTH: u32 = 0x4854_5541u32
+pub const A_STLS: u32 = 0x534C_5453u32
+
+pub const A_VERSION: u32 = 0x0100_0001u32
+pub const A_MAXDATA: u32 = 1_048_576u32
+
+pub const A_AUTH_TOKEN: u32 = 1u32
+pub const A_AUTH_SIGNATURE: u32 = 2u32
+pub const A_AUTH_RSAPUBLICKEY: u32 = 3u32
+
+pub const ADB_USB_CLASS: u8 = 0xFFu8
+pub const ADB_USB_SUBCLASS: u8 = 0x42u8
+pub const ADB_USB_PROTOCOL: u8 = 0x01u8
+
+/// Byte-sum payload checksum used by ADB `A_*` wire frames.
+@overflow(wrap)
+pub fn payload_checksum(data: [u8]) -> u32 {
+    let acc: u32 = 0u32
+    for b in data {
+        acc += b.to_u32()
+    }
+    acc
+}
+
+/// 24-byte little-endian ADB packet header.
+@derive(Copy, Eq, Show)
+pub struct AdbPacketHeader {
+    pub command: u32
+    pub arg0: u32
+    pub arg1: u32
+    pub data_length: u32
+    pub data_crc32: u32
+    pub magic: u32
+}
+
+pub fn AdbPacketHeader.new(command: u32, arg0: u32, arg1: u32, payload: [u8]) -> AdbPacketHeader {
+    AdbPacketHeader {
+        command,
+        arg0,
+        arg1,
+        data_length: payload.len.to_u32(),
+        data_crc32: payload_checksum(payload),
+        magic: command ^ 0xFFFF_FFFFu32,
+    }
+}
+
+pub fn AdbPacketHeader.is_valid_magic(h: AdbPacketHeader) -> bool {
+    h.magic == (h.command ^ 0xFFFF_FFFFu32)
+}
+
+/// Serialize the 24-byte header in little-endian wire order.
+pub fn AdbPacketHeader.pack_le(h: AdbPacketHeader) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u32_le(h.command)
+    out.push_u32_le(h.arg0)
+    out.push_u32_le(h.arg1)
+    out.push_u32_le(h.data_length)
+    out.push_u32_le(h.data_crc32)
+    out.push_u32_le(h.magic)
+    out.into_vec()
+}
+
+/// Decode and validate a 24-byte little-endian ADB packet header.
+pub fn AdbPacketHeader.unpack_le(raw: [u8]) -> AdbPacketHeader fails { ProtocolError } {
+    if raw.len < 24 {
+        fail ProtocolError.InvalidFrame
+    }
+    let hdr = AdbPacketHeader {
+        command: std.bytes.load_u32_le(raw, 0),
+        arg0: std.bytes.load_u32_le(raw, 4),
+        arg1: std.bytes.load_u32_le(raw, 8),
+        data_length: std.bytes.load_u32_le(raw, 12),
+        data_crc32: std.bytes.load_u32_le(raw, 16),
+        magic: std.bytes.load_u32_le(raw, 20),
+    }
+    if !hdr.is_valid_magic() {
+        fail ProtocolError.InvalidFrame
+    }
+    hdr
+}
+
+priv fn map_ffi_crypto_err(e: aa_ffi.FfiError) -> ProtocolError {
+    match e {
+        .CryptoFailed { code } => ProtocolError.Crypto { msg: "OpenSSL crypto error (code ${code})" },
+        .TlsFailed { code } => ProtocolError.Crypto { msg: "OpenSSL TLS error (code ${code})" },
+        .UsbFailed { code } => ProtocolError.Io { msg: "libusb error (code ${code})" },
+        .VideoFailed { code } => ProtocolError.Io { msg: "video FFI error (code ${code})" },
+        .InvalidInput => ProtocolError.Crypto { msg: "Invalid crypto input" },
+    }
+}
+
+/// RSA-2048 ADB key pair backed by OpenSSL (`aa_ffi`).
+pub struct AdbKeyPair {
+    priv pem: Vec<u8>
+}
+
+/// Generate a fresh RSA-2048 key pair via OpenSSL.
+pub fn AdbKeyPair.generate() -> AdbKeyPair needs { aa_ffi.Native } fails { ProtocolError } {
+    let pem = try {
+        aa_ffi.rsa2048_generate_pem()?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    AdbKeyPair { pem }
+}
+
+/// Sign a 20-byte ADB `A_AUTH_TOKEN` challenge using PKCS#1 v1.5 + SHA-1 via OpenSSL.
+pub fn AdbKeyPair.sign_token(kp: AdbKeyPair, token: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.rsa_sign_adb_token(kp.pem, token)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Encode the RSA-2048 public key in Android's `A_AUTH_RSAPUBLICKEY` wire format:
+/// Base64(524-byte Android RSAPublicKey struct) + `" agent-android\0"`.
+pub fn AdbKeyPair.android_public_key_wire(kp: AdbKeyPair) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let raw = try {
+        aa_ffi.rsa_android_pubkey(kp.pem)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    let b64 = std.enc.base64_str(raw, .Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 15)
+    out.push_str(b64)
+    out.push_str(" agent-android")
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+/// Authenticated pairing cipher backed by OpenSSL HKDF-SHA256 + AES-256-GCM (`aa_ffi`).
+pub struct PairingCipher {
+    priv key: Vec<u8>
+    priv enc_seq: u64
+    priv dec_seq: u64
+}
+
+priv fn seq_nonce_12(seq: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12)
+    b.push_u64_le(seq)
+    b.push_u32_le(0u32)
+    b.into_vec()
+}
+
+/// Derive a 32-byte AES-256-GCM pairing key via OpenSSL HKDF-SHA256.
+pub fn PairingCipher.derive(ikm: [u8], salt: [u8], info: [u8]) -> PairingCipher needs { aa_ffi.Native } fails { ProtocolError } {
+    let key = try {
+        aa_ffi.hkdf_sha256(ikm, salt, info, 32)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+    PairingCipher { key, enc_seq: 0, dec_seq: 0 }
+}
+
+/// Encrypt `plaintext` with AAD using the next monotonic 12-byte sequence nonce.
+@overflow(wrap)
+pub fn PairingCipher.encrypt(mut c: PairingCipher, aad: [u8], plaintext: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let nonce = seq_nonce_12(c.enc_seq)
+    c.enc_seq += 1
+    try {
+        aa_ffi.aes256_gcm_seal(c.key, nonce, aad, plaintext)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Decrypt `ciphertext_with_tag` with AAD using the next monotonic 12-byte sequence nonce.
+@overflow(wrap)
+pub fn PairingCipher.decrypt(mut c: PairingCipher, aad: [u8], ciphertext_with_tag: [u8]) -> Vec<u8> needs { aa_ffi.Native } fails { ProtocolError } {
+    let nonce = seq_nonce_12(c.dec_seq)
+    c.dec_seq += 1
+    try {
+        aa_ffi.aes256_gcm_open(c.key, nonce, aad, ciphertext_with_tag)?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+/// Return `true` when USB interface `(class, subclass, protocol)` matches ADB (`0xFF/0x42/0x01`).
+pub fn is_adb_usb_interface(cls: u8, sub: u8, proto: u8) -> bool {
+    cls == ADB_USB_CLASS && sub == ADB_USB_SUBCLASS && proto == ADB_USB_PROTOCOL
+}
+
+/// Discover attached USB ADB interfaces via `libusb-1.0` (`aa_ffi`) as a JSON array string.
+pub fn discover_usb_adb_devices_json() -> str needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.usb_discover_adb_json()?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}

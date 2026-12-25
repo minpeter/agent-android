@@ -1,0 +1,533 @@
+/// Shared protocol data types, error enum, and pure helpers for `aa_protocol`.
+namespace aa_protocol;
+
+@derive(Eq, Show)
+pub enum ProtocolError {
+    InvalidFrame
+    InvalidPath { msg: str }
+    AdbFail { msg: str }
+    Io { msg: str }
+    Parse { msg: str }
+    Crypto { msg: str }
+    Unsupported { msg: str }
+    NoDevice
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceStatus {
+    Online
+    Offline
+    Unauthorized
+    Recovery
+    Unknown
+}
+
+pub fn DeviceStatus.as_str(s: DeviceStatus) -> str {
+    match s {
+        .Online => "device",
+        .Offline => "offline",
+        .Unauthorized => "unauthorized",
+        .Recovery => "recovery",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn DeviceStatus.from_str(s: str) -> DeviceStatus {
+    let low = ascii_lower(s.trim())
+    if low == "device" { return .Online }
+    if low == "offline" { return .Offline }
+    if low == "unauthorized" || low == "authorizing" { return .Unauthorized }
+    if low == "recovery" || low == "sideload" || low == "bootloader" || low == "rescue" { return .Recovery }
+    .Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum Orientation {
+    Portrait
+    Landscape
+    ReversePortrait
+    ReverseLandscape
+}
+
+pub fn Orientation.from_rotation(rot: u32) -> Orientation {
+    match rot % 4u32 {
+        0u32 => .Portrait,
+        1u32 => .Landscape,
+        2u32 => .ReversePortrait,
+        _ => .ReverseLandscape,
+    }
+}
+
+pub fn Orientation.as_str(o: Orientation) -> str {
+    match o {
+        .Portrait => "portrait",
+        .Landscape => "landscape",
+        .ReversePortrait => "reverse_portrait",
+        .ReverseLandscape => "reverse_landscape",
+    }
+}
+
+@derive(Eq, Show)
+pub struct AdbDevice {
+    pub serial: str
+    pub status: DeviceStatus
+    pub product: str = ""
+    pub model: str = ""
+    pub device: str = ""
+    pub transport_id: str = ""
+    pub transport_kind: str = "usb"
+}
+
+@derive(Copy, Eq, Show)
+pub struct AxBounds {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: i64 = 0
+    pub height: i64 = 0
+}
+
+pub fn AxBounds.center_x(b: AxBounds) -> i64 {
+    b.x + b.width / 2
+}
+
+pub fn AxBounds.center_y(b: AxBounds) -> i64 {
+    b.y + b.height / 2
+}
+
+pub fn AxBounds.area(b: AxBounds) -> i64 {
+    if b.width <= 0 || b.height <= 0 { return 0 }
+    b.width * b.height
+}
+
+pub fn AxBounds.is_valid(b: AxBounds) -> bool {
+    b.width > 0 && b.height > 0
+}
+
+pub fn AxBounds.intersects(a: AxBounds, b: AxBounds) -> bool {
+    if !a.is_valid() || !b.is_valid() { return false }
+    let ax2 = a.x + a.width
+    let ay2 = a.y + a.height
+    let bx2 = b.x + b.width
+    let by2 = b.y + b.height
+    a.x < bx2 && ax2 > b.x && a.y < by2 && ay2 > b.y
+}
+
+pub fn AxBounds.contains(outer: AxBounds, inner: AxBounds) -> bool {
+    if !outer.is_valid() || !inner.is_valid() { return false }
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && (inner.x + inner.width) <= (outer.x + outer.width)
+        && (inner.y + inner.height) <= (outer.y + outer.height)
+}
+
+pub fn AxBounds.contains_point(b: AxBounds, px: i64, py: i64) -> bool {
+    if !b.is_valid() { return false }
+    px >= b.x && py >= b.y && px < (b.x + b.width) && py < (b.y + b.height)
+}
+
+@derive(Eq, Show)
+pub struct AxNode {
+    pub index: u64 = 0
+    pub text: str = ""
+    pub content_desc: str = ""
+    pub resource_id: str = ""
+    pub class_name: str = ""
+    pub package_name: str = ""
+    pub role: str = "unknown"
+    pub bounds: AxBounds = AxBounds {}
+    pub clickable: bool = false
+    pub enabled: bool = true
+    pub focused: bool = false
+    pub checked: bool = false
+    pub selected: bool = false
+    pub scrollable: bool = false
+    pub password: bool = false
+    pub editable: bool = false
+    pub hint: str = ""
+    pub depth: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct AxDumpResult {
+    pub nodes: Vec<AxNode>
+    pub screen_width: u32 = 0
+    pub screen_height: u32 = 0
+    pub source: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct DisplayState {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rotation: u32 = 0
+    pub orientation: Orientation = .Portrait
+    pub density_dpi: u32 = 0
+    pub awake: bool = false
+    pub screen_on: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ForegroundState {
+    pub package_name: str = ""
+    pub activity: str = ""
+    pub window: str = ""
+    pub is_keyguard: bool = false
+}
+
+@derive(Eq, Show)
+pub struct FlagSecureState {
+    pub flag_secure: bool = false
+    pub window_name: str = ""
+    pub reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AuthState {
+    pub keyguard_locked: bool = false
+    pub biometric_prompt: bool = false
+    pub credential_type: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CallState {
+    pub in_call: bool = false
+    pub ringing: bool = false
+    pub state_name: str = "idle"
+}
+
+@derive(Eq, Show)
+pub struct BannerState {
+    pub has_banner: bool = false
+    pub package_name: str = ""
+    pub title: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct NotificationEntry {
+    pub key: str = ""
+    pub package_name: str = ""
+    pub title: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show)
+pub struct AppInfo {
+    pub package_name: str = ""
+    pub path: str = ""
+    pub is_system: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ScreenCapture {
+    pub png_bytes: Vec<u8>
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub format: str = "png"
+    pub flag_secure_blocked: bool = false
+}
+
+/// Normalize an Android View/Widget class name to a cross-platform role string.
+pub fn normalize_role(class_name: str) -> str {
+    let cleaned = class_name.trim()
+    if cleaned.is_empty() { return "unknown" }
+    let short = last_segment(cleaned, '.')
+    let inner = last_segment(short, '$')
+
+    if inner == "Button"
+        || inner == "ImageButton"
+        || inner == "AppCompatButton"
+        || inner == "AppCompatImageButton"
+        || inner == "MaterialButton"
+        || inner == "FloatingActionButton"
+        || inner == "ExtendedFloatingActionButton"
+    {
+        return "button"
+    }
+    if inner == "EditText"
+        || inner == "AppCompatEditText"
+        || inner == "TextInputEditText"
+        || inner == "AutoCompleteTextView"
+        || inner == "MultiAutoCompleteTextView"
+    {
+        return "input"
+    }
+    if inner == "CheckBox"
+        || inner == "AppCompatCheckBox"
+        || inner == "MaterialCheckBox"
+        || inner == "CheckedTextView"
+    {
+        return "checkbox"
+    }
+    if inner == "RadioButton"
+        || inner == "AppCompatRadioButton"
+        || inner == "MaterialRadioButton"
+    {
+        return "radio"
+    }
+    if inner == "Switch"
+        || inner == "SwitchCompat"
+        || inner == "MaterialSwitch"
+        || inner == "ToggleButton"
+    {
+        return "toggle"
+    }
+    if inner == "TextView"
+        || inner == "AppCompatTextView"
+        || inner == "MaterialTextView"
+    {
+        return "text"
+    }
+    if inner == "ImageView" || inner == "AppCompatImageView" {
+        return "image"
+    }
+    if inner == "WebView" {
+        return "webview"
+    }
+    if inner == "RecyclerView"
+        || inner == "ListView"
+        || inner == "ScrollView"
+        || inner == "HorizontalScrollView"
+        || inner == "NestedScrollView"
+        || inner == "GridView"
+        || inner == "ViewPager"
+        || inner == "ViewPager2"
+    {
+        return "list"
+    }
+    if inner == "SeekBar"
+        || inner == "AppCompatSeekBar"
+        || inner == "Slider"
+        || inner == "RangeSlider"
+    {
+        return "slider"
+    }
+    if inner == "Spinner" || inner == "AppCompatSpinner" {
+        return "spinner"
+    }
+    if inner == "TabWidget" || inner == "TabLayout" || inner == "TabView" {
+        return "tab"
+    }
+    if inner == "ProgressBar" {
+        return "progress"
+    }
+    if inner == "FrameLayout"
+        || inner == "LinearLayout"
+        || inner == "RelativeLayout"
+        || inner == "ConstraintLayout"
+        || inner == "CoordinatorLayout"
+        || inner == "ViewGroup"
+        || inner == "View"
+    {
+        return "container"
+    }
+
+    if inner.ends_with("EditText") || inner.ends_with("AutoCompleteTextView") { return "input" }
+    if inner.ends_with("CheckBox") { return "checkbox" }
+    if inner.ends_with("RadioButton") { return "radio" }
+    if inner.ends_with("Switch") || inner.ends_with("SwitchCompat") || inner.ends_with("ToggleButton") {
+        return "toggle"
+    }
+    if inner.ends_with("ImageButton") || inner.ends_with("Button") { return "button" }
+    if inner.ends_with("WebView") { return "webview" }
+    if inner.ends_with("RecyclerView")
+        || inner.ends_with("ListView")
+        || inner.ends_with("ScrollView")
+        || inner.ends_with("GridView")
+    {
+        return "list"
+    }
+    if inner.ends_with("SeekBar") || inner.ends_with("Slider") { return "slider" }
+    if inner.ends_with("Spinner") { return "spinner" }
+    if inner.ends_with("ProgressBar") { return "progress" }
+    if inner.ends_with("TextView") { return "text" }
+    if inner.ends_with("ImageView") { return "image" }
+    if inner.ends_with("Layout") || inner.ends_with("ViewGroup") { return "container" }
+    ascii_lower(inner)
+}
+
+/// Transport classification for an Android ADB serial.
+pub fn classify_transport(serial: str) -> str {
+    let trimmed = serial.trim()
+    if trimmed.starts_with("emulator-") { return "emulator" }
+    if trimmed.starts_with("usb:") { return "usb" }
+    if trimmed.starts_with("transport_id:") { return "transport_id" }
+    if trimmed.contains("_adb-tls-") || trimmed.contains("._tcp") { return "mdns_wifi" }
+    if trimmed.contains(":") { return "wifi" }
+    "usb"
+}
+
+// ---------------------------------------------------------------------------
+// Package-internal pure string & parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+priv fn parse_hex_u64_slice(bs: [u8]) -> Option<u64> {
+    if bs.len == 0 { return .None }
+    let acc: u64 = 0
+    for b in bs {
+        let .Some(d) = hex_val(b) else { return .None }
+        if acc > (std.u64.MAX >> 4) { return .None }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn slice_str(bs: [u8], from: u64, to: u64) -> str {
+    if from >= to || from >= bs.len { return "" }
+    let end = if to <= bs.len { to } else { bs.len }
+    std.text.from_utf8_lossy(bs[from..end])
+}
+
+priv fn last_segment(s: str, sep: u8) -> str {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0 {
+        i -= 1
+        if bs[i] == sep {
+            return slice_str(bs, i + 1, bs.len)
+        }
+    }
+    s.clone()
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = bs.len
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1 }
+        let start = i
+        while i < n && !is_ascii_ws(bs[i]) { i += 1 }
+        if i > start {
+            out.push(slice_str(bs, start, i))
+        }
+    }
+    out
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if bs[i] == sep {
+            return .Some((slice_str(bs, 0, i), slice_str(bs, i + 1, bs.len)))
+        }
+    }
+    .None
+}
+
+priv fn rsplit_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let bs: [u8] = s
+    let i = bs.len
+    while i > 0 {
+        i -= 1
+        if bs[i] == sep {
+            return .Some((slice_str(bs, 0, i), slice_str(bs, i + 1, bs.len)))
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+priv fn parse_u32_opt(s: str) -> Option<u32> {
+    let .Some(v) = parse_u64_opt(s) else { return .None }
+    if v > 0xFFFF_FFFFu64 { return .None }
+    .Some(v.to_u32())
+}
+
+priv fn parse_leading_u64(bs: [u8], start: u64) -> Option<(u64, u64)> {
+    let i = start
+    let n = bs.len
+    while i < n && is_ascii_digit(bs[i]) { i += 1 }
+    if i == start { return .None }
+    let s = slice_str(bs, start, i)
+    let .Some(v) = parse_u64_opt(s) else { return .None }
+    .Some((v, i))
+}
+
+priv fn leading_indent(line: str) -> u64 {
+    let bs: [u8] = line
+    let i: u64 = 0
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    std.bytes.eq(a, b)
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !val.is_empty() && !vec_contains_str(xs, val) {
+        xs.push(val.clone())
+    }
+}
+
+

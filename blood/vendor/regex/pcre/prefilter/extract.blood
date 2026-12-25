@@ -1,0 +1,735 @@
+/// Required-literal, min-span, positional-mask, alt-literal, and PCRE plan extraction.
+namespace regex
+
+/// Mutable accumulator for required-literal extraction.
+priv struct ReqAcc {
+    priv cur: Vec<u8>,
+    priv fmask: u64,
+    priv runs: Vec<PcreLitSpec>,
+    /// Last scalar of the pattern walked so far in this concatenation.
+    priv prev: EdgeMask,
+    /// Predecessor constraint captured when the current run started.
+    priv run_pre: ByteMask,
+    priv run_pre_ne: bool,
+}
+
+priv fn req_acc_new(prev: EdgeMask) -> ReqAcc {
+    ReqAcc {
+        cur: Vec.new(),
+        fmask: 0,
+        runs: Vec.new(),
+        prev,
+        run_pre: MASK_ANY,
+        run_pre_ne: false,
+    }
+}
+
+priv fn req_acc_flush(mut acc: ReqAcc) {
+    if acc.cur.len() == 0 { return }
+    if acc.runs.len() < PCRE_MAX_RUNS {
+        let lit: PcreLitSpec = pcre_lit_finish(acc.cur.clone(), acc.fmask)
+        lit.pre = acc.run_pre
+        lit.pre_ne = acc.run_pre_ne
+        acc.runs.push(move lit)
+    }
+    acc.cur.clear()
+    acc.fmask = 0
+    acc.run_pre = MASK_ANY
+    acc.run_pre_ne = false
+}
+
+priv fn req_acc_push_fixed(mut acc: ReqAcc, fs: FixedScalar) {
+    if fs.width == 0 {
+        req_acc_flush(mut acc)
+        return
+    }
+    if acc.cur.len() + fs.width > LITERAL_LIMIT {
+        req_acc_flush(mut acc)
+        acc.prev = EDGE_UNKNOWN
+    }
+    if acc.cur.len() == 0 {
+        acc.run_pre_ne = acc.prev.ne && !mask_is_any(acc.prev.mask)
+        acc.run_pre = if acc.run_pre_ne { acc.prev.mask } else { MASK_ANY }
+    }
+    literal_push(mut acc.cur, mut acc.fmask, fs)
+}
+
+/// Extract the trailing fixed literal of a `PosBehind` body (right-to-left, reversed at end).
+priv fn pcre_extract_suffix_rev(
+    ast: PcreAst,
+    sets: buf<Set>,
+    node_id: u64,
+    depth: u64,
+    mut rev_b: Vec<u8>,
+    mut rev_f: Vec<u8>,
+) -> bool {
+    if depth >= PCRE_MAX_AST_DEPTH || rev_b.len() >= LITERAL_LIMIT { return false }
+    match ast.nodes.get(node_id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .WordBound { .. } | .ResetStart | .Look { .. } => true,
+        .Sym { set } => {
+            let fs: FixedScalar = fixed_scalar(sets.get(set))
+            if fs.width == 0 || rev_b.len() + fs.width > LITERAL_LIMIT { return false }
+            if fs.width == 1 {
+                rev_b.push(fs.scalar.to_u8())
+                rev_f.push(if fs.fold { 1u8 } else { 0u8 })
+            } else {
+                let tmp: Vec<u8> = Vec.with_capacity(4)
+                literal_push_scalar(fs.scalar, mut tmp)
+                let k: u64 = tmp.len()
+                while k > 0 {
+                    k -= 1
+                    rev_b.push(tmp[k])
+                    rev_f.push(0u8)
+                }
+            }
+            true
+        },
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_extract_suffix_rev(ast, sets, body, depth + 1, mut rev_b, mut rev_f)
+        },
+        .Series { kids } => {
+            let i: u64 = kids.len()
+            while i > 0 {
+                i -= 1
+                if !pcre_extract_suffix_rev(ast, sets, kids.get(i), depth + 1, mut rev_b, mut rev_f) {
+                    return false
+                }
+            }
+            true
+        },
+        .Repeat { body, min, max, .. } => {
+            if min == 0 { return false }
+            if min == 1 && max == 1 {
+                return pcre_extract_suffix_rev(ast, sets, body, depth + 1, mut rev_b, mut rev_f)
+            }
+            let reps: u64 = if min > 16 { 16 } else { min }
+            for _r in 0..reps {
+                if !pcre_extract_suffix_rev(ast, sets, body, depth + 1, mut rev_b, mut rev_f) {
+                    return false
+                }
+            }
+            min == max && reps == min
+        },
+        .Choice { .. } | .Backref { .. } | .Grapheme => false,
+    }
+}
+
+/// Extract a trailing fixed literal from any `PosBehind` at offset 0 of `node_id`.
+priv fn pcre_extract_behind_lit(
+    ast: PcreAst,
+    sets: buf<Set>,
+    node_id: u64,
+    depth: u64,
+    mut best_b: Vec<u8>,
+    mut best_f: u64,
+) -> bool {
+    if depth >= PCRE_MAX_AST_DEPTH { return false }
+    match ast.nodes.get(node_id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .WordBound { .. } | .ResetStart => true,
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_extract_behind_lit(ast, sets, body, depth + 1, mut best_b, mut best_f)
+        },
+        .Look { kind, body } => {
+            if kind is .PosBehind {
+                let rb: Vec<u8> = Vec.new()
+                let rf: Vec<u8> = Vec.new()
+                let _ = pcre_extract_suffix_rev(ast, sets, body, depth + 1, mut rb, mut rf)
+                if rb.len() > best_b.len() {
+                    best_b.clear()
+                    best_f = 0
+                    let i: u64 = rb.len()
+                    while i > 0 {
+                        i -= 1
+                        let idx: u64 = best_b.len()
+                        best_b.push(rb[i])
+                        if rf[i] != 0u8 { best_f |= 1u64 << idx }
+                    }
+                }
+            }
+            true
+        },
+        .Series { kids } => {
+            for i in 0..kids.len() {
+                if !pcre_extract_behind_lit(ast, sets, kids.get(i), depth + 1, mut best_b, mut best_f) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Collect all sound required literal runs from `node_id` (main body, `PosAhead`, `PosBehind`, `\K`).
+/// Never descends into `NegAhead`, `NegBehind`, optional quantifiers (`min == 0`), or `Backref`.
+priv fn pcre_collect_reqs(ast: PcreAst, sets: buf<Set>, node_id: u64, depth: u64, mut acc: ReqAcc) {
+    if depth >= PCRE_MAX_AST_DEPTH {
+        req_acc_flush(mut acc)
+        acc.prev = EDGE_UNKNOWN
+        return
+    }
+    let tail = pf_edge(ast.nodes, sets, node_id, .Tail, depth)
+    match ast.nodes.get(node_id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .WordBound { .. } | .ResetStart => (),
+        .Sym { set } => {
+            let fs: FixedScalar = fixed_scalar(sets.get(set))
+            req_acc_push_fixed(mut acc, fs)
+        },
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_collect_reqs(ast, sets, body, depth + 1, mut acc)
+        },
+        .Series { kids } => {
+            for i in 0..kids.len() {
+                pcre_collect_reqs(ast, sets, kids.get(i), depth + 1, mut acc)
+            }
+        },
+        .Repeat { body, min, max, .. } => {
+            if min == 0 {
+                req_acc_flush(mut acc)
+            } else if min == 1 && max == 1 {
+                pcre_collect_reqs(ast, sets, body, depth + 1, mut acc)
+            } else {
+                let saved: EdgeMask = acc.prev
+                // A later iteration's body starts after the previous iteration's tail, not after
+                // the outer prefix, so runs at the body start get no predecessor constraint.
+                if max != 1 { acc.prev = EDGE_UNKNOWN }
+                pcre_collect_reqs(ast, sets, body, depth + 1, mut acc)
+                acc.prev = saved
+                let single_sym: bool = false
+                if min > 1 {
+                    if ast.nodes.get(body) is .Sym { set } {
+                        let fs: FixedScalar = fixed_scalar(sets.get(set))
+                        if fs.width != 0 {
+                            single_sym = true
+                            let extra: u64 = if min - 1 > 15 { 15 } else { min - 1 }
+                            for _k in 0..extra {
+                                req_acc_push_fixed(mut acc, fs)
+                            }
+                        }
+                    }
+                }
+                if max > min || min > 16 || (min > 1 && !single_sym) {
+                    req_acc_flush(mut acc)
+                }
+            }
+        },
+        .Look { kind, body } => {
+            if (kind is .PosAhead) && acc.cur.len() > 0 && acc.cur.len() < LITERAL_LIMIT && acc.runs.len() < PCRE_MAX_RUNS {
+                let ahead = literal_prefix(ast.nodes, sets, body, depth + 1, .Probe)
+                let ap_b = ahead.bytes.view_of()
+                let ap_f = ahead.fmask
+                if ap_b.len > 0 {
+                    let jb: Vec<u8> = acc.cur.clone()
+                    let jf: u64 = acc.fmask
+                    literal_append_masked(mut jb, mut jf, ap_b, ap_f)
+                    let lit: PcreLitSpec = pcre_lit_finish(move jb, jf)
+                    lit.pre = acc.run_pre
+                    lit.pre_ne = acc.run_pre_ne
+                    acc.runs.push(move lit)
+                }
+            }
+            if kind is .PosAhead | .PosBehind {
+                let sub_acc: ReqAcc = req_acc_new(if kind is .PosAhead { acc.prev } else { EDGE_UNKNOWN })
+                pcre_collect_reqs(ast, sets, body, depth + 1, mut sub_acc)
+                req_acc_flush(mut sub_acc)
+                for i in 0..sub_acc.runs.len() {
+                    if acc.runs.len() < PCRE_MAX_RUNS {
+                        acc.runs.push(pcre_lit_clone(sub_acc.runs[i]))
+                    }
+                }
+            }
+        },
+        .Choice { kids } => {
+            req_acc_flush(mut acc)
+            if kids.len() >= 2 {
+                let prefix = literal_prefix(ast.nodes, sets, node_id, depth, .Probe)
+                if prefix.bytes.len() > 0 && acc.runs.len() < PCRE_MAX_RUNS {
+                    acc.runs.push(pcre_lit_finish(move prefix.bytes, prefix.fmask))
+                }
+            }
+        },
+        .Backref { .. } | .Grapheme => {
+            req_acc_flush(mut acc)
+        },
+    }
+    acc.prev = edge_combine(tail, acc.prev)
+}
+
+@derive(Copy)
+priv struct PcreMinSpan {
+    priv consumed: u64 = 0,
+    priv needed: u64 = 0,
+    priv behind: u64 = 0,
+    priv max_consumed: u64 = 0,
+}
+
+/// Byte floors before and after a match start. A lookahead needs input without consuming
+/// it. Only a prefix's *maximum* consumption can safely discount a later lookbehind:
+/// `a?(?<=a)` may consume the whole assertion even though its minimum prefix is empty.
+priv fn pcre_min_span(ast: PcreAst, sets: buf<Set>, node_id: u64, visiting: u64, depth: u64) -> PcreMinSpan {
+    if depth >= PCRE_MAX_AST_DEPTH { return PcreMinSpan { max_consumed: std.u64.MAX } }
+    match ast.nodes.get(node_id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .WordBound { .. } | .ResetStart => PcreMinSpan {},
+        .Look { kind, body } => {
+            if kind is .PosAhead {
+                let b = pcre_min_span(ast, sets, body, visiting, depth + 1)
+                PcreMinSpan { needed: b.needed, behind: b.behind }
+            } else if kind is .PosBehind {
+                PcreMinSpan { behind: pcre_width(ast, sets, body, .Bytes, visiting, depth + 1).min }
+            } else {
+                PcreMinSpan {}
+            }
+        },
+        .Sym { set } => {
+            // Exact byte bounds: a byte-mode `(?-u)` class spends one byte, and a class holding a
+            // wide scalar beside a raw byte is not monotonic in `utf8_width` over its ranges.
+            let b: ByteBounds = set_byte_bounds(sets.get(set))
+            if b.dead { return PcreMinSpan {} }
+            PcreMinSpan { consumed: b.min, needed: b.min, max_consumed: b.max }
+        },
+        .Grapheme => PcreMinSpan { consumed: 1, needed: 1, max_consumed: std.u64.MAX },
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_min_span(ast, sets, body, visiting, depth + 1)
+        },
+        .Series { kids } => {
+            let span = PcreMinSpan {}
+            for i in 0..kids.len() {
+                let cs = pcre_min_span(ast, sets, kids.get(i), visiting, depth + 1)
+                let req = pat_saturating_add(span.consumed, cs.needed)
+                if req > span.needed { span.needed = req }
+                if cs.behind > span.max_consumed {
+                    let before = cs.behind - span.max_consumed
+                    if before > span.behind { span.behind = before }
+                }
+                span.consumed = pat_saturating_add(span.consumed, cs.consumed)
+                span.max_consumed = pat_saturating_add(span.max_consumed, cs.max_consumed)
+            }
+            span
+        },
+        .Choice { kids } => {
+            if kids.len() == 0 { return PcreMinSpan {} }
+            let span = pcre_min_span(ast, sets, kids.get(0), visiting, depth + 1)
+            for i in 1..kids.len() {
+                let cs = pcre_min_span(ast, sets, kids.get(i), visiting, depth + 1)
+                if cs.consumed < span.consumed { span.consumed = cs.consumed }
+                if cs.needed < span.needed { span.needed = cs.needed }
+                if cs.behind < span.behind { span.behind = cs.behind }
+                if cs.max_consumed > span.max_consumed { span.max_consumed = cs.max_consumed }
+            }
+            span
+        },
+        .Repeat { body, min, max, .. } => {
+            let bs = pcre_min_span(ast, sets, body, visiting, depth + 1)
+            let max_consumed = pat_saturating_mul(max, bs.max_consumed)
+            if min == 0 { return PcreMinSpan { max_consumed } }
+            let consumed = pat_saturating_mul(min, bs.consumed)
+            let needed = pat_saturating_add(pat_saturating_mul(min - 1, bs.consumed), bs.needed)
+            PcreMinSpan { consumed, needed, behind: bs.behind, max_consumed }
+        },
+        .Backref { .. } => {
+            let c: u64 = pcre_width(ast, sets, node_id, .Bytes, visiting, depth).min
+            PcreMinSpan { consumed: c, needed: c, max_consumed: std.u64.MAX }
+        },
+    }
+}
+
+priv fn pcre_pos_masks_empty() -> PcrePosMasks {
+    PcrePosMasks { len: 0u8, m0: MASK_ANY, m1: MASK_ANY, m2: MASK_ANY, m3: MASK_ANY }
+}
+
+@inline
+priv fn pcre_pos_masks_get(pm: PcrePosMasks, idx: u64) -> ByteMask {
+    if idx == 0 { pm.m0 } else if idx == 1 { pm.m1 } else if idx == 2 { pm.m2 } else { pm.m3 }
+}
+
+priv fn pcre_pos_masks_set(mut pm: PcrePosMasks, idx: u64, m: ByteMask) {
+    if idx == 0 { pm.m0 = m; }
+    else if idx == 1 { pm.m1 = m; }
+    else if idx == 2 { pm.m2 = m; }
+    else if idx == 3 { pm.m3 = m; }
+}
+
+priv fn pcre_pos_masks_intersect(a: PcrePosMasks, b: PcrePosMasks) -> PcrePosMasks {
+    let out: PcrePosMasks = a
+    if b.len > out.len { out.len = b.len }
+    let n: u64 = out.len.to_u64()
+    for i in 0..n {
+        let ma: ByteMask = if i < a.len.to_u64() { pcre_pos_masks_get(a, i) } else { MASK_ANY }
+        let mb: ByteMask = if i < b.len.to_u64() { pcre_pos_masks_get(b, i) } else { MASK_ANY }
+        pcre_pos_masks_set(mut out, i, mask_intersect(ma, mb))
+    }
+    out
+}
+
+/// Extract up to 4 fixed-offset pure-ASCII `ByteMask`s starting at offset 0 of `node_id`.
+priv fn pcre_extract_pos_masks_walk(
+    ast: PcreAst,
+    sets: buf<Set>,
+    node_id: u64,
+    depth: u64,
+    mut pm: PcrePosMasks,
+) -> bool {
+    if depth >= PCRE_MAX_AST_DEPTH || pm.len >= 4u8 { return false }
+    match ast.nodes.get(node_id) {
+        .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .WordBound { .. } | .ResetStart => true,
+        .Capture { body, .. } | .Atomic { body } => {
+            pcre_extract_pos_masks_walk(ast, sets, body, depth + 1, mut pm)
+        },
+        .Look { kind, body } => {
+            if kind is .PosAhead && pm.len == 0u8 {
+                let sub: PcrePosMasks = pcre_pos_masks_empty()
+                let _ = pcre_extract_pos_masks_walk(ast, sets, body, depth + 1, mut sub)
+                if sub.len > 0u8 {
+                    pm = sub
+                    return false
+                }
+            }
+            true
+        },
+        .Sym { set } => {
+            let m: ByteMask = set_to_mask(sets.get(set))
+            if m.wide || mask_is_empty(m) { return false }
+            let idx: u64 = pm.len.to_u64()
+            pcre_pos_masks_set(mut pm, idx, m)
+            pm.len += 1u8
+            true
+        },
+        .Repeat { body, min, max, .. } => {
+            if min == 0 { return false }
+            if ast.nodes.get(body) is .Sym { set } {
+                let m: ByteMask = set_to_mask(sets.get(set))
+                if m.wide || mask_is_empty(m) { return false }
+                let fill: u64 = if min > 4 { 4 } else { min }
+                for _i in 0..fill {
+                    if pm.len >= 4u8 { break }
+                    let idx: u64 = pm.len.to_u64()
+                    pcre_pos_masks_set(mut pm, idx, m)
+                    pm.len += 1u8
+                }
+                return min == max && min <= 4
+            }
+            if min == 1 && max == 1 {
+                return pcre_extract_pos_masks_walk(ast, sets, body, depth + 1, mut pm)
+            }
+            false
+        },
+        .Series { kids } => {
+            let ahead_pm: PcrePosMasks = pcre_pos_masks_empty()
+            for i in 0..kids.len() {
+                let k: u64 = kids.get(i)
+                if pm.len == 0u8 {
+                    if ast.nodes.get(k) is .Look { kind, body } {
+                        if kind is .PosAhead {
+                            let sub: PcrePosMasks = pcre_pos_masks_empty()
+                            let _ = pcre_extract_pos_masks_walk(ast, sets, body, depth + 1, mut sub)
+                            if sub.len > 0u8 {
+                                ahead_pm = pcre_pos_masks_intersect(ahead_pm, sub)
+                            }
+                        }
+                        continue
+                    }
+                }
+                if ast.nodes.get(k) is .Look { .. } { continue }
+                if !pcre_extract_pos_masks_walk(ast, sets, k, depth + 1, mut pm) {
+                    if ahead_pm.len > 0u8 {
+                        pm = pcre_pos_masks_intersect(pm, ahead_pm)
+                    }
+                    return false
+                }
+            }
+            let unconsumed_ahead: bool = ahead_pm.len > pm.len
+            if ahead_pm.len > 0u8 {
+                pm = pcre_pos_masks_intersect(pm, ahead_pm)
+            };
+            !unconsumed_ahead
+        },
+        .Choice { .. } | .Backref { .. } | .Grapheme => false,
+    }
+}
+
+/// Fast check of `pm` (offsets `0..pm.len`) at `d[at..]`.
+@inline
+priv fn pcre_pos_masks_ok(pm: PcrePosMasks, d: [u8], at: u64) -> bool {
+    let n: u64 = pm.len.to_u64()
+    if n == 0 { return true }
+    if d.len - at < n { return false }
+    if !pm.m0.allows(d[at]) { return false }
+    if n >= 2 && !pm.m1.allows(d[at + 1]) { return false }
+    if n >= 3 && !pm.m2.allows(d[at + 2]) { return false }
+    if n >= 4 && !pm.m3.allows(d[at + 3]) { return false }
+    true
+}
+
+/// Detect a leading positive word boundary at offset 0 of this node.
+priv fn pcre_leading_word_bound(ast: PcreAst, node_id: u64, depth: u64) -> Option<u32> {
+    if depth >= PCRE_MAX_AST_DEPTH { return .None }
+    match ast.nodes.get(node_id) {
+        .WordBound { set, kind } => if kind is .Boundary { .Some(set.to_u32()) } else { .None },
+        .Capture { body, .. } | .Atomic { body } => pcre_leading_word_bound(ast, body, depth + 1),
+        .Series { kids } => {
+            for i in 0..kids.len() {
+                let k: u64 = kids.get(i)
+                match ast.nodes.get(k) {
+                    .Nothing | .AtStart | .AtEnd | .LineStart | .LineEnd | .StartSearch | .EndTextOptNl { .. } | .Not { .. } | .ResetStart | .Look { .. } => continue,
+                    .WordBound { set, kind } => {
+                        if kind is .Boundary { return .Some(set.to_u32()) }
+                        continue
+                    },
+                    _ => return pcre_leading_word_bound(ast, k, depth + 1),
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+/// ASCII bitmask for standard `[A-Za-z0-9_]` (`0..9` in `lo`, `A..Z`, `_`, `a..z` in `hi`).
+priv const PCRE_ASCII_WORD_LO: u64 = 0x03ff_0000_0000_0000u64;
+priv const PCRE_ASCII_WORD_HI: u64 = 0x07ff_fffe_87ff_fffeu64;
+
+/// Check whether `s` has standard ASCII word bits `[A-Za-z0-9_]`.
+@inline
+priv fn pcre_is_std_word_ascii(s: PcreSet) -> bool {
+    s.ascii_lo == PCRE_ASCII_WORD_LO && s.ascii_hi == PCRE_ASCII_WORD_HI
+}
+
+/// Find the earliest offset `>= from` in `d` where a `\b` + ASCII-word start (or any non-ASCII byte
+/// boundary adjacent to `pos`) occurs, using 32-byte AVX2 SIMD.
+/// 100% Unicode-sound: any byte `>= 128` or preceded by a byte `>= 128` is conservatively returned.
+// Wrapping lane subtractions (`((v | 32) - 97) <= 25`, `(v - 48) <= 9`) classify ASCII ranges.
+@overflow(wrap)
+priv fn pcre_next_word_start(d: [u8], from: u64) -> u64 {
+    let n: u64 = d.len
+    if from >= n { return n }
+    let at: u64 = from
+    let prev_word: u32 = if at > 0 && is_ascii_word_byte(d[at - 1]) { 1u32 } else { 0u32 }
+    let prev_wide: u32 = if at > 0 && d[at - 1] >= 128u8 { 1u32 } else { 0u32 }
+    while n - at >= 32 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(d, at)
+        let alpha: simd<bool, 32> = ((v | 32u8) - 97u8) <= 25u8
+        let digit: simd<bool, 32> = (v - 48u8) <= 9u8
+        let under: simd<bool, 32> = v == 95u8
+        let wm: u32 = (alpha | digit | under).bitmask()
+        let wide: u32 = (v >= 128u8).bitmask()
+        let prev_w: u32 = (wm << 1u32) | prev_word
+        let prev_hi: u32 = (wide << 1u32) | prev_wide
+        let cand: u32 = (wm & ~prev_w) | wide | prev_hi
+        if cand != 0u32 {
+            return at + cand.to_u64().trailing_zeros()
+        }
+        prev_word = wm >> 31u32
+        prev_wide = wide >> 31u32
+        at += 32
+    }
+    while at < n {
+        let b: u8 = d[at]
+        if b >= 128u8 || prev_wide != 0u32 {
+            return at
+        }
+        let is_w: bool = is_ascii_word_byte(b)
+        if is_w && prev_word == 0u32 {
+            return at
+        }
+        prev_word = if is_w { 1u32 } else { 0u32 }
+        prev_wide = 0u32
+        at += 1
+    }
+    n
+}
+
+/// Try to extract top-level `AltLits` when `node_id` is a `Choice` of `2..=8` branches and every
+/// branch has a sound required literal.
+priv fn pcre_extract_alt_lits(ast: PcreAst, sets: buf<Set>, node_id: u64, depth: u64) -> Option<Vec<PcreLitSpec>> {
+    if depth >= PCRE_MAX_AST_DEPTH { return .None }
+    match ast.nodes.get(node_id) {
+        .Capture { body, .. } | .Atomic { body } => pcre_extract_alt_lits(ast, sets, body, depth + 1),
+        .Series { kids } => {
+            if kids.len() == 1 {
+                pcre_extract_alt_lits(ast, sets, kids.get(0), depth + 1)
+            } else {
+                Option.None
+            }
+        },
+        .Choice { kids } => {
+            if kids.len() < 2 || kids.len() > PCRE_MAX_ALT_LITS { return .None }
+            let out: Vec<PcreLitSpec> = Vec.with_capacity(kids.len())
+            for i in 0..kids.len() {
+                let acc: ReqAcc = req_acc_new(EDGE_EMPTY)
+                pcre_collect_reqs(ast, sets, kids.get(i), depth + 1, mut acc)
+                req_acc_flush(mut acc)
+                if acc.runs.len() == 0 { return .None }
+                let best_i: u64 = 0
+                for j in 1..acc.runs.len() {
+                    if acc.runs[j].score < acc.runs[best_i].score { best_i = j }
+                }
+                out.push(pcre_lit_clone(acc.runs[best_i]))
+            }
+            Option.Some(move out)
+        },
+        _ => Option.None,
+    }
+}
+
+/// Extract the full sound `PcrePlan` from a parsed `PcreAst` and its deduplicated `Set`s.
+priv fn pcre_extract_plan(
+    ast: PcreAst,
+    sets: buf<Set>,
+    pcre_sets: Vec<PcreSet>,
+    root: u64,
+    anchored: bool,
+) -> PcrePlan {
+    // 1. Collect all required literal runs (body, PosAhead, PosBehind, \K).
+    let acc: ReqAcc = req_acc_new(EDGE_EMPTY)
+    pcre_collect_reqs(ast, sets, root, 0, mut acc)
+    req_acc_flush(mut acc)
+
+    // 2. Extract exact prefix literal at offset 0 and fixed PosBehind trailing literal before offset 0.
+    let prefix = literal_prefix(ast.nodes, sets, root, 0, .Probe)
+    let pref_b = move prefix.bytes
+    let pref_f = prefix.fmask
+
+    let beh_b: Vec<u8> = Vec.new()
+    let beh_f: u64 = 0
+    let _ = pcre_extract_behind_lit(ast, sets, root, 0, mut beh_b, mut beh_f)
+
+    // Combine `behind_lit + prefix_lit` when both exist (e.g. `(?<=struct )pcre` -> `"truct pcre"`).
+    let comb_b: Vec<u8> = Vec.new()
+    let comb_f: u64 = 0
+    let comb_shift: u64 = 0
+    if beh_b.len() > 0 && pref_b.len() > 0 && beh_b.len() + pref_b.len() <= LITERAL_LIMIT {
+        literal_append_masked(mut comb_b, mut comb_f, beh_b.view_of(), beh_f)
+        literal_append_masked(mut comb_b, mut comb_f, pref_b.view_of(), pref_f)
+        comb_shift = beh_b.len()
+        // Also add the combined literal as a candidate required literal!
+        if acc.runs.len() < PCRE_MAX_RUNS {
+            acc.runs.push(pcre_lit_finish(comb_b.clone(), comb_f))
+        }
+    }
+
+    // 3. Pick best (rarest) `req1` and distinct second-best `req2` from `acc.runs`.
+    let best1: Option<u64> = .None
+    for i in 0..acc.runs.len() {
+        let better: bool = match best1 {
+            .None => true,
+            .Some(b1) => acc.runs[i].score < acc.runs[b1].score,
+        }
+        if better { best1 = .Some(i) }
+    }
+    let best2: Option<u64> = .None
+    if best1 is .Some(b1) {
+        for i in 0..acc.runs.len() {
+            if i == b1 { continue }
+            // Skip duplicate identical byte slices so req2 actually adds filtering power.
+            if literal_eq_masked(acc.runs[b1].bytes.view_of(), acc.runs[b1].fmask, acc.runs[i].bytes.view_of(), acc.runs[i].fmask) {
+                continue
+            }
+            let better: bool = match best2 {
+                .None => true,
+                .Some(b2) => acc.runs[i].score < acc.runs[b2].score,
+            }
+            if better { best2 = .Some(i) }
+        }
+    }
+
+    // 4. Compute start edge mask, 4-byte pos masks, and minimum byte lengths.
+    let start_edge = pf_edge(ast.nodes, sets, root, .Start, 0)
+    let start_mask: ByteMask = if start_edge.ne { start_edge.mask } else { MASK_ANY }
+
+    let pos_masks: PcrePosMasks = pcre_pos_masks_empty()
+    let _ = pcre_extract_pos_masks_walk(ast, sets, root, 0, mut pos_masks)
+
+    let span = pcre_min_span(ast, sets, root, 0, 0)
+    let min_match_bytes = span.needed
+    let min_behind_bytes = span.behind
+    let min_line_bytes: u64 = pat_saturating_add(min_behind_bytes, min_match_bytes)
+    if best1 is .Some(b1) {
+        if acc.runs[b1].bytes.len() > min_line_bytes {
+            min_line_bytes = acc.runs[b1].bytes.len()
+        }
+    }
+
+    // 5. Compute ASCII start `SkipKind` (plus 3-byte `s`/`S`/`ſ` or `k`/`K`/`K` twin check).
+    let start_skip: SkipKind = edge_to_ascii_skip(start_edge)
+    if start_edge.ne && start_edge.mask.wide {
+        // Check if start is a single Sym matching exact `s`/`S`/`ſ` or `k`/`K`/`K`.
+        if ast.nodes.get(root) is .Sym { set } {
+            start_skip = literal_twin(sets.get(set))
+        }
+    }
+
+    let has_beh: bool = beh_b.len() > 0
+    // Check before transferring the prefix into the start scanner. Only an equal
+    // byte sequence with an identical fold mask proves a line-start constraint.
+    let at_line_start = false
+    if anchored && !has_beh {
+        if best1 is .Some(b1) {
+            at_line_start = literal_eq_masked(pref_b.view_of(), pref_f, acc.runs[b1].bytes.view_of(), acc.runs[b1].fmask)
+        }
+    }
+    let start_scan: PcreStartScan = PcreStartScan.None
+    if !anchored {
+        if comb_b.len() > 0 {
+            start_scan = PcreStartScan.Lit {
+                lit: pcre_lit_finish(move comb_b, comb_f),
+                behind_shift: comb_shift,
+            }
+        } else if pref_b.len() > 0 && beh_b.len() == 0 {
+            start_scan = PcreStartScan.Lit {
+                lit: pcre_lit_finish(move pref_b, pref_f),
+                behind_shift: 0,
+            }
+        } else if beh_b.len() > 0 {
+            let bshift: u64 = beh_b.len()
+            start_scan = PcreStartScan.Lit {
+                lit: pcre_lit_finish(move beh_b, beh_f),
+                behind_shift: bshift,
+            }
+        } else if !(start_skip is .None) {
+            start_scan = PcreStartScan.Skip { kind: start_skip }
+        } else if pcre_leading_word_bound(ast, root, 0) is .Some(ws_id) {
+            let ws: PcreSet = pcre_sets[ws_id.to_u64()]
+            if pcre_is_std_word_ascii(ws)
+                && start_edge.ne
+                && (start_edge.mask.lo | start_edge.mask.hi) != 0
+                && (start_edge.mask.lo & ~PCRE_ASCII_WORD_LO) == 0
+                && (start_edge.mask.hi & ~PCRE_ASCII_WORD_HI) == 0
+            {
+                start_scan = PcreStartScan.WordStart { word_set_id: ws_id }
+            }
+        }
+    }
+
+    // 7. Choose whole-buffer candidate prefilter `PcreBufPf` (for `bgrep -P`).
+    let buf_pf: PcreBufPf = PcreBufPf.None
+    if best1 is .Some(b1) {
+        let req1: PcreLitSpec = pcre_lit_clone(acc.runs[b1])
+        if best2 is .Some(b2) {
+            let req2: PcreLitSpec = pcre_lit_clone(acc.runs[b2])
+            buf_pf = PcreBufPf.Lit2 { req1, req2, at_line_start }
+        } else {
+            buf_pf = PcreBufPf.Lit1 { req: req1, at_line_start }
+        }
+    } else if pcre_extract_alt_lits(ast, sets, root, 0) is .Some(alits) {
+        let any_nl: bool = false
+        let any_cr: bool = false
+        for i in 0..alits.len() {
+            if alits[i].has_nl { any_nl = true }
+            if alits[i].has_cr { any_cr = true }
+        }
+        buf_pf = PcreBufPf.AltLits { lits: move alits, any_nl, any_cr }
+    } else if !(start_skip is .None) {
+        buf_pf = PcreBufPf.StartSkip { kind: start_skip }
+    }
+
+    PcrePlan {
+        start_scan,
+        start_mask,
+        pos_masks,
+        min_match_bytes,
+        min_behind_bytes,
+        min_line_bytes,
+        buf_pf,
+        anchor: pcre_run_anchor_none(),
+    }
+}

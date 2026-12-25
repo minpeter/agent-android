@@ -1,0 +1,1036 @@
+/// Lossless, span- and trivia-aware Concrete Syntax Tree (CST) for TOML 1.0 and 1.1.
+/// Every byte span refers directly to the original input buffer (preserving CRLF vs LF) so
+/// surgical edits touch only the targeted value or entry while preserving every comment and
+/// untouched byte, and canonical formatting preserves every comment and scalar spelling.
+namespace toml;
+
+/// A half-open byte range `[start, end)` in the original source bytes.
+@derive(Copy, Eq, std.Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@inline
+pub fn Span.len(sp: Span) -> u64 {
+    if sp.end >= sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+@inline
+pub fn Span.is_empty(sp: Span) -> bool { sp.start >= sp.end }
+
+/// One key segment in a dotted key or header, storing both its exact source span and decoded name.
+pub struct KeySegment {
+    pub span: Span,
+    pub name: str,
+}
+
+/// One component of a section's resolved semantic address. Plain tables have `aot_index: .None`;
+/// each `[[array_of_tables]]` instance carries its zero-based logical index.
+@derive(std.Eq, std.Show)
+pub struct AddrPart {
+    pub key: str,
+    pub aot_index: Option<u64>,
+}
+
+/// Trivia (blank line or standalone comment) inside a multiline array or TOML 1.1 inline table.
+@derive(Copy, Eq)
+pub enum ArrayTrivia {
+    Blank,
+    Comment { span: Span },
+}
+
+/// One element inside a TOML array, retaining leading trivia, pre-comma comments, comma span,
+/// and same-line inline comment.
+pub struct CstArrayItem {
+    pub leading: Vec<ArrayTrivia>,
+    pub value: CstValue,
+    pub value_span: Span,
+    pub same_line_pre_comma: Option<Span>,
+    pub pre_comma_trivia: Vec<ArrayTrivia>,
+    pub comma_span: Option<Span>,
+    pub inline_comment: Option<Span>,
+}
+
+/// A TOML array `[...]`, preserving layout (`multiline`) and every comment and blank line.
+pub struct CstArray {
+    pub span: Span,
+    pub multiline: bool,
+    pub items: Vec<CstArrayItem>,
+    pub trailing: Vec<ArrayTrivia>,
+}
+
+/// One key-value entry inside a TOML inline table `{ ... }`.
+pub struct CstInlineEntry {
+    pub leading: Vec<ArrayTrivia>,
+    pub keys: Vec<KeySegment>,
+    pub key_span: Span,
+    pub value: CstValue,
+    pub value_span: Span,
+    pub same_line_pre_comma: Option<Span>,
+    pub pre_comma_trivia: Vec<ArrayTrivia>,
+    pub comma_span: Option<Span>,
+    pub inline_comment: Option<Span>,
+}
+
+/// A TOML inline table `{ ... }` (single-line in 1.0, optionally multiline with comments and
+/// trailing commas in 1.1).
+pub struct CstInlineTable {
+    pub span: Span,
+    pub multiline: bool,
+    pub entries: Vec<CstInlineEntry>,
+    pub trailing: Vec<ArrayTrivia>,
+}
+
+/// A CST value node. Scalars retain their exact source span so numbers, strings, escapes, and
+/// date-times never lose precision or spelling.
+pub enum CstValue {
+    Scalar { span: Span },
+    Array { arr: CstArray },
+    InlineTable { table: CstInlineTable },
+}
+
+/// A top-level or table-level `key = value` statement with full line, indent, and comment spans.
+pub struct CstEntry {
+    pub line_span: Span,
+    pub indent_span: Span,
+    pub keys: Vec<KeySegment>,
+    pub key_span: Span,
+    pub value_span: Span,
+    pub value: CstValue,
+    pub inline_comment: Option<Span>,
+    pub eol_span: Span,
+}
+
+/// One item inside a section body.
+pub enum Item {
+    Blank { span: Span },
+    Comment { line_span: Span, text_span: Span },
+    Entry { entry: CstEntry },
+}
+
+/// Which kind of section a `CstSection` represents.
+@derive(Copy, Eq)
+pub enum HeaderKind {
+    Root,
+    Table,
+    ArrayTable,
+}
+
+/// One comment line: full line span (including indent and EOL) plus `#...` text span.
+@derive(Copy, Eq)
+pub struct CommentLine {
+    pub line_span: Span,
+    pub text_span: Span,
+}
+
+/// A document section: the implicit root section (index 0) or a `[table]` / `[[aot]]` section.
+pub struct CstSection {
+    pub kind: HeaderKind,
+    pub leading_comments: Vec<CommentLine>,
+    pub header_line_span: Span,
+    pub header_indent_span: Span,
+    pub header_keys: Vec<KeySegment>,
+    pub header_inline_comment: Option<Span>,
+    pub header_eol_span: Span,
+    pub items: Vec<Item>,
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub addr: Vec<AddrPart>,
+}
+
+/// Total item count seen for one `[[array_of_tables]]` address prefix.
+pub struct AotCount {
+    pub prefix: Vec<AddrPart>,
+    pub count: u64,
+}
+
+/// A lossless CST parsed from spec-validated TOML source bytes.
+pub struct CstDoc {
+    pub crlf: bool,
+    pub sections: Vec<CstSection>,
+    priv aot_counts: Vec<AotCount>,
+    priv aot_slots: buf<u64>,
+}
+
+// ── CST construction routed through shared `Parser` token scanners (`EolMode.Raw`) ──────────
+
+// ── CST construction over pre-validated bytes (`check_bytes_with_cr`) ───────────────────────
+
+priv fn detect_crlf(s: [u8]) -> bool {
+    let nl: u64 = std.bytes.find_byte(s, 0u64, s.len, '\n')
+    nl < s.len && nl > 0u64 && s[nl - 1u64] == '\r'
+}
+
+@inline(always) @overflow(wrap)
+priv fn cst_skip_ws(mut at: u64, s: [u8]) {
+    let n: u64 = s.len
+    let i: u64 = at
+    while i < n {
+        let b: u8 = s[i]
+        if b != ' ' && b != '\t' { break }
+        i += 1u64
+    }
+    at = i
+}
+
+@inline(always) @overflow(wrap)
+priv fn cst_eat_nl(mut at: u64, s: [u8], has_cr: bool) -> bool {
+    let n: u64 = s.len
+    let i: u64 = at
+    if i < n {
+        if s[i] == '\n' {
+            at = i + 1u64
+            return true
+        }
+        if has_cr && s[i] == '\r' && i + 1u64 < n && s[i + 1u64] == '\n' {
+            at = i + 2u64
+            return true
+        }
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+priv fn cst_skip_eol(mut at: u64, s: [u8], has_cr: bool) -> Span {
+    let start: u64 = at
+    let _ = cst_eat_nl(mut at, s, has_cr)
+    Span { start, end: at }
+}
+
+@inline @overflow(wrap)
+priv fn cst_skip_comment(mut at: u64, s: [u8], has_cr: bool) -> Span {
+    let start: u64 = at
+    let n: u64 = s.len
+    let i: u64 = start + 1u64
+    while i < n {
+        i = scan_ctrl_stop(s, i)
+        if i >= n { break }
+        let b: u8 = s[i]
+        if b == '\n' || (has_cr && b == '\r' && i + 1u64 < n && s[i + 1u64] == '\n') { break }
+        i += 1u64
+    }
+    at = i
+    Span { start, end: i }
+}
+
+/// Infallibly advances `at` past any already-validated TOML quoted string (basic, literal, or multiline).
+@cold @overflow(wrap)
+priv fn cst_skip_quoted_slow(mut at: u64, s: [u8]) {
+    let n: u64 = s.len
+    let delim: u8 = s[at]
+    let other: u8 = if delim == '"' { '\\' } else { delim }
+    let multiline: bool = at + 2u64 < n && s[at + 1u64] == delim && s[at + 2u64] == delim
+    let width: u64 = if multiline { 3u64 } else { 1u64 }
+    let i: u64 = at + width
+    while i < n {
+        i = scan_stop(s, i, delim, other)
+        if i >= n { break }
+        let c: u8 = s[i]
+        if c == delim {
+            let end: u64 = i + 1u64
+            if multiline {
+                while end < n && end < i + 5u64 && s[end] == delim { end += 1u64 }
+                if end - i < 3u64 {
+                    i = end
+                    continue
+                }
+            }
+            at = end
+            return
+        }
+        if c == '\\' {
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    at = n
+}
+
+@cold
+priv fn cst_decode_key_slow(mut at: u64, s: [u8], spec: Spec) -> str {
+    let qp = Parser { at, mode: .Parse, spec, eol: .Raw }
+    let lex: Lexeme = try { parser_string(mut qp, s, false, .Parse)? } catch {
+        Error { .. } => {
+            assert false
+            .Decoded("")
+        },
+    }
+    at = qp.at
+    try { Lexeme.own(move lex, s)? } catch {
+        Error { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+@inline @overflow(wrap)
+priv fn cst_parse_key_part(mut at: u64, s: [u8], src: str, need_names: bool, spec: Spec) -> KeySegment {
+    let n: u64 = s.len
+    let start: u64 = at
+    let c: u8 = s[start]
+    if is_bare(c) {
+        let end: u64 = scan_bare_end(s, start)
+        at = end
+        let name: str = if need_names { src[start..end].clone() } else { "" }
+        return KeySegment { span: Span { start, end }, name }
+    }
+    if c == '"' {
+        let end: u64 = scan_stop(s, start + 1u64, '"', '\\')
+        if end < n && s[end] == '"' {
+            at = end + 1u64
+            let name: str = if need_names { src[start + 1u64..end].clone() } else { "" }
+            return KeySegment { span: Span { start, end: at }, name }
+        }
+    } else if c == '\'' {
+        let end: u64 = scan_stop(s, start + 1u64, '\'', '\'')
+        if end < n && s[end] == '\'' {
+            at = end + 1u64
+            let name: str = if need_names { src[start + 1u64..end].clone() } else { "" }
+            return KeySegment { span: Span { start, end: at }, name }
+        }
+    }
+    if need_names {
+        let name: str = cst_decode_key_slow(mut at, s, spec)
+        KeySegment { span: Span { start, end: at }, name }
+    } else {
+        cst_skip_quoted_slow(mut at, s)
+        KeySegment { span: Span { start, end: at }, name: "" }
+    }
+}
+
+@overflow(wrap)
+priv fn cst_parse_dotted_key(mut at: u64, s: [u8], src: str, need_names: bool, spec: Spec, mut key_span: Span) -> Vec<KeySegment> {
+    let n: u64 = s.len
+    cst_skip_ws(mut at, s)
+    let first: KeySegment = cst_parse_key_part(mut at, s, src, need_names, spec)
+    let first_start: u64 = first.span.start
+    let last_end: u64 = first.span.end
+    cst_skip_ws(mut at, s)
+    if at >= n || s[at] != '.' {
+        let keys: Vec<KeySegment> = Vec.with_capacity(1u64)
+        keys.push(move first)
+        key_span = Span { start: first_start, end: last_end }
+        return keys
+    }
+    let keys: Vec<KeySegment> = Vec.with_capacity(3u64)
+    keys.push(move first)
+    at += 1u64
+    loop {
+        cst_skip_ws(mut at, s)
+        let seg: KeySegment = cst_parse_key_part(mut at, s, src, need_names, spec)
+        last_end = seg.span.end
+        keys.push(move seg)
+        cst_skip_ws(mut at, s)
+        if at < n && s[at] == '.' {
+            at += 1u64
+            continue
+        }
+        break
+    }
+    key_span = Span { start: first_start, end: last_end }
+    keys
+}
+
+/// Scan trivia (comments and blank lines) inside an array or TOML 1.1 inline table.
+/// `at_line_start` is true when `at` already sits at the beginning of a line (after a newline).
+@overflow(wrap)
+priv fn cst_scan_container_trivia(
+    mut at: u64,
+    s: [u8],
+    has_cr: bool,
+    at_line_start: bool,
+    mut multiline: bool,
+) -> Vec<ArrayTrivia> {
+    let n: u64 = s.len
+    cst_skip_ws(mut at, s)
+    if at >= n || (s[at] != '#' && s[at] != '\n' && !(has_cr && s[at] == '\r')) {
+        return []
+    }
+    let trivia: Vec<ArrayTrivia> = []
+    let line_start: bool = at_line_start
+    loop {
+        cst_skip_ws(mut at, s)
+        if at >= n { break }
+        let b: u8 = s[at]
+        if b == '#' {
+            let cspan: Span = cst_skip_comment(mut at, s, has_cr)
+            trivia.push(.Comment(cspan))
+            if cst_eat_nl(mut at, s, has_cr) {
+                multiline = true
+                line_start = true
+            }
+            continue
+        }
+        if cst_eat_nl(mut at, s, has_cr) {
+            multiline = true
+            if line_start { trivia.push(.Blank) }
+            line_start = true
+            continue
+        }
+        break
+    }
+    trivia
+}
+
+/// Result of scanning separator/trivia after an item value inside an array or inline table.
+priv struct PostItem {
+    priv same_line_pre_comma: Option<Span>,
+    priv pre_comma_trivia: Vec<ArrayTrivia>,
+    priv comma_span: Option<Span>,
+    priv inline_comment: Option<Span>,
+    priv trailing: Vec<ArrayTrivia>,
+    priv at_line_start: bool,
+    priv closed: bool,
+}
+
+@overflow(wrap)
+priv fn cst_scan_post_item(mut at: u64, s: [u8], has_cr: bool, close_ch: u8, mut multiline: bool) -> PostItem {
+    let n: u64 = s.len
+    let same_line_pre_comma: Option<Span> = .None
+    let pre_comma_trivia: Vec<ArrayTrivia> = []
+    let comma_span: Option<Span> = .None
+    let inline_comment: Option<Span> = .None
+    let trailing: Vec<ArrayTrivia> = []
+    let at_line_start: bool = false
+    let closed: bool = false
+
+    cst_skip_ws(mut at, s)
+    if at < n && s[at] == ',' {
+        comma_span = .Some(Span { start: at, end: at + 1u64 })
+        at += 1u64
+        cst_skip_ws(mut at, s)
+        if at < n && s[at] == '#' {
+            inline_comment = .Some(cst_skip_comment(mut at, s, has_cr))
+        }
+        if cst_eat_nl(mut at, s, has_cr) {
+            multiline = true
+            at_line_start = true
+        }
+        return PostItem {
+            same_line_pre_comma, pre_comma_trivia, comma_span, inline_comment,
+            trailing, at_line_start, closed,
+        }
+    }
+    if at < n && s[at] == close_ch {
+        at += 1u64
+        closed = true
+        return PostItem {
+            same_line_pre_comma, pre_comma_trivia, comma_span, inline_comment,
+            trailing, at_line_start, closed,
+        }
+    }
+    let same_line_comment: Option<Span> = .None
+    if at < n && s[at] == '#' {
+        same_line_comment = .Some(cst_skip_comment(mut at, s, has_cr))
+    }
+    if cst_eat_nl(mut at, s, has_cr) {
+        multiline = true
+        at_line_start = true
+    }
+    let between: Vec<ArrayTrivia> = cst_scan_container_trivia(mut at, s, has_cr, at_line_start, mut multiline)
+    if at < n && s[at] == ',' {
+        same_line_pre_comma = same_line_comment
+        pre_comma_trivia = move between
+        comma_span = .Some(Span { start: at, end: at + 1u64 })
+        at += 1u64
+        at_line_start = false
+        cst_skip_ws(mut at, s)
+        if at < n && s[at] == '#' {
+            inline_comment = .Some(cst_skip_comment(mut at, s, has_cr))
+        }
+        if cst_eat_nl(mut at, s, has_cr) {
+            multiline = true
+            at_line_start = true
+        }
+    } else {
+        inline_comment = same_line_comment
+        trailing = move between
+        if at < n && s[at] == close_ch { at += 1u64 }
+        closed = true
+    }
+    PostItem {
+        same_line_pre_comma, pre_comma_trivia, comma_span, inline_comment,
+        trailing, at_line_start, closed,
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn cst_scan_unquoted_scalar(s: [u8], start: u64) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = start + 1u64
+    while i < n && n - i >= 32u64 {
+        let v: simd<u8, 32> = std.simd.u8x32.load(s, i)
+        let m: u32 = ((v == 44u8) | (v == 93u8) | (v == 125u8) | (v == 35u8) | (v == 10u8) | (v == 13u8)).bitmask()
+        if m != 0u32 { i += m.trailing_zeros().to_u64(); break }
+        i += 32u64
+    }
+    while i < n {
+        let b: u8 = s[i]
+        if b == ',' || b == ']' || b == '}' || b == '#' || b == '\n' || b == '\r' { break }
+        i += 1u64
+    }
+    while i > start && (s[i - 1u64] == ' ' || s[i - 1u64] == '\t') { i -= 1u64 }
+    i
+}
+
+@inline
+priv fn cst_push_simple_array_item(mut items: Vec<CstArrayItem>, move leading: Vec<ArrayTrivia>, move value: CstValue, value_span: Span, comma_span: Option<Span>) {
+    if items.len() == 0u64 { items.reserve(4u64) }
+    items.push(CstArrayItem {
+        leading: move leading, value: move value, value_span,
+        same_line_pre_comma: .None, pre_comma_trivia: [], comma_span, inline_comment: .None,
+    })
+}
+
+@overflow(wrap)
+priv fn cst_parse_dotted_key_eq(mut at: u64, s: [u8], src: str, need_names: bool, spec: Spec, mut key_span: Span) -> Vec<KeySegment> {
+    let ks: Vec<KeySegment> = cst_parse_dotted_key(mut at, s, src, need_names, spec, mut key_span)
+    cst_skip_ws(mut at, s)
+    if at < s.len && s[at] == '=' { at += 1u64 }
+    cst_skip_ws(mut at, s)
+    ks
+}
+
+@overflow(wrap)
+priv fn cst_parse_array(mut at: u64, s: [u8], src: str, need_names: bool, has_cr: bool, spec: Spec, mut out_span: Span) -> CstValue {
+    let n: u64 = s.len
+    let start: u64 = at
+    at += 1u64
+    let multiline: bool = false
+    let items: Vec<CstArrayItem> = []
+    let trailing: Vec<ArrayTrivia> = []
+    let at_line_start: bool = false
+    loop {
+        let lead: Vec<ArrayTrivia> = cst_scan_container_trivia(mut at, s, has_cr, at_line_start, mut multiline)
+        if at >= n || s[at] == ']' {
+            trailing = move lead
+            if at < n && s[at] == ']' { at += 1u64 }
+            break
+        }
+        let vspan = Span { start: at, end: at }
+        let val: CstValue = cst_parse_value(mut at, s, src, need_names, has_cr, spec, mut vspan)
+        if at < n && (s[at] == ' ' || s[at] == '\t') { cst_skip_ws(mut at, s) }
+        if at < n && s[at] == ',' {
+            let cspan = Span { start: at, end: at + 1u64 }
+            at += 1u64
+            if at < n && (s[at] == ' ' || s[at] == '\t') { cst_skip_ws(mut at, s) }
+            if at >= n || s[at] != '#' {
+                let next_ls: bool = false
+                if cst_eat_nl(mut at, s, has_cr) {
+                    multiline = true
+                    next_ls = true
+                }
+                cst_push_simple_array_item(mut items, move lead, move val, vspan, .Some(cspan))
+                at_line_start = next_ls
+                continue
+            }
+            at = cspan.start
+        } else if at < n && s[at] == ']' {
+            at += 1u64
+            cst_push_simple_array_item(mut items, move lead, move val, vspan, .None)
+            break
+        }
+        let post: PostItem = cst_scan_post_item(mut at, s, has_cr, ']', mut multiline)
+        if items.len() == 0u64 { items.reserve(4u64) }
+        items.push(CstArrayItem {
+            leading: move lead,
+            value: move val,
+            value_span: vspan,
+            same_line_pre_comma: post.same_line_pre_comma,
+            pre_comma_trivia: move post.pre_comma_trivia,
+            comma_span: post.comma_span,
+            inline_comment: post.inline_comment,
+        })
+        if post.closed {
+            trailing = move post.trailing
+            break
+        }
+        at_line_start = post.at_line_start
+    }
+    let span = Span { start, end: at }
+    out_span = span
+    .Array(CstArray { span, multiline, items, trailing })
+}
+
+@overflow(wrap)
+priv fn cst_parse_inline_table(mut at: u64, s: [u8], src: str, need_names: bool, has_cr: bool, spec: Spec, mut out_span: Span) -> CstValue {
+    let n: u64 = s.len
+    let start: u64 = at
+    at += 1u64
+    let multiline: bool = false
+    let entries: Vec<CstInlineEntry> = []
+    let trailing: Vec<ArrayTrivia> = []
+    let at_line_start: bool = false
+    loop {
+        let lead: Vec<ArrayTrivia> = cst_scan_container_trivia(mut at, s, has_cr, at_line_start, mut multiline)
+        if at >= n || s[at] == '}' {
+            trailing = move lead
+            if at < n && s[at] == '}' { at += 1u64 }
+            break
+        }
+        let key_span = Span { start: at, end: at }
+        let keys: Vec<KeySegment> = cst_parse_dotted_key_eq(mut at, s, src, need_names, spec, mut key_span)
+        let vspan = Span { start: at, end: at }
+        let val: CstValue = cst_parse_value(mut at, s, src, need_names, has_cr, spec, mut vspan)
+        let post: PostItem = cst_scan_post_item(mut at, s, has_cr, '}', mut multiline)
+        if entries.len() == 0u64 { entries.reserve(4u64) }
+        entries.push(CstInlineEntry {
+            leading: move lead,
+            keys: move keys,
+            key_span,
+            value: move val,
+            value_span: vspan,
+            same_line_pre_comma: post.same_line_pre_comma,
+            pre_comma_trivia: move post.pre_comma_trivia,
+            comma_span: post.comma_span,
+            inline_comment: post.inline_comment,
+        })
+        if post.closed {
+            trailing = move post.trailing
+            break
+        }
+        at_line_start = post.at_line_start
+    }
+    let span = Span { start, end: at }
+    out_span = span
+    .InlineTable(CstInlineTable { span, multiline, entries, trailing })
+}
+
+/// Scan one CST value from bytes already validated by `check_bytes_with_cr`.
+@overflow(wrap)
+priv fn cst_parse_value(mut at: u64, s: [u8], src: str, need_names: bool, has_cr: bool, spec: Spec, mut out_span: Span) -> CstValue {
+    let start: u64 = at
+    let c: u8 = s[start]
+    if c == '[' { return cst_parse_array(mut at, s, src, need_names, has_cr, spec, mut out_span) }
+    if c == '{' { return cst_parse_inline_table(mut at, s, src, need_names, has_cr, spec, mut out_span) }
+    if c == '"' || c == '\'' {
+        let end: u64 = if c == '"' { scan_plain_str_at(s, start) } else { scan_plain_lit_at(s, start) }
+        if end > 0u64 { at = end } else { cst_skip_quoted_slow(mut at, s) }
+    } else {
+        at = cst_scan_unquoted_scalar(s, start)
+    }
+    let sp = Span { start, end: at }
+    out_span = sp
+    .Scalar(sp)
+}
+
+// ── Section semantic address resolution ─────────────────────────────────────────────────────
+
+priv fn addr_prefix_eq(a: [AddrPart], b: [AddrPart]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i].key != b[i].key || a[i].aot_index != b[i].aot_index { return false }
+    }
+    true
+}
+
+@inline
+priv fn addr_prefix_eq_tail(a: [AddrPart], prefix: [AddrPart], tail_key: str) -> bool {
+    let plen: u64 = prefix.len
+    if a.len != plen + 1u64 { return false }
+    let i: u64 = 0u64
+    while i < plen {
+        if a[i].key != prefix[i].key || a[i].aot_index != prefix[i].aot_index { return false }
+        i += 1u64
+    }
+    a[plen].aot_index is .None && a[plen].key == tail_key
+}
+
+priv const ADDR_HASH_SEED: u64 = 0x9e3779b97f4a7c15u64
+
+@inline @overflow(wrap)
+priv fn hash_addr_step_key(h: u64, key: str) -> u64 {
+    ((h * 0xbf58476d1ce4e5b9u64) ^ hash_bytes_fast(key)) * 0x94d049bb133111ebu64
+}
+
+@inline @overflow(wrap)
+priv fn hash_addr_raw(prefix: [AddrPart]) -> u64 {
+    let h: u64 = ADDR_HASH_SEED
+    for p in prefix {
+        let idx: u64 = match p.aot_index { .Some(v) => v + 1u64, .None => 0u64 }
+        h = hash_addr_step_key(h, p.key) ^ idx
+    }
+    h
+}
+
+@inline @overflow(wrap)
+priv fn hash_addr_prefix_tail(prefix: [AddrPart], tail_key: str) -> u64 {
+    hash_addr_step_key(hash_addr_raw(prefix), tail_key) ^ (prefix.len + 1u64)
+}
+
+@overflow(wrap)
+priv fn find_aot_count_hashed(counts: [AotCount], slots: buf<u64>, prefix: [AddrPart], tail_key: str, tail_hash: u64) -> Option<u64> {
+    if counts.len == 0u64 { return .None }
+    let nslots: u64 = slots.len()
+    if nslots == 0u64 {
+        for i in 0..counts.len {
+            if addr_prefix_eq_tail(counts[i].prefix.view_of(), prefix, tail_key) { return .Some(i) }
+        }
+        return .None
+    }
+    if (nslots & (nslots - 1u64)) != 0u64 { return .None }
+    let mask: u64 = nslots - 1u64
+    let slot: u64 = tail_hash & mask
+    for _ in 0..nslots {
+        let entry: u64 = slots.get(slot)
+        if entry == 0u64 { break }
+        let ci: u64 = entry - 1u64
+        if ci < counts.len && addr_prefix_eq_tail(counts[ci].prefix.view_of(), prefix, tail_key) {
+            return .Some(ci)
+        }
+        slot = (slot + 1u64) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn find_aot_count_with_tail(counts: [AotCount], slots: buf<u64>, prefix: [AddrPart], tail_key: str) -> Option<u64> {
+    if counts.len == 0u64 { return .None }
+    let h: u64 = if slots.len() == 0u64 { 0u64 } else { hash_addr_prefix_tail(prefix, tail_key) }
+    find_aot_count_hashed(counts, slots, prefix, tail_key, h)
+}
+
+priv fn aot_push(mut counts: Vec<AotCount>, mut hashes: Vec<u64>, mut slots: buf<u64>, move prefix: Vec<AddrPart>, h: u64) {
+    let ci: u64 = counts.len()
+    counts.push(AotCount { prefix: move prefix, count: 1u64 })
+    let count: u64 = counts.len()
+    if count < SMALL_TABLE_LIMIT { return }
+    if hashes.len() == 0u64 {
+        hashes = Vec.with_capacity(count)
+        for i in 0..count {
+            let p: [AddrPart] = counts[i].prefix.view_of()
+            hashes.push(hash_addr_raw(p) ^ p.len)
+        }
+    } else {
+        hashes.push(h)
+    }
+    if 2u64 * count > slots.len() {
+        let cap: u64 = if slots.len() == 0 { 64u64 } else { slots.len() * 2u64 }
+        slots = std.buf.filled<u64>(cap, 0u64)
+        for i in 0..count { index_field_hash(mut slots, i, hashes[i]) }
+    } else {
+        index_field_hash(mut slots, ci, h)
+    }
+}
+
+priv fn resolve_section_addrs(mut sections: Vec<CstSection>) -> (Vec<AotCount>, buf<u64>) {
+    let counts: Vec<AotCount> = []
+    let hashes: Vec<u64> = []
+    let slots: buf<u64> = std.buf.new<u64>()
+    for si in 1..sections.len() {
+        let kind: HeaderKind = sections[si].kind
+        let nkeys: u64 = sections[si].header_keys.len()
+        let addr: Vec<AddrPart> = Vec.with_capacity(nkeys)
+        let need_hash: bool = slots.len() > 0u64
+        let running_h: u64 = ADDR_HASH_SEED
+        for ki in 0..nkeys {
+            let kname: str = sections[si].header_keys[ki].name.clone()
+            let base_h: u64 = if need_hash { hash_addr_step_key(running_h, kname) } else { 0u64 }
+            let tail_h: u64 = if need_hash { base_h ^ (ki + 1u64) } else { 0u64 }
+            if ki + 1 < nkeys {
+                if counts.len() > 0u64 {
+                    match find_aot_count_hashed(counts.view_of(), slots, addr.view_of(), kname, tail_h) {
+                        .Some(ci) => {
+                            let idx: u64 = counts[ci].count - 1u64
+                            addr.push(AddrPart { key: kname, aot_index: .Some(idx) })
+                            running_h = base_h ^ (idx + 1u64)
+                        },
+                        .None => {
+                            addr.push(AddrPart { key: kname, aot_index: .None })
+                            running_h = base_h
+                        },
+                    }
+                } else {
+                    addr.push(AddrPart { key: kname, aot_index: .None })
+                    running_h = base_h
+                }
+            } else if kind is .ArrayTable {
+                match find_aot_count_hashed(counts.view_of(), slots, addr.view_of(), kname, tail_h) {
+                    .Some(ci) => {
+                        let idx: u64 = counts[ci].count
+                        counts[ci].count = idx + 1u64
+                        addr.push(AddrPart { key: kname, aot_index: .Some(idx) })
+                    },
+                    .None => {
+                        let probe: Vec<AddrPart> = Vec.with_capacity(addr.len() + 1u64)
+                        for p in addr { probe.push(AddrPart { key: p.key.clone(), aot_index: p.aot_index }) }
+                        probe.push(AddrPart { key: kname.clone(), aot_index: .None })
+                        aot_push(mut counts, mut hashes, mut slots, move probe, tail_h)
+                        addr.push(AddrPart { key: kname, aot_index: .Some(0u64) })
+                    },
+                }
+            } else {
+                addr.push(AddrPart { key: kname, aot_index: .None })
+            }
+        }
+        sections[si].addr = move addr
+    }
+    (move counts, slots)
+}
+
+/// Pop contiguous trailing standalone comments from the previous section so they attach as
+/// `leading_comments` of the immediately following `[table]` or `[[array_of_tables]]` header.
+priv fn detach_leading_comments(mut prev: CstSection) -> Vec<CommentLine> {
+    let rev: Vec<CommentLine> = []
+    while prev.items.len() > 0 {
+        let last_idx: u64 = prev.items.len() - 1
+        if prev.items[last_idx] is .Comment { line_span, text_span } {
+            prev.items.truncate(last_idx)
+            rev.push(CommentLine { line_span, text_span })
+        } else {
+            break
+        }
+    }
+    rev.reverse()
+    rev
+}
+
+/// Validate `bytes` against `spec` and build its lossless CST.
+pub fn parse_cst_bytes_with(bytes: [u8], spec: Spec) -> CstDoc fails { Error } {
+    parse_cst_bytes_internal(bytes, spec, true)?
+}
+
+priv fn parse_cst_bytes_internal(bytes: [u8], spec: Spec, need_names: bool) -> CstDoc fails { Error } {
+    let has_cr: bool = check_bytes_with_cr(bytes, spec)?
+    build_cst_validated(bytes, spec, need_names, has_cr)?
+}
+
+/// Build the lossless CST for bytes the caller already validated with `check_bytes_with_cr`.
+priv fn parse_cst_bytes_validated(bytes: [u8], spec: Spec, need_names: bool, has_cr: bool) -> CstDoc fails { Error } {
+    build_cst_validated(bytes, spec, need_names, has_cr)?
+}
+
+@overflow(wrap)
+priv fn build_cst_validated(bytes: [u8], spec: Spec, need_names: bool, has_cr: bool) -> CstDoc fails { Error } {
+    let crlf: bool = has_cr && detect_crlf(bytes)
+    let src: str = if need_names { decode_utf8(bytes)? } else { "" }
+    let n: u64 = bytes.len
+    let sec_cap: u64 = if n >= 256u64 { (n >> 8u64) + 2u64 } else { 2u64 }
+    let item_cap: u64 = if n >= 1024u64 { 8u64 } else { 4u64 }
+    let sections: Vec<CstSection> = Vec.with_capacity(sec_cap)
+    sections.push(CstSection {
+        kind: .Root,
+        leading_comments: [],
+        header_line_span: Span { start: 0u64, end: 0u64 },
+        header_indent_span: Span { start: 0u64, end: 0u64 },
+        header_keys: [],
+        header_inline_comment: .None,
+        header_eol_span: Span { start: 0u64, end: 0u64 },
+        items: [],
+        start_offset: 0u64,
+        end_offset: n,
+        addr: [],
+    })
+    let at: u64 = 0u64
+    let cur: u64 = 0u64
+    while at < n {
+        let line_start: u64 = at
+        if bytes[at] == ' ' || bytes[at] == '\t' { cst_skip_ws(mut at, bytes) }
+        let indent_span = Span { start: line_start, end: at }
+        if at >= n {
+            if line_start < n {
+                sections[cur].items.push(.Blank(Span { start: line_start, end: n }))
+            }
+            break
+        }
+        let c: u8 = bytes[at]
+        if c == '\n' || (has_cr && c == '\r' && at + 1u64 < n && bytes[at + 1u64] == '\n') {
+            at += if c == '\n' { 1u64 } else { 2u64 }
+            sections[cur].items.push(.Blank(Span { start: line_start, end: at }))
+            continue
+        }
+        if c == '#' {
+            let text_span: Span = cst_skip_comment(mut at, bytes, has_cr)
+            let _ = cst_eat_nl(mut at, bytes, has_cr)
+            sections[cur].items.push(.Comment {
+                line_span: Span { start: line_start, end: at },
+                text_span,
+            })
+            continue
+        }
+        if c == '[' {
+            let prev_idx: u64 = cur
+            let leading: Vec<CommentLine> = detach_leading_comments(mut sections[prev_idx])
+            let sec_start: u64 = if leading.len() > 0u64 { leading[0].line_span.start } else { line_start }
+            sections[prev_idx].end_offset = sec_start
+            at += 1u64
+            let is_aot: bool = at < n && bytes[at] == '['
+            if is_aot { at += 1u64 }
+            let dummy_span = Span { start: at, end: at }
+            let hkeys: Vec<KeySegment> = cst_parse_dotted_key(mut at, bytes, src, need_names, spec, mut dummy_span)
+            cst_skip_ws(mut at, bytes)
+            at += if is_aot { 2u64 } else { 1u64 }
+            if at > n { at = n }
+            cst_skip_ws(mut at, bytes)
+            let hcomment: Option<Span> = if at < n && bytes[at] == '#' {
+                .Some(cst_skip_comment(mut at, bytes, has_cr))
+            } else {
+                .None
+            }
+            let heol: Span = cst_skip_eol(mut at, bytes, has_cr)
+            sections.push(CstSection {
+                kind: if is_aot { .ArrayTable } else { .Table },
+                leading_comments: move leading,
+                header_line_span: Span { start: line_start, end: at },
+                header_indent_span: indent_span,
+                header_keys: move hkeys,
+                header_inline_comment: hcomment,
+                header_eol_span: heol,
+                items: Vec.with_capacity(item_cap),
+                start_offset: sec_start,
+                end_offset: n,
+                addr: [],
+            })
+            cur = sections.len() - 1u64
+            continue
+        }
+        // Fast path: single bare key followed by ` = ` and a scalar ending in `\n`.
+        let key_span = Span { start: at, end: at }
+        let keys: Vec<KeySegment> = if is_bare(c) {
+            let kstart: u64 = at
+            let kend: u64 = scan_bare_end(bytes, kstart)
+            if kend + 2u64 < n && bytes[kend] == ' ' && bytes[kend + 1u64] == '=' && bytes[kend + 2u64] == ' ' {
+                let vi: u64 = kend + 3u64
+                if vi < n && (bytes[vi] == ' ' || bytes[vi] == '\t') { cst_skip_ws(mut vi, bytes) }
+                let ks = Span { start: kstart, end: kend }
+                let single: Vec<KeySegment> = Vec.with_capacity(1u64)
+                single.push(KeySegment { span: ks, name: if need_names { src[kstart..kend].clone() } else { "" } })
+                if vi < n && bytes[vi] != '[' && bytes[vi] != '{' {
+                    let vc: u8 = bytes[vi]
+                    let vend: u64 = if vc == '"' {
+                        scan_plain_str_at(bytes, vi)
+                    } else if vc == '\'' {
+                        scan_plain_lit_at(bytes, vi)
+                    } else {
+                        cst_scan_unquoted_scalar(bytes, vi)
+                    }
+                    if vend > 0u64 && vend < n && (bytes[vend] == '\n' || (has_cr && bytes[vend] == '\r' && vend + 1u64 < n && bytes[vend + 1u64] == '\n')) {
+                        let eol_len: u64 = if bytes[vend] == '\n' { 1u64 } else { 2u64 }
+                        let eol_span = Span { start: vend, end: vend + eol_len }
+                        let vsp = Span { start: vi, end: vend }
+                        at = vend + eol_len
+                        sections[cur].items.push(.Entry(CstEntry {
+                            line_span: Span { start: line_start, end: at },
+                            indent_span,
+                            keys: move single,
+                            key_span: ks,
+                            value_span: vsp,
+                            value: .Scalar(vsp),
+                            inline_comment: .None,
+                            eol_span,
+                        }))
+                        continue
+                    }
+                }
+                at = vi
+                key_span = ks
+                single
+            } else {
+                cst_parse_dotted_key_eq(mut at, bytes, src, need_names, spec, mut key_span)
+            }
+        } else {
+            cst_parse_dotted_key_eq(mut at, bytes, src, need_names, spec, mut key_span)
+        }
+        let vspan = Span { start: at, end: at }
+        let val: CstValue = cst_parse_value(mut at, bytes, src, need_names, has_cr, spec, mut vspan)
+        cst_skip_ws(mut at, bytes)
+        let icomment: Option<Span> = if at < n && bytes[at] == '#' {
+            .Some(cst_skip_comment(mut at, bytes, has_cr))
+        } else {
+            .None
+        }
+        let eol_span: Span = cst_skip_eol(mut at, bytes, has_cr)
+        sections[cur].items.push(.Entry(CstEntry {
+            line_span: Span { start: line_start, end: at },
+            indent_span,
+            keys: move keys,
+            key_span,
+            value_span: vspan,
+            value: move val,
+            inline_comment: icomment,
+            eol_span,
+        }))
+    }
+    sections[cur].end_offset = n
+    let (aot_counts, aot_slots): (Vec<AotCount>, buf<u64>) = if need_names {
+        resolve_section_addrs(mut sections)
+    } else {
+        ([], std.buf.new<u64>())
+    }
+    CstDoc { crlf, sections, aot_counts, aot_slots }
+}
+// ── Shared TOML key & basic string formatting helpers ───────────────────────────────────────
+
+/// Append `text` encoded as a TOML basic string (valid in both TOML 1.0 and 1.1).
+pub fn write_toml_basic_str(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    out.push_byte('"')
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let stop: u64 = scan_stop(bytes, i, '"', '\\')
+        if stop >= bytes.len {
+            out.push_bytes(bytes[i..bytes.len])
+            break
+        }
+        if stop > i { out.push_bytes(bytes[i..stop]) }
+        let b: u8 = bytes[stop]
+        match b {
+            8u8 => out.push_str("\\b"),
+            9u8 => out.push_str("\\t"),
+            10u8 => out.push_str("\\n"),
+            12u8 => out.push_str("\\f"),
+            13u8 => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => {
+                out.push_str("\\u00")
+                out.push_byte(std.enc.hex_digit_upper((b >> 4u8).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper(b.to_u64()))
+            },
+        }
+        i = stop + 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Format `text` as a TOML basic string literal (valid in TOML 1.0 and 1.1).
+pub fn format_toml_string(text: str) -> str {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len
+    // When `text` is <= 21 B and contains no TOML-escaped byte (`"`, `\`, `< 0x20`, `0x7f`),
+    // `std.text.fmt_quoted` emits the exact same literal via its inline-SSO stack buffer (0 allocs).
+    if n <= 21u64 && scan_stop(bytes, 0u64, '"', '\\') >= n {
+        return std.text.fmt_quoted(text)
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    write_toml_basic_str(mut out, text)
+    // `text` is valid UTF-8 and `write_toml_basic_str` emits only ASCII quotes/escapes and valid
+    // UTF-8 slices of `text`; `into_str_lossy` transfers ownership without a second allocation.
+    out.into_str_lossy()
+}
+
+/// True if `key` can be written as a bare TOML key (`[A-Za-z0-9_-]+`).
+pub fn is_valid_bare_key(key: str) -> bool {
+    let bytes: [u8] = key
+    bytes.len > 0u64 && scan_bare_end(bytes, 0u64) == bytes.len
+}
+
+/// Append one TOML key segment: bare when valid, basic-quoted otherwise.
+pub fn write_toml_key_seg(mut out: std.bytes.Bytes, key: str) {
+    if is_valid_bare_key(key) {
+        out.push_str(key)
+    } else {
+        write_toml_basic_str(mut out, key)
+    }
+}
+
+/// Append a dotted key `k1.k2...` from decoded segment names.
+pub fn write_toml_key_path(mut out: std.bytes.Bytes, keys: [str]) {
+    for i in 0..keys.len {
+        if i > 0 { out.push_byte('.') }
+        write_toml_key_seg(mut out, keys[i])
+    }
+}

@@ -1,0 +1,373 @@
+/// Bracketed character-class parsing (`SetOp`, nested `[...]`, POSIX/set-operator application,
+/// whitespace/comment skipping, and `pat_class_item`) for `pkg/regex/parse.blood`.
+namespace regex
+
+/// Left-associative binary set operator inside a bracketed character class.
+@derive(Copy)
+priv enum SetOp {
+    None,
+    And,
+    Diff,
+    SymDiff,
+}
+
+priv fn pat_apply_set_op(op: SetOp, acc: Set, move cur: Set) -> Set {
+    match op {
+        SetOp.None => move cur,
+        SetOp.And => pat_intersect(acc, cur),
+        SetOp.Diff => pat_difference(acc, cur),
+        SetOp.SymDiff => pat_sym_difference(acc, cur),
+    }
+}
+
+/// A `[ ... ]` class at the cursor, as the scalars it matches, supporting Rust `regex-syntax`
+/// nested `[...]` and left-associative set operations (`&&`, `--`, `~~`). Under `-P`
+/// (`p.pcre_mode`) PCRE2 semantics win instead: no set operators, no nested classes, and `-` may
+/// be a range endpoint (`[a--b]` is the out-of-order range `a`..`-`).
+priv fn pat_class(mut p: Parser, u: Unicode) -> Set fails { Refused } {
+    pat_class_depth(mut p, u, 0)?
+}
+
+/// Only the runtime dialect ignores unescaped space and comments inside a class.
+/// Const-bounded patterns and PCRE `x` retain literal whitespace between brackets.
+priv fn pat_class_space(mut p: Parser) {
+    if p.budget is .Runtime { pat_token_gap(mut p) }
+}
+
+priv fn pat_class_gap(mut p: Parser) {
+    if !p.pcre_mode { pat_class_space(mut p); return }
+    while p.at + 1 < p.text.len && p.text.byte(p.at) == 92 {
+        let qb: u8 = p.text.byte(p.at + 1)
+        if !p.in_quote && qb == 81 {
+            p.in_quote = true
+            p.at = p.at + 2
+        } else if qb == 69 {
+            p.in_quote = false
+            p.at = p.at + 2
+        } else {
+            break ()
+        }
+    }
+}
+
+/// Minimum pending-range count before a character-class operand compacts into `merged`.
+priv const PAT_ACC_COMPACT_MIN: u64 = 256u64
+
+/// Accumulator for one union operand inside `[...]`. Keeps live storage bounded by the coalesced
+/// canonical range count (plus an amortized pending tail of at most `max(256, merged.len())`)
+/// rather than the raw sum of repeated item ranges.
+priv struct ClassAcc {
+    /// Sorted, disjoint, merged ranges compacted so far.
+    priv merged: buf<Chars>,
+    /// Unsorted small ranges awaiting compaction.
+    priv pending: buf<Chars>,
+    /// Reusable destination buffer for linear merges into `merged`.
+    priv scratch: buf<Chars>,
+    /// Bitmask of Perl shorthands (`w/W/d/D/s/S`) already added to this operand.
+    priv seen: u8 = 0u8,
+}
+
+priv fn pat_acc_new() -> ClassAcc {
+    ClassAcc {
+        merged: std.buf.new<Chars>(),
+        pending: std.buf.new<Chars>(),
+        scratch: std.buf.new<Chars>(),
+    }
+}
+
+priv fn pat_acc_limit(a: ClassAcc) -> u64 {
+    let m: u64 = a.merged.len()
+    if m > PAT_ACC_COMPACT_MIN { m } else { PAT_ACC_COMPACT_MIN }
+}
+
+priv fn pat_acc_merge_sorted(mut a: ClassAcc, rs: [Chars]) {
+    if rs.len == 0u64 || pat_ranges_subset(a.merged.view_of(), rs) { return }
+    let tmp: buf<Chars> = move a.scratch
+    a.scratch = std.buf.new<Chars>()
+    pat_union_into(a.merged.view_of(), rs, mut tmp)
+    a.scratch = move a.merged
+    a.merged = move tmp
+}
+
+priv fn pat_acc_compact(mut a: ClassAcc) {
+    if a.pending.len() == 0u64 { return }
+    let pend: buf<Chars> = move a.pending
+    a.pending = std.buf.new<Chars>()
+    let norm: Set = pat_normalize_owned(move pend)
+    if a.merged.len() == 0u64 {
+        a.merged = move norm.ranges
+    } else {
+        pat_acc_merge_sorted(mut a, norm.ranges.view_of())
+    }
+}
+
+priv fn pat_acc_push_range(mut a: ClassAcc, r: Chars) {
+    let pn: u64 = a.pending.len()
+    if pn > 0u64 {
+        let last: Chars = a.pending.get(pn - 1u64)
+        if r.lo >= last.lo && r.hi <= last.hi { return }
+        if r.lo <= last.hi && r.hi >= last.lo {
+            let lo: u64 = if r.lo < last.lo { r.lo } else { last.lo }
+            let hi: u64 = if r.hi > last.hi { r.hi } else { last.hi }
+            a.pending.set(pn - 1u64, Chars { lo, hi })
+            return
+        }
+    }
+    a.pending.push(r)
+    if a.pending.len() >= pat_acc_limit(a) {
+        pat_acc_compact(mut a)
+    }
+}
+
+priv fn pat_push_set(mut a: ClassAcc, move s: Set) {
+    let sn: u64 = s.ranges.len()
+    if sn == 0u64 { return }
+    if sn == 1u64 {
+        pat_acc_push_range(mut a, s.ranges.get(0u64))
+        return
+    }
+    let limit: u64 = pat_acc_limit(a)
+    if a.merged.len() == 0u64 && sn >= PAT_ACC_COMPACT_MIN {
+        a.merged = move s.ranges
+        return
+    }
+    if sn >= limit {
+        pat_acc_merge_sorted(mut a, s.ranges.view_of())
+        return
+    }
+    if a.pending.len() + sn >= limit {
+        if a.merged.len() > 0u64 && pat_ranges_subset(a.merged.view_of(), s.ranges.view_of()) {
+            return
+        }
+        pat_acc_compact(mut a)
+        if a.merged.len() == 0u64 {
+            a.merged = move s.ranges
+            return
+        }
+        if sn >= pat_acc_limit(a) {
+            pat_acc_merge_sorted(mut a, s.ranges.view_of())
+            return
+        }
+    }
+    for i in 0..sn { a.pending.push(s.ranges.get(i)) }
+}
+
+priv fn pat_acc_finish(move a: ClassAcc) -> Set {
+    if a.merged.len() == 0u64 {
+        return pat_normalize_owned(move a.pending)
+    }
+    if a.pending.len() > 0u64 {
+        let acc: ClassAcc = move a
+        pat_acc_compact(mut acc)
+        return Set { ranges: move acc.merged }
+    }
+    Set { ranges: move a.merged }
+}
+
+/// Bit assigned to a context-free Perl shorthand escape inside a single class union operand.
+priv fn pat_class_shorthand_bit(b: u8) -> u8 {
+    match b {
+        119u8 => 1u8, // \w
+        87u8 => 2u8,  // \W
+        100u8 => 4u8, // \d
+        68u8 => 8u8,  // \D
+        115u8 => 16u8, // \s
+        83u8 => 32u8, // \S
+        _ => 0u8,
+    }
+}
+
+priv fn pat_class_depth(mut p: Parser, u: Unicode, depth: u64) -> Set fails { Refused } {
+    if depth >= PAT_DEPTH {
+        fail Refused { from: p.at, to: p.at + 1, why: "character classes nest too deep" }
+    }
+    let open: u64 = p.at
+    p.at = p.at + 1
+    pat_class_space(mut p)
+    let negated: bool = pat_peek(mut p) == 94
+    if negated { p.at += 1; pat_class_space(mut p) }
+    let prev_neg: bool = p.in_neg_class
+    let prev_nl: Option<u64> = p.literal_newline_at
+    let prev_cr: Option<u64> = p.literal_cr_at
+    let prev_nul: Option<u64> = p.literal_nul_at
+    p.in_neg_class = prev_neg || negated
+    let acc: Set = pat_none()
+    let op: SetOp = SetOp.None
+    let cur: ClassAcc = pat_acc_new()
+    let first_item: bool = true
+    // Rust `regex` reads a leading `-` run as literals before any set operator (`[--a]`, `[---]`);
+    // PCRE2 makes `[--a]` the range `-`..`a`, so its first `-` reaches the item/range path instead.
+    while !p.pcre_mode && !p.in_quote && pat_peek(mut p) == 45 {
+        p.at = p.at + 1
+        pat_class_space(mut p)
+        pat_acc_push_range(mut cur, Chars { lo: 45, hi: 46 })
+        first_item = false
+    }
+    loop {
+        pat_class_gap(mut p)
+        let b: u8 = pat_peek(mut p)
+        if !p.in_quote && b == 93 && !first_item { break () }
+        if b == PAT_END {
+            p.in_quote = false
+            p.in_neg_class = prev_neg
+            fail Refused { from: open, to: p.at, why: "an unclosed character class" }
+        }
+        // PCRE2 has no set operators: `[a&&b]` is `a`, `&`, `&`, `b`, not an intersection.
+        if !p.pcre_mode && !p.in_quote && (b == 38 || b == 45 || b == 126) && p.at + 1 < p.text.len && p.text.byte(p.at + 1) == b {
+            acc = pat_apply_set_op(op, acc, pat_acc_finish(move cur))
+            cur = pat_acc_new()
+            op = if b == 38 { SetOp.And } else if b == 45 { SetOp.Diff } else { SetOp.SymDiff }
+            p.at = p.at + 2
+            first_item = false
+            continue
+        }
+        // Skip a repeated Perl shorthand within the same union operand without re-cloning its
+        // cached UCD range table; fall through before `-` in default mode so `[\w\w-a]` still refuses.
+        let esc_bit: u8 = if !p.in_quote && b == 92 && p.at + 1 < p.text.len {
+            pat_class_shorthand_bit(p.text.byte(p.at + 1))
+        } else {
+            0u8
+        }
+        if esc_bit != 0u8 && (cur.seen & esc_bit) != 0u8 {
+            let saved: u64 = p.at
+            let saved_quote: bool = p.in_quote
+            p.at = p.at + 2
+            pat_class_gap(mut p)
+            if p.pcre_mode || pat_peek(mut p) != '-' {
+                first_item = false
+                continue
+            }
+            p.at = saved
+            p.in_quote = saved_quote
+        }
+        let first: ClassItem = pat_class_item(mut p, u, depth)?
+        first_item = false
+        pat_class_gap(mut p)
+        let dash: u64 = p.at
+        // A class escape can be a union member or a set operand, never a range
+        // endpoint. Nested brackets and POSIX classes already form their own terms.
+        if !p.in_quote && (first.is_scalar || (!p.pcre_mode && b == '\\')) && pat_peek(mut p) == '-' && p.at + 1 < p.text.len() {
+            p.at += 1
+            pat_class_space(mut p)
+            let after_dash = pat_peek(mut p)
+            let endpoint = p.at
+            p.at = dash
+            // PCRE2 accepts `-` as a range endpoint, so `[a--b]` is the out-of-order range `a`..`-`.
+            if after_dash != PAT_END && after_dash != ']' && (p.pcre_mode || after_dash != '-') {
+                if !first.is_scalar {
+                    fail Refused { from: dash, to: dash + 1, why: "a class range needs one scalar on each side, in order" }
+                }
+                p.at = endpoint
+                pat_class_gap(mut p)
+                if p.at == p.text.len() {
+                    fail Refused { from: open, to: p.at, why: "an unclosed character class" }
+                }
+                if !p.in_quote && pat_peek(mut p) == 93 {
+                    pat_push_set(mut cur, pat_folded(mut p, first.set, u)?)
+                    pat_acc_push_range(mut cur, Chars { lo: 45, hi: 46 })
+                    continue
+                }
+                let second: ClassItem = pat_class_item(mut p, u, depth)?
+                if !p.in_neg_class && second.is_scalar && p.literal_cr_at is .None {
+                    let lo_sc: u64 = first.set.ranges.get(0).lo
+                    let hi_sc: u64 = second.set.ranges.get(0).lo
+                    if lo_sc <= 13 && 13 <= hi_sc { p.literal_cr_at = Option.Some(dash) }
+                }
+                if pat_runtime_bytes(p) {
+                    let b1_opt: Option<u8> = if first.is_scalar { pat_raw_code_to_byte(first.set.ranges.get(0).lo) } else { Option.None }
+                    let b2_opt: Option<u8> = if second.is_scalar { pat_raw_code_to_byte(second.set.ranges.get(0).lo) } else { Option.None }
+                    match (b1_opt, b2_opt) {
+                        (.Some(b1), .Some(b2)) => {
+                            if b2 < b1 {
+                                p.in_quote = false
+                                p.in_neg_class = prev_neg
+                                fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                            }
+                            let range_set: Set = pat_byte_range(b1, b2)
+                            pat_push_set(mut cur, pat_folded(mut p, range_set, u)?)
+                            continue
+                        },
+                        _ => {
+                            p.in_quote = false
+                            p.in_neg_class = prev_neg
+                            fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                        },
+                    }
+                }
+                if !second.is_scalar || second.set.ranges.get(0).lo < first.set.ranges.get(0).lo {
+                    p.in_quote = false
+                    p.in_neg_class = prev_neg
+                    fail Refused { from: dash, to: p.at, why: "a class range needs one scalar on each side, in order" }
+                }
+                let range_set: Set = pat_single(first.set.ranges.get(0).lo, second.set.ranges.get(0).lo + 1)
+                pat_push_set(mut cur, pat_folded(mut p, range_set, u)?)
+                continue
+            }
+        }
+        if first.is_scalar {
+            pat_push_set(mut cur, pat_folded(mut p, first.set, u)?)
+        } else {
+            if esc_bit != 0u8 { cur.seen = cur.seen | esc_bit }
+            pat_push_set(mut cur, move first.set)
+        }
+        continue
+    }
+    p.in_neg_class = prev_neg
+    p.at = p.at + 1
+    let res: Set = pat_apply_set_op(op, acc, pat_acc_finish(move cur))
+    let final_set: Set = if negated {
+        if pat_runtime_bytes(p) { pat_byte_complement(res) } else { pat_complement(res) }
+    } else {
+        res
+    }
+    if !pat_holds(final_set, 10) { p.literal_newline_at = prev_nl }
+    if !pat_holds(final_set, 13) { p.literal_cr_at = prev_cr }
+    // A class of NUL alone is a literal NUL (rg refuses it under `--null-data`); NUL beside any
+    // other scalar simply loses NUL, so `[a\x00]` and `[\x00-\x01]` stay accepted.
+    let only_nul: bool = final_set.ranges.len() == 1 && final_set.ranges.get(0).lo == 0 && final_set.ranges.get(0).hi == 1
+    if !only_nul { p.literal_nul_at = prev_nul }
+    final_set
+}
+
+/// One item of a class: a POSIX bracket class, a nested `[...]` class, an escape, or one scalar.
+/// PCRE2 has no nested classes, so there an unclaimed `[` is just the scalar `[`.
+/// Inner POSIX, nested `[...]`, and `\p`/`\P` classes fold before any inner negation so `pat_class`
+/// never folds across an already-complemented item (which made `(?i)[[:^lower:]]` match all).
+priv fn pat_class_item(mut p: Parser, u: Unicode, depth: u64) -> ClassItem fails { Refused } {
+    if !p.in_quote && pat_peek(mut p) == 91 {
+        if pat_try_posix(mut p, u)? is .Some(value) {
+            return ClassItem { set: value, is_scalar: false }
+        }
+        if p.pcre_mode {
+            // PCRE2 has no nested classes: an unclaimed `[` inside `[...]` is a literal `[`.
+            let at: u64 = p.at
+            p.at = p.at + 1
+            pat_note_scalar(mut p, 91)
+            if !p.in_neg_class { pat_note_nl(mut p, at, 91); pat_note_cr(mut p, at, 91) }
+            return ClassItem { set: pat_one(91), is_scalar: true }
+        }
+        let nested: Set = pat_class_depth(mut p, u, depth + 1)?
+        return ClassItem { set: nested, is_scalar: false }
+    }
+    if !p.in_quote && pat_peek(mut p) == 92 {
+        let esc_from: u64 = p.at
+        let item: ClassItem = pat_escape(mut p, u, false)?
+        if pat_runtime_bytes(p) && item.is_scalar {
+            let c0: u64 = item.set.ranges.get(0).lo
+            if c0 >= 128 && c0 < PAT_RAW_BASE {
+                fail Refused { from: esc_from, to: p.at, why: "Unicode scalar is not allowed in byte class under `(?-u)`" }
+            }
+        }
+        item
+    } else {
+        let at: u64 = p.at
+        let c: u64 = p.text.scalar_at(p.at).to_u64()
+        p.at = p.at + std.text.scalar_len(p.text.byte(p.at))
+        if pat_runtime_bytes(p) && c >= 128 {
+            fail Refused { from: at, to: p.at, why: "Unicode scalar is not allowed in byte class under `(?-u)`" }
+        }
+        pat_note_scalar(mut p, c)
+        if !p.in_neg_class { pat_note_nl(mut p, at, c); pat_note_cr(mut p, at, c); pat_note_nul(mut p, at, c) }
+        ClassItem { set: pat_one(c), is_scalar: true }
+    }
+}

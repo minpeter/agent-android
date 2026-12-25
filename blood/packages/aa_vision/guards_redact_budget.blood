@@ -1,0 +1,339 @@
+/// Visual guards (blank frame & top banner detection), opaque PII region redaction,
+/// and image byte/dimension budget enforcement.
+namespace aa_vision;
+
+pub const BLANK_GRID: u32 = 32
+pub const BLANK_LUMA_THRESHOLD: u32 = 8
+pub const BLANK_MIN_PERCENT: u32 = 98
+
+priv const PRIVACY_FILL_R: u8 = 20u8
+priv const PRIVACY_FILL_G: u8 = 24u8
+priv const PRIVACY_FILL_B: u8 = 34u8
+priv const PRIVACY_BORDER_R: u8 = 58u8
+priv const PRIVACY_BORDER_G: u8 = 92u8
+priv const PRIVACY_BORDER_B: u8 = 255u8
+
+/// Fast blank / black-frame detector for tightly packed RGB24 buffers (zero PNG decode).
+/// Samples a `32 x 32` grid with Rec.601 luma `< 8` threshold at `>= 98%` coverage.
+pub fn is_blank_rgb24(rgb: [u8], w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 {
+        return false
+    }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let expected = wu * hu * 3
+    if rgb.len() < expected {
+        return false
+    }
+    let stride = wu * 3
+    let blank: u64 = 0
+    let grid = BLANK_GRID.to_u64()
+    for gy in 0u64..grid {
+        let y_raw = (gy * 2 + 1) * hu / (grid * 2)
+        let y = if y_raw >= hu { hu - 1 } else { y_raw }
+        let row = y * stride
+        for gx in 0u64..grid {
+            let x_raw = (gx * 2 + 1) * wu / (grid * 2)
+            let x = if x_raw >= wu { wu - 1 } else { x_raw }
+            let idx = row + x * 3
+            let luma = (299u32 * rgb[idx].to_u32()
+                + 587u32 * rgb[idx + 1].to_u32()
+                + 114u32 * rgb[idx + 2].to_u32()) / 1000u32
+            if luma < BLANK_LUMA_THRESHOLD {
+                blank += 1
+            }
+        }
+    }
+    blank * 100 >= BLANK_MIN_PERCENT.to_u64() * grid * grid
+}
+
+/// Blank screenshot detector (`FLAG_SECURE` black frames, transparent frames, or solid flat frames).
+/// Decodes PNG via `image.decode` and samples a `32 x 32` grid checking dark/transparent ratio
+/// and luma/color variance.
+pub fn is_blank_screenshot(png_bytes: [u8]) -> bool fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "is_blank_screenshot decode")
+    }
+    if img.w == 0 || img.h == 0 {
+        return true
+    }
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    let grid = BLANK_GRID.to_u64()
+    let blank_dark: u64 = 0
+    let min_luma: u32 = 255
+    let max_luma: u32 = 0
+    let min_r: u8 = 255
+    let max_r: u8 = 0
+    let min_g: u8 = 255
+    let max_g: u8 = 0
+    let min_b: u8 = 255
+    let max_b: u8 = 0
+
+    for gy in 0u64..grid {
+        let y_raw = (gy * 2 + 1) * hu / (grid * 2)
+        let y = if y_raw >= hu { hu - 1 } else { y_raw }
+        for gx in 0u64..grid {
+            let x_raw = (gx * 2 + 1) * wu / (grid * 2)
+            let x = if x_raw >= wu { wu - 1 } else { x_raw }
+            let idx = (y * wu + x) * 4
+            let r = img.pixels[idx]
+            let g = img.pixels[idx + 1]
+            let b = img.pixels[idx + 2]
+            let a = img.pixels[idx + 3]
+            let luma = (299u32 * r.to_u32() + 587u32 * g.to_u32() + 114u32 * b.to_u32()) / 1000u32
+            if a == 0u8 || luma < BLANK_LUMA_THRESHOLD {
+                blank_dark += 1
+            }
+            if luma < min_luma { min_luma = luma }
+            if luma > max_luma { max_luma = luma }
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            if g < min_g { min_g = g }
+            if g > max_g { max_g = g }
+            if b < min_b { min_b = b }
+            if b > max_b { max_b = b }
+        }
+    }
+    if blank_dark * 100 >= BLANK_MIN_PERCENT.to_u64() * grid * grid {
+        return true
+    }
+    // Completely solid/flat frame (zero meaningful variance across entire screen)
+    (max_luma - min_luma) <= 1u32
+        && (max_r - min_r) <= 1u8
+        && (max_g - min_g) <= 1u8
+        && (max_b - min_b) <= 1u8
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { b - a }
+}
+
+/// Detect a high-contrast floating banner card near the top notification band (`y in 4.5%..16%`).
+pub fn visual_top_banner_hint(png_bytes: [u8]) -> bool fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "visual_top_banner_hint decode")
+    }
+    if img.w < 100 || img.h < 200 {
+        return false
+    }
+    let wu = img.w.to_u64()
+    let y_start = (img.h.to_f64() * 0.045).to_u64()
+    let y_end = (img.h.to_f64() * 0.16).to_u64()
+    let x_margin = (img.w.to_f64() * 0.08).to_u64()
+    let strong_edges: u64 = 0
+    let samples: u64 = 0
+    let y = y_start
+    while y < y_end {
+        let idx_in = (y * wu + x_margin) * 4
+        let idx_out = (y * wu + 2u64) * 4
+        let dr = abs_diff_u8(img.pixels[idx_in], img.pixels[idx_out])
+        let dg = abs_diff_u8(img.pixels[idx_in + 1], img.pixels[idx_out + 1])
+        let db = abs_diff_u8(img.pixels[idx_in + 2], img.pixels[idx_out + 2])
+        let d = std.num.max<u8>(dr, std.num.max<u8>(dg, db))
+        if d > 45u8 {
+            strong_edges += 1
+        }
+        samples += 1
+        y += 4
+    }
+    samples > 0 && (strong_edges.to_f64() / samples.to_f64()) > 0.72
+}
+
+/// Mask all `boxes` on `png_bytes` with solid opaque privacy boxes (plus 4px safety padding)
+/// and Cobalt borders, then re-encode as PNG via `image.png_encode`.
+pub fn mask_png_regions(png_bytes: [u8], boxes: [BBox]) -> Vec<u8> fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if boxes.len() == 0 {
+        let copy: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        for b in png_bytes { copy.push(b) }
+        return copy
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "mask_png_regions decode")
+    }
+    let wi = img.w.to_i64()
+    let hi = img.h.to_i64()
+    let wu = img.w.to_u64()
+    let pad: i64 = 4
+
+    for r in boxes {
+        if r.width <= 0 || r.height <= 0 {
+            continue
+        }
+        let x1 = std.num.clamp<i64>(r.x - pad, 0i64, wi)
+        let y1 = std.num.clamp<i64>(r.y - pad, 0i64, hi)
+        let x2 = std.num.clamp<i64>(r.x + r.width + pad, 0i64, wi)
+        let y2 = std.num.clamp<i64>(r.y + r.height + pad, 0i64, hi)
+        if x2 <= x1 || y2 <= y1 {
+            continue
+        }
+        let y = y1
+        while y < y2 {
+            let x = x1
+            while x < x2 {
+                let is_border = x == x1 || x + 1 == x2 || y == y1 || y + 1 == y2
+                let idx = (y.to_u64() * wu + x.to_u64()) * 4
+                if is_border {
+                    img.pixels[idx] = PRIVACY_BORDER_R
+                    img.pixels[idx + 1] = PRIVACY_BORDER_G
+                    img.pixels[idx + 2] = PRIVACY_BORDER_B
+                    img.pixels[idx + 3] = 255u8
+                } else {
+                    img.pixels[idx] = PRIVACY_FILL_R
+                    img.pixels[idx + 1] = PRIVACY_FILL_G
+                    img.pixels[idx + 2] = PRIVACY_FILL_B
+                    img.pixels[idx + 3] = 255u8
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    try { image.png_encode(img)? } catch {
+        err => fail map_image_error(err, "mask_png_regions encode")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ImageBudgetConfig {
+    max_bytes: u64 = 1_400_000,
+    max_dim: u32 = 1280,
+    prefer_jpeg: bool = true,
+    jpeg_quality: u8 = 82,
+}
+
+@derive(Show)
+pub struct BudgetedImage {
+    bytes: Vec<u8>,
+    format: str,
+    width: u32,
+    height: u32,
+    base64_size: u64,
+    downscaled: bool,
+}
+
+/// Base64 encoded length (with standard padding) for `raw_len` bytes.
+pub fn base64_len(raw_len: u64) -> u64 {
+    let full = raw_len / 3
+    let rem = raw_len % 3
+    full * 4 + (if rem == 0 { 0u64 } else { 4u64 })
+}
+
+priv fn scaled_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let longest = std.num.max<u32>(w, h)
+    let limit = if max_dim == 0 { longest } else { max_dim }
+    if longest <= limit {
+        return (w, h)
+    }
+    let scale = limit.to_f64() / longest.to_f64()
+    let nw = (w.to_f64() * scale).round().to_u32()
+    let nh = (h.to_f64() * scale).round().to_u32()
+    (if nw < 1 { 1u32 } else { nw }, if nh < 1 { 1u32 } else { nh })
+}
+
+/// Downscale via `image.resample` and encode JPEG/PNG until the result fits within `cfg.max_bytes`
+/// and `cfg.max_dim`.
+pub fn enforce_image_budget(png_bytes: [u8], cfg: ImageBudgetConfig) -> BudgetedImage fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    if cfg.max_bytes == 0 {
+        fail VisionError.InvalidInput { msg: "max_bytes must be positive" }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "enforce_image_budget decode")
+    }
+    if img.w == 0 || img.h == 0 {
+        fail VisionError.InvalidInput { msg: "zero image dimensions" }
+    }
+
+    let longest = std.num.max<u32>(img.w, img.h)
+    let dims_ok = cfg.max_dim == 0 || longest <= cfg.max_dim
+
+    // If original PNG already fits budget and dimensions (and caller doesn't force JPEG), return untouched.
+    if dims_ok && png_bytes.len() <= cfg.max_bytes && !cfg.prefer_jpeg {
+        let out: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        for b in png_bytes { out.push(b) }
+        return BudgetedImage {
+            base64_size: base64_len(out.len()),
+            bytes: move out,
+            format: "png",
+            width: img.w,
+            height: img.h,
+            downscaled: false,
+        }
+    }
+
+    let target_dim = if cfg.max_dim > 0 && cfg.max_dim < longest { cfg.max_dim } else { longest }
+    let quality = if cfg.jpeg_quality == 0 { 82u8 } else { std.num.clamp<u8>(cfg.jpeg_quality, 1u8, 100u8) }
+
+    // If original PNG fits budget and dims even when prefer_jpeg is true, check if JPEG is smaller or return PNG if JPEG isn't needed.
+    let attempt: u32 = 0
+    while attempt < 24 {
+        let (nw, nh) = scaled_dims(img.w, img.h, target_dim)
+        let scaled = if nw == img.w && nh == img.h {
+            image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+        } else {
+            try { image.resample(img, nw, nh, .Bilinear)? } catch {
+                err => fail map_image_error(err, "enforce_image_budget resample")
+            }
+        }
+        let downscaled = nw < img.w || nh < img.h
+
+        if cfg.prefer_jpeg {
+            let encoded = try { image.jpeg_encode(scaled, quality.to_u32())? } catch {
+                err => fail map_image_error(err, "enforce_image_budget jpeg_encode")
+            }
+            if encoded.len() <= cfg.max_bytes {
+                return BudgetedImage {
+                    base64_size: base64_len(encoded.len()),
+                    bytes: move encoded,
+                    format: "jpeg",
+                    width: nw,
+                    height: nh,
+                    downscaled,
+                }
+            }
+        } else {
+            let encoded = try { image.png_encode(scaled)? } catch {
+                err => fail map_image_error(err, "enforce_image_budget png_encode")
+            }
+            if encoded.len() <= cfg.max_bytes {
+                return BudgetedImage {
+                    base64_size: base64_len(encoded.len()),
+                    bytes: move encoded,
+                    format: "png",
+                    width: nw,
+                    height: nh,
+                    downscaled,
+                }
+            }
+        }
+
+        if target_dim <= 1 && (!cfg.prefer_jpeg || quality <= 30u8) {
+            break
+        }
+        if cfg.prefer_jpeg && quality > 30u8 {
+            quality = if quality > 45u8 { quality - 15u8 } else { 30u8 }
+        }
+        if target_dim > 1 {
+            let next_dim = (target_dim.to_u64() * 3 / 4).to_u32()
+            target_dim = if next_dim >= target_dim { target_dim - 1 } else if next_dim < 1 { 1u32 } else { next_dim }
+        }
+        attempt += 1
+    }
+
+    fail VisionError.BudgetExceeded {
+        msg: "unable to fit image within ${cfg.max_bytes} bytes"
+    }
+}

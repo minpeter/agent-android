@@ -1,0 +1,624 @@
+/// Search drivers (UTF-8 start stepping, scratch-free linear fast path, slot reset, and
+/// literal-anchored or backtracking start-offset loops) for `pkg/regex/pcre.blood`.
+namespace regex
+
+/// An explicit byte probe can find an empty match inside a scalar (rg -P).
+/// Align consuming starts and inferred lookbehind floors, never the offset tested by \G.
+@inline
+priv fn pcre_first_pos(m: PcreMatcher, hay: [u8], from: u64) -> u64 {
+    let pos = if from < m.plan.min_behind_bytes { m.plan.min_behind_bytes } else { from }
+    if !m.unicode || pos >= hay.len { return pos }
+    if pos == from && m.plan.min_match_bytes == 0 { return from }
+    align_utf8_ceil(hay, pos)
+}
+
+@inline
+priv fn pcre_step(m: PcreMatcher, hay: [u8], pos: u64) -> u64 {
+    if !m.unicode || hay[pos] < 128 { return pos + 1 }
+    let w = match_utf8(hay, pos)
+    pos + (if w > 0 { w } else { 1 })
+}
+
+/// Result of a scratch-free straight-line search.
+@derive(Copy)
+priv enum LinearSearch {
+    Hit { span: Span },
+    Miss,
+    OverBudget,
+}
+
+/// The candidate starts a literal hit at `k` opens: the maximal `X+` run ending at the literal,
+/// or the `X` run before an optional `Y*` gap. Windows of different literal hits never overlap
+/// (the literal's first byte is ASCII and outside both `X` and `Y`), so no start is tried twice
+/// and no watermark is needed.
+priv fn pcre_anchor_window(m: PcreMatcher, hay: [u8], k: u64, start_floor: u64) -> Option<Span> {
+    if k == 0 { return Option.None }
+    let x_set: PcreSet = m.sets[m.plan.anchor.x_set.to_u64()]
+    let w_lo: u64 = 0
+    let w_hi: u64 = 0
+    if pcre_set_prev_unit(x_set, hay, k) > 0 {
+        w_lo = pcre_run_start(x_set, hay, k)
+        w_hi = k
+    } else if m.plan.anchor.has_gap {
+        let y_set: PcreSet = m.sets[m.plan.anchor.gap_set.to_u64()]
+        if pcre_set_prev_unit(y_set, hay, k) == 0 { return Option.None }
+        let g: u64 = pcre_gap_start(y_set, hay, k, std.u64.MAX)
+        if g == 0 || pcre_set_prev_unit(x_set, hay, g) == 0 { return Option.None }
+        w_lo = pcre_run_start(x_set, hay, g)
+        w_hi = g
+    } else {
+        return Option.None
+    }
+    let lo: u64 = std.num.max(w_lo, start_floor)
+    if lo >= w_hi { return Option.None }
+    Option.Some(Span { lo, hi: w_hi })
+}
+
+/// The run-end skip: a start that failed inside a maximal `X+` run can only retry shorter runs
+/// ending inside that same run, so when the run's end is followed by no byte the required atom
+/// can start with, every later start inside the run fails the same way and the whole run is
+/// skipped. `Some(e)` with `e == hay.len` means the run reaches EOF, where the atom that needs a
+/// byte after it cannot match at all.
+///
+/// When the run end *does* hold a byte the required atom can start with, the run gives no skip,
+/// and `skip_checked` records that end: `pcre_run_end` answers the same `e` for every start inside
+/// one run, so a start below the watermark is already known to offer no skip and never rescans the
+/// run. That keeps the whole search at `O(hay.len)` for shapes like `[aA]{2}[cd][yz]`, whose
+/// `follow_mask` (`[cd]`) admits the byte after a megabyte-long run.
+priv fn pcre_run_skip(m: PcreMatcher, hay: [u8], pos: u64, mut skip_checked: u64) -> Option<u64> {
+    if !m.plan.anchor.ok || !m.plan.anchor.run_skip_ok { return Option.None }
+    if pos < skip_checked { return Option.None }
+    let xs: PcreSet = m.sets[m.plan.anchor.x_set.to_u64()]
+    if pcre_set_unit(xs, hay, pos) == 0 { return Option.None }
+    let e: u64 = pcre_run_end(xs, hay, pos)
+    if e < hay.len && m.plan.anchor.follow_mask.allows(hay[e]) {
+        skip_checked = e
+        return Option.None
+    }
+    Option.Some(e)
+}
+
+/// Stateless straight-line `O(n)` execution for `m.is_linear == true`. `work` is the search's
+/// running count of executed instructions and scanned units and `limit` its ceiling: one start
+/// offset costs `O(n)` here, so only that register budget stops the `O(n²)` sum over every start
+/// offset (`\w+!$` over a long run, or `a++b++c` where every `b` lands inside `follow_mask`).
+priv fn pcre_run_linear(
+    ops: [PcreOp],
+    sets: [PcreSet],
+    lits: [u8],
+    hay: [u8],
+    entry_pc: u32,
+    start_pos: u64,
+    search_start: u64,
+    mut work: u64,
+    limit: u64,
+) -> ScanStep {
+    let pc: u64 = entry_pc.to_u64()
+    let pos: u64 = start_pos
+    loop {
+        work += 1
+        if work >= limit { return .OverBudget }
+        match ops[pc] {
+            .Byte { b } => {
+                if pos >= hay.len || hay[pos] != b { return .Miss }
+                pos += 1
+                pc += 1
+            },
+            .Bytes { off, len } => {
+                let o: u64 = off.to_u64()
+                let l: u64 = len.to_u64()
+                if !pcre_exact_holds(hay, pos, lits[o..o + l]) { return .Miss }
+                pos += l
+                pc += 1
+            },
+            .Char { ch } => {
+                let (sc_val, w): (u64, u64) = pcre_decode_utf8(hay, pos)
+                if w == 0 || sc_val != ch.to_u64() { return .Miss }
+                pos += w
+                pc += 1
+            },
+            .Set { id } => {
+                let w: u64 = pcre_set_unit(sets[id.to_u64()], hay, pos)
+                if w == 0 { return .Miss }
+                pos += w
+                pc += 1
+            },
+            .RepSet { set_id, min, max, .. } => {
+                let set: PcreSet = sets[set_id.to_u64()]
+                let min_u: u64 = min.to_u64()
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() }
+                let matched: u64 = 0
+                while matched < max_u && pos < hay.len {
+                    let w: u64 = pcre_set_unit(set, hay, pos)
+                    if w == 0 { break }
+                    pos += w
+                    matched += 1
+                }
+                work += matched
+                if work >= limit { return .OverBudget }
+                if matched < min_u { return .Miss }
+                pc += 1
+            },
+            .RepBytes { off, len, min, max, .. } => {
+                let o: u64 = off.to_u64()
+                let l: u64 = len.to_u64()
+                let pat_sl: [u8] = lits[o..o + l]
+                let min_u: u64 = min.to_u64()
+                let max_u: u64 = if max == std.u32.MAX { std.u64.MAX } else { max.to_u64() }
+                let matched: u64 = 0
+                while matched < max_u && pcre_exact_holds(hay, pos, pat_sl) {
+                    pos += l
+                    matched += 1
+                }
+                work += matched
+                if work >= limit { return .OverBudget }
+                if matched < min_u { return .Miss }
+                pc += 1
+            },
+            .Anchor { kind } => {
+                if !pcre_check_anchor(kind, hay, pos, search_start) { return .Miss }
+                pc += 1
+            },
+            .WordBound { set_id, negate } => {
+                if !pcre_check_word_bound(sets[set_id.to_u64()], negate, hay, pos) { return .Miss }
+                pc += 1
+            },
+            .LookAheadLit { off, len, positive } => {
+                let o: u64 = off.to_u64()
+                let l: u64 = len.to_u64()
+                if pcre_exact_holds(hay, pos, lits[o..o + l]) != positive { return .Miss }
+                pc += 1
+            },
+            .LookBehindLit { off, len, positive } => {
+                let o: u64 = off.to_u64()
+                let l: u64 = len.to_u64()
+                let hit: bool = pos >= l && pcre_exact_holds(hay, pos - l, lits[o..o + l])
+                if hit != positive { return .Miss }
+                pc += 1
+            },
+            .LookAheadSet { set_id, positive } => {
+                let hit: bool = pcre_set_unit(sets[set_id.to_u64()], hay, pos) > 0
+                if hit != positive { return .Miss }
+                pc += 1
+            },
+            .LookBehindSet { set_id, positive } => {
+                let hit: bool = pcre_set_prev_unit(sets[set_id.to_u64()], hay, pos) > 0
+                if hit != positive { return .Miss }
+                pc += 1
+            },
+            .Match => return .Hit { end: pos },
+            // `\X` makes `m.is_linear` false, so this straight-line VM never sees one; every other
+            // instruction (splits, saves, backreferences, sub-programs) belongs to the budgeted VM.
+            _ => return .Miss,
+        }
+    }
+}
+
+/// Scratch-free search for `m.is_linear == true`: the leftmost-first span, a clean miss, or
+/// `OverBudget` once the register work counter spends the search-wide instruction ceiling.
+///
+/// Three things keep the `O(n)` cost of one start offset from summing into `O(n²)`: a literal
+/// anchor dispatches to `pcre_search_linear_anchor` so only the windows before literal hits are
+/// tried, `pcre_run_skip` jumps a failed maximal `X+` run that cannot be followed by the next
+/// atom, and the register work ceiling still bounds whatever remains quadratic (`\w+!$` over a long
+/// run, or `a++b++c` where every `b` lands inside `follow_mask`). Skipping a run whose end *does*
+/// admit the next atom would need proof that no capture or lookbehind can depend on where inside
+/// the run the match started, so that stays a budget problem and never a guess.
+priv fn pcre_search_linear(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch {
+    if hay.len < m.plan.min_line_bytes { return .Miss }
+    let pos = pcre_first_pos(m, hay, from)
+    if pos > hay.len { return .Miss }
+    let ops: [PcreOp] = m.ops.view_of()
+    let sets: [PcreSet] = m.sets.view_of()
+    let lits: [u8] = m.lit_pool.view_of()
+    let limit: u64 = pcre_search_insn_ceiling(hay.len, m.ops.len())
+    let work: u64 = 0
+    let skip_checked: u64 = 0
+    if m.anchored {
+        if pos > 0 || hay.len < m.plan.min_match_bytes { return .Miss }
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return .Miss }
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return .Miss }
+        let out: ScanStep = pcre_run_linear(ops, sets, lits, hay, 0u32, 0, from, mut work, limit)
+        if out is .OverBudget { return .OverBudget }
+        if out is .Hit { end } { return .Hit { span: Span { lo: 0, hi: end } } }
+        return .Miss
+    }
+    if m.anchored_search {
+        if pos != from || hay.len - pos < m.plan.min_match_bytes { return .Miss }
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return .Miss }
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return .Miss }
+        let out: ScanStep = pcre_run_linear(ops, sets, lits, hay, 0u32, pos, from, mut work, limit)
+        if out is .OverBudget { return .OverBudget }
+        if out is .Hit { end } { return .Hit { span: Span { lo: pos, hi: end } } }
+        return .Miss
+    }
+    if m.plan.anchor.ok && m.plan.anchor.use_lit {
+        return pcre_search_linear_anchor(m, hay, pos)
+    }
+    let min_m: u64 = m.plan.min_match_bytes
+    let smask: ByteMask = m.plan.start_mask
+    let pm: PcrePosMasks = m.plan.pos_masks
+    let covers: bool = m.lit_covers_masks
+    let skip_pc: u32 = m.lit_skip_pc
+    let skip_b: u64 = m.lit_skip_bytes
+    loop {
+        match m.plan.start_scan {
+            .Lit { lit, behind_shift } => {
+                if pos < behind_shift { pos = behind_shift }
+                if pos > hay.len { return .Miss }
+                let hit: u64 = match pcre_lit_find_budgeted(lit, hay, pos - behind_shift, mut work, limit) {
+                    .Hit { end } => end,
+                    .Miss => return .Miss,
+                    .OverBudget => return .OverBudget,
+                }
+                if hit >= hay.len || hit + behind_shift > hay.len { return .Miss }
+                pos = hit + behind_shift
+            },
+            .Skip { kind } => {
+                let hit: u64 = skip_next(kind, hay, pos)
+                if hit >= hay.len { return .Miss }
+                pos = hit
+            },
+            .WordStart { .. } => {
+                let hit: u64 = pcre_next_word_start(hay, pos)
+                if hit >= hay.len { return .Miss }
+                pos = hit
+            },
+            .None => (),
+        }
+        if hay.len - pos < min_m { return .Miss }
+        let quick_ok: bool = covers
+        if !quick_ok {
+            quick_ok = true
+            if pos < hay.len && !smask.allows(hay[pos]) {
+                quick_ok = false
+            } else if pm.len > 0u8 && !pcre_pos_masks_ok(pm, hay, pos) {
+                quick_ok = false
+            }
+        }
+        if quick_ok {
+            let out: ScanStep = pcre_run_linear(
+                ops, sets, lits, hay, skip_pc, pos + skip_b, from, mut work, limit,
+            )
+            if out is .OverBudget { return .OverBudget }
+            if out is .Hit { end } { return .Hit { span: Span { lo: pos, hi: end } } }
+        }
+        if pos >= hay.len { return .Miss }
+        if pcre_run_skip(m, hay, pos, mut skip_checked) is .Some(skip_to) {
+            if skip_to >= hay.len { return .Miss }
+            pos = skip_to
+            continue
+        }
+        pos = pcre_step(m, hay, pos)
+    }
+}
+
+@inline
+priv fn pcre_charge_work(mut work: u64, limit: u64, cost: u64) -> bool {
+    if work >= limit || cost >= limit - work {
+        work = limit
+        return false
+    }
+    work += cost
+    true
+}
+
+/// Earliest occurrence `>= from` of `lit` in `d`, charging scanned probe bytes and each literal
+/// comparison against `work` / `limit` with zero allocations.
+priv fn pcre_lit_find_budgeted(
+    lit: PcreLitSpec, d: [u8], from: u64, mut work: u64, limit: u64,
+) -> ScanStep {
+    let bv: [u8] = lit.bytes.view_of()
+    let m: u64 = bv.len
+    if m == 0 {
+        if !pcre_charge_work(mut work, limit, 1) { return .OverBudget }
+        return if from <= d.len { .Hit { end: from } } else { .Miss }
+    }
+    if from >= d.len || d.len - from < m { return .Miss }
+    if m == 1 && !lit.any_fold {
+        let hit: u64 = std.bytes.find_byte(d, from, d.len, bv[0])
+        let scanned: u64 = if hit < d.len { hit - from + 1 } else { d.len - from }
+        if !pcre_charge_work(mut work, limit, scanned) { return .OverBudget }
+        return if hit < d.len { .Hit { end: hit } } else { .Miss }
+    }
+    let o1: u64 = if lit.o1 < m { lit.o1 } else { 0 }
+    let o2: u64 = if lit.o2 < m { lit.o2 } else { o1 }
+    let c1: u8 = if lit.o1 < m { lit.c1 } else { bv[0] }
+    let c2: u8 = if lit.o2 < m { lit.c2 } else { c1 }
+    if lit.any_fold {
+        let m1: u8 = if lit.o1 < m { lit.m1 } else if (lit.fmask & 1u64) != 0 { 32u8 } else { 0u8 }
+        let m2: u8 = if lit.o2 < m { lit.m2 } else { m1 }
+        let f1: bool = m1 != 0u8
+        let last: u64 = d.len - m + o1 + 1
+        let scan: u64 = from + o1
+        while scan < last {
+            if work >= limit { return .OverBudget }
+            let rem: u64 = limit - work
+            let probe_last: u64 = if rem < last - scan { scan + rem } else { last }
+            let hit: u64 = pf_scan_byte(d, scan, probe_last, c1, f1)
+            if hit >= probe_last {
+                if probe_last < last {
+                    let _ = pcre_charge_work(mut work, limit, rem)
+                    return .OverBudget
+                }
+                return if pcre_charge_work(mut work, limit, last - scan) { .Miss } else { .OverBudget }
+            }
+            if !pcre_charge_work(mut work, limit, (hit - scan) + m) { return .OverBudget }
+            let cand: u64 = hit - o1
+            if (d[cand + o2] | m2) == c2 && eq_fold_lit(d, cand, bv, lit.fmask) {
+                return .Hit { end: cand }
+            }
+            scan = hit + 1
+        }
+        return .Miss
+    }
+    let starts: u64 = d.len - from - m + 1
+    let a: [u8] = d[from + o1..from + o1 + starts]
+    let at: u64 = 0
+    if starts >= 2048 {
+        let fp: u64 = 0
+        while at < starts {
+            let hit: u64 = pcre_next_byte256(a, at, c1)
+            if hit >= starts {
+                return if pcre_charge_work(mut work, limit, starts - at) { .Miss } else { .OverBudget }
+            }
+            if !pcre_charge_work(mut work, limit, (hit - at) + m) { return .OverBudget }
+            if pcre_exact_holds(d, from + hit, bv) { return .Hit { end: from + hit } }
+            fp += 1
+            at = hit + 1
+            if fp >= 8 && at < fp * 2048 { break }
+        }
+    }
+    if o1 == o2 {
+        while at < starts {
+            let hit: u64 = pcre_next_byte256(a, at, c1)
+            if hit >= starts {
+                return if pcre_charge_work(mut work, limit, starts - at) { .Miss } else { .OverBudget }
+            }
+            if !pcre_charge_work(mut work, limit, (hit - at) + m) { return .OverBudget }
+            if pcre_exact_holds(d, from + hit, bv) { return .Hit { end: from + hit } }
+            at = hit + 1
+        }
+        return .Miss
+    }
+    let b: [u8] = d[from + o2..from + o2 + starts]
+    while at < starts {
+        let hit: u64 = pcre_next_pair128(a, b, at, c1, c2)
+        if hit >= starts {
+            return if pcre_charge_work(mut work, limit, starts - at) { .Miss } else { .OverBudget }
+        }
+        if !pcre_charge_work(mut work, limit, (hit - at) + m) { return .OverBudget }
+        if pcre_exact_holds(d, from + hit, bv) { return .Hit { end: from + hit } }
+        at = hit + 1
+    }
+    .Miss
+}
+
+/// Earliest occurrence `>= from` of `lit` in `hay`, charged against `sc.total_insns` and
+/// `sc.insn_ceiling`. Marks `sc.budget_hit` when the scan exhausts the search-wide ceiling.
+@inline
+priv fn pcre_lit_find_scratch(
+    lit: PcreLitSpec, hay: [u8], from: u64, mut sc: PcreScratch,
+) -> ScanStep {
+    let limit: u64 = sc.insn_ceiling
+    let out: ScanStep = pcre_lit_find_budgeted(lit, hay, from, mut sc.total_insns, limit)
+    if out is .OverBudget { sc.budget_hit = true }
+    out
+}
+
+/// Literal-anchored straight-line search: every match of the anchored pattern holds
+/// `m.plan.anchor.lit` right after a maximal `X+` run (and optional `Y*` gap), so only starts
+/// inside that run before each literal hit are tried.
+priv fn pcre_search_linear_anchor(m: PcreMatcher, hay: [u8], from: u64) -> LinearSearch {
+    let ops: [PcreOp] = m.ops.view_of()
+    let sets: [PcreSet] = m.sets.view_of()
+    let lits: [u8] = m.lit_pool.view_of()
+    let limit: u64 = pcre_search_insn_ceiling(hay.len, m.ops.len())
+    let work: u64 = 0
+    let scan_from: u64 = from
+    while scan_from < hay.len {
+        let k: u64 = match pcre_lit_find_budgeted(m.plan.anchor.lit, hay, scan_from, mut work, limit) {
+            .Hit { end } => end,
+            .Miss => return .Miss,
+            .OverBudget => return .OverBudget,
+        }
+        if pcre_anchor_window(m, hay, k, from) is .Some(win) {
+            let p: u64 = win.lo
+            while p < win.hi {
+                let out: ScanStep = pcre_run_linear(
+                    ops, sets, lits, hay, 0u32, p, from, mut work, limit,
+                )
+                if out is .OverBudget { return .OverBudget }
+                if out is .Hit { end } { return .Hit { span: Span { lo: p, hi: end } } }
+                p = pcre_step(m, hay, p)
+            }
+        }
+        scan_from = k + 1
+    }
+    .Miss
+}
+
+/// Reset capture and loop slots to `.None` after an attempt that wrote without trailing.
+@inline
+priv fn pcre_reset_slots(mut sc: PcreScratch) {
+    let nc: u64 = sc.caps.len()
+    for i in 0..nc { sc.caps[i] = .None; }
+    let no: u64 = sc.open_caps.len()
+    for i in 0..no { sc.open_caps[i] = .None; }
+    let nl: u64 = sc.loops.len()
+    for i in 0..nl { sc.loops[i] = .None; }
+}
+
+/// Literal-anchored start search: every match of the anchored pattern contains the mandatory
+/// literal right after a maximal `X+` run (and optional `Y*`), so only starts inside that run
+/// before each literal hit are tried. This is exact leftmost-first (literal hits are visited in
+/// order and their windows are disjoint) and skips megabytes of runs that are not followed by the
+/// literal, turning the quadratic `(\w+) == \1` line scan linear.
+priv fn pcre_search_anchor(m: PcreMatcher, hay: [u8], at: u64, mut sc: PcreScratch) -> bool {
+    let has_state: bool = m.active_captures > 0 || m.loop_slots > 0
+    let start_floor: u64 = if at > m.plan.min_behind_bytes { at } else { m.plan.min_behind_bytes }
+    let scan_from: u64 = start_floor
+    while scan_from < hay.len {
+        let k: u64 = match pcre_lit_find_scratch(m.plan.anchor.lit, hay, scan_from, mut sc) {
+            .Hit { end } => end,
+            .Miss => return false,
+            .OverBudget => {
+                sc.trail.clear()
+                if has_state { pcre_reset_slots(mut sc); }
+                return false
+            },
+        }
+        if pcre_anchor_window(m, hay, k, start_floor) is .Some(win) {
+            let p: u64 = win.lo
+            while p < win.hi {
+                let out: ExecOutcome = pcre_run_sub_scratch(
+                    m, hay, 0u32, p, p, .None, mut sc, 0,
+                )
+                match out {
+                    .Matched => return true,
+                    .BudgetExceeded => {
+                        sc.trail.clear()
+                        if has_state { pcre_reset_slots(mut sc); }
+                        sc.budget_hit = true
+                        return false
+                    },
+                    .NoMatch => {
+                        sc.trail.clear()
+                        if has_state { pcre_reset_slots(mut sc); }
+                    },
+                }
+                if !pcre_next_attempt(mut sc) { return false }
+                p = pcre_step(m, hay, p)
+            }
+        }
+        scan_from = k + 1
+    }
+    false
+}
+
+/// Search `hay` from `from` for the first match, writing capture offsets into `sc.caps`.
+/// Resets the step and instruction counters per candidate start offset `pos` (matching PCRE2's
+/// per-attempt `match_limit`), folds every finished attempt into the search-wide totals, and sets
+/// `sc.budget_hit = true` whenever one attempt spends `PCRE_STEP_BUDGET` steps,
+/// `PCRE_INSN_BUDGET` instructions or `PCRE_MAX_TRAIL` undo records, or every candidate started
+/// so far together spends the cumulative `PCRE_SEARCH_STEP_BUDGET` ceiling.
+priv fn pcre_search_into_scratch(m: PcreMatcher, hay: [u8], from: u64, mut sc: PcreScratch) -> bool {
+    // A search can start here directly (`find_at`, `captures_at`, `has_multiline_match`), so the
+    // cumulative ceilings are set from this haystack and program, not from a previous search.
+    pcre_clear_budget(mut sc, hay.len, m.ops.len())
+    pcre_search_with_budget(m, hay, from, mut sc)
+}
+
+/// Same as `pcre_search_into_scratch` without resetting the caller's cumulative budget.
+priv fn pcre_search_with_budget(m: PcreMatcher, hay: [u8], from: u64, mut sc: PcreScratch) -> bool {
+    pcre_ensure_slots(m, mut sc)
+    sc.search_start = from
+    sc.trail.clear()
+    sc.choices.clear()
+    let has_state: bool = m.active_captures > 0 || m.loop_slots > 0
+    if has_state { pcre_reset_slots(mut sc); }
+    if hay.len < m.plan.min_line_bytes { return false }
+    let pos = pcre_first_pos(m, hay, from)
+    if pos > hay.len { return false }
+    if m.anchored {
+        if pos > 0 || hay.len < m.plan.min_match_bytes { return false }
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false }
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, 0) { return false }
+        let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, 0, 0, .None, mut sc, 0)
+        if out is .BudgetExceeded {
+            sc.trail.clear()
+            if has_state { pcre_reset_slots(mut sc); }
+            sc.budget_hit = true
+            return false
+        }
+        return out is .Matched
+    }
+    if m.anchored_search {
+        if pos != from || hay.len - pos < m.plan.min_match_bytes { return false }
+        if pos < hay.len && !m.plan.start_mask.allows(hay[pos]) { return false }
+        if !pcre_pos_masks_ok(m.plan.pos_masks, hay, pos) { return false }
+        let out: ExecOutcome = pcre_run_sub_scratch(m, hay, 0u32, pos, pos, .None, mut sc, 0)
+        if out is .BudgetExceeded {
+            sc.trail.clear()
+            if has_state { pcre_reset_slots(mut sc); }
+            sc.budget_hit = true
+            return false
+        }
+        return out is .Matched
+    }
+    if m.plan.anchor.ok && m.plan.anchor.use_lit {
+        return pcre_search_anchor(m, hay, pos, mut sc)
+    }
+    let min_m: u64 = m.plan.min_match_bytes
+    let smask: ByteMask = m.plan.start_mask
+    let pm: PcrePosMasks = m.plan.pos_masks
+    let covers: bool = m.lit_covers_masks
+    let skip_pc: u32 = m.lit_skip_pc
+    let skip_b: u64 = m.lit_skip_bytes
+    let skip_checked: u64 = 0
+    loop {
+        match m.plan.start_scan {
+            .Lit { lit, behind_shift } => {
+                if pos < behind_shift { pos = behind_shift }
+                if pos > hay.len { return false }
+                let hit: u64 = match pcre_lit_find_scratch(lit, hay, pos - behind_shift, mut sc) {
+                    .Hit { end } => end,
+                    .Miss => return false,
+                    .OverBudget => {
+                        sc.trail.clear()
+                        if has_state { pcre_reset_slots(mut sc); }
+                        return false
+                    },
+                }
+                if hit >= hay.len || behind_shift > hay.len - hit { return false }
+                pos = hit + behind_shift
+            },
+            .Skip { kind } => {
+                let hit: u64 = skip_next(kind, hay, pos)
+                if hit >= hay.len { return false }
+                pos = hit
+            },
+            .WordStart { .. } => {
+                let hit: u64 = pcre_next_word_start(hay, pos)
+                if hit >= hay.len { return false }
+                pos = hit
+            },
+            .None => (),
+        }
+        if hay.len - pos < min_m { return false }
+        let quick_ok: bool = covers
+        if !quick_ok {
+            quick_ok = true
+            if pos < hay.len && !smask.allows(hay[pos]) {
+                quick_ok = false
+            } else if pm.len > 0u8 && !pcre_pos_masks_ok(pm, hay, pos) {
+                quick_ok = false
+            }
+        }
+        if quick_ok {
+            let out: ExecOutcome = pcre_run_sub_scratch(
+                m, hay, skip_pc, pos + skip_b, pos, .None, mut sc, 0,
+            )
+            match out {
+                .Matched => return true,
+                .BudgetExceeded => {
+                    sc.trail.clear()
+                    if has_state { pcre_reset_slots(mut sc); }
+                    sc.budget_hit = true
+                    return false
+                },
+                .NoMatch => (),
+            }
+            sc.trail.clear()
+            if has_state { pcre_reset_slots(mut sc); }
+            if !pcre_next_attempt(mut sc) { return false }
+        }
+        if pos >= hay.len { return false }
+        if pcre_run_skip(m, hay, pos, mut skip_checked) is .Some(skip_to) {
+            if skip_to >= hay.len { return false }
+            pos = skip_to
+            continue
+        }
+        pos = pcre_step(m, hay, pos)
+    }
+}

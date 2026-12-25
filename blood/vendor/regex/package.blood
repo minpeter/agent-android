@@ -1,0 +1,5 @@
+Package {
+    name: "regex"
+    src: "."
+    caps: []
+}

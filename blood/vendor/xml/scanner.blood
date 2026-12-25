@@ -1,0 +1,389 @@
+/// Bounded incremental XML token scanner over arbitrary byte chunks.
+namespace xml
+
+@derive(Copy)
+priv enum ScanState {
+    Start
+    Text { at: u64 }
+    Bang
+    Comment { at: u64 }
+    Cdata { at: u64 }
+    PiStart
+    PiTarget { at: u64 }
+    PiBody { name_end: u64, at: u64 }
+    EndTagStart
+    EndTagName { at: u64 }
+    EndTagSpace { name_end: u64, at: u64 }
+    TagStart
+    TagName { at: u64 }
+    TagAttrs { name_end: u64, at: u64, attr_count: u64, need_space: bool }
+    TagSlash { name_end: u64, at: u64, attr_count: u64 }
+    AttrName { name_end: u64, at: u64, attr_count: u64 }
+    AttrEq { name_end: u64, at: u64, attr_count: u64 }
+    AttrQuote { name_end: u64, at: u64, attr_count: u64 }
+    AttrValue { name_end: u64, at: u64, attr_count: u64, quote_byte: u8 }
+    DeclStart
+    DeclName { at: u64 }
+    Decl { name_end: u64, at: u64, mode: DeclMode, depth: u64 }
+}
+
+@derive(Copy)
+priv enum DeclMode {
+    Plain
+    Quoted { byte: u8 }
+    Comment
+    Pi
+}
+
+/// A pull scanner over XML bytes fed in arbitrary chunks. Offsets in a `Token` index
+/// `Scanner.buffer()` until the next `Scanner.push`; absolute progress is `Scanner.offset()`.
+/// The scanner holds only the unread suffix of the last pending token, bounded by
+/// `Options.max_token_bytes`; scanning resumes from carried state across chunks so a long
+/// text run or markup token is walked linearly, not rescanned from its start on every push.
+pub struct Scanner {
+    priv opts: Options
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv base_offset: u64
+    priv eof: bool
+    priv poisoned: bool
+    priv state: ScanState
+    priv examined: u64
+}
+
+/// A scanner with `Options.standard()`.
+pub fn Scanner.new() -> Scanner {
+    Scanner.with_options(Options.standard())
+}
+
+/// A scanner with explicit token and attribute bounds.
+pub fn Scanner.with_options(opts: Options) -> Scanner {
+    Scanner {
+        opts,
+        buf: std.bytes.Bytes.new(),
+        pos: 0,
+        base_offset: 0,
+        eof: false,
+        poisoned: false,
+        state: .Start,
+        examined: 0,
+    }
+}
+
+@inline
+priv fn effective_max_buffer(opts: Options) -> u64 {
+    if opts.max_buffer_bytes > 0 { return opts.max_buffer_bytes }
+    if opts.max_token_bytes > std.u64.MAX / 2 { std.u64.MAX } else { opts.max_token_bytes * 2 }
+}
+
+/// Append a chunk, compacting consumed bytes first. Does not enforce `Options.max_buffer_bytes`;
+/// use `Scanner.try_push` when chunk sizes or draining cadence are untrusted. A push after
+/// `finish` or an earlier failure poisons the scanner; the next `next` answers `Error.WrongState`.
+pub fn Scanner.push(mut s: Scanner, chunk: [u8]) {
+    if s.poisoned { return }
+    if s.eof {
+        s.poisoned = true
+        return
+    }
+    if s.pos > 0 {
+        s.buf.consume(s.pos)
+        s.base_offset += s.pos
+        s.pos = 0
+    }
+    if chunk.len > 0 { s.buf.push_bytes(chunk) }
+}
+
+/// Append a chunk after compacting consumed bytes, checking `Options.max_buffer_bytes` (`0` means
+/// `2 * max_token_bytes`, saturating at `std.u64.MAX`) before compacting or allocating. If unread
+/// bytes plus `chunk.len` exceed the cap, fails `Error.TooLarge` without mutating the buffer or
+/// poisoning the scanner so callers can drain `next` or retry with a smaller slice. Calling on a
+/// poisoned scanner or after `finish` fails `Error.WrongState` (and pushing after `finish`
+/// poisons the scanner).
+pub fn Scanner.try_push(mut s: Scanner, chunk: [u8]) fails { Error } {
+    if s.poisoned {
+        fail Error.WrongState { at: s.offset() }
+    }
+    if s.eof {
+        s.poisoned = true
+        fail Error.WrongState { at: s.offset() }
+    }
+    let cap = effective_max_buffer(s.opts)
+    let unread = s.buffered_bytes()
+    if unread > cap || chunk.len > cap - unread {
+        fail Error.TooLarge { at: s.offset(), cap }
+    }
+    if s.pos > 0 {
+        s.buf.consume(s.pos)
+        s.base_offset += s.pos
+        s.pos = 0
+    }
+    if chunk.len > 0 { s.buf.push_bytes(chunk) }
+}
+
+/// Mark physical end of input. An incomplete token then fails `Error.Truncated`.
+pub fn Scanner.finish(mut s: Scanner) {
+    s.eof = true
+}
+
+/// The current bytes; token offsets index this view until the next `push`.
+@inline
+pub fn Scanner.buffer(s: Scanner) -> [u8] {
+    s.buf.view_of()
+}
+
+/// Absolute byte offset of the next unconsumed byte.
+@inline
+pub fn Scanner.offset(s: Scanner) -> u64 {
+    s.base_offset + s.pos
+}
+
+/// Unread bytes held in the carry buffer.
+@inline
+pub fn Scanner.buffered_bytes(s: Scanner) -> u64 {
+    let n = s.buf.len()
+    if n > s.pos { n - s.pos } else { 0 }
+}
+
+/// Bytes examined by scanning work so far. Deterministic diagnostic counter used to prove that
+/// resuming across chunks scales linearly with input and chunk count.
+@inline
+pub fn Scanner.examined_bytes(s: Scanner) -> u64 {
+    s.examined
+}
+
+@derive(Copy)
+priv struct NameSpan {
+    priv lo: u64
+    priv hi: u64
+}
+
+/// First duplicate offset among `count <= 16` pre-recorded attribute name spans in `data`,
+/// or `std.u64.MAX` when all are distinct.
+@cold @overflow(wrap)
+priv fn first_dup_spans16(data: [u8], lo: [u64; 16], len: [u64; 16], count: u64) -> u64 {
+    let i: u64 = 1
+    while i < count {
+        let li = len[i]
+        let oi = lo[i]
+        let bi0: u8 = if li > 0 { data[oi] } else { 0 }
+        let j: u64 = 0
+        while j < i {
+            if len[j] == li {
+                let oj = lo[j]
+                if li == 0 || (data[oj] == bi0 && (li == 1 || std.bytes.eq(data[oi + 1..oi + li], data[oj + 1..oj + li]))) {
+                    return oi
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+/// Buffer offset of the first duplicate qualified attribute name when `tok.attr_count > 16`.
+@cold
+priv fn first_duplicate_attr_large(tok: Token, data: [u8]) -> Option<u64> {
+    let cap: u64 = 64
+    let target: u64 = if tok.attr_count > std.u64.MAX / 2 { std.u64.MAX } else { tok.attr_count * 2 }
+    while cap < target && cap <= std.u64.MAX / 2 {
+        cap *= 2
+    }
+    let slots: buf<u64> = std.buf.filled<u64>(cap, 0u64)
+    let spans: Vec<NameSpan> = []
+    let mask: u64 = cap - 1
+    let seed: u64 = 0x517c_c1b7_2722_0a95u64 ^ tok.attr_count ^ (tok.end - tok.start)
+    let it = tok.attrs(data)
+    while it.next(data) is .Some(a) {
+        let name = data[a.name_start..a.name_end]
+        let slot: u64 = std.hash.wyhash(name, seed) & mask
+        loop {
+            let entry: u64 = slots.get(slot)
+            if entry == 0 {
+                slots.set(slot, spans.len() + 1)
+                spans.push(NameSpan { lo: a.name_start, hi: a.name_end })
+                break
+            }
+            let prev = spans[entry - 1]
+            if std.bytes.eq(data[prev.lo..prev.hi], name) {
+                return .Some(a.name_start)
+            }
+            slot = (slot + 1) & mask
+        }
+    }
+    .None
+}
+
+/// Buffer offset of the first duplicate qualified attribute name in `tok`, or `None`.
+@cold @overflow(wrap)
+priv fn first_duplicate_attr(tok: Token, data: [u8]) -> Option<u64> {
+    if tok.attr_count < 2 { return .None }
+    if tok.attr_count <= 16 {
+        let lo: [u64; 16] = [0u64; 16]
+        let len: [u64; 16] = [0u64; 16]
+        let seen: u64 = 0
+        let it = tok.attrs(data)
+        while it.next(data) is .Some(a) {
+            if seen < 16 {
+                lo[seen] = a.name_start
+                len[seen] = a.name_end - a.name_start
+                seen += 1
+            }
+        }
+        let dup = first_dup_spans16(data, lo, len, seen)
+        return if dup == std.u64.MAX { .None } else { .Some(dup) }
+    }
+    first_duplicate_attr_large(tok, data)
+}
+
+@derive(Copy)
+priv enum ScanOutcome {
+    Token { token: Token, work: u64 }
+    NeedMore { state: ScanState, work: u64 }
+    Eof { work: u64 }
+    Err { err: Error, state: ScanState, work: u64 }
+}
+
+@cold
+priv fn fail_dup_attr(mut s: Scanner, work: u64, dup_at: u64) fails { Error } {
+    s.examined += work
+    s.poisoned = true
+    fail Error.Malformed { at: s.base_offset + dup_at, fault: Fault.BadAttribute }
+}
+
+/// Pull the next token, `NeedMore`, or `Eof`. Errors are terminal: the scanner is poisoned and
+/// later calls fail `Error.WrongState`.
+@inline(always) @overflow(wrap)
+pub fn Scanner.next(mut s: Scanner) -> Step fails { Error } {
+    if !s.poisoned && (s.state is .Start) {
+        let data = s.buf.view_of()
+        let p = s.pos
+        if p >= data.len {
+            return if s.eof { .Eof } else { .NeedMore }
+        }
+        let avail = data.len - p
+        let max_tok = s.opts.max_token_bytes
+        let lim = if max_tok < avail { max_tok } else { avail }
+        if lim > 0 {
+            let rem = data[p..p + lim]
+            if rem[0] != '<' {
+                let q = scan_plain_text(rem, 0)
+                while q < lim {
+                    let b = rem[q]
+                    if b == '<' {
+                        s.examined += q + 1
+                        s.pos = p + q
+                        return .Token { token: make_bare(.Text, p, p + q, p, p + q) }
+                    }
+                    if b == '>' && !(q >= 2 && rem[q - 1] == ']' && rem[q - 2] == ']') {
+                        q = scan_plain_text(rem, q + 1)
+                        continue
+                    }
+                    if b >= 0x80 {
+                        let nq = scan_plain2_utf8(rem, q, '<', '>')
+                        if nq > q { q = nq; continue }
+                    }
+                    break
+                }
+            } else if lim >= 2 {
+                let c1 = rem[1]
+                if (XML_CHAR_CLASS[c1.to_u64()] & 1) != 0 {
+                    let (name_end, pe, ls) = scan_ascii_qname_in(rem, 1, lim)
+                    if name_end < lim {
+                        let c0 = rem[name_end]
+                        if c0 == '>' {
+                            let end_rel = name_end + 1
+                            s.examined += end_rel + 2
+                            s.pos = p + end_rel
+                            return .Token { token: make_named_at(.StartTag, p, p + end_rel, p + 1, p + name_end, p + pe, p + ls, p + name_end, p + end_rel, 0) }
+                        }
+                        if c0 == ' ' || is_xml_space(c0) {
+                            let (end_rel, meta) = scan_start_tag_attrs(rem, name_end, s.opts.max_attributes)
+                            if end_rel > 0 {
+                                let attr_count = meta >> 2
+                                let work = end_rel + 2 + attr_count
+                                if (meta & 1) != 0 && s.opts.reject_duplicate_attrs {
+                                    let dup_at = find_dup_in_tag_span(data, p, p + name_end, p + end_rel, (meta & 2) != 0, attr_count)
+                                    if dup_at != std.u64.MAX {
+                                        fail_dup_attr(mut s, work, dup_at)?
+                                    }
+                                }
+                                s.examined += work
+                                s.pos = p + end_rel
+                                let kind: TokenKind = if (meta & 2) != 0 { .EmptyTag } else { .StartTag }
+                                return .Token { token: make_named_at(kind, p, p + end_rel, p + 1, p + name_end, p + pe, p + ls, p + name_end, p + end_rel, attr_count) }
+                            }
+                        } else if c0 == '/' && name_end + 1 < lim && rem[name_end + 1] == '>' {
+                            let end_rel = name_end + 2
+                            s.examined += end_rel + 2
+                            s.pos = p + end_rel
+                            return .Token { token: make_named_at(.EmptyTag, p, p + end_rel, p + 1, p + name_end, p + pe, p + ls, p + name_end, p + end_rel, 0) }
+                        }
+                    }
+                } else if c1 == '/' && lim >= 3 {
+                    let c2 = rem[2]
+                    if (XML_CHAR_CLASS[c2.to_u64()] & 1) != 0 {
+                        let (name_end, pe, ls) = scan_ascii_qname_in(rem, 2, lim)
+                        if name_end < lim && rem[name_end] == '>' {
+                            let end_rel = name_end + 1
+                            s.examined += end_rel + 1
+                            s.pos = p + end_rel
+                            return .Token { token: make_named_at(.EndTag, p, p + end_rel, p + 2, p + name_end, p + pe, p + ls, p + name_end, p + end_rel, 0) }
+                        }
+                    }
+                } else if c1 == '!' || c1 == '?' {
+                    return scan_bang_or_pi(mut s, rem, p)?
+                }
+            }
+        }
+    }
+    scan_slow_step(mut s)?
+}
+
+@inline(always)
+priv fn make_bare(kind: TokenKind, start: u64, end: u64, body_start: u64, body_end: u64) -> Token {
+    Token {
+        kind,
+        start,
+        end,
+        name_start: start,
+        name_end: start,
+        prefix_end: start,
+        local_start: start,
+        body_start,
+        body_end,
+        attr_count: 0,
+    }
+}
+
+@inline(always)
+priv fn make_named_at(kind: TokenKind, start: u64, end: u64, name_start: u64, name_end: u64, prefix_end: u64, local_start: u64, body_start: u64, body_end: u64, attr_count: u64) -> Token {
+    Token { kind, start, end, name_start, name_end, prefix_end, local_start, body_start, body_end, attr_count }
+}
+
+@inline
+priv fn make_named(
+    kind: TokenKind,
+    data: [u8],
+    start: u64,
+    end: u64,
+    name_start: u64,
+    name_end: u64,
+    body_start: u64,
+    body_end: u64,
+    attr_count: u64,
+) -> Token {
+    let (prefix_end, local_start) = split_name(data, name_start, name_end)
+    Token {
+        kind,
+        start,
+        end,
+        name_start,
+        name_end,
+        prefix_end,
+        local_start,
+        body_start,
+        body_end,
+        attr_count,
+    }
+}

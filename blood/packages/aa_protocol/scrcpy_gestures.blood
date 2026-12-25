@@ -1,0 +1,1071 @@
+/// Scrcpy v5.1 wire codecs, gestures/keycodes, UHID, AOA OTG, WAV PCM16 audio,
+/// logcat parsing, H.264 Annex-B NAL inspection, Helper DEX command/ready parsing,
+/// closed-loop slider control, and SVG path flattening.
+namespace aa_protocol;
+
+// ---------------------------------------------------------------------------
+// Scrcpy v5.1 wire codec
+// ---------------------------------------------------------------------------
+
+pub const SCRCPY_TYPE_INJECT_KEYCODE: u8 = 0u8
+pub const SCRCPY_TYPE_INJECT_TEXT: u8 = 1u8
+pub const SCRCPY_TYPE_INJECT_TOUCH_EVENT: u8 = 2u8
+pub const SCRCPY_TYPE_INJECT_SCROLL_EVENT: u8 = 3u8
+pub const SCRCPY_TYPE_SET_CLIPBOARD: u8 = 9u8
+pub const SCRCPY_TYPE_SET_DISPLAY_POWER: u8 = 10u8
+pub const SCRCPY_TYPE_RESET_VIDEO: u8 = 17u8
+
+pub const SCRCPY_CODEC_ID_H264: u32 = 0x6832_3634u32
+pub const SCRCPY_CODEC_ID_H265: u32 = 0x6832_3635u32
+pub const SCRCPY_CODEC_ID_AV1: u32 = 0x0061_7631u32
+pub const SCRCPY_CODEC_ID_DISABLED: u32 = 0u32
+pub const SCRCPY_CODEC_ID_ERROR: u32 = 1u32
+
+@derive(Copy, Eq, Show)
+pub enum ScrcpyFrameHeader {
+    Session { is_client_resize: bool, width: u32, height: u32 }
+    Media { is_config: bool, is_keyframe: bool, pts_us: u64, size: u32 }
+}
+
+/// Parse a 12-byte big-endian scrcpy v4/v5 packet header.
+pub fn parse_scrcpy_frame_header(raw: [u8]) -> ScrcpyFrameHeader fails { ProtocolError } {
+    if raw.len < 12 {
+        fail ProtocolError.InvalidFrame
+    }
+    let is_session = (raw[0] & 0x80u8) != 0u8
+    if is_session {
+        let flags_word = std.bytes.load_u32_be(raw, 0)
+        let width = std.bytes.load_u32_be(raw, 4)
+        let height = std.bytes.load_u32_be(raw, 8)
+        .Session {
+            is_client_resize: (flags_word & 1u32) != 0u32,
+            width,
+            height,
+        }
+    } else {
+        let pts_and_flags = std.bytes.load_u64_be(raw, 0)
+        let is_config = (pts_and_flags & (1u64 << 62)) != 0u64
+        let is_keyframe = (pts_and_flags & (1u64 << 61)) != 0u64
+        let pts_us = pts_and_flags & ((1u64 << 61) - 1u64)
+        let size = std.bytes.load_u32_be(raw, 8)
+        .Media { is_config, is_keyframe, pts_us, size }
+    }
+}
+
+/// Map a 32-bit scrcpy codec ID to its canonical lowercase name (`"h264"`, `"h265"`, `"av1"`, ...).
+pub fn codec_name_from_id(codec_id: u32) -> str {
+    if codec_id == SCRCPY_CODEC_ID_H264 || codec_id == 0x4832_3634u32 { return "h264" }
+    if codec_id == SCRCPY_CODEC_ID_H265 || codec_id == 0x4832_3635u32 { return "h265" }
+    if codec_id == SCRCPY_CODEC_ID_AV1
+        || codec_id == 0x6176_3031u32
+        || codec_id == 0x4156_3031u32
+        || codec_id == 0x0041_5631u32
+        || codec_id == 0x6176_3100u32
+    {
+        return "av1"
+    }
+    let out = std.bytes.Bytes.with_capacity(4)
+    let b0 = ((codec_id >> 24) & 0xFFu32).to_u8()
+    let b1 = ((codec_id >> 16) & 0xFFu32).to_u8()
+    let b2 = ((codec_id >> 8) & 0xFFu32).to_u8()
+    let b3 = (codec_id & 0xFFu32).to_u8()
+    let bs: [u8; 4] = [b0, b1, b2, b3]
+    for b in bs {
+        if is_ascii_alnum(b) {
+            if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        }
+    }
+    if out.len() > 0 {
+        out.into_str_lossy()
+    } else {
+        "0x${std.enc.hex_str(bs)}"
+    }
+}
+
+/// Validate a scrcpy video codec ID, rejecting disabled (`0`) and error (`1`) sentinels.
+pub fn validate_scrcpy_codec_id(codec_id: u32) -> str fails { ProtocolError } {
+    if codec_id == SCRCPY_CODEC_ID_DISABLED {
+        fail ProtocolError.Unsupported { msg: "Scrcpy video stream disabled (codec_id=0)" }
+    }
+    if codec_id == SCRCPY_CODEC_ID_ERROR {
+        fail ProtocolError.Unsupported { msg: "Scrcpy server reported codec error (codec_id=1)" }
+    }
+    codec_name_from_id(codec_id)
+}
+
+/// Encode a scrcpy `INJECT_TOUCH_EVENT` wire packet (32 bytes).
+pub fn encode_inject_touch(
+    action: u8,
+    pointer_id: i64,
+    x: i32,
+    y: i32,
+    screen_width: u16,
+    screen_height: u16,
+    pressure: f32,
+    action_button: i32,
+    buttons: i32,
+) -> Vec<u8> {
+    let clamped_p: f64 = if pressure.is_nan() { 0.0 } else { std.f64.clamp(pressure.to_f64(), 0.0, 1.0) }
+    let p_u16 = (clamped_p * 65535.0).round().to_u16()
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte(SCRCPY_TYPE_INJECT_TOUCH_EVENT)
+    out.push_byte(action)
+    out.push_u64_be(pointer_id.to_u64())
+    out.push_u32_be(x.to_u32())
+    out.push_u32_be(y.to_u32())
+    out.push_u16_be(screen_width)
+    out.push_u16_be(screen_height)
+    out.push_u16_be(p_u16)
+    out.push_u32_be(action_button.to_u32())
+    out.push_u32_be(buttons.to_u32())
+    out.into_vec()
+}
+
+/// Encode a scrcpy `INJECT_KEYCODE` wire packet (14 bytes).
+pub fn encode_inject_keycode(action: u8, keycode: i32, repeat: i32, metastate: i32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14)
+    out.push_byte(SCRCPY_TYPE_INJECT_KEYCODE)
+    out.push_byte(action)
+    out.push_u32_be(keycode.to_u32())
+    out.push_u32_be(repeat.to_u32())
+    out.push_u32_be(metastate.to_u32())
+    out.into_vec()
+}
+
+/// Encode a scrcpy `INJECT_TEXT` wire packet (`[1][len: u32 BE][utf8 <= 300B]`).
+pub fn encode_inject_text(text: str) -> Vec<u8> {
+    let end = if text.len() <= 300 { text.len() } else { text.floor_char_boundary(300) }
+    let bs: [u8] = text
+    let payload = bs[0..end]
+    let out = std.bytes.Bytes.with_capacity(5 + payload.len)
+    out.push_byte(SCRCPY_TYPE_INJECT_TEXT)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+priv fn scrcpy_scroll_to_i16(value: f32) -> i16 {
+    if value.is_nan() { return 0i16 }
+    let scaled = std.f64.clamp(value.to_f64() / 16.0, -1.0, 1.0) * 32768.0
+    std.f64.clamp(scaled, -32768.0, 32767.0).to_i16()
+}
+
+/// Encode a scrcpy `INJECT_SCROLL_EVENT` wire packet (21 bytes).
+pub fn encode_inject_scroll(
+    x: i32,
+    y: i32,
+    screen_width: u16,
+    screen_height: u16,
+    hscroll: f32,
+    vscroll: f32,
+    buttons: i32,
+) -> Vec<u8> {
+    let h16 = scrcpy_scroll_to_i16(hscroll)
+    let v16 = scrcpy_scroll_to_i16(vscroll)
+    let out = std.bytes.Bytes.with_capacity(21)
+    out.push_byte(SCRCPY_TYPE_INJECT_SCROLL_EVENT)
+    out.push_u32_be(x.to_u32())
+    out.push_u32_be(y.to_u32())
+    out.push_u16_be(screen_width)
+    out.push_u16_be(screen_height)
+    out.push_u16_be(h16.to_u16())
+    out.push_u16_be(v16.to_u16())
+    out.push_u32_be(buttons.to_u32())
+    out.into_vec()
+}
+
+/// Encode a scrcpy `SET_CLIPBOARD` packet (`[9][seq: u64 BE][paste: u8][len: u32 BE][utf8]`).
+pub fn encode_set_clipboard(sequence: u64, paste: bool, text: str) -> Vec<u8> {
+    let max_bytes: u64 = 262_130
+    let end = if text.len() <= max_bytes { text.len() } else { text.floor_char_boundary(max_bytes) }
+    let bs: [u8] = text
+    let payload = bs[0..end]
+    let out = std.bytes.Bytes.with_capacity(14 + payload.len)
+    out.push_byte(SCRCPY_TYPE_SET_CLIPBOARD)
+    out.push_u64_be(sequence)
+    out.push_byte(if paste { 1u8 } else { 0u8 })
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encode a scrcpy `SET_DISPLAY_POWER` packet (2 bytes).
+pub fn encode_set_display_power(on: bool) -> Vec<u8> {
+    [SCRCPY_TYPE_SET_DISPLAY_POWER, if on { 1u8 } else { 0u8 }]
+}
+
+/// Encode a scrcpy `RESET_VIDEO` packet (1 byte).
+pub fn encode_reset_video() -> Vec<u8> {
+    [SCRCPY_TYPE_RESET_VIDEO]
+}
+
+// ---------------------------------------------------------------------------
+// Gestures & Keycodes
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct TouchPoint {
+    pub x: i64
+    pub y: i64
+    pub t: f64
+}
+
+/// Resolve a hardware/navigation button name into an Android `KEYCODE_*`.
+pub fn resolve_button_keycode(name: str) -> Option<u32> {
+    let low = ascii_lower(name.trim())
+    if low == "home" { return .Some(3u32) }
+    if low == "back" { return .Some(4u32) }
+    if low == "volume_up" || low == "vol_up" { return .Some(24u32) }
+    if low == "volume_down" || low == "vol_down" { return .Some(25u32) }
+    if low == "power" || low == "lock" { return .Some(26u32) }
+    if low == "tab" { return .Some(61u32) }
+    if low == "space" { return .Some(62u32) }
+    if low == "enter" || low == "return" { return .Some(66u32) }
+    if low == "del" || low == "backspace" || low == "delete" { return .Some(67u32) }
+    if low == "escape" || low == "esc" { return .Some(111u32) }
+    if low == "mute" || low == "volume_mute" { return .Some(164u32) }
+    if low == "recents" || low == "app_switch" || low == "overview" { return .Some(187u32) }
+    if low == "assist" || low == "assistant" { return .Some(219u32) }
+    if low == "sleep" { return .Some(223u32) }
+    if low == "wakeup" || low == "wake" { return .Some(224u32) }
+    if low == "paste" { return .Some(279u32) }
+    .None
+}
+
+/// Escape ASCII text for `adb shell input text` (spaces become `%s`, shell specials escaped).
+pub fn escape_adb_input_text(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len * 2)
+    for b in bs {
+        if b == ' ' {
+            out.push_str("%s")
+        } else if b == '\'' || b == '"' || b == '\\' || b == '&' || b == '|' || b == ';'
+            || b == '(' || b == ')' || b == '<' || b == '>' || b == '$' || b == '`'
+            || b == '*' || b == '?' || b == '!' || b == '#' || b == '~'
+        {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Compute `(x1, y1, x2, y2)` pixel coordinates for a named swipe direction.
+pub fn directional_swipe_coords(direction: str, width: u32, height: u32) -> (i64, i64, i64, i64) fails { ProtocolError } {
+    let w = width.to_f64()
+    let h = height.to_f64()
+    let cx = (w * 0.50).round().to_i64()
+    let cy = (h * 0.50).round().to_i64()
+    let dir = ascii_lower(direction.trim())
+    if dir == "up" {
+        return (cx, (h * 0.72).round().to_i64(), cx, (h * 0.28).round().to_i64())
+    }
+    if dir == "down" {
+        return (cx, (h * 0.28).round().to_i64(), cx, (h * 0.72).round().to_i64())
+    }
+    if dir == "left" {
+        return ((w * 0.80).round().to_i64(), cy, (w * 0.20).round().to_i64(), cy)
+    }
+    if dir == "right" {
+        return ((w * 0.20).round().to_i64(), cy, (w * 0.80).round().to_i64(), cy)
+    }
+    if dir == "back" {
+        return ((w * 0.02).round().to_i64(), cy, (w * 0.45).round().to_i64(), cy)
+    }
+    if dir == "home_bar" {
+        return (cx, (h * 0.985).round().to_i64(), cx, (h * 0.65).round().to_i64())
+    }
+    fail ProtocolError.Unsupported { msg: "Unsupported swipe direction: ${direction}" }
+}
+
+/// Compute `(x1, y1, x2, y2)` for natural `scroll <direction>` (`scroll down` swipes finger up).
+pub fn scroll_swipe_coords(direction: str, width: u32, height: u32) -> (i64, i64, i64, i64) fails { ProtocolError } {
+    let dir = ascii_lower(direction.trim())
+    if dir == "down" { return directional_swipe_coords("up", width, height)? }
+    if dir == "up" { return directional_swipe_coords("down", width, height)? }
+    if dir == "right" { return directional_swipe_coords("left", width, height)? }
+    if dir == "left" { return directional_swipe_coords("right", width, height)? }
+    fail ProtocolError.Unsupported { msg: "Unsupported scroll direction: ${direction}" }
+}
+
+/// Generate cubic-eased decelerating drag points `(x, y, t)`.
+pub fn drag_samples(x1: i64, y1: i64, x2: i64, y2: i64, steps: u64) -> Vec<TouchPoint> {
+    let n = std.num.clamp<u64>(steps, 2, 120)
+    let out: Vec<TouchPoint> = std.Vec.with_capacity<TouchPoint>(n + 1)
+    for i in 0..=n {
+        let t = i.to_f64() / n.to_f64()
+        let inv = 1.0 - t
+        let eased = 1.0 - inv * inv * inv
+        let x = (x1.to_f64() + (x2 - x1).to_f64() * eased).round().to_i64()
+        let y = (y1.to_f64() + (y2 - y1).to_f64() * eased).round().to_i64()
+        out.push(TouchPoint { x, y, t })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// UHID (USB HID Keyboard & Mouse)
+// ---------------------------------------------------------------------------
+
+pub const HID_MOD_LEFT_CTRL: u8 = 0x01u8
+pub const HID_MOD_LEFT_SHIFT: u8 = 0x02u8
+pub const HID_MOD_LEFT_ALT: u8 = 0x04u8
+pub const HID_MOD_LEFT_GUI: u8 = 0x08u8
+pub const HID_USAGE_ERROR_ROLLOVER: u8 = 0x01u8
+
+/// Map an Android `KEYCODE_*` integer to USB HID Usage Page `0x07` usage ID.
+pub fn android_key_to_hid_usage(keycode: u32) -> Option<u8> {
+    if keycode == 7u32 { return .Some(0x27u8) }
+    if keycode >= 8u32 && keycode <= 16u32 { return .Some((0x1Eu32 + (keycode - 8u32)).to_u8()) }
+    if keycode >= 29u32 && keycode <= 54u32 { return .Some((0x04u32 + (keycode - 29u32)).to_u8()) }
+    if keycode >= 131u32 && keycode <= 142u32 { return .Some((0x3Au32 + (keycode - 131u32)).to_u8()) }
+    if keycode >= 145u32 && keycode <= 153u32 { return .Some((0x59u32 + (keycode - 145u32)).to_u8()) }
+    match keycode {
+        19u32 => .Some(0x52u8),
+        20u32 => .Some(0x51u8),
+        21u32 => .Some(0x50u8),
+        22u32 => .Some(0x4Fu8),
+        23u32 => .Some(0x28u8),
+        55u32 => .Some(0x36u8),
+        56u32 => .Some(0x37u8),
+        57u32 => .Some(0xE2u8),
+        58u32 => .Some(0xE6u8),
+        59u32 => .Some(0xE1u8),
+        60u32 => .Some(0xE5u8),
+        61u32 => .Some(0x2Bu8),
+        62u32 => .Some(0x2Cu8),
+        66u32 => .Some(0x28u8),
+        67u32 => .Some(0x2Au8),
+        68u32 => .Some(0x35u8),
+        69u32 => .Some(0x2Du8),
+        70u32 => .Some(0x2Eu8),
+        71u32 => .Some(0x2Fu8),
+        72u32 => .Some(0x30u8),
+        73u32 => .Some(0x31u8),
+        74u32 => .Some(0x33u8),
+        75u32 => .Some(0x34u8),
+        76u32 => .Some(0x38u8),
+        92u32 => .Some(0x4Bu8),
+        93u32 => .Some(0x4Eu8),
+        111u32 => .Some(0x29u8),
+        112u32 => .Some(0x4Cu8),
+        113u32 => .Some(0xE0u8),
+        114u32 => .Some(0xE4u8),
+        115u32 => .Some(0x39u8),
+        116u32 => .Some(0x47u8),
+        117u32 => .Some(0xE3u8),
+        118u32 => .Some(0xE7u8),
+        120u32 => .Some(0x46u8),
+        121u32 => .Some(0x48u8),
+        122u32 => .Some(0x4Au8),
+        123u32 => .Some(0x4Du8),
+        124u32 => .Some(0x49u8),
+        143u32 => .Some(0x53u8),
+        144u32 => .Some(0x62u8),
+        160u32 => .Some(0x58u8),
+        _ => .None,
+    }
+}
+
+/// Map an ASCII byte on US QWERTY layout into `(modifier_mask, hid_usage)`.
+pub fn ascii_to_hid_chord(ch: u8) -> Option<(u8, u8)> {
+    if ch >= 'a' && ch <= 'z' { return .Some((0u8, 0x04u8 + (ch - 'a'))) }
+    if ch >= 'A' && ch <= 'Z' { return .Some((HID_MOD_LEFT_SHIFT, 0x04u8 + (ch - 'A'))) }
+    if ch >= '1' && ch <= '9' { return .Some((0u8, 0x1Eu8 + (ch - '1'))) }
+    match ch {
+        '0' => .Some((0u8, 0x27u8)),
+        '!' => .Some((HID_MOD_LEFT_SHIFT, 0x1Eu8)),
+        '@' => .Some((HID_MOD_LEFT_SHIFT, 0x1Fu8)),
+        '#' => .Some((HID_MOD_LEFT_SHIFT, 0x20u8)),
+        '$' => .Some((HID_MOD_LEFT_SHIFT, 0x21u8)),
+        '%' => .Some((HID_MOD_LEFT_SHIFT, 0x22u8)),
+        '^' => .Some((HID_MOD_LEFT_SHIFT, 0x23u8)),
+        '&' => .Some((HID_MOD_LEFT_SHIFT, 0x24u8)),
+        '*' => .Some((HID_MOD_LEFT_SHIFT, 0x25u8)),
+        '(' => .Some((HID_MOD_LEFT_SHIFT, 0x26u8)),
+        ')' => .Some((HID_MOD_LEFT_SHIFT, 0x27u8)),
+        '\n' | '\r' => .Some((0u8, 0x28u8)),
+        '\t' => .Some((0u8, 0x2Bu8)),
+        ' ' => .Some((0u8, 0x2Cu8)),
+        '-' => .Some((0u8, 0x2Du8)),
+        '_' => .Some((HID_MOD_LEFT_SHIFT, 0x2Du8)),
+        '=' => .Some((0u8, 0x2Eu8)),
+        '+' => .Some((HID_MOD_LEFT_SHIFT, 0x2Eu8)),
+        '[' => .Some((0u8, 0x2Fu8)),
+        '{' => .Some((HID_MOD_LEFT_SHIFT, 0x2Fu8)),
+        ']' => .Some((0u8, 0x30u8)),
+        '}' => .Some((HID_MOD_LEFT_SHIFT, 0x30u8)),
+        '\\' => .Some((0u8, 0x31u8)),
+        '|' => .Some((HID_MOD_LEFT_SHIFT, 0x31u8)),
+        ';' => .Some((0u8, 0x33u8)),
+        ':' => .Some((HID_MOD_LEFT_SHIFT, 0x33u8)),
+        '\'' => .Some((0u8, 0x34u8)),
+        '"' => .Some((HID_MOD_LEFT_SHIFT, 0x34u8)),
+        '`' => .Some((0u8, 0x35u8)),
+        '~' => .Some((HID_MOD_LEFT_SHIFT, 0x35u8)),
+        ',' => .Some((0u8, 0x36u8)),
+        '<' => .Some((HID_MOD_LEFT_SHIFT, 0x36u8)),
+        '.' => .Some((0u8, 0x37u8)),
+        '>' => .Some((HID_MOD_LEFT_SHIFT, 0x37u8)),
+        '/' => .Some((0u8, 0x38u8)),
+        '?' => .Some((HID_MOD_LEFT_SHIFT, 0x38u8)),
+        _ => .None,
+    }
+}
+
+/// Build an 8-byte USB HID Boot Keyboard input report (6-key rollover + ErrorRollOver).
+pub fn build_keyboard_report(modifiers: u8, keys: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    out.push_byte(modifiers)
+    out.push_byte(0u8)
+    if keys.len > 6 {
+        for _ in 0..6 { out.push_byte(HID_USAGE_ERROR_ROLLOVER) }
+    } else {
+        for i in 0..6 {
+            if i < keys.len { out.push_byte(keys[i]) } else { out.push_byte(0u8) }
+        }
+    }
+    out.into_vec()
+}
+
+/// Build a 5-byte relative mouse HID report: `[buttons, dx, dy, wheel, pan]`.
+pub fn build_mouse_report(buttons: u8, dx: i8, dy: i8, wheel: i8, pan: i8) -> Vec<u8> {
+    [buttons, dx.to_u8(), dy.to_u8(), wheel.to_u8(), pan.to_u8()]
+}
+
+/// Format a HID report byte slice as lowercase hex.
+pub fn report_to_hex(report: [u8]) -> str {
+    std.enc.hex_str(report)
+}
+
+// ---------------------------------------------------------------------------
+// AOA OTG (Android Open Accessory v2 USB HID)
+// ---------------------------------------------------------------------------
+
+pub const AOA_USB_VENDOR_ID: u16 = 0x18D1u16
+
+/// Return `true` when `(vendor_id, product_id)` is an Android device in Open Accessory mode.
+pub fn is_aoa_usb_device(vendor_id: u16, product_id: u16) -> bool {
+    vendor_id == AOA_USB_VENDOR_ID && product_id >= 0x2D00u16 && product_id <= 0x2D05u16
+}
+
+/// Return `true` when `(vendor_id, product_id)` is in AOA mode or a recognized Android OEM VID.
+pub fn is_candidate_android_usb_device(vendor_id: u16, product_id: u16) -> bool {
+    if is_aoa_usb_device(vendor_id, product_id) { return true }
+    vendor_id == 0x18D1u16
+        || vendor_id == 0x04E8u16
+        || vendor_id == 0x22B8u16
+        || vendor_id == 0x0BB4u16
+        || vendor_id == 0x12D1u16
+        || vendor_id == 0x2717u16
+        || vendor_id == 0x2A70u16
+        || vendor_id == 0x22D9u16
+        || vendor_id == 0x2D95u16
+        || vendor_id == 0x0FCEu16
+        || vendor_id == 0x1004u16
+        || vendor_id == 0x0B05u16
+        || vendor_id == 0x17EFu16
+        || vendor_id == 0x05C6u16
+        || vendor_id == 0x0E8Du16
+}
+
+/// Encode a 5-byte AOAv2 single-finger absolute touchscreen report (`0..=32767`).
+pub fn encode_aoa_abs_touch_report(pressed: bool, x: u16, y: u16) -> Vec<u8> {
+    let cx = if x > 32_767u16 { 32_767u16 } else { x }
+    let cy = if y > 32_767u16 { 32_767u16 } else { y }
+    let out = std.bytes.Bytes.with_capacity(5)
+    out.push_byte(if pressed { 1u8 } else { 0u8 })
+    out.push_u16_le(cx)
+    out.push_u16_le(cy)
+    out.into_vec()
+}
+
+/// Encode an 8-byte AOAv2 boot keyboard report.
+pub fn encode_aoa_keyboard_report(modifiers: u8, keys: [u8]) -> Vec<u8> {
+    build_keyboard_report(modifiers, keys)
+}
+
+/// Encode a 5-byte AOAv2 relative mouse report.
+pub fn encode_aoa_mouse_report(buttons: u8, dx: i8, dy: i8, wheel: i8, pan: i8) -> Vec<u8> {
+    build_mouse_report(buttons, dx, dy, wheel, pan)
+}
+
+/// Discover attached USB AOA / Android candidate devices via `libusb-1.0` (`aa_ffi`).
+pub fn discover_usb_aoa_devices_json() -> str needs { aa_ffi.Native } fails { ProtocolError } {
+    try {
+        aa_ffi.usb_discover_aoa_json()?
+    } catch {
+        e => fail map_ffi_crypto_err(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audio (WAV PCM16 & RMS dBFS)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct WavHeader {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bits_per_sample: u16
+    pub data_len: u32
+}
+
+/// Encode raw signed 16-bit little-endian PCM into a RIFF/WAVE container.
+pub fn encode_wav_pcm16(pcm: [u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let ch = if channels == 0u16 { 1u16 } else { channels }
+    let block_align: u16 = ch * 2u16
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let ba_u64 = block_align.to_u64()
+    let data_len = pcm.len - (pcm.len % ba_u64)
+    let data_len32 = data_len.to_u32()
+
+    let out = std.bytes.Bytes.with_capacity(44 + data_len)
+    out.push_str("RIFF")
+    out.push_u32_le(36u32 + data_len32)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(ch)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_len32)
+    out.push_bytes(pcm[0..data_len])
+    out.into_vec()
+}
+
+/// Parse a PCM16 RIFF/WAVE header (walking arbitrary chunks before `data`).
+pub fn parse_wav_header(wav: [u8]) -> Option<WavHeader> {
+    if wav.len < 12 { return .None }
+    if !bytes_eq_slice(wav[0..4], "RIFF") || !bytes_eq_slice(wav[8..12], "WAVE") {
+        return .None
+    }
+    let pos: u64 = 12
+    let fmt_ok = false
+    let sample_rate: u32 = 0u32
+    let channels: u16 = 0u16
+    let bits_per_sample: u16 = 0u16
+
+    while pos + 8 <= wav.len {
+        let id = wav[pos..pos + 4]
+        let size = std.bytes.load_u32_le(wav, pos + 4).to_u64()
+        let body = pos + 8
+        if body > wav.len { return .None }
+        if bytes_eq_slice(id, "fmt ") {
+            if size < 16 || body + 16 > wav.len { return .None }
+            let audio_fmt = std.bytes.load_u16_le(wav, body)
+            let ch = std.bytes.load_u16_le(wav, body + 2)
+            let sr = std.bytes.load_u32_le(wav, body + 4)
+            let bps = std.bytes.load_u16_le(wav, body + 14)
+            if audio_fmt != 1u16 || bps != 16u16 { return .None }
+            sample_rate = sr
+            channels = ch
+            bits_per_sample = bps
+            fmt_ok = true
+        } else if bytes_eq_slice(id, "data") {
+            if !fmt_ok { return .None }
+            let avail = wav.len - body
+            let actual = if size < avail { size } else { avail }
+            return .Some(WavHeader {
+                sample_rate,
+                channels,
+                bits_per_sample,
+                data_len: actual.to_u32(),
+            })
+        }
+        let step = size + (size & 1u64)
+        if step > wav.len - body { break }
+        pos = body + step
+    }
+    .None
+}
+
+/// Compute RMS level in dBFS for signed 16-bit LE PCM (full scale = 32768; silence = -120.0).
+pub fn compute_rms_dbfs(pcm: [u8]) -> f64 {
+    let n_samples = pcm.len / 2
+    if n_samples == 0 { return -120.0 }
+    let sum: f64 = 0.0
+    for i in 0..n_samples {
+        let s = std.bytes.load_u16_le(pcm, i * 2).to_i16().to_f64()
+        sum += s * s
+    }
+    let rms = (sum / n_samples.to_f64()).pow(0.5)
+    if rms <= 0.0 { return -120.0 }
+    let db = 20.0 * (rms / 32768.0).log10()
+    if db < -120.0 { -120.0 } else { db }
+}
+
+// ---------------------------------------------------------------------------
+// Logcat parsing (`adb logcat -v threadtime`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct LogcatEntry {
+    pub seq: u64
+    pub timestamp: str
+    pub pid: u32
+    pub tid: u32
+    pub level: str
+    pub tag: str
+    pub message: str
+}
+
+/// Parse one `adb logcat -v threadtime` line into a `LogcatEntry`.
+pub fn parse_logcat_line(line: str, seq: u64) -> Option<LogcatEntry> {
+    let trimmed = line.trim_end()
+    let bs: [u8] = trimmed
+    let n = bs.len
+    // Minimum threadtime prefix: "MM-DD HH:MM:SS.mmm ..."
+    if n < 24 { return .None }
+    if !is_ascii_digit(bs[0]) || !is_ascii_digit(bs[1]) || bs[2] != '-'
+        || !is_ascii_digit(bs[3]) || !is_ascii_digit(bs[4])
+    {
+        return .None
+    }
+    let i: u64 = 5
+    while i < n && bs[i] == ' ' { i += 1 }
+    if i + 12 > n || bs[i + 2] != ':' || bs[i + 5] != ':' || bs[i + 8] != '.' {
+        return .None
+    }
+    let ts_end = i + 12
+    let timestamp = slice_str(bs, 0, ts_end)
+
+    i = ts_end
+    while i < n && bs[i] == ' ' { i += 1 }
+    let .Some((pid64, after_pid)) = parse_leading_u64(bs, i) else { return .None }
+
+    i = after_pid
+    while i < n && bs[i] == ' ' { i += 1 }
+    let .Some((tid64, after_tid)) = parse_leading_u64(bs, i) else { return .None }
+
+    i = after_tid
+    while i < n && bs[i] == ' ' { i += 1 }
+    if i >= n { return .None }
+    let lvl = bs[i]
+    let valid_lvl = lvl == 'V' || lvl == 'D' || lvl == 'I' || lvl == 'W' || lvl == 'E' || lvl == 'F' || lvl == 'A'
+    if !valid_lvl { return .None }
+    let level = slice_str(bs, i, i + 1)
+    i += 1
+    if i >= n || bs[i] != ' ' { return .None }
+    while i < n && bs[i] == ' ' { i += 1 }
+
+    let tag_start = i
+    let colon_pos: Option<u64> = .None
+    while i < n {
+        if bs[i] == ':' {
+            colon_pos = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(colon) = colon_pos else { return .None }
+    let tag = slice_str(bs, tag_start, colon).trim()
+    if tag.is_empty() { return .None }
+    let msg_start = colon + 1
+    if msg_start < n && bs[msg_start] == ' ' { msg_start += 1 }
+    let message = slice_str(bs, msg_start, n)
+
+    .Some(LogcatEntry {
+        seq,
+        timestamp,
+        pid: pid64.to_u32(),
+        tid: tid64.to_u32(),
+        level,
+        tag,
+        message,
+    })
+}
+
+/// Parse multi-line `adb logcat -v threadtime` output (1-based `seq`).
+pub fn parse_logcat_dump(raw: str) -> Vec<LogcatEntry> {
+    let out: Vec<LogcatEntry> = []
+    let seq: u64 = 0
+    for line in raw.lines() {
+        if parse_logcat_line(line, seq + 1) is .Some(entry) {
+            seq += 1
+            out.push(entry)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// H.264 Annex-B NAL unit inspection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum NalUnitKind {
+    NonIdrSlice
+    IdrSlice
+    Sei
+    Sps
+    Pps
+    Aud
+    Other { nal_type: u8 }
+}
+
+pub fn NalUnitKind.from_header(byte0: u8) -> NalUnitKind {
+    match byte0 & 0x1Fu8 {
+        1u8 => .NonIdrSlice,
+        5u8 => .IdrSlice,
+        6u8 => .Sei,
+        7u8 => .Sps,
+        8u8 => .Pps,
+        9u8 => .Aud,
+        other => .Other { nal_type: other },
+    }
+}
+
+@derive(Eq, Show)
+pub struct AnnexBNal {
+    pub kind: NalUnitKind
+    pub start_code_len: u64
+    pub payload: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnnexBInfo {
+    pub nal_count: u64 = 0
+    pub has_sps: bool = false
+    pub has_pps: bool = false
+    pub has_idr: bool = false
+    pub has_non_idr: bool = false
+}
+
+/// Split an H.264 Annex-B byte stream into NAL units (handles 3-byte and 4-byte start codes).
+pub fn split_annex_b_nals(data: [u8]) -> Vec<AnnexBNal> {
+    let nals: Vec<AnnexBNal> = []
+    let n = data.len
+    let i: u64 = 0
+    let cur_start: Option<(u64, u64)> = .None
+
+    while i < n {
+        let sc_len: u64 = if i + 4 <= n && data[i] == 0u8 && data[i + 1] == 0u8 && data[i + 2] == 0u8 && data[i + 3] == 1u8 {
+            4
+        } else if i + 3 <= n && data[i] == 0u8 && data[i + 1] == 0u8 && data[i + 2] == 1u8 {
+            3
+        } else {
+            0
+        }
+
+        if sc_len > 0 {
+            if cur_start is .Some((nal_start, prev_sc)) {
+                let end = i
+                while end > nal_start && data[end - 1] == 0u8 { end -= 1 }
+                if end > nal_start {
+                    let pay = std.bytes.Bytes.with_capacity(end - nal_start)
+                    pay.push_bytes(data[nal_start..end])
+                    let pv = pay.into_vec()
+                    nals.push(AnnexBNal {
+                        kind: NalUnitKind.from_header(pv[0]),
+                        start_code_len: prev_sc,
+                        payload: pv,
+                    })
+                }
+            }
+            cur_start = .Some((i + sc_len, sc_len))
+            i += sc_len
+        } else {
+            i += 1
+        }
+    }
+
+    if cur_start is .Some((nal_start, prev_sc)) {
+        if nal_start < n {
+            let pay = std.bytes.Bytes.with_capacity(n - nal_start)
+            pay.push_bytes(data[nal_start..n])
+            let pv = pay.into_vec()
+            nals.push(AnnexBNal {
+                kind: NalUnitKind.from_header(pv[0]),
+                start_code_len: prev_sc,
+                payload: pv,
+            })
+        }
+    }
+    nals
+}
+
+/// Inspect an Annex-B packet for SPS / PPS / IDR / Non-IDR slice NAL units.
+pub fn inspect_annex_b(data: [u8]) -> AnnexBInfo {
+    let nals = split_annex_b_nals(data)
+    let info = AnnexBInfo { nal_count: nals.len() }
+    for nal in nals {
+        match nal.kind {
+            .Sps => info.has_sps = true,
+            .Pps => info.has_pps = true,
+            .IdrSlice => info.has_idr = true,
+            .NonIdrSlice => info.has_non_idr = true,
+            _ => {},
+        }
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// Helper DEX command & READY line parser
+// ---------------------------------------------------------------------------
+
+pub const HELPER_MAIN_CLASS: str = "dev.agentandroid.helper.AgentHelper"
+pub const HELPER_NICE_NAME: str = "agent-android-helper"
+
+@derive(Eq, Show)
+pub struct HelperReady {
+    pub socket_name: str
+    pub token: Option<str>
+}
+
+/// Parse `READY <socketName> [token]` printed by `AgentHelper --socket`.
+pub fn parse_helper_ready_line(line: str) -> Option<HelperReady> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("READY") { return .None }
+    let bs: [u8] = trimmed
+    let rest = slice_str(bs, 5, bs.len).trim()
+    if rest.is_empty() { return .None }
+    let toks = split_ws(rest)
+    if toks.is_empty() { return .None }
+    let token: Option<str> = if toks.len() >= 2 { .Some(toks[1].clone()) } else { .None }
+    .Some(HelperReady { socket_name: toks[0].clone(), token })
+}
+
+/// Build the `app_process` shell launch command for `AgentHelper --socket`.
+pub fn build_helper_socket_shell_cmd(remote_dex: str, socket_name: str) -> str {
+    "CLASSPATH=${remote_dex} app_process / --nice-name=${HELPER_NICE_NAME} ${HELPER_MAIN_CLASS} --socket ${socket_name} --require-auth --watchdog"
+}
+
+// ---------------------------------------------------------------------------
+// Closed-loop Slider proportional-damped target calculation
+// ---------------------------------------------------------------------------
+
+/// Compute the next commanded slider percentage (`0.0..=100.0`) with proportional gain & overshoot damping.
+pub fn compute_next_drag_target(
+    current_pct: f64,
+    target_pct: f64,
+    kp: f64,
+    damping: f64,
+    prev_error: Option<f64>,
+) -> f64 {
+    let cur = if current_pct.is_finite() { std.f64.clamp(current_pct, 0.0, 100.0) } else { 0.0 }
+    let tgt = if target_pct.is_finite() { std.f64.clamp(target_pct, 0.0, 100.0) } else { cur }
+    let error = tgt - cur
+    let kp_clean = if kp.is_finite() && kp > 0.0 { kp } else { 0.0 }
+    let damp_clean = if damping.is_finite() { std.f64.clamp(damping, 0.0, 1.0) } else { 1.0 }
+    let overshot = match prev_error {
+        .Some(pe) => pe.is_finite() && (pe * error < 0.0),
+        .None => false,
+    }
+    let eff_kp = if overshot { kp_clean * damp_clean } else { kp_clean }
+    std.f64.clamp(cur + error * eff_kp, 0.0, 100.0)
+}
+
+// ---------------------------------------------------------------------------
+// SVG path flattening (`M/m L/l H/h V/v C/c Q/q Z/z`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SvgPoint {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+priv enum SvgToken {
+    Cmd { c: u8 }
+    Num { v: f64 }
+}
+
+priv fn is_svg_cmd(b: u8) -> bool {
+    b == 'M' || b == 'm' || b == 'L' || b == 'l'
+        || b == 'H' || b == 'h' || b == 'V' || b == 'v'
+        || b == 'C' || b == 'c' || b == 'Q' || b == 'q'
+        || b == 'Z' || b == 'z'
+}
+
+priv fn tokenize_svg_path(d: str) -> Vec<SvgToken> fails { ProtocolError } {
+    let bs: [u8] = d
+    let n = bs.len
+    let i: u64 = 0
+    let out: Vec<SvgToken> = []
+    while i < n {
+        let b = bs[i]
+        if is_ascii_ws(b) || b == ',' {
+            i += 1
+            continue
+        }
+        if is_svg_cmd(b) {
+            out.push(.Cmd { c: b })
+            i += 1
+            continue
+        }
+        if b == '-' || b == '+' || b == '.' || is_ascii_digit(b) {
+            let start = i
+            if b == '-' || b == '+' { i += 1 }
+            let seen_dot = false
+            while i < n {
+                let c = bs[i]
+                if is_ascii_digit(c) {
+                    i += 1
+                } else if c == '.' && !seen_dot {
+                    seen_dot = true
+                    i += 1
+                } else if (c == 'e' || c == 'E') && i > start {
+                    i += 1
+                    if i < n && (bs[i] == '+' || bs[i] == '-') { i += 1 }
+                } else {
+                    break
+                }
+            }
+            let num_s = slice_str(bs, start, i)
+            let v = try {
+                std.num.parse_f64(num_s)?
+            } catch {
+                std.Malformed { .. } => fail ProtocolError.Parse { msg: "Invalid number in SVG path: ${num_s}" },
+            }
+            out.push(.Num { v })
+            continue
+        }
+        fail ProtocolError.Parse { msg: "Unexpected token in SVG path" }
+    }
+    out
+}
+
+priv fn read_svg_num(tokens: [SvgToken], mut idx: u64) -> f64 fails { ProtocolError } {
+    if idx >= tokens.len { fail ProtocolError.Parse { msg: "Truncated SVG path coordinates" } }
+    match tokens[idx] {
+        .Num { v } => { idx += 1; v },
+        .Cmd { .. } => fail ProtocolError.Parse { msg: "Expected number in SVG path" },
+    }
+}
+
+priv fn read_svg_pair(tokens: [SvgToken], mut idx: u64) -> (f64, f64) fails { ProtocolError } {
+    let x = read_svg_num(tokens, mut idx)?
+    let y = read_svg_num(tokens, mut idx)?
+    (x, y)
+}
+
+/// Flatten an SVG path `d` attribute string into continuous polylines (`Vec<Vec<SvgPoint>>`).
+pub fn flatten_svg_path(d: str, curve_steps: u64) -> Vec<Vec<SvgPoint>> fails { ProtocolError } {
+    let tokens = tokenize_svg_path(d)?
+    if tokens.is_empty() {
+        fail ProtocolError.Parse { msg: "SVG path is empty" }
+    }
+    let steps = std.num.clamp<u64>(curve_steps, 4, 64)
+    let subpaths: Vec<Vec<SvgPoint>> = []
+    let current: Vec<SvgPoint> = []
+
+    let idx: u64 = 0
+    let cmd: u8 = 0u8
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+
+    while idx < tokens.len() {
+        match tokens[idx] {
+            .Cmd { c } => {
+                cmd = c
+                idx += 1
+                if c == 'Z' || c == 'z' {
+                    if !current.is_empty() {
+                        let dx = cx - sx
+                        let dy = cy - sy
+                        if dx * dx + dy * dy > 1e-12 {
+                            current.push(SvgPoint { x: sx, y: sy })
+                        }
+                    }
+                    cx = sx
+                    cy = sy
+                    if current.len() >= 2 {
+                        subpaths.push(current.clone())
+                    }
+                    current.clear()
+                    cmd = 0u8
+                    continue
+                }
+            },
+            .Num { .. } => {
+                if cmd == 0u8 {
+                    fail ProtocolError.Parse { msg: "SVG path must start with a command" }
+                }
+            },
+        }
+
+        if idx >= tokens.len() { break }
+        if tokens[idx] is .Cmd { .. } { continue }
+
+        if cmd == 'M' || cmd == 'm' {
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            if current.len() >= 2 { subpaths.push(current.clone()) }
+            current.clear()
+            if cmd == 'm' { cx += x; cy += y } else { cx = x; cy = y }
+            sx = cx
+            sy = cy
+            current.push(SvgPoint { x: cx, y: cy })
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+        } else if cmd == 'L' || cmd == 'l' {
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            if cmd == 'l' { cx += x; cy += y } else { cx = x; cy = y }
+            if current.is_empty() { current.push(SvgPoint { x: sx, y: sy }) }
+            current.push(SvgPoint { x: cx, y: cy })
+        } else if cmd == 'H' || cmd == 'h' {
+            let x = read_svg_num(tokens, mut idx)?
+            if cmd == 'h' { cx += x } else { cx = x }
+            if current.is_empty() { current.push(SvgPoint { x: sx, y: sy }) }
+            current.push(SvgPoint { x: cx, y: cy })
+        } else if cmd == 'V' || cmd == 'v' {
+            let y = read_svg_num(tokens, mut idx)?
+            if cmd == 'v' { cy += y } else { cy = y }
+            if current.is_empty() { current.push(SvgPoint { x: sx, y: sy }) }
+            current.push(SvgPoint { x: cx, y: cy })
+        } else if cmd == 'C' || cmd == 'c' {
+            let (x1, y1) = read_svg_pair(tokens, mut idx)?
+            let (x2, y2) = read_svg_pair(tokens, mut idx)?
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let c1x = if cmd == 'c' { cx + x1 } else { x1 }
+            let c1y = if cmd == 'c' { cy + y1 } else { y1 }
+            let c2x = if cmd == 'c' { cx + x2 } else { x2 }
+            let c2y = if cmd == 'c' { cy + y2 } else { y2 }
+            let ex = if cmd == 'c' { cx + x } else { x }
+            let ey = if cmd == 'c' { cy + y } else { y }
+            if current.is_empty() { current.push(SvgPoint { x: cx, y: cy }) }
+            for s in 1..=steps {
+                let t = s.to_f64() / steps.to_f64()
+                let u = 1.0 - t
+                let px = u * u * u * cx + 3.0 * u * u * t * c1x + 3.0 * u * t * t * c2x + t * t * t * ex
+                let py = u * u * u * cy + 3.0 * u * u * t * c1y + 3.0 * u * t * t * c2y + t * t * t * ey
+                current.push(SvgPoint { x: px, y: py })
+            }
+            cx = ex
+            cy = ey
+        } else if cmd == 'Q' || cmd == 'q' {
+            let (x1, y1) = read_svg_pair(tokens, mut idx)?
+            let (x, y) = read_svg_pair(tokens, mut idx)?
+            let qx = if cmd == 'q' { cx + x1 } else { x1 }
+            let qy = if cmd == 'q' { cy + y1 } else { y1 }
+            let ex = if cmd == 'q' { cx + x } else { x }
+            let ey = if cmd == 'q' { cy + y } else { y }
+            if current.is_empty() { current.push(SvgPoint { x: cx, y: cy }) }
+            for s in 1..=steps {
+                let t = s.to_f64() / steps.to_f64()
+                let u = 1.0 - t
+                let px = u * u * cx + 2.0 * u * t * qx + t * t * ex
+                let py = u * u * cy + 2.0 * u * t * qy + t * t * ey
+                current.push(SvgPoint { x: px, y: py })
+            }
+            cx = ex
+            cy = ey
+        } else {
+            fail ProtocolError.Unsupported { msg: "Unsupported SVG path command" }
+        }
+    }
+
+    if current.len() >= 2 {
+        subpaths.push(current)
+    }
+    subpaths
+}

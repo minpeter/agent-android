@@ -1,0 +1,910 @@
+/// Blood CLI (`agent-android`) & MCP server (`agent-android-mcp`) entrypoints.
+///
+/// Hard invariants:
+/// - Read-only by default (`--allow-control` required for mutating device actions).
+/// - Unified `stop`/`resume` (`OPERATOR_ONLY` over MCP; operator CLI can resume/clear).
+/// - Compact single-line JSON by default; exit codes 0/1/2/3/4 matching Rust CLI.
+/// - Zero `std.Unsafe`, zero unaudited Blood crypto/TLS (all crypto via `aa_ffi.Native`).
+namespace aa_cli;
+
+pub const VERSION: str = "0.10.12"
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte('\n')
+    try {
+        let _ = std.sys.Stdio.write_out(out.view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    out.push_str(s)
+    out.push_byte('\n')
+    try {
+        let _ = std.sys.Stdio.write_err_bytes(out.view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn exit_code_u8(code: i32) -> u8 {
+    if code <= 0i32 { return 0u8 }
+    if code >= 255i32 { return 255u8 }
+    code.to_u8()
+}
+
+/// Collect command-line arguments (`argv[1..]`) via `std.sys.Env.arg`.
+pub fn collect_env_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        if std.sys.Env.arg(i) is .Some(a) {
+            out.push(a)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn env_bool(name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        let t = v.trim()
+        return t == "1" || t == "true" || t == "TRUE" || t == "yes" || t == "YES"
+    }
+    false
+}
+
+priv fn default_runtime_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AGENT_ANDROID_RUNTIME_DIR") is .Some(d) {
+        if !d.trim().is_empty() { return d.trim() }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(d) {
+        if !d.trim().is_empty() { return "${d.trim()}/agent-android" }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.trim().is_empty() { return "${h.trim()}/.agent-android/run" }
+    }
+    "/tmp/agent-android-run"
+}
+
+priv fn default_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("AGENT_ANDROID_CONFIG") is .Some(p) {
+        if !p.trim().is_empty() { return p.trim() }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.trim().is_empty() { return "${h.trim()}/.config/agent-android/config.toml" }
+    }
+    "/tmp/agent-android-config.toml"
+}
+
+priv fn split_csv(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == ',' {
+            let seg = std.text.from_utf8_lossy(bs[start..i]).trim()
+            if !seg.is_empty() {
+                out.push(seg)
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len + 8)
+    for b in bs {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_flag_value(args: [str], idx: u64, flag_name: str) -> (str, u64) fails { aa_core.CoreError } {
+    if idx + 1u64 >= args.len {
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Missing value for ${flag_name}")
+    }
+    (args[idx + 1u64].clone(), idx + 2u64)
+}
+
+priv fn split_eq_flag(arg: str) -> Option<(str, str)> {
+    let bs: [u8] = arg
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '=' {
+            return .Some((std.text.from_utf8_lossy(bs[0u64..i]), std.text.from_utf8_lossy(bs[i + 1u64..bs.len])))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Global Options & MCP Options
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct GlobalOpts {
+    pub serial: Option<str> = .None
+    pub allow_control: bool = false
+    pub strict_block: bool = false
+    pub approval_mode: Option<str> = .None
+    pub lock_package: Option<str> = .None
+    pub dry_run: bool = false
+    pub mock: bool = false
+    pub runtime_dir: str = ""
+    pub lock_policy: aa_core.LockPolicy = .Auto
+    pub lock_policy_explicit: bool = false
+    pub no_daemon: bool = false
+    pub pretty: bool = false
+    pub human: bool = false
+    pub show_version: bool = false
+    pub show_help: bool = false
+}
+
+@derive(Show)
+pub struct McpOpts {
+    pub global: GlobalOpts
+    pub tool_prefix: str = "android_"
+    pub tools_csv: Option<str> = .None
+    pub schema_profile: str = "gemini"
+    pub profile: str = "full"
+    pub print_tools: bool = false
+    pub http: bool = false
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 8765u16
+    pub bearer_token: Option<str> = .None
+}
+
+priv fn default_global_opts() -> GlobalOpts needs { std.sys.Env } {
+    let lp = aa_core.LockPolicy.Auto
+    let lp_exp = false
+    if std.sys.Env.var("AGENT_ANDROID_LOCK_POLICY") is .Some(raw) {
+        if aa_core.LockPolicy.parse(raw) is .Some(parsed) {
+            lp = parsed
+            lp_exp = true
+        }
+    }
+    GlobalOpts {
+        serial: std.sys.Env.var("AGENT_ANDROID_SERIAL"),
+        allow_control: env_bool("AGENT_ANDROID_ALLOW_CONTROL"),
+        strict_block: env_bool("AGENT_ANDROID_STRICT_BLOCK"),
+        approval_mode: std.sys.Env.var("AGENT_ANDROID_APPROVAL_MODE"),
+        lock_package: .None,
+        dry_run: false,
+        mock: false,
+        runtime_dir: default_runtime_dir(),
+        lock_policy: lp,
+        lock_policy_explicit: lp_exp,
+        no_daemon: false,
+        pretty: false,
+        human: false,
+        show_version: false,
+        show_help: false,
+    }
+}
+
+priv fn make_client(g: GlobalOpts) -> aa_core.AndroidClient fails { aa_core.CoreError } {
+    let client = if g.mock {
+        aa_core.AndroidClient.mock(
+            g.allow_control,
+            g.strict_block,
+            g.dry_run,
+            g.lock_package.clone(),
+            g.runtime_dir.clone(),
+        )
+    } else {
+        aa_core.AndroidClient.adb(
+            g.serial.clone(),
+            g.allow_control,
+            g.strict_block,
+            g.dry_run,
+            g.lock_package.clone(),
+            g.runtime_dir.clone(),
+        )
+    }
+    client.lock_policy = g.lock_policy
+    if g.approval_mode is .Some(am) {
+        if aa_core.ApprovalPolicyMode.parse(am) is .Some(mode) {
+            client.policy.approval_mode = mode
+        } else {
+            fail aa_core.CoreError.policy("INVALID_PARAMS", "Invalid approval_mode '${am}' (expected confirm_flag, broker_required, deny_all)")
+        }
+    }
+    client
+}
+
+// ---------------------------------------------------------------------------
+// Parse & Execute `agent-android-mcp` (and `agent-android mcp`)
+// ---------------------------------------------------------------------------
+
+pub fn parse_mcp_opts(args: [str]) -> McpOpts needs { std.sys.Env } fails { aa_core.CoreError } {
+    let g = default_global_opts()
+    let opts = McpOpts {
+        global: move g,
+        tool_prefix: "android_",
+        tools_csv: std.sys.Env.var("AGENT_ANDROID_MCP_TOOLS"),
+        schema_profile: std.sys.Env.var("AGENT_ANDROID_SCHEMA_PROFILE") ?? "gemini",
+        profile: std.sys.Env.var("AGENT_ANDROID_MCP_PROFILE") ?? "full",
+        print_tools: false,
+        http: false,
+        host: "127.0.0.1",
+        port: 8765u16,
+        bearer_token: std.sys.Env.var("AGENT_ANDROID_MCP_TOKEN"),
+    }
+
+    let i: u64 = 0u64
+    while i < args.len {
+        let raw = args[i].clone()
+        let (key, eq_val): (str, Option<str>) = match split_eq_flag(raw) {
+            .Some((k, v)) => (k, .Some(v)),
+            .None => (raw.clone(), .None),
+        }
+
+        if key == "--version" || key == "-V" {
+            opts.global.show_version = true
+            i = i + 1u64
+        } else if key == "--help" || key == "-h" {
+            opts.global.show_help = true
+            i = i + 1u64
+        } else if key == "--allow-control" {
+            opts.global.allow_control = true
+            i = i + 1u64
+        } else if key == "--strict-block" {
+            opts.global.strict_block = true
+            i = i + 1u64
+        } else if key == "--dry-run" {
+            opts.global.dry_run = true
+            i = i + 1u64
+        } else if key == "--mock" {
+            opts.global.mock = true
+            i = i + 1u64
+        } else if key == "--no-daemon" {
+            opts.global.no_daemon = true
+            i = i + 1u64
+        } else if key == "--direct-adb" || key == "--enable-oauth" {
+            i = i + 1u64
+        } else if key == "--print-tools" {
+            opts.print_tools = true
+            i = i + 1u64
+        } else if key == "--http" {
+            opts.http = true
+            i = i + 1u64
+        } else if key == "--serial" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.global.serial = .Some(v)
+            i = next_i
+        } else if key == "--lock-package" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.global.lock_package = .Some(v)
+            i = next_i
+        } else if key == "--runtime-dir" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.global.runtime_dir = v
+            i = next_i
+        } else if key == "--lock-policy" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            let .Some(lp) = aa_core.LockPolicy.parse(v) else {
+                fail aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --lock-policy '${v}' (expected auto, strict, advisory)")
+            }
+            opts.global.lock_policy = lp
+            opts.global.lock_policy_explicit = true
+            i = next_i
+        } else if key == "--tool-prefix" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.tool_prefix = v
+            i = next_i
+        } else if key == "--tools" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.tools_csv = .Some(v)
+            i = next_i
+        } else if key == "--schema-profile" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.schema_profile = v
+            i = next_i
+        } else if key == "--profile" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.profile = v
+            i = next_i
+        } else if key == "--host" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.host = v
+            i = next_i
+        } else if key == "--port" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            let parsed_p = try { std.num.parse_u64(v)? } catch { _ => fail aa_core.CoreError.coded("INVALID_ARGS", "Invalid --port '${v}'") }
+            if parsed_p == 0u64 || parsed_p > 65535u64 {
+                fail aa_core.CoreError.coded("INVALID_ARGS", "Port out of range: ${v}")
+            }
+            opts.port = parsed_p.to_u16()
+            i = next_i
+        } else if key == "--bearer-token" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            opts.bearer_token = .Some(v)
+            i = next_i
+        } else if key == "--trajectory-dir" {
+            let (_, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            i = next_i
+        } else {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown MCP argument: '${raw}'")
+        }
+    }
+    opts
+}
+
+pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    if opts.global.show_version {
+        write_stdout_line("agent-android-mcp ${VERSION} (blood)")
+        return 0u8
+    }
+    if opts.global.show_help {
+        write_stdout_line("agent-android-mcp ${VERSION} (blood) — Zero-Python MCP stdio & loopback HTTP server")
+        write_stdout_line("Usage: agent-android-mcp [--mock] [--no-daemon] [--allow-control] [--profile full|compact] [--schema-profile gemini] [--print-tools] [--http --host 127.0.0.1 --port 8765]")
+        return 0u8
+    }
+
+    let .Some(schema_prof) = aa_mcp.SchemaProfile.parse(opts.schema_profile) else {
+        write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --schema-profile '${opts.schema_profile}'").to_json_str())
+        return exit_code_u8(aa_core.EXIT_POLICY)
+    }
+    let .Some(tool_prof) = aa_mcp.ToolProfile.parse(opts.profile) else {
+        write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --profile '${opts.profile}' (expected full or compact)").to_json_str())
+        return exit_code_u8(aa_core.EXIT_POLICY)
+    }
+
+    // Hard safety invariant matching Rust: compact profile hides control_lock tool, so strict lock policy cannot be combined with compact.
+    if tool_prof == .Compact && opts.global.lock_policy == .Strict {
+        write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "--profile compact cannot be combined with --lock-policy strict because android_control_lock is excluded from compact.").to_json_str())
+        return exit_code_u8(aa_core.EXIT_POLICY)
+    }
+
+    let filter: Vec<str> = match opts.tools_csv {
+        .Some(csv) => split_csv(csv),
+        .None => [],
+    }
+
+    if opts.print_tools {
+        let catalog = aa_mcp.build_tool_catalog(opts.tool_prefix, tool_prof, schema_prof, filter.view_of())
+        let issues = aa_mcp.validate_catalog(catalog.view_of(), schema_prof)
+        if !issues.is_empty() {
+            write_stderr_line(aa_core.CoreError.coded("SCHEMA_VALIDATION_FAILED", issues[0]).to_json_str())
+            return exit_code_u8(aa_core.EXIT_FAILED)
+        }
+        write_stdout_line(aa_mcp.render_print_tools_json(catalog.view_of(), schema_prof, tool_prof))
+        return 0u8
+    }
+
+    let client = try {
+        make_client(opts.global.clone())?
+    } catch {
+        e => {
+            write_stderr_line(e.to_json_str())
+            return exit_code_u8(e.exit_code())
+        }
+    }
+
+    let daemon_ep: Option<str> = if opts.global.no_daemon {
+        .None
+    } else {
+        .Some(aa_core.default_ipc_endpoint(opts.global.runtime_dir))
+    }
+
+    let server = aa_mcp.McpServer.new(
+        move client,
+        opts.tool_prefix,
+        tool_prof,
+        schema_prof,
+        filter.view_of(),
+        daemon_ep,
+        opts.global.lock_policy,
+    )
+
+    if opts.http {
+        let tok = match opts.bearer_token {
+            .Some(t) => t,
+            .None => {
+                // Generate ephemeral 256-bit OpenSSL CSPRNG token if not provided
+                let rand_res = try {
+                    let bs = aa_ffi.rand_bytes(32u64)?
+                    aa_ffi.hex_lower(bs.view_of())
+                } catch {
+                    _ => "",
+                }
+                if rand_res.is_empty() {
+                    write_stderr_line(aa_core.CoreError.coded("CRYPTO_FAILED", "Failed to generate bearer token via OpenSSL CSPRNG").to_json_str())
+                    return 1u8
+                }
+                write_stderr_line("agent-android-mcp listening on http://${opts.host}:${opts.port}/mcp (ephemeral bearer token generated)")
+                rand_res
+            }
+        }
+        try {
+            let _ = server.serve_http_loopback(opts.host, opts.port, tok, 0u64)?
+        } catch {
+            e => {
+                write_stderr_line(e.to_json_str())
+                return exit_code_u8(e.exit_code())
+            }
+        }
+        return 0u8
+    }
+
+    server.run_stdio()
+    0u8
+}
+
+/// Entrypoint for dedicated `agent-android-mcp` binary.
+pub fn run_mcp_binary(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    let parsed = try {
+        Result.Ok<McpOpts, aa_core.CoreError>(parse_mcp_opts(args)?)
+    } catch {
+        e => Result.Err<McpOpts, aa_core.CoreError>(move e),
+    }
+    match parsed {
+        .Ok(opts) => execute_mcp_opts(opts),
+        .Err(e) => {
+            write_stderr_line(e.to_json_str())
+            exit_code_u8(e.exit_code())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main `agent-android` CLI Dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_or_ipc(
+    mut client: aa_core.AndroidClient,
+    g: GlobalOpts,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    if !g.no_daemon {
+        let ep = aa_core.default_ipc_endpoint(g.runtime_dir)
+        if aa_core.daemon_is_alive(ep) {
+            return aa_core.call_ipc(ep, method, params_json)?
+        }
+    }
+    client.dispatch_rpc(method, params_json)?
+}
+
+priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let g = default_global_opts()
+    let rest: Vec<str> = []
+
+    // Extract global flags before subcommand (or anywhere if not `mcp`)
+    let i: u64 = 0u64
+    let subcmd = ""
+    while i < args.len {
+        let raw = args[i].clone()
+        // If subcmd is "mcp", hand remaining args straight to MCP parser!
+        if subcmd == "mcp" {
+            rest.push(raw)
+            i = i + 1u64
+            continue
+        }
+
+        let (key, eq_val): (str, Option<str>) = match split_eq_flag(raw) {
+            .Some((k, v)) => (k, .Some(v)),
+            .None => (raw.clone(), .None),
+        }
+
+        if subcmd.is_empty() && (key == "--version" || key == "-V") {
+            g.show_version = true
+            i = i + 1u64
+        } else if subcmd.is_empty() && (key == "--help" || key == "-h") {
+            g.show_help = true
+            i = i + 1u64
+        } else if key == "--allow-control" {
+            g.allow_control = true
+            i = i + 1u64
+        } else if key == "--strict-block" {
+            g.strict_block = true
+            i = i + 1u64
+        } else if key == "--dry-run" {
+            g.dry_run = true
+            i = i + 1u64
+        } else if key == "--mock" {
+            g.mock = true
+            i = i + 1u64
+        } else if key == "--no-daemon" {
+            g.no_daemon = true
+            i = i + 1u64
+        } else if key == "--pretty" {
+            g.pretty = true
+            i = i + 1u64
+        } else if key == "--human" {
+            g.human = true
+            i = i + 1u64
+        } else if key == "--direct-adb" {
+            i = i + 1u64
+        } else if key == "--serial" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.serial = .Some(v)
+            i = next_i
+        } else if key == "--approval-mode" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.approval_mode = .Some(v)
+            i = next_i
+        } else if key == "--lock-package" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.lock_package = .Some(v)
+            i = next_i
+        } else if key == "--runtime-dir" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            g.runtime_dir = v
+            i = next_i
+        } else if key == "--lock-policy" {
+            let (v, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            let .Some(lp) = aa_core.LockPolicy.parse(v) else {
+                fail aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --lock-policy '${v}'")
+            }
+            g.lock_policy = lp
+            g.lock_policy_explicit = true
+            i = next_i
+        } else if key == "--trajectory-dir" || key == "--session" || key == "--lang" || key == "--approval-receipt" || key == "--approval-token" {
+            let (_, next_i) = if eq_val is .Some(ev) { (ev, i + 1u64) } else { parse_flag_value(args, i, key)? }
+            i = next_i
+        } else if subcmd.is_empty() && !raw.starts_with("-") {
+            subcmd = raw
+            i = i + 1u64
+        } else {
+            rest.push(raw)
+            i = i + 1u64
+        }
+    }
+
+    if g.show_version {
+        return "agent-android ${VERSION} (blood)"
+    }
+    if g.show_help || subcmd.is_empty() {
+        return "agent-android ${VERSION} (blood) — Pure-Blood + audited C-FFI CLI & MCP server for physical Android automation (read-only by default).\nSubcommands: devices, capabilities, status, observe, ax, apps, find, read, act, doctor, qa, pause, stop, resume, estop, estop-clear, control-lock, config, daemon, flow, script, mcp"
+    }
+
+    if subcmd == "mcp" {
+        let mcp_args: Vec<str> = []
+        if g.allow_control { mcp_args.push("--allow-control") }
+        if g.strict_block { mcp_args.push("--strict-block") }
+        if g.dry_run { mcp_args.push("--dry-run") }
+        if g.mock { mcp_args.push("--mock") }
+        if g.no_daemon { mcp_args.push("--no-daemon") }
+        if g.serial is .Some(s) { mcp_args.push("--serial"); mcp_args.push(s) }
+        if g.lock_package is .Some(lp) { mcp_args.push("--lock-package"); mcp_args.push(lp) }
+        mcp_args.push("--runtime-dir"); mcp_args.push(g.runtime_dir)
+        if g.lock_policy_explicit { mcp_args.push("--lock-policy"); mcp_args.push(g.lock_policy.as_str()) }
+        for r in rest { mcp_args.push(r.clone()) }
+        let code = run_mcp_binary(mcp_args.view_of())
+        if code != 0u8 {
+            fail aa_core.CoreError.coded("MCP_FAILED", "MCP server exited with code ${code}")
+        }
+        return ""
+    }
+
+    // Operator-only safety latch commands (never exposed over MCP)
+    if subcmd == "stop" {
+        let reason = "operator_stop"
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--reason" && j + 1u64 < rest.len() {
+                reason = rest[j + 1u64].clone()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        let (_pause_rec, rec) = aa_core.trigger_unified_halt(g.runtime_dir, reason, "cli_operator")?
+        return "{\"ok\":true,\"halted\":true,\"reason\":\"${json_escape_str(rec.reason)}\",\"triggered_by\":\"${json_escape_str(rec.triggered_by)}\"}"
+    }
+    if subcmd == "resume" {
+        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let cleared_e = estop.clear_operator_only(false)?
+        let cleared_p = aa_core.clear_pause(g.runtime_dir, false)?
+        return "{\"ok\":true,\"resumed\":true,\"estop_cleared\":${if cleared_e { "true" } else { "false" }},\"pause_cleared\":${if cleared_p { "true" } else { "false" }}}"
+    }
+    if subcmd == "estop" {
+        let reason = "operator_estop"
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--reason" && j + 1u64 < rest.len() {
+                reason = rest[j + 1u64].clone()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let rec = estop.trigger(reason, "cli_operator")?
+        return "{\"ok\":true,\"active\":true,\"reason\":\"${json_escape_str(rec.reason)}\"}"
+    }
+    if subcmd == "estop-clear" {
+        let estop = aa_core.EstopController.new(g.runtime_dir)
+        let cleared = estop.clear_operator_only(false)?
+        return "{\"ok\":true,\"cleared\":${if cleared { "true" } else { "false" }}}"
+    }
+    if subcmd == "pause" {
+        let reason = "operator_pause"
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--reason" && j + 1u64 < rest.len() {
+                reason = rest[j + 1u64].clone()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        let rec = aa_core.save_pause(g.runtime_dir, reason, "cli_operator")?
+        return "{\"ok\":true,\"paused\":true,\"reason\":\"${json_escape_str(rec.reason)}\"}"
+    }
+
+    // Config management subcommands
+    if subcmd == "config" {
+        let action = if rest.is_empty() { "show" } else { rest[0].clone() }
+        let cfg_path = default_config_path()
+        if action == "path" {
+            return "{\"ok\":true,\"path\":\"${json_escape_str(cfg_path)}\"}"
+        }
+        if action == "init" {
+            let cfg = aa_core.UserConfig.default()
+            aa_core.save_config_at(cfg_path, cfg)?
+            return "{\"ok\":true,\"initialized\":true,\"path\":\"${json_escape_str(cfg_path)}\"}"
+        }
+        let cfg = aa_core.load_config_at(cfg_path)?
+        if action == "show" {
+            let lp_str = cfg.lock_policy ?? "auto"
+            let lang_str = cfg.lang ?? "en"
+            let ser_str = cfg.serial ?? ""
+            return "{\"ok\":true,\"path\":\"${json_escape_str(cfg_path)}\",\"serial\":\"${json_escape_str(ser_str)}\",\"lock_policy\":\"${json_escape_str(lp_str)}\",\"lang\":\"${json_escape_str(lang_str)}\"}"
+        }
+        if action == "get" {
+            if rest.len() < 2u64 { fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: config get <key>") }
+            let val = cfg.get(rest[1])?
+            return match val {
+                .Some(v) => "{\"ok\":true,\"key\":\"${json_escape_str(rest[1])}\",\"value\":\"${json_escape_str(v)}\"}",
+                .None => "{\"ok\":true,\"key\":\"${json_escape_str(rest[1])}\",\"value\":null}",
+            }
+        }
+        if action == "set" {
+            if rest.len() < 3u64 { fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: config set <key> <value>") }
+            cfg.set(rest[1], rest[2])?
+            aa_core.save_config_at(cfg_path, cfg)?
+            return "{\"ok\":true,\"key\":\"${json_escape_str(rest[1])}\",\"value\":\"${json_escape_str(rest[2])}\"}"
+        }
+        if action == "unset" {
+            if rest.len() < 2u64 { fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: config unset <key>") }
+            cfg.unset(rest[1])?
+            aa_core.save_config_at(cfg_path, cfg)?
+            return "{\"ok\":true,\"unset\":\"${json_escape_str(rest[1])}\"}"
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown config action '${action}'")
+    }
+
+    // Control lock subcommand
+    if subcmd == "control-lock" {
+        let action = if rest.is_empty() { "status" } else { rest[0].clone() }
+        let cl = aa_core.ControlLock.new(g.runtime_dir)
+        if action == "status" {
+            let st = cl.status()?
+            return match st {
+                .Some(l) => "{\"ok\":true,\"held\":true,\"owner\":\"${json_escape_str(l.owner)}\",\"mode\":\"${l.mode.as_str()}\",\"epoch\":${l.control_epoch},\"expires_at_s\":${l.expires_at_s}}",
+                .None => "{\"ok\":true,\"held\":false,\"epoch\":${cl.current_epoch()?}}",
+            }
+        }
+        if action == "acquire" {
+            let owner = "cli-operator"
+            let ttl_s = aa_core.DEFAULT_LOCK_TTL_S
+            let lease = cl.acquire(owner, "cli acquire", "cli-session", ttl_s)?
+            return "{\"ok\":true,\"acquired\":true,\"owner\":\"${json_escape_str(lease.owner)}\",\"epoch\":${lease.control_epoch}}"
+        }
+        if action == "release" {
+            let released = cl.release("cli-session", false)?
+            return "{\"ok\":true,\"released\":${if released { "true" } else { "false" }}}"
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown control-lock action '${action}'")
+    }
+
+    // Daemon lifecycle subcommands
+    if subcmd == "daemon" {
+        let action = if rest.is_empty() { "status" } else { rest[0].clone() }
+        let ep = aa_core.default_ipc_endpoint(g.runtime_dir)
+        if action == "status" {
+            let alive = aa_core.daemon_is_alive(ep)
+            if alive {
+                let res = aa_core.call_ipc(ep, "daemon_status", "{}")?
+                return "{\"ok\":true,\"running\":true,\"endpoint\":\"${json_escape_str(ep)}\",\"daemon\":${res}}"
+            }
+            return "{\"ok\":true,\"running\":false,\"endpoint\":\"${json_escape_str(ep)}\"}"
+        }
+        if action == "stop" {
+            if !aa_core.daemon_is_alive(ep) {
+                return "{\"ok\":true,\"stopped\":false,\"running\":false}"
+            }
+            let _ = aa_core.call_ipc(ep, "daemon_stop", "{}")?
+            return "{\"ok\":true,\"stopped\":true}"
+        }
+        if action == "start" {
+            let client = make_client(g.clone())?
+            let _ = aa_core.serve_ipc_once_or_loop(ep, mut client, 0u64)?
+            return "{\"ok\":true,\"exited\":true}"
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown daemon action '${action}' (expected start|status|stop)")
+    }
+
+    // Flow validation
+    if subcmd == "flow" {
+        if rest.len() < 2u64 || rest[0] != "validate" {
+            fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: flow validate <path>")
+        }
+        let raw = try {
+            std.sys.Fs.read_text(rest[1])?
+        } catch {
+            _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read flow '${rest[1]}'"),
+        }
+        let spec = aa_core.parse_flow_str(raw)?
+        let app_id_s = spec.app_id ?? ""
+        return "{\"ok\":true,\"app_id\":\"${json_escape_str(app_id_s)}\",\"steps\":${spec.commands.len()}}"
+    }
+
+    // Script validation
+    if subcmd == "script" {
+        let code = ""
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--code" && j + 1u64 < rest.len() {
+                code = rest[j + 1u64].clone()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        aa_core.validate_script_source(code)?
+        return "{\"ok\":true,\"validated\":true,\"allow_control\":${if g.allow_control { "true" } else { "false" }}}"
+    }
+
+    // Core client/daemon RPC subcommands
+    let client = make_client(g.clone())?
+
+    if subcmd == "devices" {
+        return dispatch_or_ipc(mut client, g, "devices", "{}")?
+    }
+    if subcmd == "capabilities" {
+        return dispatch_or_ipc(mut client, g, "capabilities", "{}")?
+    }
+    if subcmd == "status" {
+        return dispatch_or_ipc(mut client, g, "status", "{}")?
+    }
+    if subcmd == "observe" {
+        let som = false
+        let redact = false
+        for r in rest {
+            if r == "--som" || r == "--include-som" { som = true }
+            if r == "--redact" || r == "--privacy-redact" { redact = true }
+        }
+        let params = "{\"include_som\":${if som { "true" } else { "false" }},\"privacy_redact\":${if redact { "true" } else { "false" }}}"
+        return dispatch_or_ipc(mut client, g, "observe", params)?
+    }
+    if subcmd == "ax" {
+        return dispatch_or_ipc(mut client, g, "ax", "{}")?
+    }
+    if subcmd == "apps" {
+        let q = ""
+        let j: u64 = 0u64
+        while j < rest.len() {
+            if rest[j] == "--query" && j + 1u64 < rest.len() {
+                q = rest[j + 1u64].clone()
+                j = j + 2u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        return dispatch_or_ipc(mut client, g, "apps", "{\"query\":\"${json_escape_str(q)}\"}")?
+    }
+    if subcmd == "find" {
+        let sel = if rest.is_empty() { "" } else { rest[0].clone() }
+        return dispatch_or_ipc(mut client, g, "find", "{\"selector\":\"${json_escape_str(sel)}\"}")?
+    }
+    if subcmd == "read" {
+        let redact = false
+        for r in rest {
+            if r == "--redact" || r == "--privacy-redact" { redact = true }
+        }
+        return dispatch_or_ipc(mut client, g, "read", "{\"privacy_redact\":${if redact { "true" } else { "false" }}}")?
+    }
+    if subcmd == "doctor" {
+        let dev_checks = true
+        for r in rest {
+            if r == "--no-device" { dev_checks = false }
+        }
+        return dispatch_or_ipc(mut client, g, "doctor", "{\"device_checks\":${if dev_checks { "true" } else { "false" }}}")?
+    }
+    if subcmd == "qa" {
+        return dispatch_or_ipc(mut client, g, "qa", "{\"read_only\":true}")?
+    }
+    if subcmd == "act" {
+        let action = "tap"
+        let target_ref = ""
+        let sel = ""
+        let x: i64 = 0i64
+        let y: i64 = 0i64
+        let text = ""
+        let uri = ""
+        let confirm_risky = false
+        let j: u64 = 0u64
+        while j < rest.len() {
+            let r = rest[j].clone()
+            if r == "--ref" && j + 1u64 < rest.len() {
+                target_ref = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--selector" && j + 1u64 < rest.len() {
+                sel = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--x" && j + 1u64 < rest.len() {
+                x = try { std.num.parse_i64(rest[j + 1u64])? } catch { _ => 0i64 }; j = j + 2u64
+            } else if r == "--y" && j + 1u64 < rest.len() {
+                y = try { std.num.parse_i64(rest[j + 1u64])? } catch { _ => 0i64 }; j = j + 2u64
+            } else if r == "--text" && j + 1u64 < rest.len() {
+                text = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--uri" && j + 1u64 < rest.len() {
+                uri = rest[j + 1u64].clone(); j = j + 2u64
+            } else if r == "--confirm-risky" {
+                confirm_risky = true; j = j + 1u64
+            } else if !r.starts_with("-") && j == 0u64 {
+                action = r.clone(); j = j + 1u64
+            } else {
+                j = j + 1u64
+            }
+        }
+        let params = "{\"action\":\"${json_escape_str(action)}\",\"ref\":\"${json_escape_str(target_ref)}\",\"selector\":\"${json_escape_str(sel)}\",\"x\":${x},\"y\":${y},\"text\":\"${json_escape_str(text)}\",\"uri\":\"${json_escape_str(uri)}\",\"confirm_risky\":${if confirm_risky { "true" } else { "false" }}}"
+        return dispatch_or_ipc(mut client, g, "act", params)?
+    }
+
+    fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown subcommand '${subcmd}'")
+}
+
+/// Entrypoint for `agent-android` CLI logic (callable from tests or `main`).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } {
+    let res = try {
+        Result.Ok<str, aa_core.CoreError>(run_cli_inner(args)?)
+    } catch {
+        e => Result.Err<str, aa_core.CoreError>(move e),
+    }
+    match res {
+        .Ok(out) => {
+            if !out.is_empty() {
+                write_stdout_line(out)
+            }
+            0u8
+        }
+        .Err(e) => {
+            write_stderr_line(e.to_json_str())
+            exit_code_u8(e.exit_code())
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { aa_ffi.Native } {
+        let args = collect_env_args()
+        run_cli(args.view_of())
+    }
+}
+

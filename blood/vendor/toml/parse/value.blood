@@ -1,0 +1,384 @@
+/// Scalars and containers: value dispatch, date-times, numbers, arrays and inline tables.
+namespace toml;
+
+const FAST_SCALAR: u8 = 0u8
+const FAST_COMPOSITE: u8 = 1u8
+const FAST_FAIL: u8 = 2u8
+
+@inline
+fn matches_word(s: [u8], at: u64, word: [u8]) -> bool {
+    at <= s.len && word.len <= s.len - at && s[at..at + word.len].eq(word)
+}
+
+/// Scanner failures carry only a byte offset and reason. Only the exact
+/// parser turns them into a diagnostic.
+@derive(Copy)
+enum ValueFault {
+    DateDigit { at: u64 },
+    Hour { at: u64 },
+    TimeColon { at: u64 },
+    Minute { at: u64 },
+    FractionWithoutSeconds { at: u64 },
+    SecondsColon { at: u64 },
+    Second { at: u64 },
+    FractionDigit { at: u64 },
+    OffsetHour { at: u64 },
+    OffsetColon { at: u64 },
+    OffsetMinute { at: u64 },
+    DateDash { at: u64 },
+    Month { at: u64 },
+    Day { at: u64 },
+    LeapSecond { at: u64 },
+    Underscore { at: u64 },
+    InitialUnderscore { at: u64 },
+    Digit { at: u64 },
+    IntegerRange { at: u64 },
+    ExpectedNumber { at: u64 },
+    LeadingZero { at: u64 },
+    InvalidNumber { at: u64 },
+    DecimalPoint { at: u64 },
+    CommentControl { at: u64 },
+    InlineEnd { at: u64 },
+    InlineSeparator { at: u64 },
+    InlineLineEnd { at: u64 },
+    TrailingComma { at: u64 },
+    InlineNewline { at: u64 },
+    ExpectedValue { at: u64 },
+    Float { at: u64 },
+    ArraySeparator { at: u64 },
+    ArrayEnd { at: u64 },
+    Depth { at: u64 },
+}
+
+@cold
+fn ValueFault.diagnostic(e: ValueFault, s: [u8]) -> Error {
+    match e {
+        .DateDigit(at) => err_at(s, at, "expected a decimal digit in a date or time"),
+        .Hour(at) => err_at(s, at, "hour must be in 00..23"),
+        .TimeColon(at) => err_at(s, at, "expected ':' in a time"),
+        .Minute(at) => err_at(s, at, "minute must be in 00..59"),
+        .FractionWithoutSeconds(at) => err_at(s, at, "fractional seconds require seconds"),
+        .SecondsColon(at) => err_at(s, at, "expected ':' before seconds"),
+        .Second(at) => err_at(s, at, "second must be in 00..60"),
+        .FractionDigit(at) => err_at(s, at, "expected a digit after the decimal point"),
+        .OffsetHour(at) => err_at(s, at, "offset hour must be in 00..23"),
+        .OffsetColon(at) => err_at(s, at, "expected ':' in a time offset"),
+        .OffsetMinute(at) => err_at(s, at, "offset minute must be in 00..59"),
+        .DateDash(at) => err_at(s, at, "expected '-' in a date"),
+        .Month(at) => err_at(s, at, "month must be in 01..12"),
+        .Day(at) => err_at(s, at, "day is out of range for this month"),
+        .LeapSecond(at) => err_at(s, at, "a leap second must end a UTC month"),
+        .Underscore(at) => err_at(s, at, "an underscore must sit between digits"),
+        .InitialUnderscore(at) => err_at(s, at, "an underscore cannot start a number"),
+        .Digit(at) => err_at(s, at, "expected a digit"),
+        .IntegerRange(at) => err_at(s, at, "integer out of range for i64"),
+        .ExpectedNumber(at) => err_at(s, at, "expected a number"),
+        .LeadingZero(at) => err_at(s, at, "a decimal integer cannot have a leading zero"),
+        .InvalidNumber(at) => err_at(s, at, "invalid number"),
+        .DecimalPoint(at) => err_at(s, at, "a decimal point must be followed by a digit"),
+        .CommentControl(at) => err_at(s, at, "control character in a comment"),
+        .InlineEnd(at) => err_at(s, at, "unterminated inline table"),
+        .InlineSeparator(at) => err_at(s, at, "expected ',' or '}' in an inline table"),
+        .InlineLineEnd(at) => err_at(s, at, "inline tables must stay on one line and end with '}'"),
+        .TrailingComma(at) => err_at(s, at, "an inline table cannot have a trailing comma"),
+        .InlineNewline(at) => err_at(s, at, "inline tables must stay on one line"),
+        .ExpectedValue(at) => err_at(s, at, "expected a value"),
+        .Float(at) => err_at(s, at, "invalid float"),
+        .ArraySeparator(at) => err_at(s, at, "expected ',' or ']' in an array"),
+        .ArrayEnd(at) => err_at(s, at, "unterminated array"),
+        .Depth(at) => err_at(s, at, "value nests deeper than 64 levels"),
+    }
+}
+
+fn quoted_value(mut p: Parser, s: [u8]) -> Lexeme fails { Error } {
+    let multiline = is_multiline(s, p.at)
+    parser_string(mut p, s, multiline, p.mode)?
+}
+
+@inline(always)
+priv fn slice_or_decode(s: [u8], src: str, from: u64, to: u64) -> str fails { Error } {
+    if src.len == s.len { src[from..to].clone() } else { decode_utf8(s[from..to])? }
+}
+
+@inline
+priv fn lexeme_own_src(move lex: Lexeme, s: [u8], src: str) -> str fails { Error } {
+    match move lex {
+        .Source { from, to } => slice_or_decode(s, src, from, to)?,
+        .Decoded(text) => move text,
+    }
+}
+
+/// Exact values share scalar scanners but keep the tree and diagnostic paths
+/// independent of speculative container scans.
+@inline(always)
+fn parser_value(mut p: Parser, s: [u8], depth: u64) -> Value fails { Error } {
+    parser_value_src(mut p, s, "", depth)?
+}
+
+fn parser_value_src(mut p: Parser, s: [u8], src: str, depth: u64) -> Value fails { Error } {
+    if depth > MAX_DEPTH { fail parser_bad(p, s, "value nests deeper than 64 levels") }
+    let start = p.at
+    if start >= s.len() { fail parser_bad(p, s, "expected a value") }
+    match s[start] {
+        '"' => {
+            let end: u64 = scan_plain_str_at(s, start)
+            if end > 0u64 {
+                p.at = end
+                Value.Str(slice_or_decode(s, src, start + 1u64, end - 1u64)?)
+            } else {
+                Value.Str(lexeme_own_src(quoted_value(mut p, s)?, s, src)?)
+            }
+        },
+        '\'' => {
+            let end: u64 = scan_plain_lit_at(s, start)
+            if end > 0u64 {
+                p.at = end
+                Value.Str(slice_or_decode(s, src, start + 1u64, end - 1u64)?)
+            } else {
+                Value.Str(lexeme_own_src(quoted_value(mut p, s)?, s, src)?)
+            }
+        },
+        '[' => parser_array_exact(mut p, s, src, depth)?,
+        '{' => parser_inline_table_exact(mut p, s, src, depth)?,
+        _ => {
+            let token = scan_scalar(mut p.at, s, p.spec) catch { e => fail e.diagnostic(s) }
+            match token {
+                .Bool(b) => .Bool(b),
+                .Integer { value, .. } => .Int(value),
+                .Special(x) => .Float(x),
+                .Decimal(underscores) => {
+                    if p.mode is .Check { return .Float(0.0) }
+                    let x = scan_float_value(s, start, p.at, underscores) catch { e => fail e.diagnostic(s) }
+                    .Float(x)
+                },
+                .Time { kind, insert_at } => {
+                    let raw = capture_time_src(s, src, start, p.at, insert_at, p.mode)?
+                    .DateTime { raw, kind }
+                },
+            }
+        },
+    }
+}
+
+@derive(Copy)
+enum ArraySink { Tree, Skip, Index { target: u64 }, Last }
+
+fn select_value_seek(move v: Value, segs: [SeekSeg]) -> Option<Value> {
+    for seg in segs {
+        v = match seg {
+            .Key { name, index } => step_key(move v, name, if index >= 0i64 { .Some(index.to_u64()) } else { .None })?,
+            .Index { index } => step_index(move v, index)?,
+        }
+    }
+    .Some(move v)
+}
+
+fn select_closed(mut p: Parser, s: [u8], depth: u64, segs: [SeekSeg]) -> (u64, Option<Value>) fails { Error } {
+    if segs.len > 0 && p.at < s.len && s[p.at] == '[' {
+        let sink: ArraySink = match segs[0] {
+            .Key { index, .. } => if index >= 0i64 { .Index(index.to_u64()) } else { .Skip },
+            .Index { index } => {
+                if index >= 0i64 { .Index(index.to_u64()) }
+                else if index == -1i64 { .Last }
+                else { .Skip }
+            },
+        }
+        let items: Vec<Value> = []
+        let last_start: u64 = s.len
+        array_contents_exact(mut p, s, "", depth, sink, mut items, mut last_start)?
+        if sink is .Last {
+            if last_start >= s.len { return (SHAPE_COMPOSITE, .None) }
+            let tail_p = Parser { at: last_start, mode: .Parse, spec: p.spec, eol: p.eol }
+            let (_, hit) = select_closed(mut tail_p, s, depth + 1, segs[1..segs.len])?
+            return (SHAPE_COMPOSITE, move hit)
+        }
+        let item = items.pop() ?? return (SHAPE_COMPOSITE, .None)
+        return (SHAPE_COMPOSITE, select_value_seek(move item, segs[1..segs.len]))
+    }
+    let value = parser_value(mut p, s, depth)?
+    let kind: u64 = if is_composite_val(value) { SHAPE_COMPOSITE } else { SHAPE_SCALAR }
+    (kind, select_value_seek(move value, segs))
+}
+
+fn parser_array_exact(mut p: Parser, s: [u8], src: str, depth: u64) -> Value fails { Error } {
+    let sink: ArraySink = if p.mode is .Parse { .Tree } else { .Skip }
+    let items: Vec<Value> = []
+    let unused_last: u64 = 0
+    array_contents_exact(mut p, s, src, depth, sink, mut items, mut unused_last)?
+    .Array(move items)
+}
+
+@inline @overflow(wrap)
+priv fn flush_arr_buf(src: str, vals: [u64; 32], tags: [u64; 32], cnt: u64, exact: bool, mut items: Vec<Value>) {
+    if cnt == 0u64 { return }
+    items.reserve(if exact { cnt } else { cnt + 32u64 })
+    for k in 0u64..cnt {
+        let et: u64 = tags[k]
+        items.push(if (et & TAG_MASK) == TAG_SPAN_STR { .Str(src[vals[k]..et >> 3u64].clone()) } else { inline_scalar_value(vals[k], et >> 3u64) })
+    }
+}
+
+/// Stack-buffered scan for comment-free plain-scalar arrays backed by validated `src`.
+/// On `false`, any scanned items are flushed and `i` sits at `'['` or right after the last item.
+@overflow(wrap)
+priv fn scan_plain_array_tree(s: [u8], src: str, mut i: u64, mut items: Vec<Value>) -> bool {
+    let (n, j, cnt, last_end): (u64, u64, u64, u64) = (s.len, i + 1u64, 0u64, i)
+    let (vals, tags): ([u64; 32], [u64; 32]) = ([0u64; 32], [0u64; 32])
+    while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+    if j < n && s[j] == ']' { i = j + 1u64; return true }
+    let closed: bool = false
+    while j < n {
+        let (payload, tag): (u64, u64) = (0u64, 0u64)
+        if s[j] == '"' {
+            let ve: u64 = scan_plain_str_at(s, j)
+            if ve == 0u64 { break }
+            payload = j + 1u64; tag = ((ve - 1u64) << 3u64) | TAG_SPAN_STR; j = ve
+        } else {
+            tag = scan_keep_scalar_at(s, mut j, false, mut payload)
+            if tag == 0u64 { break }
+        }
+        vals[cnt] = payload; tags[cnt] = tag; cnt += 1u64; last_end = j
+        if cnt == 32u64 { flush_arr_buf(src, vals, tags, 32u64, false, mut items); cnt = 0u64; i = last_end }
+        while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+        if j < n && s[j] == ',' {
+            j += 1u64
+            while j < n && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n') { j += 1u64 }
+            if j < n && s[j] == ']' { closed = true; break }
+            continue
+        }
+        closed = j < n && s[j] == ']'
+        break
+    }
+    flush_arr_buf(src, vals, tags, cnt, closed, mut items)
+    if closed { i = j + 1u64 } else if cnt > 0u64 { i = last_end }
+    closed
+}
+
+@overflow(wrap)
+fn array_contents_exact(mut p: Parser, s: [u8], src: str, depth: u64, sink: ArraySink, mut items: Vec<Value>, mut last_start: u64) fails { Error } {
+    if depth >= MAX_DEPTH { fail parser_bad(p, s, "value nests deeper than 64 levels") }
+    let i = p.at
+    let n: u64 = s.len
+    let index: u64 = 0
+    let has_src: bool = src.len == n
+    if has_src && sink is .Tree {
+        if scan_plain_array_tree(s, src, mut i, mut items) { p.at = i; return }
+        index = items.len()
+    }
+    loop {
+        let more = array_next(mut i, s, index == 0) catch { e => fail e.diagnostic(s) }
+        if !more { break }
+        let keep: bool = match sink {
+            .Tree => true,
+            .Index(target) => index == target,
+            .Skip | .Last => false,
+        }
+        if keep {
+            if items.len() == 0u64 && sink is .Tree { items.reserve(4u64) }
+            if i < n && (s[i] == '"' || s[i] == '\'') {
+                let end: u64 = if s[i] == '"' { scan_plain_str_at(s, i) } else { scan_plain_lit_at(s, i) }
+                if end > 0u64 {
+                    let sv: str = if has_src { src[i + 1u64..end - 1u64].clone() } else { decode_utf8(s[i + 1u64..end - 1u64])? }
+                    items.push(.Str(move sv))
+                    i = end
+                    index += 1
+                    continue
+                }
+            }
+            p.at = i
+            items.push(parser_value_src(mut p, s, src, depth + 1u64)?)
+            i = p.at
+        } else {
+            if sink is .Last { last_start = i }
+            let child = Parser { at: i, mode: .Check, spec: p.spec, eol: p.eol }
+            let _ = parser_value_src(mut child, s, src, depth + 1u64)?
+            i = child.at
+        }
+        index += 1
+    }
+    p.at = i
+}
+
+priv fn parser_inline_table_rest(mut p: Parser, s: [u8], src: str, at: u64, mut d: Doc) -> Value fails { Error } {
+    p.at = at
+    loop {
+        parser_key_value(mut p, s, src, [], .Exact, mut d)?
+        if inline_sep_exact(mut p, s)? { break }
+    }
+    if !(d.nodes[ROOT.raw].focus is .Keep) { return .Table([]) }
+    if src.len == s.len { materialize_node_str(mut d, src, ROOT) } else { materialize_node(mut d, s, ROOT)? }
+}
+
+/// Exact inline table parser (handles `Mode.Parse`, spills, and exact diagnostics).
+@overflow(wrap)
+priv fn parser_inline_table_exact(mut p: Parser, s: [u8], src: str, depth: u64) -> Value fails { Error } {
+    let more = inline_start(mut p.at, s, depth, p.spec) catch { e => fail e.diagnostic(s) }
+    if !more { return .Table([]) }
+    let n: u64 = s.len
+    if p.mode is .Check {
+        let i = p.at
+        let d = doc_with_hint(0u64, .Skip, .Keep)
+        d.header_depth = depth + 1u64
+        return parser_inline_table_rest(mut p, s, src, i, mut d)?
+    }
+    let has_src: bool = src.len == n
+    let entries: Vec<Entry> = Vec.with_capacity(4)
+    loop {
+        if p.at >= n { fail parser_bad(p, s, "unterminated inline table") }
+        let at: u64 = p.at
+        let k0: str = if is_bare(s[at]) {
+            let kend: u64 = scan_bare_end(s, at)
+            p.at = kend
+            if has_src { src[at..kend].clone() } else { decode_utf8(s[at..kend])? }
+        } else {
+            lexeme_own_src(parser_key_part(mut p, s)?, s, src)?
+        }
+        let vi: u64 = p.at
+        let got_eq: bool = scan_assign_ws(mut vi, s)
+        p.at = vi
+        if got_eq && entries.len() < SMALL_TABLE_LIMIT {
+            let payload: u64 = 0u64
+            let packed: u64 = scan_keep_scalar_at(s, mut vi, false, mut payload)
+            let value: Value = if packed != 0u64 {
+                p.at = vi
+                if (packed & TAG_MASK) == TAG_SPAN_STR {
+                    .Str(slice_or_decode(s, src, payload, packed >> 3)?)
+                } else {
+                    inline_scalar_value(payload, packed >> 3)
+                }
+            } else {
+                parser_value_src(mut p, s, src, depth + 1)?
+            }
+            let kb: [u8] = k0
+            for j in 0..entries.len() {
+                if bytes_eq_short(entries[j].key, kb) { fail err_at(s, at, "duplicate key") }
+            }
+            entries.push(Entry { key: move k0, value: move value })
+            let si: u64 = p.at
+            if si < n && s[si] == ' ' { si += 1u64 }
+            if si < n && s[si] == ',' {
+                si += 1u64
+                if si < n && s[si] == ' ' { si += 1u64 }
+                if si < n && s[si] != '}' && s[si] != '\n' && s[si] != '#' && s[si] != ',' && s[si] != ' ' && s[si] != '\t' {
+                    p.at = si
+                    continue
+                }
+            } else if si < n && s[si] == '}' {
+                p.at = si + 1u64
+                return Value.Table { entries }
+            }
+            if inline_sep_exact(mut p, s)? { return Value.Table { entries } }
+            continue
+        }
+        let d = doc_with_hint(0, .Keep, .Keep)
+        d.header_depth = depth + 1
+        for entry in move entries {
+            let didx: u64 = decoded_push(mut d.decoded, mut d.free_decoded, move entry.key)
+            let is_comp: bool = is_composite_val(entry.value)
+            let vidx: u64 = doc_push_value(mut d, move entry.value)
+            let tag: u64 = if is_comp { TAG_CLOSED_COMPOSITE } else { TAG_CLOSED_SCALAR }
+            append_field(mut d.nodes[ROOT.raw], s, d.decoded.view_of(), KeyRef { from: didx, to: KEY_DECODED }, tag, vidx)
+        }
+        return parser_inline_table_rest(mut p, s, src, at, mut d)?
+    }
+}

@@ -1,0 +1,606 @@
+/// Header-addressable tables form an arena. Every field is either sealed by
+/// its assignment or points to a table that later headers can still reach.
+namespace toml;
+
+@derive(Copy, Eq)
+struct NodeId { raw: u64 }
+
+@derive(Copy, Eq)
+struct ArrayId { raw: u64 }
+
+const ROOT: NodeId = NodeId { raw: 0 }
+
+/// Compact `Copy` key reference: either a byte slice `s[from..to & KEY_END_MASK]`
+/// (with `KEY_JSON_SAFE` when already valid unescaped JSON), or an index into
+/// `Doc.decoded` when `KEY_DECODED` is set.
+const KEY_DECODED: u64 = 1u64 << 63
+const KEY_JSON_SAFE: u64 = 1u64 << 62
+const KEY_END_MASK: u64 = KEY_JSON_SAFE - 1u64
+
+@derive(Copy)
+struct KeyRef {
+    from: u64,
+    to: u64,
+}
+
+@inline(always)
+priv fn key_is_decoded(k: KeyRef) -> bool { (k.to & KEY_DECODED) != 0u64 }
+
+@inline(always)
+priv fn key_is_safe(k: KeyRef) -> bool { (k.to & KEY_JSON_SAFE) != 0u64 }
+
+@inline(always)
+fn key_end(k: KeyRef) -> u64 { k.to & KEY_END_MASK }
+
+/// Overlapping-word equality for short keys (avoids out-of-line `std.bytes.eq` up to 16 bytes).
+@inline(always) @overflow(wrap)
+priv fn bytes_eq_short(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len
+    if n != b.len { return false }
+    if n == 0u64 { return true }
+    if n >= 8u64 {
+        if n <= 16u64 {
+            return std.bytes.load_u64_le(a, 0u64) == std.bytes.load_u64_le(b, 0u64)
+                && std.bytes.load_u64_le(a, n - 8u64) == std.bytes.load_u64_le(b, n - 8u64)
+        }
+        return a[0u64] == b[0u64] && a[n - 1u64] == b[n - 1u64] && std.bytes.eq(a, b)
+    }
+    if n >= 4u64 {
+        return std.bytes.load_u32_le(a, 0u64) == std.bytes.load_u32_le(b, 0u64)
+            && std.bytes.load_u32_le(a, n - 4u64) == std.bytes.load_u32_le(b, n - 4u64)
+    }
+    a[0u64] == b[0u64] && a[n - 1u64] == b[n - 1u64] && a[n >> 1u64] == b[n >> 1u64]
+}
+
+@inline @overflow(wrap)
+fn key_bytes_eq(k: KeyRef, s: [u8], decoded: [str], other: [u8]) -> bool {
+    if (k.to & KEY_DECODED) == 0u64 {
+        bytes_eq_short(s[k.from..k.to & KEY_END_MASK], other)
+    } else {
+        bytes_eq_short(decoded[k.from], other)
+    }
+}
+
+@inline @overflow(wrap)
+fn key_same(a: KeyRef, b: KeyRef, s: [u8], decoded: [str]) -> bool {
+    if ((a.to | b.to) & KEY_DECODED) == 0u64 {
+        bytes_eq_short(s[a.from..a.to & KEY_END_MASK], s[b.from..b.to & KEY_END_MASK])
+    } else if (b.to & KEY_DECODED) == 0u64 {
+        bytes_eq_short(decoded[a.from], s[b.from..b.to & KEY_END_MASK])
+    } else {
+        key_bytes_eq(a, s, decoded, decoded[b.from])
+    }
+}
+
+/// Fast one-shot 64-bit hash for internal open-addressed key tables (never exposed externally).
+@inline(always) @overflow(wrap)
+fn hash_bytes_fast(b: [u8]) -> u64 {
+    let n: u64 = b.len
+    let a: u64 = 0xa076_1d64_78bd_642fu64 ^ n
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let lo: u64 = std.bytes.load_u64_le(b, 0u64)
+            let hi: u64 = std.bytes.load_u64_le(b, n - 8u64)
+            return std.hash.wymix(lo ^ a, hi ^ 0xe703_7ed1_a0b4_28dbu64)
+        }
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            a = std.hash.wymix(std.bytes.load_u64_le(b, i) ^ 0xe703_7ed1_a0b4_28dbu64, a)
+            i += 8u64
+        }
+        return std.hash.wymix(std.bytes.load_u64_le(b, n - 8u64) ^ a, 0x8ebc_6af0_9c88_c6e3u64)
+    }
+    let w: u64 = if n >= 4u64 {
+        std.bytes.load_u32_le(b, 0u64).to_u64() | (std.bytes.load_u32_le(b, n - 4u64).to_u64() << 32u64)
+    } else if n > 0u64 {
+        b[0u64].to_u64() | (b[n >> 1u64].to_u64() << 8u64) | (b[n - 1u64].to_u64() << 16u64)
+    } else {
+        0u64
+    }
+    std.hash.wymix(w ^ a, 0x5899_65cc_7537_4cc3u64)
+}
+
+@inline(always)
+fn key_hash(k: KeyRef, s: [u8], decoded: [str]) -> u64 {
+    if (k.to & KEY_DECODED) == 0u64 {
+        hash_bytes_fast(s[k.from..k.to & KEY_END_MASK])
+    } else {
+        hash_bytes_fast(decoded[k.from])
+    }
+}
+
+/// A dotted prefix may be shared by assignments in the same section, but
+/// never redeclared as a header. Each section has a unique owning node.
+@derive(Copy)
+enum Definition {
+    Implicit,
+    Explicit,
+    Dotted { section: NodeId },
+}
+
+/// Follow a query only through matching keys and array indices. Unrelated
+/// branches still have to prove the same grammar and uniqueness rules.
+@derive(Copy)
+enum Focus {
+    Skip,
+    Seek { segment: u64 },
+    Keep,
+    Json,
+}
+
+/// Pre-classified query segment so dotted numeric keys avoid reparsing on every
+/// array element and bracket indices stay strictly typed (never matching tables).
+/// For `Key`, `index >= 0` holds its canonical decimal value fitting `i64`, else `-1`.
+enum SeekSeg {
+    Key { name: str, index: i64 },
+    Index { index: i64 },
+}
+
+enum SeekPlan {
+    Empty,
+    Impossible,
+    Stream { segs: Vec<SeekSeg> },
+    Materialize,
+}
+
+@derive(Copy)
+enum Child {
+    Table { id: NodeId },
+    Array { id: ArrayId },
+}
+
+enum Selected {
+    Open { child: Child },
+    Closed { value: Value },
+    RawJson,
+}
+
+const TAG_SEALED_SCALAR: u64 = 0u64
+const TAG_SEALED_COMPOSITE: u64 = 1u64
+const TAG_TABLE: u64 = 2u64
+const TAG_ARRAY: u64 = 3u64
+const TAG_CLOSED_SCALAR: u64 = 4u64
+const TAG_CLOSED_COMPOSITE: u64 = 5u64
+/// Unescaped source string span (only used in `.Keep` mode where `body` is unused):
+/// `payload = start`, `end_tag >> 3 = end`.
+const TAG_SPAN_STR: u64 = 6u64
+/// Inline scalar packed directly in `Field` (only used in `.Keep` mode):
+/// `end_tag >> 3` holds `INLINE_*`, `payload` holds the raw bits for int/float.
+const TAG_INLINE_SCALAR: u64 = 7u64
+const TAG_MASK: u64 = 7u64
+
+const INLINE_FALSE: u64 = 0u64
+const INLINE_TRUE: u64 = 1u64
+const INLINE_INT: u64 = 2u64
+const INLINE_FLOAT: u64 = 3u64
+
+const SHAPE_SCALAR: u64 = 0u64
+const SHAPE_COMPOSITE: u64 = 1u64
+
+/// 32-byte `Copy` field descriptor (zero drop glue, zero padding).
+/// `end_tag` packs `body` offset `<< 3` above the 3-bit `TAG_*` discriminant.
+/// `payload` holds `NodeId.raw` for `TAG_TABLE`, `ArrayId.raw` for `TAG_ARRAY`,
+/// an index into `Doc.values` for `TAG_CLOSED_*`, or `0` for `TAG_SEALED_*`.
+@derive(Copy)
+struct Field {
+    from: u64,
+    to: u64,
+    payload: u64,
+    end_tag: u64,
+}
+
+@inline(always)
+fn field_tag(f: Field) -> u64 { f.end_tag & TAG_MASK }
+
+@inline(always)
+fn field_end(f: Field) -> u64 { f.end_tag >> 3 }
+
+@inline(always)
+fn field_key(f: Field) -> KeyRef { KeyRef { from: f.from, to: f.to } }
+
+struct Node {
+    definition: Definition = .Implicit,
+    focus: Focus = .Skip,
+    has_open: bool = false,
+    /// Sticky: once true, `fields` is pinned to private heap storage and must not be re-pooled.
+    /// Set by `unpack_node_fields` (copying a pooled slice into a fresh non-empty `Vec<Field>`)
+    /// and by `release_node_storage` (clearing a non-empty `fields` vector).
+    fields_private: bool = false,
+    open_count: u64 = 0,
+    fields: Vec<Field> = [],
+    /// Contiguous slice in `Doc.field_pool` when `pool_len > 0` (`fields` and `slots` stay empty).
+    pool_start: u64 = 0,
+    pool_len: u64 = 0,
+    /// Cached key hashes aligned with `fields`; populated only once `slots` is allocated.
+    hashes: Vec<u64> = [],
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Contiguous slice in `Doc.body_pool` when `body_len > 0` (`body` stays empty).
+    body_start: u64 = 0,
+    body_len: u64 = 0,
+    /// Open-addressed index: `0` = empty, `idx + 1` = `fields[idx]`.
+    slots: buf<u64> = std.buf.new<u64>(),
+}
+
+struct TableArray {
+    focus: Focus,
+    items: Vec<NodeId>,
+    count: u64 = 1,
+}
+
+struct Doc {
+    nodes: Vec<Node>,
+    arrays: Vec<TableArray> = [],
+    field_pool: Vec<Field> = [],
+    /// Shared JSON body slab for `AMODE_JSON_NODE` / `.Json` node bodies.
+    body_pool: std.bytes.Bytes = std.bytes.Bytes.new(),
+    src_len: u64 = 0,
+    decoded: Vec<str> = [],
+    values: Vec<Value> = [],
+    free_decoded: Vec<u64> = [],
+    free_values: Vec<u64> = [],
+    free_nodes: Vec<u64> = [],
+    free_arrays: Vec<u64> = [],
+    header_node: NodeId = ROOT,
+    header_depth: u64 = 0,
+    dot_sec: u64 = std.u64.MAX,
+    dot_from: u64 = 0,
+    dot_len: u64 = 0,
+    dot_node: u64 = 0,
+    dot_depth: u64 = 0,
+    hdr_from: u64 = 0,
+    hdr_len: u64 = 0,
+    hdr_node: u64 = 0,
+    hdr_depth: u64 = 0,
+    hdr_pfrom: u64 = 0,
+    hdr_plen: u64 = 0,
+    hdr_pnode: u64 = 0,
+    hdr_pdepth: u64 = 0,
+    hit_focus: Focus = .Keep,
+    tagged: bool = false,
+    /// True once `field_pool` capacity has been reserved (avoids pure-hostile `Vec.cap`).
+    field_pool_reserved: bool = false,
+    selected: Option<Selected> = .None,
+    selected_json: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+const TAG_STR_PFX: [u8] = b"{\"type\":\"string\",\"value\":"
+const TAG_INT_PFX: [u8] = b"{\"type\":\"integer\",\"value\":\""
+const TAG_FLT_PFX: [u8] = b"{\"type\":\"float\",\"value\":\""
+const TAG_TRUE: [u8] = b"{\"type\":\"bool\",\"value\":\"true\"}"
+const TAG_FALSE: [u8] = b"{\"type\":\"bool\",\"value\":\"false\"}"
+
+@inline(always)
+fn emit_tagged_str_raw(mut out: std.bytes.Bytes, quoted: [u8]) {
+    let _: u64 = out.write_spare(TAG_STR_PFX.len + quoted.len + 1u64, { mut w: std.bytes.SpareWriter =>
+        w.push_bytes(TAG_STR_PFX); w.push_bytes(quoted); w.push('}')
+    })
+}
+
+@inline(always)
+fn emit_tagged_val(mut out: std.bytes.Bytes, pfx: [u8], val: [u8]) {
+    let _: u64 = out.write_spare(pfx.len + val.len + 2u64, { mut w: std.bytes.SpareWriter =>
+        w.push_bytes(pfx); w.push_bytes(val); w.push_bytes(b"\"}")
+    })
+}
+
+@inline fn read_doc(s: [u8], src: str, focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } { read_doc_ex(s, src, focus, hit_focus, segs, spec, false, mut out)? }
+
+fn read_doc_ex(s: [u8], src: str, focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, tagged: bool, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } {
+    let p = Parser { spec }
+    let saved_out: u64 = out.len()
+    let stream_active: bool = false
+    let d: Doc = try {
+        parser_document(mut p, s, src, focus, hit_focus, segs, tagged, mut out, mut stream_active)?
+    } catch {
+        e => {
+            if out.len() > saved_out { out.truncate(saved_out) }
+            fail e
+        },
+    }
+    match focus {
+        .Keep => if src.len == s.len { .Some(materialize_node_str(mut d, src, ROOT)) } else { .Some(materialize_node(mut d, s, ROOT)?) },
+        .Skip => .None,
+        .Seek { .. } => {
+            let selected = move d.selected
+            d.selected = .None
+            let .Some(sel) = move selected else { return .None }
+            if hit_focus is .Json {
+                match move sel {
+                    .Open(child) => match child {
+                        .Table(table) => {
+                            out.reserve(node_body_len(d, table.raw) + 4u64)
+                            node_json(d, table, mut out)
+                        },
+                        .Array(array) => {
+                            if d.arrays[array.raw].items.len() == 1u64 {
+                                let head = d.arrays[array.raw].items[0]
+                                out.reserve(node_body_len(d, head.raw) + 6u64)
+                            }
+                            array_json(d, array, mut out)
+                        },
+                    },
+                    .Closed(value) => encode_json_into(value, tagged, mut out),
+                    .RawJson => out.push_bytes(d.selected_json.view_of()),
+                }
+                return .None
+            }
+            match move sel {
+                .Open(child) => .Some(materialize_child(mut d, s, child)?),
+                .Closed(value) => .Some(move value),
+                .RawJson => fail err_at(s, 0u64, "cannot materialize a discarded field"),
+            }
+        },
+        .Json => {
+            if !stream_active {
+                out.reserve(if tagged { s.len * 3u64 } else { s.len })
+                node_json(d, ROOT, mut out)
+            }
+            .None
+        },
+    }
+}
+
+@cold
+priv fn read_doc_normalized(text: [u8], focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } {
+    let norm = normalize(text)
+    try {
+        if focus is .Keep {
+            let norm_src: str = decode_bytes_owned(move norm)?
+            let nb: [u8] = norm_src
+            read_doc(nb, norm_src, focus, hit_focus, segs, spec, mut out)?
+        } else {
+            read_doc(norm.view_of(), "", focus, hit_focus, segs, spec, mut out)?
+        }
+    } catch {
+        Error { line, col, offset, msg } => {
+            fail Error { line, col, offset: raw_offset(text, offset), msg }
+        },
+    }
+}
+
+@inline
+fn parse_doc_checked(text: [u8], src: str, has_cr: bool, focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } {
+    if !has_cr {
+        return read_doc(text, src, focus, hit_focus, segs, spec, mut out)?
+    }
+    read_doc_normalized(text, focus, hit_focus, segs, spec, mut out)?
+}
+
+fn parse_doc(text: str, focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } {
+    let tb: [u8] = text
+    let has_cr: bool = std.bytes.find_byte(tb, 0u64, tb.len, '\r') < tb.len
+    parse_doc_checked(tb, text, has_cr, focus, hit_focus, segs, spec, mut out)?
+}
+
+fn validate_and_parse_doc(bytes: [u8], focus: Focus, hit_focus: Focus, segs: [SeekSeg], spec: Spec, mut out: std.bytes.Bytes) -> Option<Value> fails { Error } {
+    if focus is .Keep {
+        let has_cr: bool = std.bytes.find_byte(bytes, 0u64, bytes.len, '\r') < bytes.len
+        if !has_cr {
+            let src: str = decode_utf8(bytes)?
+            return read_doc(bytes, src, focus, hit_focus, segs, spec, mut out)?
+        }
+        validate_input(bytes)?
+        return read_doc_normalized(bytes, focus, hit_focus, segs, spec, mut out)?
+    }
+    let flags: u8 = scan_ascii_and_cr(bytes)
+    if (flags & 1u8) != 0u8 { validate_input(bytes)? }
+    parse_doc_checked(bytes, "", (flags & 2u8) != 0u8, focus, hit_focus, segs, spec, mut out)?
+}
+
+fn validate_input(bytes: [u8]) fails { Error } {
+    try { std.bytes.validate_utf8(bytes)? } catch {
+        Malformed { at } => fail err_at(bytes, at, "input is not valid UTF-8"),
+    }
+}
+
+fn read_values(text: str, focus: Focus, segs: [SeekSeg], spec: Spec) -> Option<Value> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    parse_doc(text, focus, .Keep, segs, spec, mut out)?
+}
+
+priv fn canonical_key_index(key: str) -> i64 {
+    if array_index(key) is .Some(n) && n <= 9223372036854775807u64 { n.to_i64() } else { -1i64 }
+}
+
+priv fn plan_segments(segs: [PathSeg]) -> SeekPlan {
+    if segs.len == 0 { return .Empty }
+    let neg_count: u64 = 0
+    let need_materialize: bool = false
+    for seg in segs {
+        if seg is .Index { index } && index < 0i64 {
+            if index == std.i64.MIN { return .Impossible }
+            neg_count += 1
+            if index != -1i64 || neg_count > 1 { need_materialize = true }
+        }
+    }
+    if need_materialize { return .Materialize }
+    let out: Vec<SeekSeg> = Vec.with_capacity(segs.len)
+    for seg in segs {
+        match seg {
+            .Key { name } => out.push(.Key { name: name.clone(), index: canonical_key_index(name) }),
+            .Index { index } => out.push(.Index { index }),
+        }
+    }
+    .Stream(move out)
+}
+
+/// Validate a whole TOML document under `spec` without retaining sealed values.
+pub fn check_with(text: str, spec: Spec) fails { Error } {
+    let _ = read_values(text, .Skip, [], spec)?
+}
+
+/// Validate a whole TOML 1.1 document without retaining sealed values.
+pub fn check(text: str) fails { Error } {
+    check_with(text, .V1_1)?
+}
+
+fn whole_document(text: str, spec: Spec) -> Value fails { Error } {
+    let .Some(root) = read_values(text, .Keep, [], spec)? else { fail err_at(text, 0, "missing document root") }
+    move root
+}
+
+/// Parses a whole TOML document under `spec`. Byte offsets refer to the original input.
+pub fn parse_with(text: str, spec: Spec) -> Value fails { Error } {
+    whole_document(text, spec)?
+}
+
+/// Parses a whole TOML 1.1 document. Byte offsets refer to the original input.
+pub fn parse(text: str) -> Value fails { Error } {
+    parse_with(text, .V1_1)?
+}
+
+/// Decode a byte slice with the same source coordinates as a grammar error.
+@cold
+priv fn fail_utf8(bytes: [u8], at: u64) -> Error {
+    err_at(bytes, at, "input is not valid UTF-8")
+}
+
+@inline
+pub fn decode_utf8(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        Malformed { at } => fail fail_utf8(bytes, at),
+    }
+}
+
+/// Transfer an owned UTF-8 buffer (> 23 B) directly into a `str` without copying; keep short strings SSO.
+@inline
+priv fn decode_bytes_owned(move buf: std.bytes.Bytes) -> str fails { Error } {
+    if buf.len() <= 23u64 { return decode_utf8(buf.view_of())? }
+    try { std.bytes.Bytes.into_str(move buf)? } catch {
+        Malformed { at } => fail Error { line: 1u64, col: at + 1u64, offset: at, msg: "input is not valid UTF-8" },
+    }
+}
+
+pub fn parse_bytes_with(bytes: [u8], spec: Spec) -> Value fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let .Some(root) = validate_and_parse_doc(bytes, .Keep, .Keep, [], spec, mut out)? else {
+        fail err_at(bytes, 0, "missing document root")
+    }
+    move root
+}
+
+pub fn parse_bytes(bytes: [u8]) -> Value fails { Error } {
+    parse_bytes_with(bytes, .V1_1)?
+}
+
+/// Validate `bytes` under `spec` and return whether the input contained any `'\r'` byte.
+fn check_bytes_with_cr(bytes: [u8], spec: Spec) -> bool fails { Error } {
+    let flags: u8 = scan_ascii_and_cr(bytes)
+    if (flags & 1u8) != 0u8 { validate_input(bytes)? }
+    let has_cr: bool = (flags & 2u8) != 0u8
+    let out = std.bytes.Bytes.new()
+    let _ = parse_doc_checked(bytes, "", has_cr, .Skip, .Keep, [], spec, mut out)?
+    has_cr
+}
+
+pub fn check_bytes_with(bytes: [u8], spec: Spec) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let _ = validate_and_parse_doc(bytes, .Skip, .Keep, [], spec, mut out)?
+}
+
+pub fn check_bytes(bytes: [u8]) fails { Error } {
+    check_bytes_with(bytes, .V1_1)?
+}
+
+/// Validate all of the input under `spec` but materialize only the requested subtree.
+/// An empty path selects the document root.
+pub fn select_bytes_with(bytes: [u8], parts: [str], spec: Spec) -> Option<Value> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    if parts.len == 0 { return validate_and_parse_doc(bytes, .Keep, .Keep, [], spec, mut out)? }
+    let segs: Vec<SeekSeg> = Vec.with_capacity(parts.len)
+    for part in parts {
+        segs.push(.Key { name: part.clone(), index: canonical_key_index(part) })
+    }
+    validate_and_parse_doc(bytes, .Seek(0), .Keep, segs.view_of(), spec, mut out)?
+}
+
+/// Validate all of the input under TOML 1.1 but materialize only the requested subtree.
+/// An empty path selects the document root.
+pub fn select_bytes(bytes: [u8], parts: [str]) -> Option<Value> fails { Error } {
+    select_bytes_with(bytes, parts, .V1_1)?
+}
+
+/// Validate all of the input under `spec` and materialize only the subtree named by `segs`,
+/// supporting dotted keys and typed bracket indices (including negative indices).
+/// An empty path selects the document root.
+pub fn select_segments_bytes_with(bytes: [u8], segs: [PathSeg], spec: Spec) -> Option<Value> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    match plan_segments(segs) {
+        .Empty => validate_and_parse_doc(bytes, .Keep, .Keep, [], spec, mut out)?,
+        .Impossible => {
+            let _ = validate_and_parse_doc(bytes, .Skip, .Keep, [], spec, mut out)?
+            .None
+        },
+        .Stream(planned) => validate_and_parse_doc(bytes, .Seek(0), .Keep, planned.view_of(), spec, mut out)?,
+        .Materialize => {
+            let root = parse_bytes_with(bytes, spec)?
+            Value.select_segments(move root, segs)
+        },
+    }
+}
+
+/// Validate all of the input under TOML 1.1 and materialize only the subtree named by `segs`.
+pub fn select_segments_bytes(bytes: [u8], segs: [PathSeg]) -> Option<Value> fails { Error } {
+    select_segments_bytes_with(bytes, segs, .V1_1)?
+}
+
+/// Whether `select_json_into` or `select_json_into_with` wrote a value for the requested path.
+@derive(Copy, Eq)
+pub enum SelectResult {
+    Found,
+    Missing,
+}
+
+/// Validate all of the input under `spec` and append the compact JSON of `segs` to `out`.
+/// Returns `SelectResult.Found` when a value was written, or `SelectResult.Missing` (leaving
+/// `out` intact) when absent. Leaves `out` intact on syntax or UTF-8 errors.
+pub fn select_json_into_with(bytes: [u8], segs: [PathSeg], mut out: std.bytes.Bytes, spec: Spec) -> SelectResult fails { Error } {
+    match plan_segments(segs) {
+        .Empty => {
+            let _ = validate_and_parse_doc(bytes, .Json, .Json, [], spec, mut out)?
+            .Found
+        },
+        .Impossible => {
+            let _ = validate_and_parse_doc(bytes, .Skip, .Json, [], spec, mut out)?
+            .Missing
+        },
+        .Stream(planned) => {
+            let before = out.len()
+            let _ = validate_and_parse_doc(bytes, .Seek(0), .Json, planned.view_of(), spec, mut out)?
+            if out.len() > before { .Found } else { .Missing }
+        },
+        .Materialize => {
+            let root = parse_bytes_with(bytes, spec)?
+            let .Some(hit) = Value.select_segments(move root, segs) else { return .Missing }
+            encode_json_into(hit, false, mut out)
+            .Found
+        },
+    }
+}
+
+/// Validate all of the input under TOML 1.1 and append the compact JSON of `segs` to `out`.
+/// Returns `SelectResult.Found` when a value was written, or `SelectResult.Missing` when absent.
+pub fn select_json_into(bytes: [u8], segs: [PathSeg], mut out: std.bytes.Bytes) -> SelectResult fails { Error } {
+    select_json_into_with(bytes, segs, mut out, .V1_1)?
+}
+
+/// Append the compact JSON projection under `spec`, leaving the prefix intact on syntax errors.
+pub fn json_into_with(bytes: [u8], mut out: std.bytes.Bytes, spec: Spec) fails { Error } {
+    let _ = validate_and_parse_doc(bytes, .Json, .Json, [], spec, mut out)?
+}
+
+/// Append the compact JSON projection under TOML 1.1, leaving the prefix intact on syntax errors.
+pub fn json_into(bytes: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    json_into_with(bytes, mut out, .V1_1)?
+}
+
+/// Append the `toml-test` tagged JSON projection under `spec`, leaving the prefix intact on errors.
+pub fn tagged_json_into_with(bytes: [u8], spec: Spec, mut out: std.bytes.Bytes) fails { Error } {
+    let flags: u8 = scan_ascii_and_cr(bytes)
+    if (flags & 1u8) != 0u8 { validate_input(bytes)? }
+    if (flags & 2u8) == 0u8 { let _ = read_doc_ex(bytes, "", .Json, .Json, [], spec, true, mut out)?; return }
+    let norm = normalize(bytes)
+    let _ = try { read_doc_ex(norm.view_of(), "", .Json, .Json, [], spec, true, mut out)? } catch {
+        Error { line, col, offset, msg } => fail Error { line, col, offset: raw_offset(bytes, offset), msg },
+    }
+}

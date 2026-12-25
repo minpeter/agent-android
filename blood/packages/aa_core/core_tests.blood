@@ -1,0 +1,1067 @@
+/// Comprehensive unit and integration test suite for `aa_core` (28 tests covering exit codes,
+/// PII detection & redaction, safety policies, E-STOP/kill-switch, pause/resume, ControlLock,
+/// Selector DSL, TOML UserConfig, Maestro Flow + JUnit XML, TaskEval, read-only SQLite guard,
+/// QuickJS sync sandbox guard, Mock AndroidClient, and live Unix Domain Socket JSON-RPC 2.0 IPC).
+namespace aa_core;
+
+priv fn mk_el(
+    ref_id: str,
+    label: str,
+    role: str,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    clickable: bool,
+    checked: bool,
+    password: bool,
+    rid: str,
+    pkg: str,
+) -> aa_vision.UiElement {
+    aa_vision.UiElement {
+        ref_id: ref_id.clone(),
+        label: label.clone(),
+        role: role.clone(),
+        bounds: aa_vision.BBox { x, y, width: w, height: h },
+        source: "ax",
+        confidence: 1.0,
+        clickable,
+        enabled: true,
+        focused: false,
+        checked,
+        password,
+        package_name: pkg.clone(),
+        resource_id: rid.clone(),
+        text: label.clone(),
+        content_desc: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Exit codes, Outcome, CoreError, and canonical policy error codes (tests 1-2)
+// ---------------------------------------------------------------------------
+
+test "01 exit codes outcome strings and policy code classification" {
+    assert EXIT_OK == 0i32
+    assert EXIT_FAILED == 1i32
+    assert EXIT_UNKNOWN == 2i32
+    assert EXIT_POLICY == 3i32
+    assert EXIT_WAIT_TIMEOUT == 4i32
+
+    assert Outcome.Done.as_str() == "done"
+    assert Outcome.NotSent.as_str() == "not_sent"
+    assert Outcome.Unknown.as_str() == "unknown"
+
+    assert is_policy_error_code("CONTROL_DISABLED")
+    assert is_policy_error_code("PAUSED_BY_HUMAN")
+    assert is_policy_error_code("ESTOP_ACTIVE")
+    assert is_policy_error_code("BLOCKED_SENSITIVE_APP")
+    assert is_policy_error_code("OUT_OF_SCOPE_APP")
+    assert is_policy_error_code("BLOCKED_URI_SCHEME")
+    assert is_policy_error_code("OPERATOR_ONLY")
+    assert is_policy_error_code("IRREVERSIBLE_ACTION_BLOCKED")
+    assert is_policy_error_code("APPROVAL_REQUIRED")
+    assert is_policy_error_code("FLAG_SECURE_BLOCKED")
+    assert is_policy_error_code("RATE_LIMITED")
+    assert is_policy_error_code("SESSION_TAINTED")
+    assert is_policy_error_code("EPOCH_MISMATCH")
+    assert is_policy_error_code("SECRET_DENIED")
+    assert is_policy_error_code("UNSAFE_OUTPUT_PATH")
+    assert !is_policy_error_code("APPROVAL_PERSIST_FAILED")
+    assert !is_policy_error_code("DEVICE_NOT_FOUND")
+}
+
+test "02 core error constructors exit codes and single-line json" {
+    let e_pol = CoreError.policy("CONTROL_DISABLED", "Read-only mode")
+    assert e_pol.exit_code() == EXIT_POLICY
+    assert e_pol.outcome == .NotSent
+    let j = e_pol.to_json_str()
+    assert !j.contains("\n")
+    assert j.contains("\"code\":\"CONTROL_DISABLED\"")
+    assert j.contains("\"exit_code\":3")
+
+    let e_unk = CoreError.unknown("ADB_TIMEOUT", "Lost connection mid-tap")
+    assert e_unk.exit_code() == EXIT_UNKNOWN
+    assert e_unk.outcome == .Unknown
+    assert e_unk.hint.is_some()
+
+    let e_taint = CoreError.session_tainted("Needs observe")
+    assert e_taint.code == "SESSION_TAINTED"
+    assert e_taint.exit_code() == EXIT_POLICY
+
+    let e_to = CoreError.coded("WAIT_TIMEOUT", "Timed out")
+    assert e_to.exit_code() == EXIT_WAIT_TIMEOUT
+
+    let e_gen = CoreError.coded("DEVICE_NOT_FOUND", "None")
+    assert e_gen.exit_code() == EXIT_FAILED
+}
+
+// ---------------------------------------------------------------------------
+// 2. Privacy: normalization, Luhn, IBAN, Korean RRN, detection & redaction (tests 3-6)
+// ---------------------------------------------------------------------------
+
+test "03 normalize_for_matching strips zero-width obfuscation chars" {
+    let obfuscated = "공\u{200B}장\u{200C} 초\u{200D}기\u{00AD}화\u{2060}\u{FEFF}"
+    assert normalize_for_matching(obfuscated) == "공장 초기화"
+    let fullwidth = "\u{FF21}\u{FF22}\u{FF23}"
+    assert normalize_for_matching(fullwidth) == "ABC"
+}
+
+test "04 luhn iban and korean rrn validators" {
+    assert luhn_valid("4111-1111-1111-1111")
+    assert luhn_valid("4242 4242 4242 4242")
+    assert !luhn_valid("4111-1111-1111-1112")
+    assert !luhn_valid("123456")
+
+    assert iban_valid("DE89 3704 0044 0532 0130 00")
+    assert iban_valid("GB82WEST12345698765432")
+    assert !iban_valid("DE00 3704 0044 0532 0130 00")
+    assert !iban_valid("123456789012345")
+
+    assert korean_rrn_valid("900101-1234567")
+    assert korean_rrn_valid("010520-3456789")
+    assert !korean_rrn_valid("901301-1234567")
+    assert !korean_rrn_valid("900101-9234567")
+    assert !korean_rrn_valid("900101-123")
+}
+
+test "05 detect_pii_spans and redact_text cover all deterministic categories" {
+    assert PiiCategory.Email.token() == "EMAIL"
+    assert PiiCategory.Card.token() == "CARD"
+    assert PiiCategory.Iban.token() == "IBAN"
+    assert PiiCategory.KoreanRrn.token() == "KR_RRN"
+    assert PiiCategory.Phone.token() == "PHONE"
+    assert PiiCategory.AuthCode.token() == "OTP"
+    assert PiiCategory.SecretToken.token() == "SECRET"
+
+    assert redact_text("Mail me at alice.test@example.com today") == "Mail me at [EMAIL] today"
+    assert redact_text("Card 4242-4242-4242-4242 charged") == "Card [CARD] charged"
+    assert redact_text("Wire to DE89 3704 0044 0532 0130 00 ok") == "Wire to [IBAN] ok"
+    assert redact_text("ID 900101-1234567 verified") == "ID [KR_RRN] verified"
+    assert redact_text("Call 010-1234-5678 or +82-10-9876-5432") == "Call [PHONE] or [PHONE]"
+    assert redact_text("인증번호: 482910 입력") == "인증번호: [OTP] 입력"
+
+    // Construct synthetic bearer placeholder dynamically (secret-scanner safe)
+    let hdr = "Bearer "
+    let placeholder = "example_test_placeholder_0001"
+    assert redact_text("Header ${hdr}${placeholder} end") == "Header [SECRET] end"
+}
+
+test "06 redact_elements_and_collect_bounds feeds aa_vision mask_png_regions" {
+    let els: Vec<aa_vision.UiElement> = [
+        mk_el("@e1", "Settings", "text", 10, 10, 100, 30, false, false, false, "id/t", "com.example"),
+        mk_el("@e2", "abcd1239", "input", 10, 50, 120, 30, true, false, true, "id/pin", "com.example"),
+        mk_el("@e3", "user@example.com", "text", 10, 100, 120, 30, false, false, false, "id/mail", "com.example"),
+    ]
+    let (redacted, boxes) = redact_elements_and_collect_bounds(els.view_of())
+    assert redacted.len() == 3
+    assert redacted[0].label == "Settings"
+    assert redacted[1].label == "[CREDENTIAL]"
+    assert redacted[2].label == "[EMAIL]"
+    assert boxes.len() == 2
+
+    // Encode small white PNG and verify mask_png_regions succeeds
+    let px: Vec<u8> = Vec.filled(160u64 * 160u64 * 4u64, 255u8)
+    let png = image.png_encode(image.Image { w: 160u32, h: 160u32, pixels: move px })?
+    let masked = aa_vision.mask_png_regions(png.view_of(), boxes.view_of())?
+    assert masked.len() > 8
+    assert aa_vision.frame_diff_ratio(png.view_of(), masked.view_of())? > 0.0
+}
+
+// ---------------------------------------------------------------------------
+// 3. Safety Policy (tests 7-12)
+// ---------------------------------------------------------------------------
+
+test "07 control disabled policy rejects mutations by default" {
+    let ro = ControlPolicy.default_readonly("/tmp/aa-ro")
+    let res = try {
+        check_control_allowed(ro)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(err) = res else { assert false; return }
+    assert err.code == "CONTROL_DISABLED"
+    assert err.exit_code() == EXIT_POLICY
+}
+
+test "08 irreversible labels are blocked even with confirm_risky true" {
+    assert match_irreversible_destructive_label("Factory reset").is_some()
+    assert match_irreversible_destructive_label("Delete account").is_some()
+    assert match_irreversible_destructive_label("공장 초기화").is_some()
+    assert match_irreversible_destructive_label("계정 삭제").is_some()
+    assert match_irreversible_destructive_label("저장공간 포맷").is_some()
+    assert match_irreversible_destructive_label("공\u{200B}장 초기화").is_some()
+
+    let r1 = try {
+        check_label_risk("Factory reset", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(err1) = r1 else { assert false; return }
+    assert err1.code == "IRREVERSIBLE_ACTION_BLOCKED"
+    assert err1.exit_code() == EXIT_POLICY
+
+    let r2 = try {
+        check_label_risk("공장 초기화", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(err2) = r2 else { assert false; return }
+    assert err2.code == "IRREVERSIBLE_ACTION_BLOCKED"
+}
+
+test "09 risky labels require approval while safe and long labels pass" {
+    assert is_safe_label("Clear search")
+    assert is_safe_label("검색어 지우기")
+    assert is_safe_label("Don't allow")
+    assert is_safe_label("허용 안 함")
+
+    assert match_risky_label("Clear search").is_none()
+    assert match_risky_label("허용 안 함").is_none()
+    assert match_risky_label("This is a very long chat preview message discussing how to pay for dinner tonight").is_none()
+
+    assert match_risky_label("Pay now").is_some()
+    assert match_risky_label("결제하기").is_some()
+    assert match_risky_label("송금").is_some()
+    assert match_risky_label("무료 체험").is_some()
+    assert match_risky_label("Allow").is_some()
+
+    let blocked = try {
+        check_label_risk("결제하기", false)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(berr) = blocked else { assert false; return }
+    assert berr.code == "APPROVAL_REQUIRED"
+    assert berr.exit_code() == EXIT_POLICY
+
+    check_label_risk("결제하기", true)?
+}
+
+test "10 approval policy modes deny_all and broker_required" {
+    assert ApprovalPolicyMode.parse("broker_required") == .Some(.BrokerRequired)
+    assert ApprovalPolicyMode.parse("deny_all") == .Some(.DenyAll)
+    assert ApprovalPolicyMode.ConfirmFlag.as_str() == "confirm_flag"
+
+    let denied = try {
+        check_label_risk_with_mode(.DenyAll, "Pay now", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(derr) = denied else { assert false; return }
+    assert derr.code == "APPROVAL_DENIED_BY_POLICY"
+    assert derr.exit_code() == EXIT_POLICY
+
+    let broker = try {
+        check_label_risk_with_mode(.BrokerRequired, "Send", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(berr) = broker else { assert false; return }
+    assert berr.code == "APPROVAL_RECEIPT_REQUIRED"
+    assert berr.exit_code() == EXIT_POLICY
+}
+
+test "11 blocked uri schemes and package scoping" {
+    assert is_blocked_uri_scheme("tel:+821012345678")
+    assert is_blocked_uri_scheme("sms:01012345678")
+    assert is_blocked_uri_scheme("intent://scan/#Intent;end")
+    assert is_blocked_uri_scheme("kakaopay://pay")
+    assert is_blocked_uri_scheme("supertoss://send")
+    assert is_blocked_uri_scheme("samsungpay://launch")
+    assert is_blocked_uri_scheme("bitcoin:1BoatSLRHtKNngkdXEeobR76b53LETtpyT")
+    assert !is_blocked_uri_scheme("https://example.com/docs")
+
+    let uri_res = try {
+        check_uri_allowed("kakaopay://transfer")?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(uerr) = uri_res else { assert false; return }
+    assert uerr.code == "BLOCKED_URI_SCHEME"
+    assert uerr.exit_code() == EXIT_POLICY
+
+    let scoped = ControlPolicy {
+        allow_control: true,
+        strict_block: true,
+        dry_run: false,
+        lock_package: .Some("com.android.settings"),
+        blocked_packages: ["com.bank.wallet"],
+        approval_mode: .ConfirmFlag,
+        runtime_dir: "/tmp/aa-scope",
+    }
+    check_package_scope(scoped, "com.android.settings", false)?
+    let out_res = try {
+        check_package_scope(scoped, "com.other.app", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(oerr) = out_res else { assert false; return }
+    assert oerr.code == "OUT_OF_SCOPE_APP"
+
+    let sensitive = ControlPolicy {
+        allow_control: true,
+        strict_block: true,
+        dry_run: false,
+        lock_package: .None,
+        blocked_packages: ["com.bank.wallet"],
+        approval_mode: .ConfirmFlag,
+        runtime_dir: "/tmp/aa-scope",
+    }
+    let sen_res = try {
+        check_package_scope(sensitive, "com.bank.wallet.pay", true)?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(serr) = sen_res else { assert false; return }
+    assert serr.code == "BLOCKED_SENSITIVE_APP"
+}
+
+test "12 validate_mcp_output_path blocks traversal system dirs and ssh" {
+    let ok = validate_mcp_output_path("/tmp/agent-android/out/frame.png")?
+    assert ok == "/tmp/agent-android/out/frame.png"
+
+    let bad_paths: [str; 6] = [
+        "../escape.png",
+        "/etc/passwd",
+        "/proc/self/environ",
+        "/sys/class/net",
+        "/home/user/.ssh/authorized_keys",
+        "",
+    ]
+    for bp in bad_paths {
+        let r = try {
+            let _ = validate_mcp_output_path(bp)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(err) = r else { assert false; return }
+        assert err.code == "UNSAFE_OUTPUT_PATH"
+        assert err.exit_code() == EXIT_POLICY
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. E-STOP + Kill-Switch Fail-Closed & Pause/Resume (tests 13-15)
+// ---------------------------------------------------------------------------
+
+test "13 estop trigger fail-closed and operator-only clear" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-estop-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let ctrl = EstopController.new(rt)
+        ctrl.check_fast()?
+        assert !ctrl.status().active
+
+        let rec = ctrl.trigger("operator halt", "cli")?
+        assert rec.active
+        let chk = try {
+            ctrl.check_fast()?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e1) = chk else { assert false; return }
+        assert e1.code == "ESTOP_ACTIVE"
+        assert e1.exit_code() == EXIT_POLICY
+
+        let mcp_clr = try {
+            let _ = ctrl.clear_operator_only(true)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e2) = mcp_clr else { assert false; return }
+        assert e2.code == "OPERATOR_ONLY"
+
+        assert ctrl.clear_operator_only(false)?
+        ctrl.check_fast()?
+    }
+}
+
+test "14 estop kill-switch file and corrupted json fail closed" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-ks-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let ks_file = path_join(rt, "hardware.kill")
+        let ctrl = EstopController.new(rt).with_kill_switch_file(.Some(ks_file.clone()))
+
+        std.sys.write_text(ks_file, "1")?
+        let ks_chk = try {
+            ctrl.check_fast()?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e3) = ks_chk else { assert false; return }
+        assert e3.code == "ESTOP_ACTIVE"
+
+        let ks_clr = try {
+            let _ = ctrl.clear_operator_only(false)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e4) = ks_clr else { assert false; return }
+        assert e4.code == "ESTOP_ACTIVE"
+
+        std.sys.Fs.remove(ks_file)?
+        ctrl.check_fast()?
+
+        // Corrupted estop.json fails closed
+        std.sys.write_text(ctrl.estop_path(), "{corrupt json")?
+        let bad_chk = try {
+            ctrl.check_fast()?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e5) = bad_chk else { assert false; return }
+        assert e5.code == "ESTOP_ACTIVE"
+    }
+}
+
+test "15 pause resume and unified halt latch" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-pause-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        check_not_paused(rt)?
+        let (prec, erec) = trigger_unified_halt(rt, "human takeover", "operator")?
+        assert prec.paused
+        assert erec.active
+
+        let pchk = try {
+            check_not_paused(rt)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(perr) = pchk else { assert false; return }
+        assert perr.code == "PAUSED_BY_HUMAN"
+        assert perr.exit_code() == EXIT_POLICY
+
+        let mres = try {
+            let _ = clear_pause(rt, true)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(merr) = mres else { assert false; return }
+        assert merr.code == "OPERATOR_ONLY"
+
+        assert clear_pause(rt, false)?
+        check_not_paused(rt)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ControlLock (tests 16-17)
+// ---------------------------------------------------------------------------
+
+test "16 control lock strict auto advisory and secret non-cold-acquire" {
+    assert LockPolicy.parse("auto") == .Some(.Auto)
+    assert LockPolicy.parse("strict") == .Some(.Strict)
+    assert LockPolicy.parse("advisory") == .Some(.Advisory)
+    assert LockPolicy.Advisory.max_strictness(.Auto) == .Auto
+    assert LockPolicy.Auto.max_strictness(.Strict) == .Strict
+    assert LockPolicy.Strict.max_strictness(.Advisory) == .Strict
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-lock1-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let lock = ControlLock.new(rt)
+
+        // Strict rejects unheld mutating op
+        let s_res = try {
+            let _ = lock.admit(.Strict, .Mutating, "sess-a", .None)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(s_err) = s_res else { assert false; return }
+        assert s_err.code == "CONTROL_LOCK_NOT_HELD"
+
+        // Secret NEVER cold-auto-acquires even under Auto
+        let sec_res = try {
+            let _ = lock.admit(.Auto, .Secret, "sess-a", .None)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(sec_err) = sec_res else { assert false; return }
+        assert sec_err.code == "CONTROL_LOCK_NOT_HELD"
+
+        // Advisory allows unheld non-Secret op
+        let adv = lock.admit(.Advisory, .Mutating, "sess-c", .None)?
+        assert adv.is_none()
+
+        // Auto implicitly acquires sliding lease for InteractiveRead
+        let auto_opt = lock.admit(.Auto, .InteractiveRead, "sess-a", .None)?
+        let .Some(auto_lease) = auto_opt else { assert false; return }
+        assert auto_lease.mode == .Auto
+        assert auto_lease.control_epoch == 1u64
+    }
+}
+
+test "17 control lock contention upgrade renew preempt and epoch fencing" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-lock2-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let lock = ControlLock.new(rt)
+
+        let _ = lock.admit(.Auto, .Mutating, "sess-a", .None)?
+
+        // Competing session rejected with CONTROL_LOCKED
+        let comp = try {
+            let _ = lock.admit(.Advisory, .Mutating, "sess-b", .None)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(c_err) = comp else { assert false; return }
+        assert c_err.code == "CONTROL_LOCKED"
+
+        // Explicit acquire upgrades Auto -> Explicit keeping epoch 1
+        let upgraded = lock.acquire("agent-a", "take control", "sess-a", 120u64)?
+        assert upgraded.mode == .Explicit
+        assert upgraded.control_epoch == 1u64
+
+        // Renew keeps epoch 1
+        let renewed = lock.renew("sess-a", 240u64)?
+        assert renewed.control_epoch == 1u64
+
+        // Secret succeeds for owning session
+        let sec_ok = lock.admit(.Auto, .Secret, "sess-a", .Some(1u64))?
+        assert sec_ok.is_some()
+
+        // Preempt by sess-b bumps epoch to 2
+        let preempted = lock.preempt("agent-b", "urgent", "sess-b", 120u64)?
+        assert preempted.control_epoch == 2u64
+
+        // Stale epoch 1 rejected with EPOCH_MISMATCH
+        let stale = try {
+            let _ = lock.admit(.Strict, .Mutating, "sess-b", .Some(1u64))?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(ep_err) = stale else { assert false; return }
+        assert ep_err.code == "EPOCH_MISMATCH"
+        assert ep_err.exit_code() == EXIT_POLICY
+
+        // Non-owner release fails without force, succeeds with force
+        let bad_rel = try {
+            let _ = lock.release("sess-a", false)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        assert bad_rel.is_err()
+        assert lock.release("sess-a", true)?
+        assert lock.status()?.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. SelectorQuery DSL & Fuzzy Matching (tests 18-19)
+// ---------------------------------------------------------------------------
+
+test "18 selector normalization fuzzy similarity and dsl queries" {
+    assert normalize_selector_text("  Wi-Fi\u{00A0} &\n  Internet\t ") == "Wi-Fi & Internet"
+    assert fuzzy_text_similarity("Wi-Fi", "wi-fi") == 1.0
+    assert fuzzy_text_similarity("Settings", "Setings") > 0.80
+    assert fuzzy_text_similarity("Bluetooth", "Display") < 0.40
+
+    let els: Vec<aa_vision.UiElement> = [
+        mk_el("@e1", "Wi-Fi", "toggle", 10, 20, 100, 40, true, true, false, "com.android.settings:id/wifi_switch", "com.android.settings"),
+        mk_el("@e2", "Bluetooth", "button", 10, 70, 100, 40, true, false, false, "com.android.settings:id/bt_btn", "com.android.settings"),
+        mk_el("@e3", "Bluetooth Audio", "button", 10, 120, 100, 40, true, false, false, "com.android.settings:id/bt_audio", "com.android.settings"),
+        mk_el("@e4", "Settings List", "list", 0, 0, 240, 400, false, false, false, "com.android.settings:id/list", "com.android.settings"),
+    ]
+
+    let q1 = SelectorQuery.parse_str("label=\"Wi-Fi\" role=toggle checked=true id=wifi_switch")?
+    let m1 = q1.find_matches(els.view_of())
+    assert m1.len() == 1
+    assert m1[0].ref_id == "@e1"
+
+    let q2 = SelectorQuery.parse_str("label~=Bluetooth clickable=true index=1")?
+    let m2 = q2.find_matches(els.view_of())
+    assert m2.len() == 1
+    assert m2[0].ref_id == "@e3"
+
+    let q3 = SelectorQuery.parse_str("label%=Bluetoth")?
+    let m3 = q3.find_matches(els.view_of())
+    assert m3.len() >= 1
+    assert m3[0].ref_id == "@e2"
+
+    let q4 = SelectorQuery.parse_str("scrollable=true package=com.android.settings")?
+    let m4 = q4.find_matches(els.view_of())
+    assert m4.len() == 1
+    assert m4[0].ref_id == "@e4"
+}
+
+test "19 selector regex bare terms and invalid selector rejection" {
+    let els: Vec<aa_vision.UiElement> = [
+        mk_el("@e1", "Wi-Fi", "toggle", 10, 20, 100, 40, true, true, false, "com.android.settings:id/wifi_switch", "com.android.settings"),
+        mk_el("@e2", "Bluetooth Audio", "button", 10, 120, 100, 40, true, false, false, "com.android.settings:id/bt_audio", "com.android.settings"),
+    ]
+
+    let q_re = SelectorQuery.parse_str("label=/^wi-fi$/")?
+    let m_re = q_re.find_matches(els.view_of())
+    assert m_re.len() == 1
+    assert m_re[0].ref_id == "@e1"
+
+    let q_bare = SelectorQuery.parse_str("\"Bluetooth Audio\"")?
+    let m_bare = q_bare.find_matches(els.view_of())
+    assert m_bare.len() == 1
+    assert m_bare[0].ref_id == "@e2"
+
+    let bad = try {
+        let _ = SelectorQuery.parse_str("unknown_key=foo")?
+        Result.Ok<(), CoreError>(())
+    } catch {
+        e => Result.Err<(), CoreError>(move e),
+    }
+    let .Err(berr) = bad else { assert false; return }
+    assert berr.code == "INVALID_SELECTOR"
+}
+
+// ---------------------------------------------------------------------------
+// 7. TOML UserConfig, Maestro Flow + JUnit, TaskEval, SQLite, Script Check (tests 20-24)
+// ---------------------------------------------------------------------------
+
+test "20 user config toml roundtrip and validation" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-cfg-")?
+        let cfg_path = path_join(tmp.path(), "config.toml")
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let cfg = UserConfig.default()
+        cfg.set("serial", "R5CX123456")?
+        cfg.set("lang", "KO")?
+        cfg.set("direct_adb", "yes")?
+        cfg.set("adb_host", "127.0.0.1")?
+        cfg.set("adb_port", "5037")?
+        cfg.set("lock_policy", "strict")?
+        cfg.set("trajectory_capture", "true")?
+        cfg.set("trajectory_dir", "/tmp/trajs")?
+        cfg.set("trajectory_dual_capture", "0")?
+
+        save_config_at(cfg_path, cfg)?
+        let loaded = load_config_at(cfg_path)?
+        assert loaded.get("serial")? == .Some("R5CX123456")
+        assert loaded.get("lang")? == .Some("ko")
+        assert loaded.get("direct_adb")? == .Some("true")
+        assert loaded.get("adb_port")? == .Some("5037")
+        assert loaded.get("lock_policy")? == .Some("strict")
+        assert loaded.get("trajectory_dual_capture")? == .Some("false")
+
+        loaded.unset("serial")?
+        assert loaded.get("serial")?.is_none()
+
+        let bad_port = try {
+            loaded.set("adb_port", "0")?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        assert bad_port.is_err()
+
+        let bad_lang = try {
+            loaded.set("lang", "zz")?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        assert bad_lang.is_err()
+    }
+}
+
+test "21 maestro flow parser and junit xml renderer" {
+    let yaml = "appId: com.android.settings\nname: wifi-toggle\n---\n- launchApp\n- tapOn: \"Network & internet\"\n- inputText: \"hello\"\n- assertVisible:\n    text: \"Wi-Fi\"\n- scroll: down\n- wait: 250\n- back\n"
+    let spec = parse_flow_str(yaml)?
+    assert spec.app_id == .Some("com.android.settings")
+    assert spec.name == "wifi-toggle"
+    assert spec.commands.len() == 7
+    assert spec.commands[0] == .LaunchApp { app_id: "com.android.settings" }
+    assert spec.commands[1] == .TapOn { target: "Network & internet" }
+    assert spec.commands[2] == .InputText { text: "hello" }
+    assert spec.commands[3] == .AssertVisible { target: "Wi-Fi" }
+    assert spec.commands[4] == .Scroll { direction: "down" }
+    assert spec.commands[5] == .Wait { ms: 250u64 }
+    assert spec.commands[6] == .Back
+
+    let suite = JunitSuite {
+        name: "android & smoke",
+        cases: [
+            JunitCase { name: "launch", passed: true, time_secs: 0.25 },
+            JunitCase { name: "assert <wifi>", passed: false, message: "missing <node>", time_secs: 0.50 },
+        ],
+    }
+    let xml = render_junit_xml(suite)
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    assert xml.contains("tests=\"2\" failures=\"1\"")
+    assert xml.contains("android &amp; smoke")
+    assert xml.contains("assert &lt;wifi&gt;")
+    assert xml.contains("<failure message=\"missing &lt;node&gt;\">")
+}
+
+test "22 task eval postconditions" {
+    let obs = EvalObservation {
+        foreground_package: "com.android.settings",
+        elements: [
+            mk_el("@e1", "Wi-Fi", "toggle", 10, 10, 100, 40, true, true, false, "com.android.settings:id/wifi_switch", "com.android.settings"),
+            mk_el("@e2", "Connected", "text", 10, 60, 100, 30, false, false, false, "com.android.settings:id/status", "com.android.settings"),
+        ],
+        extra_text: "",
+    }
+    let spec = TaskEvalSpec {
+        id: "t1",
+        name: "enable wifi",
+        postconditions: [
+            .PackageActive { package: "com.android.settings" },
+            .TextVisible { text: "connected" },
+            .ElementExists { selector: "id=wifi_switch checked=true" },
+            .NotTextVisible { text: "Disconnected" },
+        ],
+    }
+    let res = evaluate_task(spec, obs)
+    assert res.passed
+    assert res.passed_count == 4u64
+    assert res.total_count == 4u64
+
+    let fail_spec = TaskEvalSpec {
+        id: "t2",
+        name: "wrong pkg and visible text",
+        postconditions: [
+            .PackageActive { package: "com.android.chrome" },
+            .NotTextVisible { text: "Connected" },
+        ],
+    }
+    let fail_res = evaluate_task(fail_spec, obs)
+    assert !fail_res.passed
+    assert fail_res.passed_count == 0u64
+}
+
+test "23 validate_readonly_select_sql allows select and rejects mutations" {
+    assert validate_readonly_select_sql("SELECT id, name FROM users WHERE active = 1")
+    assert validate_readonly_select_sql("  SELECT count(*) FROM events; ")
+    assert validate_readonly_select_sql("WITH recent AS (SELECT * FROM logs) SELECT * FROM recent")
+    assert validate_readonly_select_sql("SELECT 'DROP TABLE x' AS msg FROM dual")
+
+    assert !validate_readonly_select_sql("")
+    assert !validate_readonly_select_sql("INSERT INTO users VALUES (1)")
+    assert !validate_readonly_select_sql("UPDATE users SET a = 1")
+    assert !validate_readonly_select_sql("DELETE FROM users")
+    assert !validate_readonly_select_sql("DROP TABLE users")
+    assert !validate_readonly_select_sql("PRAGMA journal_mode = WAL")
+    assert !validate_readonly_select_sql("ATTACH DATABASE '/tmp/x.db' AS x")
+    assert !validate_readonly_select_sql("SELECT 1; DROP TABLE users")
+    assert !validate_readonly_select_sql("SELECT 1 -- comment")
+    assert !validate_readonly_select_sql("SELECT 1 /* block */")
+}
+
+test "24 script sandbox rejects async and promises with SCRIPT_ASYNC_UNSUPPORTED" {
+    validate_script_source("const els = android.observe(); /* async function */ const s = 'new Promise'; return els.length;")?
+    ScriptSandboxCheck.validate("android.tap('@e1');")?
+
+    let bad_scripts: [str; 5] = [
+        "async function run() { return android.observe(); }",
+        "const fn = async () => android.observe();",
+        "return new Promise((r) => r(1));",
+        "return Promise.resolve(42);",
+        "const x = await android.observe();",
+    ]
+    for code in bad_scripts {
+        let r = try {
+            validate_script_source(code)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(err) = r else { assert false; return }
+        assert err.code == "SCRIPT_ASYNC_UNSUPPORTED"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. AndroidClient Mock observe / act / qa / doctor / dispatch_rpc (tests 25-27)
+// ---------------------------------------------------------------------------
+
+test "25 mock client observe renders real png som redaction and clears taint" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-client-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let c = AndroidClient.mock(false, false, false, .None, rt)
+        c.tainted = true
+
+        assert c.devices_json()?.contains("mock-emulator-5554")
+        assert c.capabilities_json().contains("\"flag_secure_bypass\":false")
+        assert c.status_json()?.contains("\"tainted\":true")
+
+        let obs = c.observe_json(true, true)?
+        assert !obs.contains("\n")
+        assert obs.contains("\"ok\":true")
+        assert obs.contains("\"refs_generation\":1")
+        assert obs.contains("\"som_applied\":true")
+        assert obs.contains("\"privacy_redacted\":true")
+        assert obs.contains("\"redacted_regions\":1")
+        assert obs.contains("\"element_count\":7")
+        assert obs.contains("[EMAIL]")
+        assert !obs.contains("support@example.com")
+        assert !c.tainted
+        assert c.refs_generation == 1u64
+        assert c.last_elements.len() == 7
+
+        assert c.ax_json()?.contains("\"count\":7")
+        let read_j = c.read_json(true)?
+        assert read_j.contains("[EMAIL]")
+        assert !read_j.contains("support@example.com")
+
+        let find_j = c.find_json("label=Wi-Fi role=toggle")?
+        assert find_j.contains("\"count\":1")
+        assert find_j.contains("\"@e4\"")
+
+        let apps_j = c.apps_json("settings")?
+        assert apps_j.contains("com.android.settings")
+
+        let doc_j = c.doctor_json(true)?
+        assert doc_j.contains("\"ok\":true")
+        assert doc_j.contains("\"openssl_ffi_ok\":true")
+
+        let qa_j = c.qa_read_only_json()?
+        assert qa_j.contains("\"read_only\":true")
+    }
+}
+
+test "26 mock client act enforces policy taint stale generation dry run and executes" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-act-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        // Read-only rejects act with CONTROL_DISABLED
+        let ro = AndroidClient.mock(false, false, false, .None, rt)
+        let r_ro = try {
+            let _ = ro.act_json("tap", "", "Wi-Fi", 0, 0, "", "", false, 0)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_ro) = r_ro else { assert false; return }
+        assert e_ro.code == "CONTROL_DISABLED"
+
+        // Control-enabled client
+        let c = AndroidClient.mock(true, false, false, .None, rt)
+        let _ = c.observe_json(false, false)?
+        assert c.refs_generation == 1u64
+
+        // Stale ref generation rejected
+        let r_stale = try {
+            let _ = c.act_json("tap", "@e4", "", 0, 0, "", "", false, 99)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_stale) = r_stale else { assert false; return }
+        assert e_stale.code == "STALE_REF_GENERATION"
+
+        // Tainted session rejected until fresh observe
+        c.tainted = true
+        let r_taint = try {
+            let _ = c.act_json("tap", "@e4", "", 0, 0, "", "", false, 1)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_taint) = r_taint else { assert false; return }
+        assert e_taint.code == "SESSION_TAINTED"
+
+        // Fresh observe clears taint and bumps gen to 2
+        let _ = c.observe_json(false, false)?
+        assert !c.tainted
+        assert c.refs_generation == 2u64
+
+        // Tap Wi-Fi succeeds and updates mock_screen
+        let act_ok = c.act_json("tap", "@e4", "", 0, 0, "", "", false, 2)?
+        assert act_ok.contains("\"ok\":true")
+        assert act_ok.contains("\"outcome\":\"done\"")
+        assert c.mock_screen == "wifi"
+
+        // Type text updates mock_typed_text
+        let _ = c.act_json("type", "", "", 0, 0, "battery", "", false, 2)?
+        assert c.mock_typed_text == "battery"
+
+        // Blocked URI rejected
+        let r_uri = try {
+            let _ = c.act_json("open_uri", "", "", 0, 0, "", "tel:1234", false, 0)?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_uri) = r_uri else { assert false; return }
+        assert e_uri.code == "BLOCKED_URI_SCHEME"
+
+        // Dry-run returns not_sent without mutating
+        let dr = AndroidClient.mock(true, false, true, .None, rt)
+        let _ = dr.observe_json(false, false)?
+        let dr_out = dr.act_json("type", "", "", 0, 0, "should-not-stick", "", false, 1)?
+        assert dr_out.contains("\"dry_run\":true")
+        assert dr_out.contains("\"outcome\":\"not_sent\"")
+        assert dr.mock_typed_text == ""
+    }
+}
+
+test "27 dispatch_rpc enforces operator-only resume and handles stop pause lock" {
+    provide { std.sys.Host, aa_ffi.Native } {
+        let tmp = std.test.TempDir.with_prefix("aa-core-rpc-")?
+        let rt = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let c = AndroidClient.mock(true, false, false, .None, rt)
+
+        let pong = c.dispatch_rpc("ping", "{}")?
+        assert pong.contains("\"pong\":true")
+
+        let _ = c.dispatch_rpc("stop", "{\"reason\":\"emergency\"}")?
+        let r_act = try {
+            let _ = c.dispatch_rpc("act", "{\"action\":\"back\"}")?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_act) = r_act else { assert false; return }
+        assert e_act.code == "ESTOP_ACTIVE"
+
+        let r_res = try {
+            let _ = c.dispatch_rpc("resume", "{\"from_mcp\":true}")?
+            Result.Ok<(), CoreError>(())
+        } catch {
+            e => Result.Err<(), CoreError>(move e),
+        }
+        let .Err(e_res) = r_res else { assert false; return }
+        assert e_res.code == "OPERATOR_ONLY"
+
+        let _ = c.dispatch_rpc("resume", "{\"from_mcp\":false}")?
+        let _ = c.dispatch_rpc("estop_clear", "{\"from_mcp\":false}")?
+
+        let acq = c.dispatch_rpc("control_lock", "{\"action\":\"acquire\",\"session_key\":\"rpc-1\",\"owner\":\"cli\"}")?
+        assert acq.contains("\"acquired\":true")
+        let rel = c.dispatch_rpc("control_lock", "{\"action\":\"release\",\"session_key\":\"rpc-1\"}")?
+        assert rel.contains("\"released\":true")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Live Unix Domain Socket JSON-RPC 2.0 IPC Roundtrip Integration Test (test 28)
+// ---------------------------------------------------------------------------
+
+test "28 live unix domain socket ipc roundtrip" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-")?
+        let tmp_p = tmp.path()
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let p_bytes: [u8] = tmp_p
+        let id_hash = aa_ffi.sha256_hex(p_bytes)?
+        let h_bytes: [u8] = id_hash
+        let short_id = slice_str(h_bytes, 0u64, 10u64)
+        // Keep Unix domain socket path well below Linux/macOS SUN_LEN (103-107 bytes)
+        let rt = "/tmp/aa-ipc-${short_id}"
+        ensure_dir_exists(rt)?
+        defer {
+            try { std.sys.Fs.remove_tree(rt)? } catch { _ => {} }
+        }
+
+        let sock = default_ipc_endpoint(rt)
+        assert sock.ends_with("/daemon.sock")
+        assert !daemon_is_alive(sock)
+
+        let sock_cli = sock.clone()
+
+        scope {
+            let cli = fork {
+                // Wait up to 2s for server socket to bind on main thread
+                let ready = false
+                for _ in 0u64..100u64 {
+                    if daemon_is_alive(sock_cli) {
+                        ready = true
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+                }
+                if !ready {
+                    Result.Err<bool, CoreError>(CoreError.coded("TEST_NOT_READY", "socket never became ready"))
+                } else {
+                    // 1. ping
+                    let ping_res = call_ipc(sock_cli, "ping", "{}")?
+                    assert ping_res.contains("\"pong\":true")
+
+                    // 2. observe with SoM + privacy redaction
+                    let obs_res = call_ipc(sock_cli, "observe", "{\"include_som\":true,\"privacy_redact\":true}")?
+                    assert obs_res.contains("\"ok\":true")
+                    assert obs_res.contains("\"som_applied\":true")
+                    assert obs_res.contains("[EMAIL]")
+
+                    // 3. mutating act on read-only daemon returns structured CONTROL_DISABLED CoreError
+                    let act_res = try {
+                        let _ = call_ipc(sock_cli, "act", "{\"action\":\"tap\",\"ref\":\"@e4\"}")?
+                        Result.Ok<(), CoreError>(())
+                    } catch {
+                        e => Result.Err<(), CoreError>(move e),
+                    }
+                    match act_res {
+                        .Ok(_) => assert false,
+                        .Err(act_err) => {
+                            assert act_err.code == "CONTROL_DISABLED"
+                            assert act_err.exit_code() == EXIT_POLICY
+                        }
+                    }
+
+                    // 4. daemon_stop cleanly terminates server
+                    let stop_res = call_ipc(sock_cli, "daemon_stop", "{}")?
+                    assert stop_res.contains("\"stopping\":true")
+                    Result.Ok<bool, CoreError>(true)
+                }
+            }
+
+            let c = AndroidClient.mock(false, false, false, .None, rt)
+            let served_res = try {
+                Result.Ok<u64, CoreError>(serve_ipc_once_or_loop(sock, mut c, 4u64)?)
+            } catch {
+                e => Result.Err<u64, CoreError>(move e),
+            }
+            let cli_res = cli.join()?
+            let served = match served_res {
+                .Ok(n) => n,
+                .Err(e) => fail e,
+            }
+            let cli_ok = match cli_res {
+                .Ok(ok) => ok,
+                .Err(e) => fail e,
+            }
+            assert cli_ok
+            assert served == 4u64
+        }
+    }
+}
