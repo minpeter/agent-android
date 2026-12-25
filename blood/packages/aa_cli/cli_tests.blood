@@ -47,13 +47,13 @@ test "cli mock status observe and read-only act policy exit 3" {
     }
 }
 
-test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
+test "mcp print-tools full 42 compact 5 code 2 repl 1 and compact+strict rejected" {
     provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         provide { std.sys.Stdio.Capture } {
             let c1 = run_mcp_binary(["--print-tools", "--profile", "full"])
             assert c1 == 0u8
             let o1 = std.sys.Stdio.Capture.stdout_text()?
-            assert o1.contains("\"tool_count\":41")
+            assert o1.contains("\"tool_count\":42")
             assert !o1.contains("android_resume")
         }
 
@@ -73,6 +73,20 @@ test "mcp print-tools full 41 compact 5 and compact+strict rejected" {
         provide { std.sys.Stdio.Capture } {
             let c3 = run_mcp_binary(["--print-tools", "--profile", "compact", "--lock-policy", "strict"])
             assert c3 == 3u8
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c4 = run_mcp_binary(["--print-tools", "--profile", "code", "--lock-policy", "auto"])
+            assert c4 == 0u8
+            let o4 = std.sys.Stdio.Capture.stdout_text()?
+            assert o4.contains("\"tool_count\":2")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let c5 = run_mcp_binary(["--print-tools", "--profile", "repl", "--lock-policy", "auto"])
+            assert c5 == 0u8
+            let o5 = std.sys.Stdio.Capture.stdout_text()?
+            assert o5.contains("\"tool_count\":1")
         }
     }
 }
@@ -148,21 +162,24 @@ test "cli live quickjs script execution, builtin list/run, and models status" {
     }
 }
 
-test "cli PR #17 #18 #19 schema 75 subcommands trajectory and enrich_daemon_rpc_params" {
+test "cli PR #17 #18 #19 v0.11.0 schema 78 subcommands trajectory and enrich_daemon_rpc_params" {
     provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("aa-cli-p19-")?
         defer { std.test.TempDir.close_quiet(move tmp) }
         let dir = tmp.path()
 
-        // 1. Canonical CLI schema reports all 75 subcommands
-        assert all_cli_subcommands().len() == 75u64
+        // 1. Canonical CLI schema reports all 78 subcommands
+        assert all_cli_subcommands().len() == 78u64
         provide { std.sys.Stdio.Capture } {
             let cs = run_cli(["schema"])
             assert cs == 0u8
             let os = std.sys.Stdio.Capture.stdout_text()?
-            assert os.contains("\"cli_subcommands_count\":75")
+            assert os.contains("\"cli_subcommands_count\":78")
             assert os.contains("\"trajectory\"")
             assert os.contains("\"serve-mirror\"")
+            assert os.contains("\"completions\"")
+            assert os.contains("\"upgrade\"")
+            assert os.contains("\"share\"")
         }
 
         // 2. PR #18: enrich_daemon_rpc_params attaches session/lock/epoch/approval metadata
@@ -201,6 +218,122 @@ test "cli PR #17 #18 #19 schema 75 subcommands trajectory and enrich_daemon_rpc_
             assert ct == 0u8
             let ot = std.sys.Stdio.Capture.stdout_text()?
             assert ot.contains("\"enabled\":true")
+        }
+    }
+}
+
+test "cli v0.11.0 completions, upgrade, share HTML, sticky repl --js, trajectory flywheel, and push-approval" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-cli-v011-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let dir = tmp.path()
+
+        // 1. completions bash / zsh / fish
+        provide { std.sys.Stdio.Capture } {
+            let cb = run_cli(["completions", "bash"])
+            assert cb == 0u8
+            let ob = std.sys.Stdio.Capture.stdout_text()?
+            assert ob.contains("_agent_android_completions")
+            assert ob.contains("completions")
+            assert ob.contains("upgrade")
+            assert ob.contains("share")
+            assert ob.contains("--lock-policy")
+            assert ob.contains("--trajectory-dir")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cz = run_cli(["completions", "zsh"])
+            assert cz == 0u8
+            let oz = std.sys.Stdio.Capture.stdout_text()?
+            assert oz.contains("#compdef agent-android")
+            assert oz.contains("completions")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cf = run_cli(["completions", "fish"])
+            assert cf == 0u8
+            let of = std.sys.Stdio.Capture.stdout_text()?
+            assert of.contains("complete -c agent-android")
+            assert of.contains("share")
+        }
+
+        // 2. upgrade --check (offline-safe, zero mutation)
+        provide { std.sys.Stdio.Capture } {
+            let cu = run_cli(["upgrade", "--check"])
+            assert cu == 0u8
+            let ou = std.sys.Stdio.Capture.stdout_text()?
+            assert ou.contains("\"ok\":true")
+            assert ou.contains("\"current\":\"0.11.0\"")
+            assert ou.contains("\"platform_triple\":")
+            assert ou.contains("\"release_url\":")
+            assert ou.contains("\"upgraded\":false")
+        }
+
+        // 3. share --output <path> --title <t> (self-contained offline HTML report)
+        let html_path = "${dir}/share-report.html"
+        provide { std.sys.Stdio.Capture } {
+            let cs = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "share", "--output", html_path.clone(), "--title", "CLI Share <v0.11.0>"])
+            assert cs == 0u8
+            let os = std.sys.Stdio.Capture.stdout_text()?
+            assert os.contains("\"ok\":true")
+            assert os.contains("\"output_path\":")
+        }
+        let html = std.sys.Fs.read_text(html_path)?
+        assert html.contains("<!DOCTYPE html>")
+        assert html.contains("CLI Share &lt;v0.11.0&gt;")
+        assert !html.contains("https://")
+        assert !html.contains("http://")
+
+        // 4. repl --js sticky QuickJS session persistence + reset
+        provide { std.sys.Stdio.Capture } {
+            let cr1 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--code", "__state.count = 40; __state.count + 2"])
+            assert cr1 == 0u8
+            let or1 = std.sys.Stdio.Capture.stdout_text()?
+            assert or1.contains("\"ok\":true")
+            assert or1.contains("42")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cr2 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--code", "__state.count + 8"])
+            assert cr2 == 0u8
+            let or2 = std.sys.Stdio.Capture.stdout_text()?
+            assert or2.contains("\"ok\":true")
+            assert or2.contains("48")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cr3 = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "repl", "--js", "--session", "cli-repl-1", "--reset"])
+            assert cr3 == 0u8
+            let or3 = std.sys.Stdio.Capture.stdout_text()?
+            assert or3.contains("\"reset\":true")
+        }
+
+        // 5. trajectory flywheel curation via CLI
+        let tdir = "${dir}/trajs-fw"
+        let curated_path = "${dir}/curated.jsonl"
+        provide { std.sys.Stdio.Capture } {
+            let co = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "observe"])
+            assert co == 0u8
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cfw = run_cli(["--mock", "--no-daemon", "--runtime-dir", dir.clone(), "--trajectory-dir", tdir.clone(), "trajectory", "flywheel", "--output", curated_path.clone(), "--min-steps", "1"])
+            assert cfw == 0u8
+            let ofw = std.sys.Stdio.Capture.stdout_text()?
+            assert ofw.contains("\"ok\":true")
+            assert ofw.contains("\"episodes_scanned\":")
+            assert ofw.contains("\"curated_path\":")
+        }
+
+        // 6. push-approval create & operator approve via CLI
+        provide { std.sys.Stdio.Capture } {
+            let cpa1 = run_cli(["--runtime-dir", dir.clone(), "push-approval", "create", "--id", "apr-cli-1", "--summary", "Approve test action"])
+            assert cpa1 == 0u8
+            let opa1 = std.sys.Stdio.Capture.stdout_text()?
+            assert opa1.contains("\"ok\":true")
+            assert opa1.contains("\"decision\":\"pending\"")
+        }
+        provide { std.sys.Stdio.Capture } {
+            let cpa2 = run_cli(["--runtime-dir", dir.clone(), "push-approval", "approve", "--id", "apr-cli-1"])
+            assert cpa2 == 0u8
+            let opa2 = std.sys.Stdio.Capture.stdout_text()?
+            assert opa2.contains("\"ok\":true")
+            assert opa2.contains("\"decision\":\"approved\"")
         }
     }
 }

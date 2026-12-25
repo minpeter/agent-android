@@ -1,0 +1,756 @@
+/// Native-resolution "Glimpse" crop-and-zoom pipeline plus fast perceptual-hash
+/// (64-bit dHash/aHash + Hamming distance) visual glimpse & settle summary for `aa_vision`.
+namespace aa_vision;
+
+pub const DEFAULT_GLIMPSE_PADDING_PX: u32 = 48u32
+pub const DEFAULT_GLIMPSE_ZOOM: f64 = 2.0
+pub const MIN_GLIMPSE_ZOOM: f64 = 0.25
+pub const MAX_GLIMPSE_ZOOM: f64 = 8.0
+pub const MAX_GLIMPSE_DIM: u32 = 1920u32
+pub const DEFAULT_GLIMPSE_POINT_HALF_EXTENT_PX: u32 = 160u32
+pub const DEFAULT_GLIMPSE_QUALITY: u8 = 82u8
+pub const GLIMPSE_HASH_GRID_W: u32 = 9u32
+pub const GLIMPSE_HASH_GRID_H: u32 = 8u32
+
+// ---------------------------------------------------------------------------
+// Private helpers (uniquely prefixed `glimpse_`)
+// ---------------------------------------------------------------------------
+
+priv fn glimpse_sqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m: f64 = x
+    let scale: f64 = 1.0
+    while m >= 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    while m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    let g = 0.5 * (m + 1.0)
+    for _ in 0u32..10u32 {
+        g = 0.5 * (g + m / g)
+    }
+    g * scale
+}
+
+priv fn glimpse_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn glimpse_ceil_u32(v: f64) -> u32 {
+    if v <= 0.0 {
+        return 0u32
+    }
+    let f = v.floor()
+    if v > f { (f + 1.0).to_u32() } else { f.to_u32() }
+}
+
+priv fn glimpse_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn glimpse_normalize_ref(raw: str) -> str {
+    let t = glimpse_ascii_lower(raw.trim())
+    if t.starts_with("@") {
+        t
+    } else if t.starts_with("e") {
+        "@${t}"
+    } else {
+        "@e${t}"
+    }
+}
+
+priv fn glimpse_popcount_u64(v: u64) -> u32 {
+    let x = v
+    let cnt: u32 = 0u32
+    while x != 0u64 {
+        if (x & 1u64) != 0u64 {
+            cnt += 1u32
+        }
+        x = x >> 1
+    }
+    cnt
+}
+
+priv fn glimpse_crop_image(img: image.Image, x0: u32, y0: u32, cw: u32, ch: u32) -> image.Image {
+    let src_w = img.w.to_u64()
+    let cwu = cw.to_u64()
+    let chu = ch.to_u64()
+    let x0u = x0.to_u64()
+    let y0u = y0.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(cwu * chu * 4)
+    for dy in 0u64..chu {
+        let sy = y0u + dy
+        let row_off = sy * src_w * 4
+        for dx in 0u64..cwu {
+            let off = row_off + (x0u + dx) * 4
+            out.push(img.pixels[off])
+            out.push(img.pixels[off + 1])
+            out.push(img.pixels[off + 2])
+            out.push(img.pixels[off + 3])
+        }
+    }
+    image.Image { w: cw, h: ch, pixels: move out }
+}
+
+priv fn glimpse_sample_luma_grid(img: image.Image, gw: u32, gh: u32) -> Vec<u8> {
+    let gwu = gw.to_u64()
+    let ghu = gh.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(gwu * ghu)
+    if img.w == 0u32 || img.h == 0u32 || gw == 0u32 || gh == 0u32 {
+        return out
+    }
+    let wu = img.w.to_u64()
+    let hu = img.h.to_u64()
+    for gy in 0u64..ghu {
+        let y0 = (gy * hu) / ghu
+        let y1_raw = ((gy + 1) * hu) / ghu
+        let y1 = if y1_raw <= y0 {
+            if y0 + 1 <= hu { y0 + 1 } else { hu }
+        } else {
+            y1_raw
+        }
+        for gx in 0u64..gwu {
+            let x0 = (gx * wu) / gwu
+            let x1_raw = ((gx + 1) * wu) / gwu
+            let x1 = if x1_raw <= x0 {
+                if x0 + 1 <= wu { x0 + 1 } else { wu }
+            } else {
+                x1_raw
+            }
+            let sum: u64 = 0
+            let cnt: u64 = 0
+            let step_y = if (y1 - y0) > 8 { (y1 - y0) / 8 } else { 1u64 }
+            let step_x = if (x1 - x0) > 8 { (x1 - x0) / 8 } else { 1u64 }
+            let y = y0
+            while y < y1 {
+                let row = y * wu * 4
+                let x = x0
+                while x < x1 {
+                    let off = row + x * 4
+                    let luma = (299u64 * img.pixels[off].to_u64()
+                        + 587u64 * img.pixels[off + 1].to_u64()
+                        + 114u64 * img.pixels[off + 2].to_u64()) / 1000u64
+                    sum += luma
+                    cnt += 1
+                    x += step_x
+                }
+                y += step_y
+            }
+            let avg = if cnt > 0 { sum / cnt } else { 0u64 }
+            out.push(std.num.clamp<u64>(avg, 0u64, 255u64).to_u8())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Native-Resolution Glimpse Crop-and-Zoom Pipeline (`glimpse.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct RegionCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+@derive(Eq, Show)
+pub struct InlineImageBlock {
+    pub block_type: str,
+    pub data: str,
+    pub mime_type: str,
+}
+
+@derive(Show)
+pub enum GlimpseTarget {
+    BBoxTarget { bbox: BBox }
+    PointTarget {
+        x: i64,
+        y: i64,
+        half_width: Option<u32>,
+        half_height: Option<u32>,
+    }
+    ElementRefTarget { element_ref: str }
+}
+
+@derive(Show)
+pub struct GlimpseOptions {
+    pub target: GlimpseTarget,
+    pub padding_px: u32 = DEFAULT_GLIMPSE_PADDING_PX,
+    pub zoom: f64 = DEFAULT_GLIMPSE_ZOOM,
+    pub max_dim: u32 = MAX_GLIMPSE_DIM,
+    pub format: str = "jpeg",
+    pub quality: u8 = DEFAULT_GLIMPSE_QUALITY,
+    pub coord_space: str = "pixel",
+    pub logical_w: u32 = 0u32,
+    pub logical_h: u32 = 0u32,
+    pub draw_som: bool = false,
+}
+
+pub fn GlimpseOptions.around_bbox(bbox: BBox) -> GlimpseOptions {
+    GlimpseOptions {
+        target: GlimpseTarget.BBoxTarget { bbox },
+    }
+}
+
+pub fn GlimpseOptions.around_point(x: i64, y: i64) -> GlimpseOptions {
+    GlimpseOptions {
+        target: GlimpseTarget.PointTarget {
+            x,
+            y,
+            half_width: .None,
+            half_height: .None,
+        },
+    }
+}
+
+pub fn GlimpseOptions.around_ref(element_ref: str) -> GlimpseOptions {
+    GlimpseOptions {
+        target: GlimpseTarget.ElementRefTarget { element_ref: element_ref.clone() },
+    }
+}
+
+/// Exact affine mapping between zoomed glimpse crop pixels and full-screen coordinates.
+@derive(Show)
+pub struct GlimpseTransform {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub crop_width: u32,
+    pub crop_height: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub scale: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub coord_space: str,
+}
+
+/// Map `(cx, cy)` in encoded glimpse pixels back to full-screen coordinates.
+pub fn GlimpseTransform.crop_to_screen(t: GlimpseTransform, cx: f64, cy: f64) -> (f64, f64) {
+    let sx = if t.scale_x > 0.0 { t.scale_x } else { 1.0 }
+    let sy = if t.scale_y > 0.0 { t.scale_y } else { 1.0 }
+    (t.origin_x.to_f64() + cx / sx, t.origin_y.to_f64() + cy / sy)
+}
+
+/// Map `(sx, sy)` in full-screen coordinates into encoded glimpse pixels.
+pub fn GlimpseTransform.screen_to_crop(t: GlimpseTransform, sx: f64, sy: f64) -> (f64, f64) {
+    (
+        (sx - t.origin_x.to_f64()) * t.scale_x,
+        (sy - t.origin_y.to_f64()) * t.scale_y,
+    )
+}
+
+/// Map a bounding box in glimpse image pixels back to full-screen coordinates.
+pub fn GlimpseTransform.bbox_crop_to_screen(t: GlimpseTransform, b: BBox) -> BBox {
+    let (x0, y0) = t.crop_to_screen(b.x.to_f64(), b.y.to_f64())
+    let (x1, y1) = t.crop_to_screen(b.x2().to_f64(), b.y2().to_f64())
+    let rx0 = x0.round().to_i64()
+    let ry0 = y0.round().to_i64()
+    let rx1 = x1.round().to_i64()
+    let ry1 = y1.round().to_i64()
+    BBox.new(rx0, ry0, std.num.max<i64>(1i64, rx1 - rx0), std.num.max<i64>(1i64, ry1 - ry0))
+}
+
+/// Map a screen-space bounding box into clipped glimpse image pixels.
+pub fn GlimpseTransform.bbox_screen_to_crop(t: GlimpseTransform, b: BBox) -> BBox {
+    let (x0, y0) = t.screen_to_crop(b.x.to_f64(), b.y.to_f64())
+    let (x1, y1) = t.screen_to_crop(b.x2().to_f64(), b.y2().to_f64())
+    let ow = t.output_width.to_i64()
+    let oh = t.output_height.to_i64()
+    let rx0 = std.num.clamp<i64>(x0.round().to_i64(), 0i64, ow)
+    let ry0 = std.num.clamp<i64>(y0.round().to_i64(), 0i64, oh)
+    let rx1 = std.num.clamp<i64>(x1.round().to_i64(), rx0, ow)
+    let ry1 = std.num.clamp<i64>(y1.round().to_i64(), ry0, oh)
+    BBox.new(rx0, ry0, std.num.max<i64>(1i64, rx1 - rx0), std.num.max<i64>(1i64, ry1 - ry0))
+}
+
+/// Zoom-consistency confidence error (`0.0` at crop center, `1.0` at crop corner).
+pub fn GlimpseTransform.zoom_consistency_error(t: GlimpseTransform, cx: f64, cy: f64) -> f64 {
+    let half_w = std.f64.max(1.0, t.output_width.to_f64() * 0.5)
+    let half_h = std.f64.max(1.0, t.output_height.to_f64() * 0.5)
+    let dx = (cx - half_w) / half_w
+    let dy = (cy - half_h) / half_h
+    let sqrt2: f64 = 1.4142135623730951
+    std.f64.clamp(glimpse_sqrt(dx * dx + dy * dy) / sqrt2, 0.0, 1.0)
+}
+
+@derive(Show)
+pub struct GlimpseElement {
+    pub element: UiElement,
+    pub crop_bounds: BBox,
+    pub crop_center_x: i64,
+    pub crop_center_y: i64,
+    pub overlap_ratio: f64,
+}
+
+@derive(Show)
+pub struct GlimpseResult {
+    pub image_bytes: Vec<u8>,
+    pub mime_type: str,
+    pub inline_image: InlineImageBlock,
+    pub transform: GlimpseTransform,
+    pub resolved_target_bbox: BBox,
+    pub elements: Vec<GlimpseElement>,
+}
+
+/// Resolve a `GlimpseTarget` into a clamped `RegionCrop` inside `screen_w x screen_h`
+/// along with the unpadded resolved target `BBox`.
+pub fn resolve_glimpse_crop(
+    target: GlimpseTarget,
+    elements: [UiElement],
+    screen_w: u32,
+    screen_h: u32,
+    padding_px: u32,
+) -> (RegionCrop, BBox) fails { VisionError } {
+    if screen_w == 0u32 || screen_h == 0u32 {
+        fail VisionError.InvalidInput { msg: "Glimpse screen dimensions must be non-zero." }
+    }
+
+    let raw_target = match target {
+        .BBoxTarget { bbox } => {
+            if bbox.width <= 0 || bbox.height <= 0 {
+                fail VisionError.InvalidInput { msg: "Glimpse target bbox must have positive width and height." }
+            }
+            bbox
+        }
+        .PointTarget { x, y, half_width, half_height } => {
+            let hw_u32 = match half_width {
+                .Some(v) => std.num.max<u32>(8u32, v),
+                .None => DEFAULT_GLIMPSE_POINT_HALF_EXTENT_PX,
+            }
+            let hh_u32 = match half_height {
+                .Some(v) => std.num.max<u32>(8u32, v),
+                .None => DEFAULT_GLIMPSE_POINT_HALF_EXTENT_PX,
+            }
+            let hw = hw_u32.to_i64()
+            let hh = hh_u32.to_i64()
+            BBox.new(x - hw, y - hh, hw * 2, hh * 2)
+        }
+        .ElementRefTarget { element_ref } => {
+            let wanted = glimpse_normalize_ref(element_ref)
+            let found = false
+            let found_bbox = BBox.new(0i64, 0i64, 0i64, 0i64)
+            for i in 0u64..elements.len() {
+                if glimpse_normalize_ref(elements[i].ref_id) == wanted {
+                    found = true
+                    found_bbox = elements[i].bounds
+                    break
+                }
+            }
+            if !found {
+                fail VisionError.InvalidInput { msg: "Glimpse target element ref '${element_ref}' not found." }
+            }
+            if found_bbox.width <= 0 || found_bbox.height <= 0 {
+                fail VisionError.InvalidInput { msg: "Glimpse target element '${element_ref}' has empty bounds." }
+            }
+            found_bbox
+        }
+    }
+
+    let sw = screen_w.to_i64()
+    let sh = screen_h.to_i64()
+    let pad = padding_px.to_i64()
+
+    let x0 = std.num.clamp<i64>(raw_target.x - pad, 0i64, sw - 1)
+    let y0 = std.num.clamp<i64>(raw_target.y - pad, 0i64, sh - 1)
+    let x1 = std.num.clamp<i64>(raw_target.x2() + pad, x0 + 1, sw)
+    let y1 = std.num.clamp<i64>(raw_target.y2() + pad, y0 + 1, sh)
+
+    let crop = RegionCrop {
+        x: x0.to_u32(),
+        y: y0.to_u32(),
+        width: (x1 - x0).to_u32(),
+        height: (y1 - y0).to_u32(),
+    }
+    (crop, raw_target)
+}
+
+/// Filter `elements` to those intersecting `crop` and project their bounds into zoomed glimpse
+/// image pixel coordinates using `transform`.
+pub fn filter_elements_in_crop(
+    elements: [UiElement],
+    crop: RegionCrop,
+    transform: GlimpseTransform,
+) -> Vec<GlimpseElement> {
+    let cx0 = crop.x.to_i64()
+    let cy0 = crop.y.to_i64()
+    let cx1 = cx0 + crop.width.to_i64()
+    let cy1 = cy0 + crop.height.to_i64()
+
+    let out: Vec<GlimpseElement> = []
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let b = el.bounds
+        if b.width <= 0 || b.height <= 0 {
+            continue
+        }
+        let ix0 = std.num.max<i64>(b.x, cx0)
+        let iy0 = std.num.max<i64>(b.y, cy0)
+        let ix1 = std.num.min<i64>(b.x2(), cx1)
+        let iy1 = std.num.min<i64>(b.y2(), cy1)
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue
+        }
+        let inter_area = (ix1 - ix0) * (iy1 - iy0)
+        let el_area = std.num.max<i64>(1i64, b.area())
+        let overlap_ratio = ((inter_area.to_f64() / el_area.to_f64()) * 10000.0).round() / 10000.0
+        let clipped = BBox.new(ix0, iy0, ix1 - ix0, iy1 - iy0)
+        let crop_bounds = transform.bbox_screen_to_crop(clipped)
+        out.push(GlimpseElement {
+            element: el.clone(),
+            crop_bounds,
+            crop_center_x: crop_bounds.center_x(),
+            crop_center_y: crop_bounds.center_y(),
+            overlap_ratio,
+        })
+    }
+    out
+}
+
+/// Render a native-resolution glimpse from an already-decoded `image.Image`.
+pub fn render_glimpse_from_image(
+    img: image.Image,
+    elements: [UiElement],
+    opts: GlimpseOptions,
+) -> GlimpseResult fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidInput { msg: "Glimpse image is empty." }
+    }
+    let phys_w = img.w
+    let phys_h = img.h
+    let screen_w = if opts.logical_w > 0u32 && opts.logical_h > 0u32 { opts.logical_w } else { phys_w }
+    let screen_h = if opts.logical_w > 0u32 && opts.logical_h > 0u32 { opts.logical_h } else { phys_h }
+
+    let (screen_crop, resolved_target_bbox) =
+        resolve_glimpse_crop(opts.target, elements, screen_w, screen_h, opts.padding_px)?
+
+    let phys_sx = phys_w.to_f64() / screen_w.to_f64()
+    let phys_sy = phys_h.to_f64() / screen_h.to_f64()
+    let px_x0 = std.num.min<u32>(phys_w - 1u32, (screen_crop.x.to_f64() * phys_sx).floor().to_u32())
+    let px_y0 = std.num.min<u32>(phys_h - 1u32, (screen_crop.y.to_f64() * phys_sy).floor().to_u32())
+    let px_x1 = std.num.clamp<u32>(
+        glimpse_ceil_u32((screen_crop.x + screen_crop.width).to_f64() * phys_sx),
+        px_x0 + 1u32,
+        phys_w,
+    )
+    let px_y1 = std.num.clamp<u32>(
+        glimpse_ceil_u32((screen_crop.y + screen_crop.height).to_f64() * phys_sy),
+        px_y0 + 1u32,
+        phys_h,
+    )
+    let px_w = px_x1 - px_x0
+    let px_h = px_y1 - px_y0
+
+    let cropped = glimpse_crop_image(img, px_x0, px_y0, px_w, px_h)
+
+    let req_zoom = if opts.zoom.is_finite() {
+        std.f64.clamp(opts.zoom, MIN_GLIMPSE_ZOOM, MAX_GLIMPSE_ZOOM)
+    } else {
+        DEFAULT_GLIMPSE_ZOOM
+    }
+    let cap = std.num.clamp<u32>(opts.max_dim, 64u32, MAX_GLIMPSE_DIM)
+
+    let desired_w = std.f64.max(1.0, (px_w.to_f64() * req_zoom).round())
+    let desired_h = std.f64.max(1.0, (px_h.to_f64() * req_zoom).round())
+    let desired_long = std.f64.max(desired_w, desired_h)
+    let cap_factor = if desired_long > cap.to_f64() {
+        cap.to_f64() / desired_long
+    } else {
+        1.0
+    }
+    let out_w = std.num.clamp<u32>((desired_w * cap_factor).round().to_u32(), 1u32, cap)
+    let out_h = std.num.clamp<u32>((desired_h * cap_factor).round().to_u32(), 1u32, cap)
+
+    let zoomed = if out_w == px_w && out_h == px_h {
+        move cropped
+    } else {
+        try { image.resample(cropped, out_w, out_h, .Bilinear)? } catch {
+            err => fail map_image_error(err, "render_glimpse_from_image resample")
+        }
+    }
+
+    let cw_den = std.num.max<u32>(1u32, screen_crop.width).to_f64()
+    let ch_den = std.num.max<u32>(1u32, screen_crop.height).to_f64()
+    let scale_x_raw = out_w.to_f64() / cw_den
+    let scale_y_raw = out_h.to_f64() / ch_den
+    let scale = ((scale_x_raw + scale_y_raw) * 0.5 * 10000.0).round() / 10000.0
+
+    let cs_trim = opts.coord_space.trim()
+    let coord_space = if cs_trim.is_empty() { "pixel" } else { glimpse_ascii_lower(cs_trim) }
+
+    let transform = GlimpseTransform {
+        origin_x: screen_crop.x,
+        origin_y: screen_crop.y,
+        crop_width: screen_crop.width,
+        crop_height: screen_crop.height,
+        output_width: out_w,
+        output_height: out_h,
+        scale,
+        scale_x: (scale_x_raw * 10000.0).round() / 10000.0,
+        scale_y: (scale_y_raw * 10000.0).round() / 10000.0,
+        coord_space,
+    }
+
+    let filtered = filter_elements_in_crop(elements, screen_crop, transform)
+
+    if opts.draw_som && filtered.len() > 0 {
+        let pix = zoomed.pixels.slice_mut(0u64, zoomed.pixels.len())
+        for i in 0u64..filtered.len() {
+            let ge = filtered[i]
+            let b = ge.crop_bounds
+            stroke_rect(mut pix, zoomed.w, zoomed.h, b.x, b.y, b.width, b.height, 2i64, SOM_COBALT)
+            let tag = if !ge.element.ref_id.trim().is_empty() {
+                ge.element.ref_id.trim()
+            } else {
+                "@e${i + 1}"
+            }
+            let badge_w = tag.len().to_i64() * 6 + 6
+            let badge_h: i64 = 11
+            let lx = std.num.clamp<i64>(b.x, 0i64, std.num.max<i64>(0i64, zoomed.w.to_i64() - badge_w))
+            let ly = std.num.clamp<i64>(b.y, 0i64, std.num.max<i64>(0i64, zoomed.h.to_i64() - badge_h))
+            fill_rect(mut pix, zoomed.w, zoomed.h, lx, ly, badge_w, badge_h, SOM_COBALT)
+            draw_5x7_text(mut pix, zoomed.w, zoomed.h, lx + 3, ly + 2, tag, 1u32, SOM_WHITE)
+        }
+    }
+
+    let fmt = glimpse_ascii_lower(opts.format.trim())
+    let (image_bytes, mime_type) = if fmt == "png" {
+        let encoded = try { image.png_encode(zoomed)? } catch {
+            err => fail map_image_error(err, "render_glimpse_from_image png_encode")
+        }
+        (move encoded, "image/png")
+    } else {
+        let q = std.num.clamp<u8>(opts.quality, 10u8, 100u8).to_u32()
+        let encoded = try { image.jpeg_encode(zoomed, q)? } catch {
+            err => fail map_image_error(err, "render_glimpse_from_image jpeg_encode")
+        }
+        (move encoded, "image/jpeg")
+    }
+
+    let inline_image = InlineImageBlock {
+        block_type: "image",
+        data: std.enc.base64_str(image_bytes.view_of(), .Standard),
+        mime_type: mime_type.clone(),
+    }
+
+    GlimpseResult {
+        image_bytes: move image_bytes,
+        mime_type,
+        inline_image,
+        transform,
+        resolved_target_bbox,
+        elements: move filtered,
+    }
+}
+
+/// Decode PNG/JPEG screenshot bytes and render a native-resolution glimpse crop-and-zoom.
+pub fn render_glimpse_png(
+    png_bytes: [u8],
+    elements: [UiElement],
+    opts: GlimpseOptions,
+) -> GlimpseResult fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "Empty PNG bytes for glimpse." }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "render_glimpse_png decode")
+    }
+    render_glimpse_from_image(img, elements, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fast Perceptual Hash (dHash / aHash 64-bit) & Visual Settle Summary
+// ---------------------------------------------------------------------------
+
+/// Compute a 64-bit horizontal difference hash (dHash) over a 9x8 downscaled luma grid.
+pub fn dhash_64(img: image.Image) -> u64 {
+    let grid = glimpse_sample_luma_grid(img, 9u32, 8u32)
+    if grid.len() < 72 {
+        return 0u64
+    }
+    let hash: u64 = 0u64
+    let bit: u64 = 0u64
+    for y in 0u64..8u64 {
+        let row = y * 9u64
+        for x in 0u64..8u64 {
+            if grid[row + x] > grid[row + x + 1] {
+                hash = hash | (1u64 << bit)
+            }
+            bit += 1u64
+        }
+    }
+    hash
+}
+
+/// Compute a 64-bit average hash (aHash) over an 8x8 downscaled luma grid.
+pub fn ahash_64(img: image.Image) -> u64 {
+    let grid = glimpse_sample_luma_grid(img, 8u32, 8u32)
+    if grid.len() < 64 {
+        return 0u64
+    }
+    let sum: u64 = 0u64
+    for i in 0u64..64u64 {
+        sum += grid[i].to_u64()
+    }
+    let mean = sum / 64u64
+    let hash: u64 = 0u64
+    for i in 0u64..64u64 {
+        if grid[i].to_u64() >= mean {
+            hash = hash | (1u64 << i)
+        }
+    }
+    hash
+}
+
+/// Hamming distance (`0..=64`) between two 64-bit perceptual hashes.
+pub fn hamming_distance_u64(a: u64, b: u64) -> u32 {
+    glimpse_popcount_u64(a ^ b)
+}
+
+/// Compact downscaled perceptual fingerprint of a frame (or ROI crop) for fast settle/diff checks.
+@derive(Show)
+pub struct GlimpseFrame {
+    pub width: u32,
+    pub height: u32,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+    pub dhash: u64,
+    pub ahash: u64,
+    pub mean_luma: f64,
+    pub roi: Option<BBox>,
+    pub luma_grid: Vec<u8>,
+}
+
+/// Visual change and settle summary between two `GlimpseFrame`s.
+@derive(Show)
+pub struct GlimpseDiff {
+    pub dhash_hamming: u32,
+    pub ahash_hamming: u32,
+    pub mean_abs_diff: f64,
+    pub changed_ratio: f64,
+    pub settled: bool,
+    pub summary: str,
+}
+
+/// Compute a compact `GlimpseFrame` from an already-decoded `image.Image` and optional `roi`.
+pub fn compute_glimpse_image(img: image.Image, roi: Option<BBox>) -> GlimpseFrame fails { VisionError } {
+    if img.w == 0u32 || img.h == 0u32 {
+        fail VisionError.InvalidInput { msg: "Glimpse source image has zero dimensions." }
+    }
+    let work = match roi {
+        .Some(b) => {
+            if b.width <= 0 || b.height <= 0 {
+                fail VisionError.InvalidInput { msg: "Glimpse ROI must have positive width and height." }
+            }
+            let wi = img.w.to_i64()
+            let hi = img.h.to_i64()
+            let x0 = std.num.clamp<i64>(b.x, 0i64, wi - 1)
+            let y0 = std.num.clamp<i64>(b.y, 0i64, hi - 1)
+            let x1 = std.num.clamp<i64>(b.x2(), x0 + 1, wi)
+            let y1 = std.num.clamp<i64>(b.y2(), y0 + 1, hi)
+            glimpse_crop_image(img, x0.to_u32(), y0.to_u32(), (x1 - x0).to_u32(), (y1 - y0).to_u32())
+        }
+        .None => image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() },
+    }
+
+    let dh = dhash_64(work)
+    let ah = ahash_64(work)
+    let thumb_w: u32 = 16u32
+    let thumb_h: u32 = 16u32
+    let grid = glimpse_sample_luma_grid(work, thumb_w, thumb_h)
+    let sum: u64 = 0u64
+    for v in grid {
+        sum += v.to_u64()
+    }
+    let mean_luma = if grid.len() > 0 {
+        ((sum.to_f64() / grid.len().to_f64()) * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+
+    GlimpseFrame {
+        width: work.w,
+        height: work.h,
+        thumb_w,
+        thumb_h,
+        dhash: dh,
+        ahash: ah,
+        mean_luma,
+        roi,
+        luma_grid: move grid,
+    }
+}
+
+/// Decode PNG/JPEG bytes and compute a fast perceptual `GlimpseFrame` (with optional ROI crop).
+pub fn compute_glimpse(png_bytes: [u8], roi: Option<BBox>) -> GlimpseFrame fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "Empty image bytes for compute_glimpse." }
+    }
+    let img = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "compute_glimpse decode")
+    }
+    compute_glimpse_image(img, roi)?
+}
+
+/// Compare two `GlimpseFrame`s via dHash/aHash Hamming distance and thumbnail luma diff,
+/// returning a visual change and settle summary.
+pub fn compare_glimpses(
+    a: GlimpseFrame,
+    b: GlimpseFrame,
+    settled_hamming_max: u32,
+    settled_diff_max: f64,
+) -> GlimpseDiff {
+    let dh = hamming_distance_u64(a.dhash, b.dhash)
+    let ah = hamming_distance_u64(a.ahash, b.ahash)
+    let n = std.num.min<u64>(a.luma_grid.len(), b.luma_grid.len())
+    let sum_diff: u64 = 0u64
+    let changed: u64 = 0u64
+    for i in 0u64..n {
+        let va = a.luma_grid[i]
+        let vb = b.luma_grid[i]
+        let d = if va > vb { (va - vb).to_u64() } else { (vb - va).to_u64() }
+        sum_diff += d
+        if d >= 10u64 {
+            changed += 1u64
+        }
+    }
+    let mean_abs_diff = if n > 0 {
+        (((sum_diff.to_f64() / n.to_f64()) / 255.0) * 10000.0).round() / 10000.0
+    } else {
+        0.0
+    }
+    let changed_ratio = if n > 0 {
+        ((changed.to_f64() / n.to_f64()) * 10000.0).round() / 10000.0
+    } else {
+        0.0
+    }
+    let settled = dh <= settled_hamming_max && ah <= settled_hamming_max && mean_abs_diff <= settled_diff_max
+    let summary = if settled {
+        "settled (dhash_dist=${dh}, ahash_dist=${ah}, mean_diff=${mean_abs_diff})"
+    } else {
+        "changed (dhash_dist=${dh}, ahash_dist=${ah}, changed_ratio=${changed_ratio})"
+    }
+    GlimpseDiff {
+        dhash_hamming: dh,
+        ahash_hamming: ah,
+        mean_abs_diff,
+        changed_ratio,
+        settled,
+        summary,
+    }
+}

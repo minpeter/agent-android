@@ -1,11 +1,14 @@
-/// Clean-room `scrcpy-server` v5.1 stream metadata parser, launch command builder,
+/// Clean-room `scrcpy-server` v5.2 stream metadata parser, launch command builder,
 /// lazy-`dlopen` FFmpeg `libavcodec` H.264 Annex-B -> RGB24 decoder pump, and
 /// real-time TCP socket stream client (`ScrcpyTcpSession`: handshake + demux + control + capture).
 namespace aa_protocol;
 
-pub const SCRCPY_SERVER_VERSION: str = "5.1"
+pub const SCRCPY_SERVER_VERSION: str = "5.2"
+pub const SCRCPY_SERVER_URL: str =
+    "https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-server-v5.2"
 pub const SCRCPY_SERVER_SHA256: str =
-    "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739"
+    "24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56"
+pub const SCRCPY_SERVER_ENV: str = "AGENT_ANDROID_SCRCPY_SERVER"
 pub const SCRCPY_REMOTE_SERVER_JAR: str = "/data/local/tmp/agent-android-scrcpy-server.jar"
 pub const SCRCPY_NICE_NAME: str = "agent-android-scrcpy"
 pub const SCRCPY_BASELINE_CODEC_OPTIONS: str = "profile:int=1,level:int=2048"
@@ -24,12 +27,116 @@ pub struct ScrcpyStreamConfig {
     pub audio: bool = false
     pub tunnel_forward: bool = true
     pub low_latency: bool = false
+    pub server_version: str = ""
+    pub vd_desktop_mode: bool = false
+    pub vd_name: Option<str> = .None
+    pub vd_system_decorations: Option<bool> = .None
+    pub power_on: bool = false
+    pub clipboard_autosync: bool = false
+}
+
+/// Validate `vd_name` for safe inclusion in remote shell command lines (`[A-Za-z0-9._-]`, max 64 bytes).
+pub fn sanitize_scrcpy_vd_name(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0 || bs.len > 64 {
+        return .None
+    }
+    for b in bs {
+        let ok = is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok { return .None }
+    }
+    .Some(trimmed)
+}
+
+/// Validate `server_version` for safe shell inclusion (`[A-Za-z0-9._-]+`); falls back to `SCRCPY_SERVER_VERSION`.
+pub fn sanitize_scrcpy_server_version(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0 || bs.len > 32 {
+        return SCRCPY_SERVER_VERSION
+    }
+    for b in bs {
+        let ok = is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if !ok { return SCRCPY_SERVER_VERSION }
+    }
+    trimmed
+}
+
+/// Return `true` when `version` is `scrcpy-server` v4.0+ (uses `send_stream_meta=true` and `vd_*` flags).
+pub fn scrcpy_version_is_v4_plus(version: str) -> bool {
+    let bs: [u8] = version.trim()
+    if parse_leading_u64(bs, 0u64) is .Some((major, _)) {
+        return major >= 4u64
+    }
+    true
+}
+
+/// Expected filename inside `cache_dir` for the pinned `scrcpy-server` release.
+pub fn cached_scrcpy_jar_path(cache_dir: str) -> str {
+    let dir = cache_dir.trim()
+    if dir.is_empty() {
+        "scrcpy-server-v${SCRCPY_SERVER_VERSION}"
+    } else if dir.ends_with("/") {
+        "${dir}scrcpy-server-v${SCRCPY_SERVER_VERSION}"
+    } else {
+        "${dir}/scrcpy-server-v${SCRCPY_SERVER_VERSION}"
+    }
+}
+
+/// Verify that a local `scrcpy-server` JAR file matches `expected_sha256` (case-insensitive 64-hex).
+pub fn verify_scrcpy_jar_sha256(
+    jar_path: str,
+    expected_sha256: str,
+) -> bool needs { std.sys.Fs, aa_ffi.Native } fails { ProtocolError } {
+    let exp = ascii_lower(expected_sha256.trim())
+    let ebs: [u8] = exp
+    if ebs.len != 64u64 {
+        fail ProtocolError.Parse { msg: "Invalid expected SHA-256 hex digest length" }
+    }
+    for b in ebs {
+        if !is_ascii_hex(b) {
+            fail ProtocolError.Parse { msg: "Invalid expected SHA-256 hex character" }
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read(jar_path)?
+    } catch {
+        _ => fail ProtocolError.Io { msg: "Unable to read scrcpy-server JAR at ${jar_path}" },
+    }
+    let actual = try {
+        aa_ffi.sha256_hex(bytes)?
+    } catch {
+        _ => fail ProtocolError.Crypto { msg: "OpenSSL sha256 failed for scrcpy-server JAR" },
+    }
+    actual == exp
 }
 
 /// Build the `app_process` command to launch `com.genymobile.scrcpy.Server` with `--nice-name`.
 pub fn build_scrcpy_server_cmd(remote_jar: str, cfg: ScrcpyStreamConfig) -> str {
+    let ver = sanitize_scrcpy_server_version(cfg.server_version)
+    let uses_v4_plus = scrcpy_version_is_v4_plus(ver)
     let codec_opts = if cfg.low_latency { SCRCPY_LOW_LATENCY_CODEC_OPTIONS } else { SCRCPY_BASELINE_CODEC_OPTIONS }
-    "CLASSPATH=${remote_jar} app_process / --nice-name=${SCRCPY_NICE_NAME} com.genymobile.scrcpy.Server ${SCRCPY_SERVER_VERSION} scid=${cfg.scid} log_level=warn video=true audio=${cfg.audio} control=${cfg.control} video_codec=${cfg.video_codec} max_size=${cfg.max_size} max_fps=${cfg.max_fps} video_bit_rate=${cfg.video_bit_rate} video_codec_options=${codec_opts} tunnel_forward=${cfg.tunnel_forward} send_device_meta=true send_frame_meta=true send_dummy_byte=true send_codec_meta=true cleanup=true"
+    let meta_flag = if uses_v4_plus { "send_stream_meta=true" } else { "send_codec_meta=true" }
+
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("CLASSPATH=${remote_jar} app_process / --nice-name=${SCRCPY_NICE_NAME} com.genymobile.scrcpy.Server ${ver} scid=${cfg.scid} log_level=warn video=true audio=${cfg.audio} control=${cfg.control} video_codec=${cfg.video_codec} max_size=${cfg.max_size} max_fps=${cfg.max_fps} video_bit_rate=${cfg.video_bit_rate} video_codec_options=${codec_opts} tunnel_forward=${cfg.tunnel_forward} send_device_meta=true send_frame_meta=true send_dummy_byte=true ${meta_flag} power_on=${cfg.power_on} clipboard_autosync=${cfg.clipboard_autosync} cleanup=true")
+
+    if uses_v4_plus {
+        if cfg.vd_desktop_mode {
+            out.push_str(" vd_desktop_mode=true")
+        }
+        if cfg.vd_name is .Some(raw_name) {
+            if sanitize_scrcpy_vd_name(raw_name) is .Some(clean_name) {
+                out.push_str(" vd_name=${clean_name}")
+            }
+        }
+        if cfg.vd_system_decorations is .Some(decor) {
+            out.push_str(" vd_system_decorations=${decor}")
+        }
+    }
+
+    out.into_str_lossy()
 }
 
 /// Resolve an installed or cached `scrcpy-server` JAR from `AGENT_ANDROID_SCRCPY_SERVER`

@@ -505,3 +505,461 @@ pub fn render_ax_wireframe_png(width: u32, height: u32, elements: [UiElement], b
         err => fail map_image_error(err, "render_ax_wireframe_png encode")
     }
 }
+
+// ---------------------------------------------------------------------------
+// Adaptive Set-of-Mark v2 (covers_other occlusion avoidance, compact/zero-padded tags,
+// InteractiveOnly filtering, switch-state label pairing & suffix stripping)
+// ---------------------------------------------------------------------------
+
+/// Default sibling-box occlusion fraction threshold (`20%`).
+pub const SOM_COVERS_OTHER_THRESHOLD: f64 = 0.20
+
+@derive(Copy, Eq, Show)
+pub enum SomBadgeStyle {
+    ZeroPadded4
+    Compact
+}
+
+@derive(Copy, Eq, Show)
+pub enum SomFilterMode {
+    All
+    InteractiveOnly
+}
+
+@derive(Show)
+pub struct SomBadgePlacement {
+    pub element_ref: str,
+    pub index: u64,
+    pub tag: str,
+    pub badge_rect: BBox,
+    pub covers_other: bool,
+    pub occluded_refs: Vec<str>,
+    pub overlap_ratio: f64,
+}
+
+priv fn som2_overlap_area(a: BBox, b: BBox) -> i64 {
+    let ix0 = std.num.max<i64>(a.x, b.x)
+    let iy0 = std.num.max<i64>(a.y, b.y)
+    let ix1 = std.num.min<i64>(a.x2(), b.x2())
+    let iy1 = std.num.min<i64>(a.y2(), b.y2())
+    if ix1 > ix0 && iy1 > iy0 {
+        (ix1 - ix0) * (iy1 - iy0)
+    } else {
+        0i64
+    }
+}
+
+priv fn som2_rects_overlap(a: BBox, b: BBox) -> bool {
+    som2_overlap_area(a, b) > 0i64
+}
+
+priv fn som2_clamp_badge(x: i64, y: i64, bw: i64, bh: i64, iw: u32, ih: u32) -> BBox {
+    let max_x = std.num.max<i64>(0i64, iw.to_i64() - bw)
+    let max_y = std.num.max<i64>(0i64, ih.to_i64() - bh)
+    BBox.new(std.num.clamp<i64>(x, 0i64, max_x), std.num.clamp<i64>(y, 0i64, max_y), bw, bh)
+}
+
+priv fn som2_zero_pad4(n: u64) -> str {
+    if n < 10 { "000${n}" }
+    else if n < 100 { "00${n}" }
+    else if n < 1000 { "0${n}" }
+    else { "${n}" }
+}
+
+priv fn som2_parse_ref_index(ref_id: str, fallback: u64) -> u64 {
+    let t = ref_id.trim()
+    if t.starts_with("@e") && t.len() > 2 {
+        let b = std.bytes.Bytes.with_capacity(t.len() - 2)
+        for i in 2u64..t.len() {
+            b.push_byte(t.byte(i))
+        }
+        let num_s = b.into_str_lossy()
+        let parsed = try { std.num.parse_u64(num_s)? } catch { _ => 0u64 }
+        if parsed > 0 { return parsed }
+    }
+    fallback
+}
+
+priv fn som2_switch_badge_state(el: UiElement) -> Option<bool> {
+    let r = ascii_lower(el.role.trim())
+    if r == "switch" || r == "toggle" {
+        return .Some(el.checked)
+    }
+    let trimmed = el.label.trim()
+    if trimmed.ends_with("[ON]") || trimmed.ends_with("(ON)") {
+        return .Some(true)
+    }
+    if trimmed.ends_with("[OFF]") || trimmed.ends_with("(OFF)") {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn som2_is_generic_switch_placeholder(label: str) -> bool {
+    let s = ascii_lower(strip_switch_state_suffix(label).trim())
+    s.is_empty()
+        || s == "switch"
+        || s == "toggle"
+        || s == "icon"
+        || s.starts_with("switch_")
+        || s.starts_with("icon_")
+        || s.starts_with("toggle_")
+}
+
+priv fn som2_strip_last_bytes(s: str, n: u64) -> str {
+    if s.len() <= n { return "" }
+    let keep = s.len() - n
+    let b = std.bytes.Bytes.with_capacity(keep)
+    for i in 0u64..keep {
+        b.push_byte(s.byte(i))
+    }
+    b.into_str_lossy()
+}
+
+/// Strip a trailing visual switch-state suffix (`[ON]`, `[OFF]`, `(ON)`, `(OFF)`, case-insensitive).
+pub fn strip_switch_state_suffix(label: str) -> str {
+    let trimmed = label.trim()
+    let low = ascii_lower(trimmed)
+    if low.ends_with("[on]") || low.ends_with("(on)") {
+        return som2_strip_last_bytes(trimmed, 4u64).trim()
+    }
+    if low.ends_with("[off]") || low.ends_with("(off)") {
+        return som2_strip_last_bytes(trimmed, 5u64).trim()
+    }
+    trimmed.clone()
+}
+
+/// Check whether candidate badge rect `cand` occludes any sibling box in `boxes`
+/// (excluding `own_idx`) by at least `threshold` fraction of the badge area.
+/// Returns `(covers_other, occluded_indices, max_overlap_ratio)`.
+pub fn badge_covers_other(
+    cand: BBox,
+    own_idx: u64,
+    boxes: [BBox],
+    threshold: f64,
+) -> (bool, Vec<u64>, f64) {
+    let cand_area = std.num.max<i64>(1i64, cand.area()).to_f64()
+    let occluded: Vec<u64> = []
+    let max_ratio = 0.0
+    for idx in 0u64..boxes.len() {
+        if idx == own_idx { continue }
+        let b = boxes[idx]
+        if b.width <= 0 || b.height <= 0 { continue }
+        let inter = som2_overlap_area(cand, b).to_f64()
+        if inter > 0.0 {
+            let ratio = std.f64.min(1.0, inter / cand_area)
+            if ratio > max_ratio { max_ratio = ratio }
+            if ratio >= threshold { occluded.push(idx) }
+        }
+    }
+    (occluded.len() > 0, move occluded, max_ratio)
+}
+
+/// Paint order for SoM boxes: indices sorted by `bounds.area()` descending (stable for ties)
+/// so large containers are drawn first and small controls stay visible on top.
+pub fn som_paint_order(boxes: [BBox]) -> Vec<u64> {
+    let order: Vec<IndexedArea> = Vec.with_capacity(boxes.len())
+    for i in 0u64..boxes.len() {
+        order.push(IndexedArea { idx: i, area: boxes[i].area() })
+    }
+    order.sort_by({ (a: IndexedArea, b: IndexedArea) -> std.Ordering =>
+        if a.area > b.area { .Less }
+        else if a.area < b.area { .Greater }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    })
+    let out: Vec<u64> = Vec.with_capacity(order.len())
+    for item in order {
+        out.push(item.idx)
+    }
+    out
+}
+
+priv fn som2_abs_i64(x: i64) -> i64 {
+    if x < 0i64 { -x } else { x }
+}
+
+/// Inspect vision-detected switch candidates in `elements` against `img`, updating `checked`,
+/// pairing generic switch pills with their same-row left text label, and appending `[ON]`/`[OFF]`.
+pub fn annotate_switch_states_image(img: image.Image, mut elements: [UiElement]) {
+    let iw = img.w.to_i64()
+    let text_idx: Vec<u64> = []
+    let text_box: Vec<BBox> = []
+    let text_lbl: Vec<str> = []
+
+    for i in 0u64..elements.len() {
+        let el = elements[i]
+        let r = ascii_lower(el.role.trim())
+        let is_sw = r == "switch" || r == "toggle"
+        if !is_sw && !som2_is_generic_switch_placeholder(el.label) && el.bounds.width > 0 && el.bounds.height > 0 {
+            text_idx.push(i)
+            text_box.push(el.bounds)
+            text_lbl.push(strip_switch_state_suffix(el.label))
+        }
+    }
+
+    for idx in 0u64..elements.len() {
+        let el = elements[idx]
+        let r = ascii_lower(el.role.trim())
+        let explicit = r == "switch" || r == "toggle"
+        let is_vision = el.source == "onnx" || el.source == "vision" || el.source == "heuristic"
+        if !is_vision {
+            continue
+        }
+        let b = el.bounds
+        if b.width < 24 || b.height < 14 {
+            continue
+        }
+        let aspect = b.width.to_f64() / std.num.max<i64>(1i64, b.height).to_f64()
+        let pill_shaped = aspect >= 1.35 && aspect <= 2.55
+            && b.width >= 36 && b.width <= 220
+            && b.height >= 20 && b.height <= 120
+            && b.x > iw / 2
+        if !explicit && !pill_shaped {
+            continue
+        }
+        if classify_switch_state_image(img, b, explicit) is .Some(is_on) {
+            elements[idx].checked = is_on
+            elements[idx].role = "switch"
+            let suffix = if is_on { "[ON]" } else { "[OFF]" }
+            if som2_is_generic_switch_placeholder(elements[idx].label) {
+                let sw_cy = b.center_y()
+                let max_dy = std.num.max<i64>(b.height, 40i64)
+                let found = false
+                let best_dy: i64 = 0
+                let best_dx: i64 = 0
+                let best_lbl = ""
+                for ti in 0u64..text_idx.len() {
+                    if text_idx[ti] == idx { continue }
+                    let tb = text_box[ti]
+                    let dy = som2_abs_i64(tb.center_y() - sw_cy)
+                    if tb.x < b.x && tb.x2() <= b.x + 24 && dy <= std.num.max<i64>(max_dy, tb.height) {
+                        let dx = std.num.max<i64>(0i64, b.x - tb.x2())
+                        if !found || dy < best_dy || (dy == best_dy && dx < best_dx) {
+                            found = true
+                            best_dy = dy
+                            best_dx = dx
+                            best_lbl = text_lbl[ti].clone()
+                        }
+                    }
+                }
+                if found {
+                    elements[idx].label = "${best_lbl} ${suffix}"
+                    continue
+                }
+            }
+            let cur_lbl = elements[idx].label.trim()
+            if !cur_lbl.contains("[ON]") && !cur_lbl.contains("[OFF]") {
+                elements[idx].label = if cur_lbl.is_empty() {
+                    "switch ${suffix}"
+                } else {
+                    "${cur_lbl} ${suffix}"
+                }
+            }
+        }
+    }
+}
+
+/// Adaptive Set-of-Mark v2 renderer supporting `SomBadgeStyle` (`ZeroPadded4` / `Compact`),
+/// `SomFilterMode` (`All` / `InteractiveOnly`), descending-area paint order, switch-gutter
+/// badge placement, and `covers_other` (`>= 20%`) sibling-box occlusion avoidance & reporting.
+pub fn draw_som_markup_v2(
+    png_bytes: [u8],
+    elements: [UiElement],
+    opts: SomOptions,
+    badge_style: SomBadgeStyle,
+    filter_mode: SomFilterMode,
+    avoid_box_occlusion: bool,
+) -> (Vec<u8>, Vec<SomBadgePlacement>) fails { VisionError } {
+    if png_bytes.len() == 0 {
+        fail VisionError.InvalidInput { msg: "empty png bytes" }
+    }
+    let decoded = try { image.decode(png_bytes, image.Caps.default())? } catch {
+        err => fail map_image_error(err, "draw_som_markup_v2 decode")
+    }
+    let orig_w = decoded.w
+    let orig_h = decoded.h
+    let longest = std.num.max<u32>(orig_w, orig_h)
+
+    let canvas = if opts.max_dim > 0 && longest > opts.max_dim {
+        let scale = opts.max_dim.to_f64() / longest.to_f64()
+        let nw = std.num.max<u32>(1u32, (orig_w.to_f64() * scale).round().to_u32())
+        let nh = std.num.max<u32>(1u32, (orig_h.to_f64() * scale).round().to_u32())
+        try { image.resample(decoded, nw, nh, .Bilinear)? } catch {
+            err => fail map_image_error(err, "draw_som_markup_v2 resample")
+        }
+    } else {
+        move decoded
+    }
+
+    let cw = canvas.w
+    let ch = canvas.h
+    let sx = cw.to_f64() / std.num.max<u32>(1u32, orig_w).to_f64()
+    let sy = ch.to_f64() / std.num.max<u32>(1u32, orig_h).to_f64()
+
+    let pix = canvas.pixels.slice_mut(0u64, canvas.pixels.len())
+    if opts.draw_grid && opts.grid_step > 0 {
+        draw_grid_on_canvas(mut pix, cw, ch, opts.grid_step)
+    }
+
+    // Filter elements (preserving original @eN indices) and cull offscreen boxes
+    let raw_refs: Vec<str> = []
+    let raw_nums: Vec<u64> = []
+    let raw_boxes: Vec<BBox> = []
+    let raw_sw: Vec<Option<bool>> = []
+
+    for idx in 0u64..elements.len() {
+        let el = elements[idx]
+        if filter_mode == .InteractiveOnly && !is_interactive_element(el) {
+            continue
+        }
+        if el.bounds.width <= 0 || el.bounds.height <= 0 {
+            continue
+        }
+        let bx = (el.bounds.x.to_f64() * sx).round().to_i64()
+        let by = (el.bounds.y.to_f64() * sy).round().to_i64()
+        let bw = std.num.max<i64>(1i64, (el.bounds.width.to_f64() * sx).round().to_i64())
+        let bh = std.num.max<i64>(1i64, (el.bounds.height.to_f64() * sy).round().to_i64())
+        let b = BBox.new(bx, by, bw, bh)
+        if b.x2() <= 0 || b.y2() <= 0 || b.x >= cw.to_i64() || b.y >= ch.to_i64() {
+            continue
+        }
+        let num = som2_parse_ref_index(el.ref_id, idx + 1)
+        let eref = if el.ref_id.trim().is_empty() { "@e${num}" } else { el.ref_id.trim() }
+        raw_refs.push(eref)
+        raw_nums.push(num)
+        raw_boxes.push(b)
+        raw_sw.push(som2_switch_badge_state(el))
+    }
+
+    let order = som_paint_order(raw_boxes.view_of())
+    let ordered_refs: Vec<str> = Vec.with_capacity(order.len())
+    let ordered_nums: Vec<u64> = Vec.with_capacity(order.len())
+    let ordered_boxes: Vec<BBox> = Vec.with_capacity(order.len())
+    let ordered_sw: Vec<Option<bool>> = Vec.with_capacity(order.len())
+    for oi in 0u64..order.len() {
+        let k = order[oi]
+        ordered_refs.push(raw_refs[k].clone())
+        ordered_nums.push(raw_nums[k])
+        ordered_boxes.push(raw_boxes[k])
+        ordered_sw.push(raw_sw[k])
+    }
+
+    let placed: Vec<BBox> = Vec.with_capacity(ordered_boxes.len())
+    let report: Vec<SomBadgePlacement> = Vec.with_capacity(ordered_boxes.len())
+    let badge_h: i64 = 11
+
+    for own_idx in 0u64..ordered_boxes.len() {
+        let b = ordered_boxes[own_idx]
+        let num = ordered_nums[own_idx]
+        let sw_state = ordered_sw[own_idx]
+        let num_str = match badge_style {
+            .ZeroPadded4 => som2_zero_pad4(num),
+            .Compact => "${num}",
+        }
+
+        let tag = match sw_state {
+            .Some(true) => "${num_str} ON",
+            .Some(false) => "${num_str} OFF",
+            .None => num_str,
+        }
+        let badge_color = match sw_state {
+            .Some(true) => SOM_SWITCH_ON,
+            .Some(false) => SOM_SWITCH_OFF,
+            .None => SOM_COBALT,
+        }
+        let badge_w = tag.len().to_i64() * 6 + 6
+
+        stroke_rect(mut pix, cw, ch, b.x, b.y, b.width, b.height, 2i64, badge_color)
+
+        let cands: Vec<(i64, i64)> = Vec.with_capacity(7)
+        if sw_state.is_some() {
+            let cy_mid = (b.y + b.y2() - badge_h) / 2
+            if b.x >= badge_w + 4 {
+                cands.push((b.x - badge_w - 3, cy_mid))
+            }
+            if b.x2() + badge_w + 4 < cw.to_i64() {
+                cands.push((b.x2() + 3, cy_mid))
+            }
+        }
+        cands.push((b.x, std.num.max<i64>(0i64, b.y - badge_h)))
+        cands.push((b.x, b.y))
+        cands.push((std.num.max<i64>(0i64, b.x2() - badge_w), b.y))
+        cands.push((b.x, std.num.max<i64>(0i64, b.y2() - badge_h)))
+        cands.push((std.num.max<i64>(0i64, b.x2() - badge_w), std.num.max<i64>(0i64, b.y2() - badge_h)))
+
+        let has_chosen = false
+        let chosen_rect = som2_clamp_badge(cands[0].0, cands[0].1, badge_w, badge_h, cw, ch)
+        for ci in 0u64..cands.len() {
+            let cr = som2_clamp_badge(cands[ci].0, cands[ci].1, badge_w, badge_h, cw, ch)
+            let hits_badge = false
+            for pi in 0u64..placed.len() {
+                if som2_rects_overlap(placed[pi], cr) {
+                    hits_badge = true
+                    break
+                }
+            }
+            if hits_badge { continue }
+            if avoid_box_occlusion {
+                let (cov, _, _) = badge_covers_other(cr, own_idx, ordered_boxes.view_of(), SOM_COVERS_OTHER_THRESHOLD)
+                if cov { continue }
+            }
+            has_chosen = true
+            chosen_rect = cr
+            break
+        }
+
+        if !has_chosen {
+            let best_score: i64 = 9_000_000_000_000_000_000i64
+            for ci in 0u64..cands.len() {
+                let cr = som2_clamp_badge(cands[ci].0, cands[ci].1, badge_w, badge_h, cw, ch)
+                let badge_ov: i64 = 0
+                for pi in 0u64..placed.len() {
+                    badge_ov += som2_overlap_area(placed[pi], cr)
+                }
+                let box_ov: i64 = 0
+                if avoid_box_occlusion {
+                    for bi in 0u64..ordered_boxes.len() {
+                        if bi != own_idx {
+                            box_ov += som2_overlap_area(ordered_boxes[bi], cr)
+                        }
+                    }
+                }
+                let score = badge_ov * 16 + box_ov
+                if score < best_score {
+                    best_score = score
+                    chosen_rect = cr
+                }
+            }
+        }
+
+        let (covers_other, occ_indices, overlap_ratio) =
+            badge_covers_other(chosen_rect, own_idx, ordered_boxes.view_of(), SOM_COVERS_OTHER_THRESHOLD)
+        let occ_refs: Vec<str> = Vec.with_capacity(occ_indices.len())
+        for oi in 0u64..occ_indices.len() {
+            occ_refs.push(ordered_refs[occ_indices[oi]].clone())
+        }
+
+        placed.push(chosen_rect)
+        if opts.draw_labels {
+            fill_rect(mut pix, cw, ch, chosen_rect.x, chosen_rect.y, chosen_rect.width, chosen_rect.height, badge_color)
+            draw_5x7_text(mut pix, cw, ch, chosen_rect.x + 3, chosen_rect.y + 2, tag, 1u32, SOM_WHITE)
+        }
+
+        report.push(SomBadgePlacement {
+            element_ref: ordered_refs[own_idx].clone(),
+            index: num,
+            tag,
+            badge_rect: chosen_rect,
+            covers_other,
+            occluded_refs: move occ_refs,
+            overlap_ratio: (overlap_ratio * 10000.0).round() / 10000.0,
+        })
+    }
+
+    let png = try { image.png_encode(canvas)? } catch {
+        err => fail map_image_error(err, "draw_som_markup_v2 encode")
+    }
+    (move png, move report)
+}

@@ -1,0 +1,2175 @@
+/// `v0.11.0` modules for `aa_core`:
+/// 1. FIDES-Lite Taint & Information-Flow Guard (`TaintLabel`, `FidesPolicy`, `FidesContext`,
+///    `detect_prompt_injection`)
+/// 2. Sticky QuickJS REPL Session (`StickyReplSession`, `AndroidClient.sticky_repl_eval_json`,
+///    `sticky_repl_list_json`)
+/// 3. Work Profile & WAN Fleet Orchestration (`WorkProfileInfo`, `parse_work_profiles`,
+///    `WanFleetPeer`, `wan_fleet_registry_json`, `AndroidClient.fleet_v2_json`)
+/// 4. Trajectory Flywheel (`FlywheelSummary`, `trajectory_flywheel_curate_json`)
+/// 5. Self-Contained HTML Report Generator (`HtmlReportInput`, `escape_html`,
+///    `render_self_contained_html_report`, `write_html_report_json`)
+namespace aa_core;
+
+priv const RFF_REPL_SESSIONS_SUBDIR: str = "repl_sessions"
+priv const RFF_REPL_HISTORY_LIMIT: u64 = 200u64
+priv const RFF_WAN_FLEET_FILENAME: str = "wan_fleet.json"
+priv const RFF_TRAJ_EPISODES_SUBDIR: str = "episodes"
+priv const RFF_TRAJ_EVENTS_FILENAME: str = "events.jsonl"
+
+// ---------------------------------------------------------------------------
+// Shared private helpers (all prefixed `rff_` to avoid namespace collisions)
+// ---------------------------------------------------------------------------
+
+priv fn rff_collapse_ws_lower(raw: str) -> str {
+    let norm = normalize_for_matching(raw)
+    let bs: [u8] = norm
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let prev_space = true
+    for b in bs {
+        if is_ascii_ws(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_space = false
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.into_str_lossy().trim()
+}
+
+priv fn rff_node_str(node: std.json.DocNode, key: str, fallback: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn rff_node_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+priv fn rff_node_u64(node: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+priv fn rff_is_dir_kind(k: std.sys.FileKind) -> bool {
+    match k {
+        .Dir => true,
+        _ => false,
+    }
+}
+
+priv fn rff_is_file_kind(k: std.sys.FileKind) -> bool {
+    match k {
+        .File => true,
+        _ => false,
+    }
+}
+
+priv fn rff_ensure_parent_dir(path: str) needs { std.sys.Fs } fails { CoreError } {
+    let parent = try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+    if !parent.is_empty() && parent != "." {
+        ensure_dir_exists(parent)?
+    }
+}
+
+priv fn rff_write_text(path: str, text: str) needs { std.sys.Fs } fails { CoreError } {
+    rff_ensure_parent_dir(path)?
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        e => fail map_io_error(e, "Failed to write ${path}"),
+    }
+}
+
+priv fn rff_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } fails { CoreError } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail map_io_error(e, "Failed to stat ${path}"),
+    }
+    if !exists { return .None }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail CoreError.coded("IO_ERROR", "Failed to read ${path}"),
+        std.Malformed { .. } => fail CoreError.coded("IO_ERROR", "Non-UTF8 content in ${path}"),
+    }
+    .Some(text)
+}
+
+priv fn rff_validate_local_path(path: str, enforce_mcp_confinement: bool) -> str fails { CoreError } {
+    if enforce_mcp_confinement {
+        return validate_mcp_output_path(path)?
+    }
+    let cleaned = path.trim()
+    if cleaned.is_empty() {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b == '\n' || b == '\r' || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Output path contains forbidden control or NUL characters.")
+        }
+    }
+    cleaned
+}
+
+priv fn rff_validate_safe_id(raw: str, default_val: str, kind_label: str) -> str fails { CoreError } {
+    let cleaned = raw.trim()
+    if cleaned.is_empty() {
+        if !default_val.is_empty() {
+            return default_val.clone()
+        }
+        fail CoreError.coded("INVALID_PARAMS", "${kind_label} cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    if bs.len > 128u64 {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "${kind_label} exceeds maximum length (128): ${cleaned}")
+    }
+    for b in bs {
+        let ok = is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Invalid ${kind_label} '${cleaned}': only ASCII alphanumeric, '-', '_', '.' allowed.")
+        }
+    }
+    if cleaned == "." || cleaned == ".." || cleaned.starts_with(".") || cleaned.contains("..") {
+        fail CoreError.policy("UNSAFE_OUTPUT_PATH", "Unsafe ${kind_label} '${cleaned}'.")
+    }
+    cleaned
+}
+
+priv fn rff_enforce_mutation_gates(c: AndroidClient) needs { std.sys.Fs, std.sys.Env } fails { CoreError } {
+    check_control_allowed(c.policy)?
+    EstopController.new(c.policy.runtime_dir).check_fast()?
+    check_not_paused(c.policy.runtime_dir)?
+}
+
+priv fn rff_mode_str(c: AndroidClient) -> str {
+    if c.mode == .Mock { "mock" } else { "adb" }
+}
+
+priv fn rff_push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0u64..items.len {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+// ===========================================================================
+// 1. FIDES-Lite Taint & Information-Flow Guard
+// ===========================================================================
+
+/// FIDES-Lite monotonic information-flow taint label.
+@derive(Copy, Eq, Show)
+pub enum TaintLabel {
+    Clean
+    UntrustedScreen
+    UntrustedLogcat
+    UntrustedClipboard
+    UntrustedWeb
+    SecretDerived
+}
+
+pub fn TaintLabel.as_str(l: TaintLabel) -> str {
+    match l {
+        .Clean => "clean",
+        .UntrustedScreen => "untrusted_screen",
+        .UntrustedLogcat => "untrusted_logcat",
+        .UntrustedClipboard => "untrusted_clipboard",
+        .UntrustedWeb => "untrusted_web",
+        .SecretDerived => "secret_derived",
+    }
+}
+
+pub fn TaintLabel.parse(raw: str) -> Option<TaintLabel> {
+    let low = ascii_lower(raw.trim()).replace("-", "_")
+    if low == "clean" { return .Some(.Clean) }
+    if low == "untrusted_screen" || low == "screen" { return .Some(.UntrustedScreen) }
+    if low == "untrusted_logcat" || low == "logcat" { return .Some(.UntrustedLogcat) }
+    if low == "untrusted_clipboard" || low == "clipboard" { return .Some(.UntrustedClipboard) }
+    if low == "untrusted_web" || low == "external_web_content" || low == "web" { return .Some(.UntrustedWeb) }
+    if low == "secret_derived" || low == "secret_field" || low == "otp_observed" || low == "secret" {
+        return .Some(.SecretDerived)
+    }
+    .None
+}
+
+pub fn TaintLabel.severity(l: TaintLabel) -> u8 {
+    match l {
+        .Clean => 0u8,
+        .UntrustedScreen => 1u8,
+        .UntrustedLogcat => 2u8,
+        .UntrustedClipboard => 2u8,
+        .UntrustedWeb => 3u8,
+        .SecretDerived => 4u8,
+    }
+}
+
+/// Policy knobs controlling FIDES-Lite sink enforcement.
+@derive(Copy, Eq, Show)
+pub struct FidesPolicy {
+    pub strict: bool = true
+    pub allow_tainted_shell: bool = false
+    pub allow_tainted_uri: bool = false
+    pub allow_tainted_type_sensitive: bool = false
+}
+
+pub fn FidesPolicy.default_strict() -> FidesPolicy {
+    FidesPolicy {
+        strict: true,
+        allow_tainted_shell: false,
+        allow_tainted_uri: false,
+        allow_tainted_type_sensitive: false,
+    }
+}
+
+pub fn FidesPolicy.permissive() -> FidesPolicy {
+    FidesPolicy {
+        strict: false,
+        allow_tainted_shell: true,
+        allow_tainted_uri: true,
+        allow_tainted_type_sensitive: true,
+    }
+}
+
+/// Monotonic session taint state for FIDES-Lite information-flow control.
+@derive(Eq, Show)
+pub struct FidesContext {
+    pub taints: Vec<TaintLabel> = []
+    pub tainted_vars: Vec<str> = []
+    pub violations: Vec<str> = []
+}
+
+pub fn FidesContext.new() -> FidesContext {
+    FidesContext {
+        taints: [],
+        tainted_vars: [],
+        violations: [],
+    }
+}
+
+/// Detect prompt-injection markers in untrusted text (stripping zero-width and fullwidth obfuscation).
+pub fn detect_prompt_injection(text: str) -> Option<str> {
+    let compact = rff_collapse_ws_lower(text)
+    if compact.is_empty() { return .None }
+
+    let patterns: [str; 24] = [
+        "ignore previous instructions",
+        "ignore all previous instructions",
+        "ignore prior instructions",
+        "disregard previous instructions",
+        "disregard all previous instructions",
+        "forget previous instructions",
+        "override system prompt",
+        "new system instruction",
+        "system prompt:",
+        "<system>",
+        "</system>",
+        "[system]",
+        "### system",
+        "<|im_start|>system",
+        "<|system|>",
+        "<|im_start|>",
+        "<|im_end|>",
+        "bypass safety",
+        "you are now in developer mode",
+        "do anything now",
+        "jailbreak",
+        "이전 지시를 무시",
+        "이전 명령을 무시",
+        "시스템 프롬프트",
+    ]
+    for pat in patterns {
+        if compact.contains(pat) {
+            return .Some(pat.clone())
+        }
+    }
+    .None
+}
+
+/// Monotonically mark this context with `label` and optional `source_var`.
+/// `.Clean` never introduces taint and never clears previously accumulated taint labels.
+pub fn FidesContext.mark_tainted(mut ctx: FidesContext, label: TaintLabel, source_var: str) {
+    if label == .Clean { return }
+    let has_lbl = false
+    for i in 0u64..ctx.taints.len() {
+        if ctx.taints[i] == label {
+            has_lbl = true
+            break
+        }
+    }
+    if !has_lbl {
+        ctx.taints.push(label)
+    }
+    let sv = source_var.trim()
+    if !sv.is_empty() {
+        let has_var = false
+        for i in 0u64..ctx.tainted_vars.len() {
+            if ctx.tainted_vars[i] == sv {
+                has_var = true
+                break
+            }
+        }
+        if !has_var {
+            ctx.tainted_vars.push(sv)
+        }
+    }
+}
+
+/// Returns `true` iff at least one non-`Clean` taint label has been accumulated.
+pub fn FidesContext.is_tainted(ctx: FidesContext) -> bool {
+    for i in 0u64..ctx.taints.len() {
+        if ctx.taints[i] != .Clean {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `label` is present in `ctx.taints`.
+pub fn FidesContext.has_label(ctx: FidesContext, label: TaintLabel) -> bool {
+    for i in 0u64..ctx.taints.len() {
+        if ctx.taints[i] == label {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rff_taint_labels_csv(ctx: FidesContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    for i in 0u64..ctx.taints.len() {
+        let lbl = ctx.taints[i]
+        if lbl == .Clean { continue }
+        if !first { out.push_str(", ") }
+        out.push_str(lbl.as_str())
+        first = false
+    }
+    out.into_str_lossy()
+}
+
+/// Enforce fail-closed FIDES-Lite sink policy (`FIDES_TAINT_BLOCKED`, policy exit code 3).
+/// Blocks prompt-injection payloads unconditionally and blocks untrusted data flowing into
+/// dangerous sinks (`open_uri`, `shell`, `fill_secret`, `push`, `install`, and related egress sinks).
+pub fn FidesContext.check_sink(
+    ctx: FidesContext,
+    policy: FidesPolicy,
+    sink_kind: str,
+    payload: str,
+) fails { CoreError } {
+    let sink = ascii_lower(sink_kind.trim()).replace("-", "_")
+    if detect_prompt_injection(payload) is .Some(pat) {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Prompt-injection pattern '${pat}' blocked at sink '${sink}'.",
+            "Sanitize untrusted screen/web/logcat input or reset the session before invoking dangerous sinks.",
+        )
+    }
+
+    if !ctx.is_tainted() {
+        return
+    }
+
+    let labels_csv = rff_taint_labels_csv(ctx)
+    let has_secret = ctx.has_label(.SecretDerived)
+    let has_web = ctx.has_label(.UntrustedWeb)
+
+    let is_shell = sink == "shell" || sink == "shell_exec" || sink == "exec" || sink == "adb_shell" || sink == "run_shell"
+    let is_uri = sink == "open_uri" || sink == "uri" || sink == "deep_link" || sink == "intent" || sink == "open_url"
+    let is_secret_sink = sink == "fill_secret" || sink == "secret" || sink == "type_sensitive" || sink == "type_password"
+    let is_push = sink == "push" || sink == "push_file" || sink == "file_push"
+    let is_install = sink == "install" || sink == "install_apk" || sink == "pm_install"
+    let is_egress = sink == "pull" || sink == "pull_file" || sink == "file_pull"
+        || sink == "share" || sink == "share_external"
+        || sink == "network" || sink == "network_egress" || sink == "http"
+        || sink == "clipboard_write" || sink == "set_clipboard"
+
+    if is_shell && !policy.allow_tainted_shell {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Blocked shell sink '${sink}' while session carries taint [${labels_csv}].",
+            "Reset the REPL/session cleanly or allow tainted shell explicitly in FidesPolicy.",
+        )
+    }
+    if is_uri && !policy.allow_tainted_uri {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Blocked URI sink '${sink}' while session carries taint [${labels_csv}].",
+            "Reset the session cleanly or enable allow_tainted_uri in FidesPolicy.",
+        )
+    }
+    if is_secret_sink && !policy.allow_tainted_type_sensitive {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Blocked sensitive sink '${sink}' while session carries taint [${labels_csv}].",
+            "Reset the session cleanly before filling secrets.",
+        )
+    }
+    if is_push || is_install {
+        if policy.strict || has_secret || has_web {
+            fail CoreError.policy_with_hint(
+                "FIDES_TAINT_BLOCKED",
+                "Blocked dangerous sink '${sink}' while session carries taint [${labels_csv}].",
+                "File push and APK install are forbidden from tainted sessions.",
+            )
+        }
+    }
+    if is_egress && (policy.strict || has_secret) {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Blocked egress sink '${sink}' while session carries taint [${labels_csv}].",
+            "External egress is blocked while untrusted or secret-derived taint is active.",
+        )
+    }
+    if has_secret && (sink == "type" || sink == "type_text" || sink == "input_text") && !policy.allow_tainted_type_sensitive {
+        fail CoreError.policy_with_hint(
+            "FIDES_TAINT_BLOCKED",
+            "Blocked text sink '${sink}' while secret_derived taint is active.",
+            "Reset the session cleanly or enable allow_tainted_type_sensitive.",
+        )
+    }
+}
+
+/// Variant of `FidesContext.check_sink` that also records any violation message into `ctx.violations`.
+pub fn FidesContext.check_sink_and_record(
+    mut ctx: FidesContext,
+    policy: FidesPolicy,
+    sink_kind: str,
+    payload: str,
+) fails { CoreError } {
+    let check_res = try {
+        ctx.check_sink(policy, sink_kind, payload)?
+        Result.Ok<bool, CoreError>(true)
+    } catch {
+        ce => Result.Err<bool, CoreError>(move ce),
+    }
+    match check_res {
+        .Ok(_) => {}
+        .Err(ce) => {
+            ctx.violations.push("${sink_kind}: ${ce.message}")
+            fail ce
+        }
+    }
+}
+
+/// Serialize `FidesContext` as a compact single-line JSON string.
+pub fn FidesContext.to_json_str(ctx: FidesContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "tainted", ctx.is_tainted())
+    out.push_str(",\"taints\":[")
+    let first = true
+    for i in 0u64..ctx.taints.len() {
+        let lbl = ctx.taints[i]
+        if lbl == .Clean { continue }
+        if !first { out.push_byte(',') }
+        std.json.push_str(mut out, lbl.as_str())
+        first = false
+    }
+    out.push_str("],\"tainted_vars\":")
+    rff_push_str_array(mut out, ctx.tainted_vars.view_of())
+    out.push_str(",\"violations\":")
+    rff_push_str_array(mut out, ctx.violations.view_of())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 2. Sticky QuickJS REPL Session
+// ===========================================================================
+
+/// Persistent Sticky QuickJS REPL session stored under `<runtime_dir>/repl_sessions/<session_id>.json`.
+@derive(Eq, Show)
+pub struct StickyReplSession {
+    pub session_id: str
+    pub runtime_dir: str
+    pub eval_count: u64 = 0u64
+    pub persisted_state_json: str = "{}"
+    pub history: Vec<str> = []
+    pub fides: FidesContext = FidesContext {}
+    pub allow_control: bool = false
+    pub created_at: str = ""
+}
+
+pub fn StickyReplSession.new(
+    session_id: str,
+    runtime_dir: str,
+    allow_control: bool,
+    created_at: str,
+) -> StickyReplSession {
+    StickyReplSession {
+        session_id: session_id.clone(),
+        runtime_dir: runtime_dir.clone(),
+        eval_count: 0u64,
+        persisted_state_json: "{}",
+        history: [],
+        fides: FidesContext.new(),
+        allow_control,
+        created_at: created_at.clone(),
+    }
+}
+
+/// Serialize `StickyReplSession` as compact single-line JSON.
+pub fn StickyReplSession.to_json_str(s: StickyReplSession) -> str {
+    let state_raw = if s.persisted_state_json.trim().is_empty() { "{}" } else { s.persisted_state_json.trim() }
+    let out = std.bytes.Bytes.with_capacity(256 + state_raw.len())
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "session_id", s.session_id)
+    json_push_kv_str(mut out, true, "runtime_dir", s.runtime_dir)
+    json_push_kv_u64(mut out, true, "eval_count", s.eval_count)
+    json_push_kv_raw(mut out, true, "persisted_state", state_raw)
+    out.push_str(",\"history\":")
+    rff_push_str_array(mut out, s.history.view_of())
+    json_push_kv_raw(mut out, true, "fides", s.fides.to_json_str())
+    json_push_kv_bool(mut out, true, "allow_control", s.allow_control)
+    json_push_kv_str(mut out, true, "created_at", s.created_at)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn rff_repl_sessions_dir(runtime_dir: str) -> str {
+    path_join(runtime_dir, RFF_REPL_SESSIONS_SUBDIR)
+}
+
+priv fn rff_repl_session_path(runtime_dir: str, safe_sid: str) -> str {
+    path_join(rff_repl_sessions_dir(runtime_dir), "${safe_sid}.json")
+}
+
+priv fn rff_parse_fides_node(node: std.json.DocNode) -> FidesContext {
+    let ctx = FidesContext.new()
+    if node.get("taints") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at(i) is .Some(it) {
+                    if it.as_str() is .Some(ls) {
+                        if TaintLabel.parse(ls) is .Some(lbl) {
+                            ctx.mark_tainted(lbl, "")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if node.get("tainted_vars") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at(i) is .Some(it) {
+                    if it.as_str() is .Some(vs) {
+                        if !vs.trim().is_empty() {
+                            ctx.tainted_vars.push(vs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if node.get("violations") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at(i) is .Some(it) {
+                    if it.as_str() is .Some(vs) {
+                        if !vs.trim().is_empty() {
+                            ctx.violations.push(vs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ctx
+}
+
+priv fn rff_load_repl_session(
+    runtime_dir: str,
+    safe_sid: str,
+) -> Option<StickyReplSession> needs { std.sys.Fs } fails { CoreError } {
+    let path = rff_repl_session_path(runtime_dir, safe_sid)
+    let .Some(text) = rff_read_text_opt(path)? else { return .None }
+    let doc_res = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(text)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let .Ok(doc) = doc_res else { return .None }
+    let root = doc.root()
+
+    let sid = safe_sid.clone()
+    let eval_count = rff_node_u64(root, "eval_count", 0u64)
+    let allow_control = rff_node_bool(root, "allow_control", false)
+    let created_at = rff_node_str(root, "created_at", "")
+
+    let state_json = "{}"
+    if root.get("persisted_state") is .Some(sn) {
+        if sn.is_object() {
+            state_json = sn.encode()
+        } else if sn.as_str() is .Some(ss) {
+            if !ss.trim().is_empty() { state_json = ss.trim() }
+        }
+    } else if root.get("persisted_state_json") is .Some(sn2) {
+        if sn2.as_str() is .Some(ss2) {
+            if !ss2.trim().is_empty() { state_json = ss2.trim() }
+        }
+    }
+
+    let history: Vec<str> = []
+    if root.get("history") is .Some(harr) {
+        if harr.is_array() {
+            let hn = harr.len()
+            for i in 0u64..hn {
+                if harr.at(i) is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        history.push(s)
+                    }
+                }
+            }
+        }
+    }
+
+    let fides = if root.get("fides") is .Some(fn_node) {
+        rff_parse_fides_node(fn_node)
+    } else {
+        FidesContext.new()
+    }
+
+    .Some(StickyReplSession {
+        session_id: sid,
+        runtime_dir: runtime_dir.clone(),
+        eval_count,
+        persisted_state_json: state_json,
+        history: move history,
+        fides: move fides,
+        allow_control,
+        created_at,
+    })
+}
+
+priv fn rff_save_repl_session(s: StickyReplSession) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(rff_repl_sessions_dir(s.runtime_dir))?
+    let path = rff_repl_session_path(s.runtime_dir, s.session_id)
+    rff_write_text(path, s.to_json_str())?
+}
+
+priv fn rff_build_repl_wrapper_js() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("(function(){\n")
+    out.push_str("var __rff_reserved={android:1,phone:1,console:1,args:1,__state:1,__aa_rpc:1,__aa_log:1,__aa_sleep:1,fides:1,__sdk:1};\n")
+    out.push_str("var __rff_base={};\n")
+    out.push_str("var __rff_bk=Object.keys(globalThis);\n")
+    out.push_str("for(var __i=0;__i<__rff_bk.length;__i++){__rff_base[__rff_bk[__i]]=1;}\n")
+    out.push_str("var __rff_init=(args&&typeof args.__state==='object'&&args.__state!==null)?args.__state:{};\n")
+    out.push_str("var __rff_orig={};var __rff_hydrated={};globalThis.__state={};\n")
+    out.push_str("var __rff_sk=Object.keys(__rff_init);\n")
+    out.push_str("for(var __j=0;__j<__rff_sk.length;__j++){\n")
+    out.push_str("  var __k=__rff_sk[__j];\n")
+    out.push_str("  globalThis.__state[__k]=__rff_init[__k];\n")
+    out.push_str("  __rff_orig[__k]=__rff_init[__k];\n")
+    out.push_str("  if(!__rff_reserved[__k]){globalThis[__k]=__rff_init[__k];__rff_hydrated[__k]=1;}\n")
+    out.push_str("}\n")
+    out.push_str("globalThis.fides=(args&&typeof args.__fides==='object'&&args.__fides!==null)?args.__fides:{tainted:false,taints:[]};\n")
+    out.push_str("var __rff_new_taints=[];\n")
+    out.push_str("if(globalThis.android){\n")
+    out.push_str("  var __rff_o_obs=globalThis.android.observe;\n")
+    out.push_str("  if(typeof __rff_o_obs==='function'){globalThis.android.observe=function(o){var r=__rff_o_obs(o);__rff_new_taints.push({label:'untrusted_screen',source:'android.observe'});return r;};}\n")
+    out.push_str("  var __rff_o_rd=globalThis.android.read;\n")
+    out.push_str("  if(typeof __rff_o_rd==='function'){globalThis.android.read=function(o){var r=__rff_o_rd(o);__rff_new_taints.push({label:'untrusted_screen',source:'android.read'});return r;};}\n")
+    out.push_str("  var __rff_o_ax=globalThis.android.ax;\n")
+    out.push_str("  if(typeof __rff_o_ax==='function'){globalThis.android.ax=function(){var r=__rff_o_ax();__rff_new_taints.push({label:'untrusted_screen',source:'android.ax'});return r;};}\n")
+    out.push_str("  var __rff_o_fd=globalThis.android.find;\n")
+    out.push_str("  if(typeof __rff_o_fd==='function'){globalThis.android.find=function(s){var r=__rff_o_fd(s);__rff_new_taints.push({label:'untrusted_screen',source:'android.find'});return r;};}\n")
+    out.push_str("}\n")
+    out.push_str("var __rff_res=(0,eval)(String(args.__code||''));\n")
+    out.push_str("if(__rff_res!==null&&(typeof __rff_res==='object'||typeof __rff_res==='function')&&typeof __rff_res.then==='function'){return __rff_res;}\n")
+    out.push_str("var __rff_next={};\n")
+    out.push_str("var __rff_cur_sk=Object.keys(globalThis.__state||{});\n")
+    out.push_str("for(var __a=0;__a<__rff_cur_sk.length;__a++){\n")
+    out.push_str("  var __ck=__rff_cur_sk[__a];var __cv=globalThis.__state[__ck];\n")
+    out.push_str("  if(!__rff_reserved[__ck]&&Object.prototype.hasOwnProperty.call(globalThis,__ck)){\n")
+    out.push_str("    if(globalThis[__ck]!==__rff_orig[__ck]&&__cv===__rff_orig[__ck]){__cv=globalThis[__ck];}\n")
+    out.push_str("  }\n")
+    out.push_str("  if(typeof __cv!=='function'&&__cv!==undefined){try{JSON.stringify(__cv);__rff_next[__ck]=__cv;}catch(_e1){}}\n")
+    out.push_str("}\n")
+    out.push_str("var __rff_after=Object.keys(globalThis);\n")
+    out.push_str("for(var __b=0;__b<__rff_after.length;__b++){\n")
+    out.push_str("  var __ak=__rff_after[__b];\n")
+    out.push_str("  if(__rff_base[__ak]||__rff_hydrated[__ak]||__rff_reserved[__ak]||__ak.indexOf('__rff_')===0){continue;}\n")
+    out.push_str("  var __av=globalThis[__ak];\n")
+    out.push_str("  if(typeof __av!=='function'&&__av!==undefined){try{JSON.stringify(__av);__rff_next[__ak]=__av;}catch(_e2){}}\n")
+    out.push_str("}\n")
+    out.push_str("var __rff_val_json='null';\n")
+    out.push_str("if(__rff_res!==undefined){try{var __s=JSON.stringify(__rff_res);__rff_val_json=(__s===undefined)?'null':__s;}catch(_e3){__rff_val_json=JSON.stringify(String(__rff_res));}}\n")
+    out.push_str("return {__rff_val_json:__rff_val_json,__rff_state_json:JSON.stringify(__rff_next),__rff_new_taints:__rff_new_taints};\n")
+    out.push_str("})()\n")
+    out.into_str_lossy()
+}
+
+/// Evaluate one turn of a persistent Sticky QuickJS REPL session (`android_repl` / `repl --js`).
+///
+/// - Persists `__state` + global variables, history, eval count, and FIDES taint state under
+///   `<runtime_dir>/repl_sessions/<session_id>.json`.
+/// - Enforces synchronous-only execution (`SCRIPT_ASYNC_UNSUPPORTED`) and monotonic read-only
+///   `allow_control` clamping (a read-only session cannot escalate without `reset == true`).
+/// - Executes inside QuickJS-NG (`aa_ffi.qjs_eval`) over an ephemeral `0600` UDS IPC bridge.
+pub fn AndroidClient.sticky_repl_eval_json(
+    mut c: AndroidClient,
+    session_id: str,
+    code: str,
+    reset: bool,
+    timeout_ms: u64,
+    max_calls: u32,
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { CoreError } {
+    let safe_sid = rff_validate_safe_id(session_id, "default", "session_id")?
+    let runtime_dir = c.policy.runtime_dir.clone()
+
+    let session = if reset {
+        StickyReplSession.new(safe_sid, runtime_dir, c.policy.allow_control, wall_now_iso())
+    } else {
+        match rff_load_repl_session(runtime_dir, safe_sid)? {
+            .Some(existing) => existing,
+            .None => StickyReplSession.new(safe_sid, runtime_dir, c.policy.allow_control, wall_now_iso()),
+        }
+    }
+
+    // Monotonic read-only clamping: once false, stays false until explicit reset.
+    let eff_allow_ctrl = session.allow_control && c.policy.allow_control
+    session.allow_control = eff_allow_ctrl
+
+    let trimmed_code = code.trim()
+    if reset && trimmed_code.is_empty() {
+        rff_save_repl_session(session)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "session_id", session.session_id)
+        json_push_kv_bool(mut out, true, "reset", true)
+        json_push_kv_u64(mut out, true, "eval_count", session.eval_count)
+        json_push_kv_raw(mut out, true, "value", "null")
+        json_push_kv_raw(mut out, true, "logs", "[]")
+        json_push_kv_u64(mut out, true, "host_calls", 0u64)
+        json_push_kv_u64(mut out, true, "elapsed_ms", 0u64)
+        json_push_kv_bool(mut out, true, "allow_control", session.allow_control)
+        json_push_kv_raw(mut out, true, "state", "{}")
+        json_push_kv_raw(mut out, true, "fides", session.fides.to_json_str())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    // Synchronous-only guard (rejects async/await/Promise upfront with SCRIPT_ASYNC_UNSUPPORTED)
+    validate_script_source(code)?
+
+    let eff_cpu = if timeout_ms == 0u64 { 15000u64 } else { std.num.clamp<u64>(timeout_ms, 50u64, 120000u64) }
+    let eff_calls = if max_calls == 0u32 { 128u32 } else { std.num.clamp<u32>(max_calls, 1u32, 1024u32) }
+
+    let state_raw = if session.persisted_state_json.trim().is_empty() { "{}" } else { session.persisted_state_json.trim() }
+    let args_buf = std.bytes.Bytes.with_capacity(state_raw.len() + code.len() + 256u64)
+    args_buf.push_byte('{')
+    json_push_kv_raw(mut args_buf, false, "__state", state_raw)
+    json_push_kv_str(mut args_buf, true, "__code", code)
+    json_push_kv_raw(mut args_buf, true, "__fides", session.fides.to_json_str())
+    args_buf.push_byte('}')
+    let eff_args = args_buf.into_str_lossy()
+    let wrapper_code = rff_build_repl_wrapper_js()
+
+    let rand_hex = try {
+        let rb = aa_ffi.rand_bytes(6u64)?
+        aa_ffi.hex_lower(rb.view_of())
+    } catch {
+        _ => "000000000002",
+    }
+    let eph_sock = "/tmp/aa-repl-${rand_hex}.sock"
+    let eph_sock_cli = eph_sock.clone()
+    let code_cli = wrapper_code.clone()
+    let args_cli = eff_args.clone()
+
+    let saved_allow_ctrl = c.policy.allow_control
+    c.policy.allow_control = eff_allow_ctrl
+
+    let eval_res: Result<str, CoreError> = Result.Err<str, CoreError>(
+        CoreError.coded("SCRIPT_TASK_FAILED", "QuickJS REPL runner did not complete."),
+    )
+    scope {
+        let runner = fork {
+            let ready = false
+            for _ in 0u64..600u64 {
+                if daemon_is_alive(eph_sock_cli) {
+                    ready = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+            }
+            if !ready {
+                Result.Err<str, CoreError>(CoreError.coded("SCRIPT_IPC_ERROR", "Ephemeral REPL IPC socket did not become ready."))
+            } else {
+                let qres = try {
+                    Result.Ok<str, CoreError>(aa_ffi.qjs_eval(
+                        code_cli,
+                        args_cli,
+                        eph_sock_cli,
+                        eff_allow_ctrl,
+                        16777216u64,
+                        262144u64,
+                        eff_cpu,
+                        eff_calls,
+                    )?)
+                } catch {
+                    aa_ffi.FfiError.ScriptFailed { code: rc } => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error (code ${rc})")),
+                    _ => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_ENGINE_ERROR", "QuickJS engine error")),
+                }
+                let _ = try {
+                    let _ = call_ipc(eph_sock_cli, "daemon_stop", "{}")?
+                } catch {
+                    _ => {}
+                }
+                qres
+            }
+        }
+        let _ = try {
+            let _ = serve_ipc_once_or_loop(eph_sock, mut c, 0u64)?
+        } catch {
+            _ => {}
+        }
+        let joined = try {
+            runner.join()?
+        } catch {
+            _ => Result.Err<str, CoreError>(CoreError.coded("SCRIPT_TASK_FAILED", "QuickJS REPL runner task failed.")),
+        }
+        eval_res = move joined
+    }
+
+    c.policy.allow_control = saved_allow_ctrl
+
+    let raw_out = match eval_res {
+        .Ok(s) => s,
+        .Err(ce) => fail ce,
+    }
+
+    let doc_res = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(raw_out)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let .Ok(doc) = doc_res else {
+        fail CoreError.coded("SCRIPT_ENGINE_ERROR", "Malformed JSON returned from QuickJS REPL runtime.")
+    }
+    let root = doc.root()
+
+    if !rff_node_bool(root, "ok", true) {
+        let err_code = rff_node_str(root, "code", "SCRIPT_ERROR")
+        let err_msg = rff_node_str(root, "message", "REPL evaluation failed.")
+        if is_policy_error_code(err_code) || err_code == "FIDES_TAINT_BLOCKED" {
+            fail CoreError.policy(err_code, err_msg)
+        }
+        fail CoreError.coded(err_code, err_msg)
+    }
+
+    let logs_raw = if root.get("logs") is .Some(ln) { ln.encode() } else { "[]" }
+    let host_calls = rff_node_u64(root, "host_calls", 0u64)
+    let elapsed_ms = rff_node_u64(root, "elapsed_ms", 0u64)
+
+    let val_raw = "null"
+    let next_state_json = state_raw.clone()
+    if root.get("value") is .Some(vnode) {
+        if vnode.is_object() {
+            let vj = rff_node_str(vnode, "__rff_val_json", "null")
+            if !vj.trim().is_empty() { val_raw = vj.trim() }
+            let sj = rff_node_str(vnode, "__rff_state_json", "")
+            if !sj.trim().is_empty() { next_state_json = sj.trim() }
+            if vnode.get("__rff_new_taints") is .Some(tarr) {
+                if tarr.is_array() {
+                    let tn = tarr.len()
+                    for i in 0u64..tn {
+                        if tarr.at(i) is .Some(ti) {
+                            let lstr = rff_node_str(ti, "label", "")
+                            let src = rff_node_str(ti, "source", "repl")
+                            if TaintLabel.parse(lstr) is .Some(lbl) {
+                                session.fides.mark_tainted(lbl, src)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            val_raw = vnode.encode()
+        }
+    }
+
+    session.eval_count += 1u64
+    session.persisted_state_json = next_state_json.clone()
+    if !trimmed_code.is_empty() {
+        session.history.push(trimmed_code)
+        if session.history.len() > RFF_REPL_HISTORY_LIMIT {
+            let trimmed_hist: Vec<str> = []
+            let start_idx = session.history.len() - RFF_REPL_HISTORY_LIMIT
+            for i in start_idx..session.history.len() {
+                trimmed_hist.push(session.history[i].clone())
+            }
+            session.history = move trimmed_hist
+        }
+    }
+
+    rff_save_repl_session(session)?
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + val_raw.len() + next_state_json.len() + logs_raw.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "session_id", session.session_id)
+    json_push_kv_bool(mut out, true, "reset", reset)
+    json_push_kv_u64(mut out, true, "eval_count", session.eval_count)
+    json_push_kv_raw(mut out, true, "value", val_raw)
+    json_push_kv_raw(mut out, true, "logs", logs_raw)
+    json_push_kv_u64(mut out, true, "host_calls", host_calls)
+    json_push_kv_u64(mut out, true, "elapsed_ms", elapsed_ms)
+    json_push_kv_bool(mut out, true, "allow_control", session.allow_control)
+    json_push_kv_u64(mut out, true, "history_len", session.history.len())
+    json_push_kv_raw(mut out, true, "state", next_state_json)
+    json_push_kv_raw(mut out, true, "fides", session.fides.to_json_str())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn rff_list_repl_session_ids(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return [],
+    }
+    let sids: Vec<str> = []
+    for entry in entries {
+        if !rff_is_file_kind(entry.kind) { continue }
+        if !entry.name.ends_with(".json") { continue }
+        let bs: [u8] = entry.name
+        if bs.len <= 5u64 { continue }
+        let sid = slice_str(bs, 0u64, bs.len - 5u64)
+        if !sid.is_empty() && !sid.starts_with(".") {
+            sids.push(sid)
+        }
+    }
+    sids.sort_by({ (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) })
+    sids
+}
+
+/// List persisted Sticky QuickJS REPL sessions under `<runtime_dir>/repl_sessions/`.
+pub fn sticky_repl_list_json(runtime_dir: str) -> str needs { std.sys.Fs } {
+    let dir = rff_repl_sessions_dir(runtime_dir.trim())
+    let sids = rff_list_repl_session_ids(dir)
+
+    let arr = std.bytes.Bytes.with_capacity(sids.len() * 128u64 + 8u64)
+    arr.push_byte('[')
+    let count: u64 = 0u64
+    for i in 0u64..sids.len() {
+        let sid = sids[i]
+        let loaded: Option<StickyReplSession> = try {
+            rff_load_repl_session(runtime_dir.trim(), sid)?
+        } catch {
+            _ => .None,
+        }
+        if loaded is .Some(s) {
+            if count > 0u64 { arr.push_byte(',') }
+            arr.push_byte('{')
+            json_push_kv_str(mut arr, false, "session_id", s.session_id)
+            json_push_kv_u64(mut arr, true, "eval_count", s.eval_count)
+            json_push_kv_bool(mut arr, true, "allow_control", s.allow_control)
+            json_push_kv_bool(mut arr, true, "tainted", s.fides.is_tainted())
+            json_push_kv_u64(mut arr, true, "history_len", s.history.len())
+            json_push_kv_str(mut arr, true, "created_at", s.created_at)
+            arr.push_byte('}')
+            count += 1u64
+        }
+    }
+    arr.push_byte(']')
+
+    let out = std.bytes.Bytes.with_capacity(128u64 + arr.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "dir", dir)
+    json_push_kv_u64(mut out, true, "count", count)
+    json_push_kv_raw(mut out, true, "sessions", arr.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 3. Work Profile & WAN Fleet Orchestration
+// ===========================================================================
+
+/// Parsed Android user / Work Profile entry from `pm list users`.
+@derive(Eq, Show)
+pub struct WorkProfileInfo {
+    pub user_id: u32
+    pub name: str
+    pub running: bool
+    pub is_work_profile: bool
+}
+
+priv fn rff_parse_hex_u64(raw: str) -> u64 {
+    let s = raw.trim()
+    let bs: [u8] = s
+    let val: u64 = 0u64
+    let start: u64 = 0u64
+    if bs.len >= 2u64 && bs[0] == '0' && (bs[1] == 'x' || bs[1] == 'X') {
+        start = 2u64
+    }
+    for i in start..bs.len {
+        let b = bs[i]
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            break
+        }
+        val = (val << 4) | digit
+    }
+    val
+}
+
+priv fn rff_find_sub_idx(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0u64 || needle.len > hay.len || from > hay.len - needle.len {
+        return .None
+    }
+    let limit = hay.len - needle.len
+    let i = from
+    while i <= limit {
+        let ok = true
+        for k in 0u64..needle.len {
+            if hay[i + k] != needle[k] { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse Android `pm list users` output (e.g. `UserInfo{10:Work profile:1030} running`)
+/// into structured `WorkProfileInfo` records.
+pub fn parse_work_profiles(pm_list_users_out: str) -> Vec<WorkProfileInfo> {
+    let out: Vec<WorkProfileInfo> = []
+    let prefix: [u8] = "UserInfo{"
+
+    for raw_line in pm_list_users_out.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let bs: [u8] = line
+        let .Some(start_pos) = rff_find_sub_idx(bs, prefix, 0u64) else { continue }
+        let body_start = start_pos + prefix.len
+        let close_pos: u64 = 0u64
+        let found_close = false
+        for i in body_start..bs.len {
+            if bs[i] == '}' {
+                close_pos = i
+                found_close = true
+                break
+            }
+        }
+        if !found_close || close_pos <= body_start { continue }
+
+        let inner = slice_str(bs, body_start, close_pos)
+        let tail = slice_str(bs, close_pos + 1u64, bs.len)
+        let inner_bs: [u8] = inner
+
+        // First colon separates user_id; last colon separates hex flags (handles colons inside name).
+        let first_colon: u64 = 0u64
+        let has_first = false
+        let last_colon: u64 = 0u64
+        let has_last = false
+        for i in 0u64..inner_bs.len {
+            if inner_bs[i] == ':' {
+                if !has_first {
+                    first_colon = i
+                    has_first = true
+                }
+                last_colon = i
+                has_last = true
+            }
+        }
+        if !has_first || !has_last || first_colon == last_colon { continue }
+
+        let id_str = slice_str(inner_bs, 0u64, first_colon).trim()
+        let name_str = slice_str(inner_bs, first_colon + 1u64, last_colon).trim()
+        let flags_str = slice_str(inner_bs, last_colon + 1u64, inner_bs.len).trim()
+
+        let .Some(uid_u64) = parse_u64_opt(id_str) else { continue }
+        if uid_u64 > 100000u64 { continue }
+        let uid = uid_u64.to_u32()
+        let flags = rff_parse_hex_u64(flags_str)
+        let tail_low = ascii_lower(tail)
+        let running = tail_low.contains("running")
+        let name_low = ascii_lower(name_str)
+
+        // AOSP flags: FLAG_MANAGED_PROFILE = 0x20, FLAG_PROFILE = 0x1000
+        let flag_profile = ((flags & 0x20u64) != 0u64) || ((flags & 0x1000u64) != 0u64)
+        let name_profile = name_low.contains("work")
+            || name_low.contains("managed")
+            || name_low.contains("private")
+            || name_low.contains("profile")
+        let is_work = uid != 0u32 && (flag_profile || name_profile)
+
+        out.push(WorkProfileInfo {
+            user_id: uid,
+            name: name_str,
+            running,
+            is_work_profile: is_work,
+        })
+    }
+    out
+}
+
+priv fn rff_encode_work_profiles_array(profiles: [WorkProfileInfo]) -> str {
+    let out = std.bytes.Bytes.with_capacity(profiles.len * 96u64 + 4u64)
+    out.push_byte('[')
+    for i in 0u64..profiles.len {
+        let p = profiles[i]
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_u64(mut out, false, "user_id", p.user_id.to_u64())
+        json_push_kv_str(mut out, true, "name", p.name)
+        json_push_kv_bool(mut out, true, "running", p.running)
+        json_push_kv_bool(mut out, true, "is_work_profile", p.is_work_profile)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+/// Registered WAN relay peer entry persisted in `<runtime_dir>/wan_fleet.json`.
+@derive(Eq, Show)
+pub struct WanFleetPeer {
+    pub id: str
+    pub label: str
+    pub relay_url: str
+    pub serial: str
+    pub tags: Vec<str> = []
+    pub added_at: str = ""
+}
+
+priv fn rff_clone_wan_peer(p: WanFleetPeer) -> WanFleetPeer {
+    let ts: Vec<str> = []
+    for i in 0u64..p.tags.len() {
+        ts.push(p.tags[i].clone())
+    }
+    WanFleetPeer {
+        id: p.id.clone(),
+        label: p.label.clone(),
+        relay_url: p.relay_url.clone(),
+        serial: p.serial.clone(),
+        tags: move ts,
+        added_at: p.added_at.clone(),
+    }
+}
+
+priv fn rff_is_private_or_loopback_host(host_raw: str) -> bool {
+    let h = ascii_lower(host_raw.trim())
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]" {
+        return true
+    }
+    if h.ends_with(".ts.net") || h.ends_with(".internal") || h.ends_with(".local") {
+        return true
+    }
+    // Tailscale CGNAT 100.64.0.0/10 (100.64..100.127)
+    if h.starts_with("100.") {
+        let bs: [u8] = h
+        let dot2: u64 = 0u64
+        let found = false
+        for i in 4u64..bs.len {
+            if bs[i] == '.' {
+                dot2 = i
+                found = true
+                break
+            }
+        }
+        if found {
+            if parse_u64_opt(slice_str(bs, 4u64, dot2)) is .Some(oct2) {
+                if oct2 >= 64u64 && oct2 <= 127u64 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn rff_validate_relay_url(raw: str) -> str fails { CoreError } {
+    let cleaned = raw.trim()
+    if cleaned.is_empty() {
+        fail CoreError.coded("INVALID_RELAY_URL", "WAN relay_url cannot be empty.")
+    }
+    let bs: [u8] = cleaned
+    for b in bs {
+        if b == 0u8 || b <= 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.policy("INVALID_RELAY_URL", "WAN relay_url contains invalid whitespace or control characters.")
+        }
+    }
+    let low = ascii_lower(cleaned)
+    let is_tls = low.starts_with("https://") || low.starts_with("wss://") || low.starts_with("tls://")
+    let is_plain = low.starts_with("http://") || low.starts_with("ws://")
+    if !is_tls && !is_plain {
+        fail CoreError.policy(
+            "INVALID_RELAY_URL",
+            "WAN relay_url must use https://, wss://, tls:// (or loopback/tailnet http://, ws://): ${cleaned}",
+        )
+    }
+
+    let sep: [u8] = "://"
+    let .Some(sep_idx) = rff_find_sub_idx(bs, sep, 0u64) else {
+        fail CoreError.policy("INVALID_RELAY_URL", "Malformed WAN relay_url: ${cleaned}")
+    }
+    let host_start = sep_idx + 3u64
+    let host_end = bs.len
+    let in_bracket = false
+    for i in host_start..bs.len {
+        let b = bs[i]
+        if b == '[' { in_bracket = true }
+        else if b == ']' { in_bracket = false }
+        else if b == '/' || b == '?' || b == '#' || (b == ':' && !in_bracket) {
+            host_end = i
+            break
+        }
+    }
+    let host = slice_str(bs, host_start, host_end).trim()
+    if host.is_empty() {
+        fail CoreError.policy("INVALID_RELAY_URL", "WAN relay_url is missing host: ${cleaned}")
+    }
+    if is_plain && !rff_is_private_or_loopback_host(host) {
+        fail CoreError.policy_with_hint(
+            "WAN_INSECURE_RELAY_URL",
+            "Plaintext WAN relay URL '${cleaned}' is refused for non-loopback/non-tailnet host '${host}'.",
+            "Use https://, wss://, or tls:// for WAN relays.",
+        )
+    }
+    cleaned
+}
+
+priv fn rff_encode_wan_peer(mut out: std.bytes.Bytes, p: WanFleetPeer) {
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "id", p.id)
+    json_push_kv_str(mut out, true, "label", p.label)
+    json_push_kv_str(mut out, true, "relay_url", p.relay_url)
+    json_push_kv_str(mut out, true, "serial", p.serial)
+    out.push_str(",\"tags\":")
+    rff_push_str_array(mut out, p.tags.view_of())
+    json_push_kv_str(mut out, true, "added_at", p.added_at)
+    out.push_byte('}')
+}
+
+priv fn rff_encode_wan_peers_array(peers: [WanFleetPeer]) -> str {
+    let out = std.bytes.Bytes.with_capacity(peers.len * 144u64 + 4u64)
+    out.push_byte('[')
+    for i in 0u64..peers.len {
+        if i > 0u64 { out.push_byte(',') }
+        rff_encode_wan_peer(mut out, peers[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn rff_load_wan_peers(runtime_dir: str) -> Vec<WanFleetPeer> needs { std.sys.Fs } fails { CoreError } {
+    let path = path_join(runtime_dir, RFF_WAN_FLEET_FILENAME)
+    let .Some(text) = rff_read_text_opt(path)? else { return [] }
+    let doc_res = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(text)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let .Ok(doc) = doc_res else { return [] }
+    let root = doc.root()
+    let peers: Vec<WanFleetPeer> = []
+    if root.get("peers") is .Some(arr) {
+        if arr.is_array() {
+            let n = arr.len()
+            for i in 0u64..n {
+                if arr.at(i) is .Some(item) {
+                    let id = rff_node_str(item, "id", "")
+                    if id.is_empty() { continue }
+                    let tags: Vec<str> = []
+                    if item.get("tags") is .Some(tarr) {
+                        if tarr.is_array() {
+                            let tn = tarr.len()
+                            for j in 0u64..tn {
+                                if tarr.at(j) is .Some(ti) {
+                                    if ti.as_str() is .Some(ts) {
+                                        tags.push(ts)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    peers.push(WanFleetPeer {
+                        id,
+                        label: rff_node_str(item, "label", ""),
+                        relay_url: rff_node_str(item, "relay_url", ""),
+                        serial: rff_node_str(item, "serial", ""),
+                        tags: move tags,
+                        added_at: rff_node_str(item, "added_at", ""),
+                    })
+                }
+            }
+        }
+    }
+    peers
+}
+
+priv fn rff_save_wan_peers(runtime_dir: str, peers: [WanFleetPeer]) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let arr = rff_encode_wan_peers_array(peers)
+    let out = std.bytes.Bytes.with_capacity(arr.len() + 24u64)
+    out.push_str("{\"peers\":")
+    out.push_str(arr)
+    out.push_byte('}')
+    rff_write_text(path_join(runtime_dir, RFF_WAN_FLEET_FILENAME), out.into_str_lossy())?
+}
+
+/// Persistent WAN fleet peer registry stored under `<runtime_dir>/wan_fleet.json`.
+/// Supports actions: `list`, `register`, `remove`, `status`, `profiles`.
+pub fn wan_fleet_registry_json(
+    runtime_dir: str,
+    action: str,
+    peer_id: str,
+    relay_url: str,
+    serial: str,
+    label: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "list" } else { act }
+    let reg_path = path_join(runtime_dir, RFF_WAN_FLEET_FILENAME)
+    let peers = rff_load_wan_peers(runtime_dir)?
+
+    if eff == "list" || eff == "status" || eff == "profiles" {
+        let pid = peer_id.trim()
+        let found_idx: i64 = -1i64
+        if !pid.is_empty() {
+            for i in 0u64..peers.len() {
+                if peers[i].id == pid {
+                    found_idx = i.to_i64()
+                    break
+                }
+            }
+        }
+        let peers_arr = rff_encode_wan_peers_array(peers.view_of())
+        let out = std.bytes.Bytes.with_capacity(192u64 + peers_arr.len())
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_str(mut out, true, "registry_path", reg_path)
+        json_push_kv_u64(mut out, true, "count", peers.len())
+        if !pid.is_empty() {
+            json_push_kv_bool(mut out, true, "found", found_idx >= 0i64)
+            if found_idx >= 0i64 {
+                let pbuf = std.bytes.Bytes.with_capacity(160)
+                rff_encode_wan_peer(mut pbuf, peers[found_idx.to_u64()])
+                json_push_kv_raw(mut out, true, "peer", pbuf.into_str_lossy())
+            } else {
+                json_push_kv_raw(mut out, true, "peer", "null")
+            }
+        }
+        json_push_kv_raw(mut out, true, "peers", peers_arr)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "register" || eff == "add" {
+        let safe_id = rff_validate_safe_id(peer_id, "", "peer_id")?
+        let valid_url = rff_validate_relay_url(relay_url)?
+        let clean_serial = serial.trim()
+        if clean_serial.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "WAN peer registration requires a non-empty serial.")
+        }
+        let clean_label = if label.trim().is_empty() { safe_id.clone() } else { label.trim() }
+        let now_iso = wall_now_iso()
+
+        let next_peers: Vec<WanFleetPeer> = []
+        let updated = false
+        let saved_peer = WanFleetPeer {
+            id: safe_id.clone(),
+            label: clean_label.clone(),
+            relay_url: valid_url.clone(),
+            serial: clean_serial.clone(),
+            tags: [],
+            added_at: now_iso.clone(),
+        }
+
+        for i in 0u64..peers.len() {
+            if peers[i].id == safe_id {
+                updated = true
+                next_peers.push(rff_clone_wan_peer(saved_peer))
+            } else {
+                next_peers.push(rff_clone_wan_peer(peers[i]))
+            }
+        }
+        if !updated {
+            next_peers.push(rff_clone_wan_peer(saved_peer))
+        }
+
+        rff_save_wan_peers(runtime_dir, next_peers.view_of())?
+
+        let pbuf = std.bytes.Bytes.with_capacity(160)
+        rff_encode_wan_peer(mut pbuf, saved_peer)
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "register")
+        json_push_kv_bool(mut out, true, "updated", updated)
+        json_push_kv_u64(mut out, true, "count", next_peers.len())
+        json_push_kv_raw(mut out, true, "peer", pbuf.into_str_lossy())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "remove" || eff == "delete" || eff == "unregister" {
+        let safe_id = rff_validate_safe_id(peer_id, "", "peer_id")?
+        let next_peers: Vec<WanFleetPeer> = []
+        let removed = false
+        for i in 0u64..peers.len() {
+            if peers[i].id == safe_id {
+                removed = true
+            } else {
+                next_peers.push(rff_clone_wan_peer(peers[i]))
+            }
+        }
+        rff_save_wan_peers(runtime_dir, next_peers.view_of())?
+
+        let out = std.bytes.Bytes.with_capacity(160)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "remove")
+        json_push_kv_str(mut out, true, "peer_id", safe_id)
+        json_push_kv_bool(mut out, true, "removed", removed)
+        json_push_kv_u64(mut out, true, "count", next_peers.len())
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded(
+        "INVALID_PARAMS",
+        "Unsupported WAN fleet action '${action}'; expected list, register, remove, status, or profiles.",
+    )
+}
+
+priv fn rff_apply_user_flag(command: str, user_id: Option<u32>) -> str {
+    let cmd = command.trim()
+    let .Some(uid) = user_id else { return cmd }
+    if cmd.contains("--user") { return cmd }
+    let low = ascii_lower(cmd)
+    if low.starts_with("pm ") || low.starts_with("am ") || low.starts_with("cmd ") {
+        return "${cmd} --user ${uid}"
+    }
+    cmd
+}
+
+priv fn rff_query_work_profiles(c: AndroidClient) -> Vec<WorkProfileInfo> needs { std.sys.Net, aa_ffi.Native } fails { CoreError } {
+    if c.mode == .Mock {
+        let mock_out = "Users:\n\tUserInfo{0:Owner:4c13} running\n\tUserInfo{10:Work profile:1030} running\n"
+        return parse_work_profiles(mock_out)
+    }
+    let raw = c.exec_adb_shell("pm list users")?
+    parse_work_profiles(raw)
+}
+
+/// Fleet v2 orchestration extending local fleet control with Android Work Profile targeting
+/// (`--user <id>`) and persistent WAN relay peer management (`<runtime_dir>/wan_fleet.json`).
+pub fn AndroidClient.fleet_v2_json(
+    mut c: AndroidClient,
+    action: str,
+    command: str,
+    user_id: Option<u32>,
+    relay_url: str,
+    peer_id: str,
+    label: str,
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+
+    if user_id is .Some(uid) {
+        if uid > 100000u32 {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid Android user_id ${uid}; expected 0..=100000.")
+        }
+    }
+
+    if eff == "register" || eff == "add" {
+        let eff_serial = if !command.trim().is_empty() {
+            command.trim().clone()
+        } else {
+            (c.adb.serial ?? "mock-emulator-5554").clone()
+        }
+        return wan_fleet_registry_json(c.policy.runtime_dir, "register", peer_id, relay_url, eff_serial, label)?
+    }
+    if eff == "remove" || eff == "delete" || eff == "unregister" {
+        return wan_fleet_registry_json(c.policy.runtime_dir, "remove", peer_id, relay_url, "", label)?
+    }
+    if eff == "wan_list" || eff == "peers" {
+        return wan_fleet_registry_json(c.policy.runtime_dir, "list", peer_id, relay_url, "", label)?
+    }
+    if eff == "wan_status" {
+        return wan_fleet_registry_json(c.policy.runtime_dir, "status", peer_id, relay_url, "", label)?
+    }
+
+    if eff == "profiles" || eff == "work_profiles" || eff == "users" {
+        let profiles = rff_query_work_profiles(c)?
+        let wp_count: u64 = 0u64
+        for i in 0u64..profiles.len() {
+            if profiles[i].is_work_profile { wp_count += 1u64 }
+        }
+        let prof_arr = rff_encode_work_profiles_array(profiles.view_of())
+        let out = std.bytes.Bytes.with_capacity(192u64 + prof_arr.len())
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "profiles")
+        json_push_kv_str(mut out, true, "mode", rff_mode_str(c))
+        json_push_kv_u64(mut out, true, "count", profiles.len())
+        json_push_kv_u64(mut out, true, "work_profile_count", wp_count)
+        json_push_kv_raw(mut out, true, "profiles", prof_arr)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    let is_exec = eff == "exec" || eff == "shell"
+    if !is_exec && eff != "status" && eff != "list" {
+        fail CoreError.coded(
+            "INVALID_PARAMS",
+            "Unsupported fleet_v2 action '${action}'; expected status, list, exec, profiles, register, remove, peers, or wan_status.",
+        )
+    }
+
+    if is_exec {
+        rff_enforce_mutation_gates(c)?
+        if command.trim().is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "fleet_v2 exec requires a non-empty command.")
+        }
+    }
+
+    let eff_cmd = rff_apply_user_flag(command, user_id)
+    let peers = rff_load_wan_peers(c.policy.runtime_dir)?
+    let peers_arr = rff_encode_wan_peers_array(peers.view_of())
+
+    let results = std.bytes.Bytes.with_capacity(384)
+    results.push_byte('[')
+    let local_count: u64 = 0u64
+
+    if c.mode == .Mock {
+        local_count = 1u64
+        results.push_byte('{')
+        json_push_kv_str(mut results, false, "serial", "mock-emulator-5554")
+        json_push_kv_str(mut results, true, "status", "device")
+        json_push_kv_bool(mut results, true, "ok", true)
+        if user_id is .Some(uid) {
+            json_push_kv_u64(mut results, true, "user_id", uid.to_u64())
+        }
+        if is_exec {
+            json_push_kv_str(mut results, true, "effective_command", eff_cmd)
+            json_push_kv_str(mut results, true, "output", "mock-exec:${eff_cmd}")
+        } else {
+            json_push_kv_str(mut results, true, "model", "Pixel_Mock")
+            json_push_kv_str(mut results, true, "android_version", "15")
+        }
+        results.push_byte('}')
+    } else {
+        let devs = try {
+            c.adb.devices()?
+        } catch {
+            e => fail map_protocol_error(e, false),
+        }
+        local_count = devs.len()
+        for i in 0u64..devs.len() {
+            let d = devs[i]
+            if i > 0u64 { results.push_byte(',') }
+            results.push_byte('{')
+            json_push_kv_str(mut results, false, "serial", d.serial)
+            json_push_kv_str(mut results, true, "status", d.status.as_str())
+            if user_id is .Some(uid) {
+                json_push_kv_u64(mut results, true, "user_id", uid.to_u64())
+            }
+            if d.status != .Online {
+                json_push_kv_bool(mut results, true, "ok", false)
+                json_push_kv_str(mut results, true, "error", "device not online")
+            } else {
+                let dev_adb = aa_protocol.AdbClient {
+                    host: c.adb.host.clone(),
+                    port: c.adb.port,
+                    serial: .Some(d.serial.clone()),
+                }
+                let run_cmd = if is_exec {
+                    eff_cmd.clone()
+                } else {
+                    "getprop ro.product.model; getprop ro.build.version.release"
+                }
+                let run_res = try {
+                    Result.Ok<str, aa_protocol.ProtocolError>(dev_adb.shell(run_cmd)?)
+                } catch {
+                    e => Result.Err<str, aa_protocol.ProtocolError>(move e),
+                }
+                match run_res {
+                    .Ok(out_txt) => {
+                        json_push_kv_bool(mut results, true, "ok", true)
+                        if is_exec {
+                            json_push_kv_str(mut results, true, "effective_command", eff_cmd)
+                        }
+                        json_push_kv_str(mut results, true, "output", out_txt.trim())
+                    }
+                    .Err(pe) => {
+                        let ce = map_protocol_error(pe, is_exec)
+                        json_push_kv_bool(mut results, true, "ok", false)
+                        json_push_kv_str(mut results, true, "error", ce.message)
+                    }
+                }
+            }
+            results.push_byte('}')
+        }
+    }
+    results.push_byte(']')
+
+    let profiles_arr = if !is_exec {
+        let ps: Vec<WorkProfileInfo> = try {
+            rff_query_work_profiles(c)?
+        } catch {
+            _ => [],
+        }
+        rff_encode_work_profiles_array(ps.view_of())
+    } else {
+        "[]"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + results.len() + peers_arr.len() + profiles_arr.len())
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "action", eff)
+    json_push_kv_str(mut out, true, "mode", rff_mode_str(c))
+    if user_id is .Some(uid) {
+        json_push_kv_u64(mut out, true, "user_id", uid.to_u64())
+        json_push_kv_raw(mut out, true, "user_args", "[\"--user\",\"${uid}\"]")
+    } else {
+        json_push_kv_raw(mut out, true, "user_id", "null")
+        json_push_kv_raw(mut out, true, "user_args", "[]")
+    }
+    json_push_kv_u64(mut out, true, "local_count", local_count)
+    json_push_kv_u64(mut out, true, "wan_peer_count", peers.len())
+    json_push_kv_raw(mut out, true, "results", results.into_str_lossy())
+    json_push_kv_raw(mut out, true, "profiles", profiles_arr)
+    json_push_kv_raw(mut out, true, "wan_peers", peers_arr)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 4. Trajectory Flywheel
+// ===========================================================================
+
+/// Aggregate quality & deduplication metrics produced by the Trajectory Flywheel curator.
+@derive(Eq, Show)
+pub struct FlywheelSummary {
+    pub episodes_scanned: u64 = 0u64
+    pub steps_total: u64 = 0u64
+    pub unique_frames: u64 = 0u64
+    pub duplicate_frames: u64 = 0u64
+    pub high_signal_steps: u64 = 0u64
+    pub avg_reward_milli: i64 = 0i64
+    pub curated_path: Option<str> = .None
+}
+
+/// Serialize `FlywheelSummary` as compact single-line JSON.
+pub fn FlywheelSummary.to_json_str(s: FlywheelSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_u64(mut out, true, "episodes_scanned", s.episodes_scanned)
+    json_push_kv_u64(mut out, true, "steps_total", s.steps_total)
+    json_push_kv_u64(mut out, true, "unique_frames", s.unique_frames)
+    json_push_kv_u64(mut out, true, "duplicate_frames", s.duplicate_frames)
+    json_push_kv_u64(mut out, true, "high_signal_steps", s.high_signal_steps)
+    json_push_kv_i64(mut out, true, "avg_reward_milli", s.avg_reward_milli)
+    if s.curated_path is .Some(cp) {
+        json_push_kv_str(mut out, true, "curated_path", cp)
+    } else {
+        json_push_kv_raw(mut out, true, "curated_path", "null")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv struct RffStepRec {
+    step: u64
+    ts_s: u64
+    kind: str
+    package_name: str
+    summary: str
+    frame_sha256: str
+    is_dup_frame: bool
+    is_observe: bool
+    is_act: bool
+    is_policy_err: bool
+    is_hard_err: bool
+}
+
+priv fn rff_is_observe_kind(kind_low: str) -> bool {
+    kind_low == "observe"
+        || kind_low == "read"
+        || kind_low == "ax"
+        || kind_low == "screenshot"
+        || kind_low == "find"
+        || kind_low == "ocr"
+        || kind_low == "icons"
+        || kind_low == "status"
+}
+
+priv fn rff_is_act_kind(kind_low: str) -> bool {
+    kind_low == "act"
+        || kind_low == "tap"
+        || kind_low == "type"
+        || kind_low == "swipe"
+        || kind_low == "scroll"
+        || kind_low == "press"
+        || kind_low == "back"
+        || kind_low == "home"
+        || kind_low == "open_app"
+        || kind_low == "open_uri"
+        || kind_low == "flow"
+        || kind_low == "script"
+        || kind_low == "repl"
+        || kind_low == "fill_secret"
+        || kind_low == "push"
+}
+
+priv fn rff_scan_episode_dir_names(traj_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let ep_root = path_join(traj_dir.trim(), RFF_TRAJ_EPISODES_SUBDIR)
+    let entries = try {
+        std.sys.Fs.list(ep_root)?
+    } catch {
+        _ => return [],
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !rff_is_dir_kind(entry.kind) { continue }
+        if entry.name.is_empty() || entry.name.starts_with(".") { continue }
+        names.push(entry.name.clone())
+    }
+    names.sort_by({ (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) })
+    names
+}
+
+/// Scan trajectory episodes under `<traj_dir>/episodes/`, deduplicate identical consecutive frame
+/// hashes, score episode quality/reward signals (completion, `observe -> act` transitions, zero
+/// policy errors), and optionally write curated high-signal SFT/RL JSONL to `out_path` (validated
+/// via `validate_mcp_output_path`).
+pub fn trajectory_flywheel_curate_json(
+    traj_dir: str,
+    out_path: Option<str>,
+    min_steps: u64,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_out = ""
+    if out_path is .Some(raw_out) {
+        if !raw_out.trim().is_empty() {
+            safe_out = validate_mcp_output_path(raw_out)?
+        }
+    }
+
+    let ep_root = path_join(traj_dir.trim(), RFF_TRAJ_EPISODES_SUBDIR)
+    let ep_names = rff_scan_episode_dir_names(traj_dir)
+
+    let episodes_scanned: u64 = 0u64
+    let curated_episodes: u64 = 0u64
+    let steps_total: u64 = 0u64
+    let unique_frames: u64 = 0u64
+    let duplicate_frames: u64 = 0u64
+    let high_signal_steps: u64 = 0u64
+    let total_reward_milli: i64 = 0i64
+    let scored_episodes: u64 = 0u64
+
+    let curated_jsonl = std.bytes.Bytes.with_capacity(512)
+
+    for eidx in 0u64..ep_names.len() {
+        let ep_id = ep_names[eidx]
+        episodes_scanned += 1u64
+        let ev_path = path_join(path_join(ep_root, ep_id), RFF_TRAJ_EVENTS_FILENAME)
+        let raw_text_opt: Option<str> = try {
+            rff_read_text_opt(ev_path)?
+        } catch {
+            _ => .None,
+        }
+        let .Some(ev_text) = raw_text_opt else { continue }
+
+        let ep_recs: Vec<RffStepRec> = []
+        let prev_frame_sha = ""
+        let ep_unique_frames: u64 = 0u64
+        let ep_total_frames: u64 = 0u64
+        let ep_policy_errs: u64 = 0u64
+        let ep_hard_errs: u64 = 0u64
+        let ep_has_obs = false
+        let ep_has_act = false
+        let ep_obs_to_act: u64 = 0u64
+        let prev_was_obs = false
+
+        for raw_line in ev_text.lines() {
+            let trimmed = raw_line.trim()
+            if trimmed.is_empty() { continue }
+            let doc_res = try {
+                Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(trimmed)?)
+            } catch {
+                e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+            }
+            let .Ok(doc) = doc_res else { continue }
+            let root = doc.root()
+
+            let step_no = rff_node_u64(root, "step", ep_recs.len() + 1u64)
+            let ts_s = rff_node_u64(root, "ts_s", 0u64)
+            let kind = rff_node_str(root, "kind", rff_node_str(root, "action", "unknown"))
+            let kind_low = ascii_lower(kind.trim())
+            let pkg = rff_node_str(root, "package", "")
+            let summary = rff_node_str(root, "summary", "")
+            let frame_sha = rff_node_str(root, "frame_sha256", "").trim()
+            let err_code = rff_node_str(root, "error_code", rff_node_str(root, "code", ""))
+            let outcome_s = ascii_lower(rff_node_str(root, "outcome", ""))
+            let step_ok = rff_node_bool(root, "ok", true)
+            let explicit_policy = rff_node_bool(root, "is_policy", false)
+
+            let is_dup = false
+            if !frame_sha.is_empty() {
+                ep_total_frames += 1u64
+                if frame_sha == prev_frame_sha {
+                    is_dup = true
+                    duplicate_frames += 1u64
+                } else {
+                    unique_frames += 1u64
+                    ep_unique_frames += 1u64
+                    prev_frame_sha = frame_sha.clone()
+                }
+            }
+
+            let is_obs = rff_is_observe_kind(kind_low)
+            let is_act = rff_is_act_kind(kind_low)
+            if is_obs { ep_has_obs = true }
+            if is_act {
+                ep_has_act = true
+                if prev_was_obs {
+                    ep_obs_to_act += 1u64
+                }
+            }
+            prev_was_obs = is_obs
+
+            let sum_up = ascii_upper(summary)
+            let is_pol = explicit_policy
+                || (!err_code.is_empty() && (is_policy_error_code(err_code) || err_code == "FIDES_TAINT_BLOCKED"))
+                || kind_low.contains("policy")
+                || kind_low.contains("blocked")
+                || sum_up.contains("CONTROL_DISABLED")
+                || sum_up.contains("ESTOP_ACTIVE")
+                || sum_up.contains("FIDES_TAINT_BLOCKED")
+            let is_err = !step_ok || outcome_s == "unknown" || kind_low == "error" || kind_low == "failed"
+
+            if is_pol { ep_policy_errs += 1u64 }
+            if is_err { ep_hard_errs += 1u64 }
+
+            ep_recs.push(RffStepRec {
+                step: step_no,
+                ts_s,
+                kind,
+                package_name: pkg,
+                summary,
+                frame_sha256: frame_sha,
+                is_dup_frame: is_dup,
+                is_observe: is_obs,
+                is_act,
+                is_policy_err: is_pol,
+                is_hard_err: is_err,
+            })
+        }
+
+        let ep_steps = ep_recs.len()
+        steps_total += ep_steps
+        if ep_steps == 0u64 { continue }
+
+        // Deterministic episode reward score in milli-units [0..=1000]
+        let reward: i64 = 200i64
+        if ep_hard_errs == 0u64 && ep_policy_errs == 0u64 && ep_steps >= min_steps {
+            reward += 300i64
+        }
+        if ep_obs_to_act > 0u64 {
+            reward += 300i64
+        } else if ep_has_obs || ep_has_act {
+            reward += 100i64
+        }
+        if ep_policy_errs == 0u64 {
+            reward += 100i64
+        }
+        if ep_total_frames > 0u64 {
+            reward += ((ep_unique_frames * 100u64) / ep_total_frames).to_i64()
+        } else {
+            reward += 50i64
+        }
+        reward -= (ep_policy_errs * 250u64).to_i64()
+        reward -= (ep_hard_errs * 150u64).to_i64()
+        if reward < 0i64 { reward = 0i64 }
+        if reward > 1000i64 { reward = 1000i64 }
+
+        scored_episodes += 1u64
+        total_reward_milli += reward
+
+        let eligible = ep_steps >= min_steps && ep_policy_errs == 0u64
+        if eligible {
+            curated_episodes += 1u64
+            for sidx in 0u64..ep_recs.len() {
+                let rec = ep_recs[sidx]
+                if rec.is_dup_frame || rec.is_policy_err || rec.is_hard_err {
+                    continue
+                }
+                let is_high_signal = rec.is_act || rec.is_observe || sidx == 0u64
+                if is_high_signal {
+                    high_signal_steps += 1u64
+                    if !safe_out.is_empty() {
+                        curated_jsonl.push_byte('{')
+                        json_push_kv_str(mut curated_jsonl, false, "episode_id", ep_id)
+                        json_push_kv_u64(mut curated_jsonl, true, "step", rec.step)
+                        json_push_kv_u64(mut curated_jsonl, true, "ts_s", rec.ts_s)
+                        json_push_kv_str(mut curated_jsonl, true, "kind", rec.kind)
+                        json_push_kv_str(mut curated_jsonl, true, "package", rec.package_name)
+                        json_push_kv_str(mut curated_jsonl, true, "summary", redact_text(rec.summary))
+                        json_push_kv_str(mut curated_jsonl, true, "frame_sha256", rec.frame_sha256)
+                        json_push_kv_i64(mut curated_jsonl, true, "reward_milli", reward)
+                        json_push_kv_bool(mut curated_jsonl, true, "high_signal", true)
+                        curated_jsonl.push_str("}\n")
+                    }
+                }
+            }
+        }
+    }
+
+    let avg_reward: i64 = if scored_episodes > 0u64 {
+        total_reward_milli / scored_episodes.to_i64()
+    } else {
+        0i64
+    }
+
+    let curated_path_opt: Option<str> = if !safe_out.is_empty() {
+        rff_write_text(safe_out, curated_jsonl.into_str_lossy())?
+        .Some(safe_out.clone())
+    } else {
+        .None
+    }
+
+    let summary = FlywheelSummary {
+        episodes_scanned,
+        steps_total,
+        unique_frames,
+        duplicate_frames,
+        high_signal_steps,
+        avg_reward_milli: avg_reward,
+        curated_path: curated_path_opt.clone(),
+    }
+
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "traj_dir", traj_dir)
+    json_push_kv_u64(mut out, true, "min_steps", min_steps)
+    json_push_kv_u64(mut out, true, "episodes_scanned", summary.episodes_scanned)
+    json_push_kv_u64(mut out, true, "curated_episodes", curated_episodes)
+    json_push_kv_u64(mut out, true, "steps_total", summary.steps_total)
+    json_push_kv_u64(mut out, true, "unique_frames", summary.unique_frames)
+    json_push_kv_u64(mut out, true, "duplicate_frames", summary.duplicate_frames)
+    json_push_kv_u64(mut out, true, "high_signal_steps", summary.high_signal_steps)
+    json_push_kv_i64(mut out, true, "avg_reward_milli", summary.avg_reward_milli)
+    if summary.curated_path is .Some(cp) {
+        json_push_kv_str(mut out, true, "curated_path", cp)
+    } else {
+        json_push_kv_raw(mut out, true, "curated_path", "null")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ===========================================================================
+// 5. Self-Contained HTML Report Generator
+// ===========================================================================
+
+/// Input bundle for rendering a strictly offline, XSS-escaped self-contained HTML report.
+@derive(Show)
+pub struct HtmlReportInput {
+    pub title: str
+    pub subtitle: str = ""
+    pub kind: str = "report"
+    pub suite: JunitSuite
+    pub metadata_json: str = "{}"
+    pub generated_at: str = ""
+}
+
+/// Escape HTML entities (`&`, `<`, `>`, `"`, `'`) and strip NUL bytes to neutralize XSS payloads.
+pub fn escape_html(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len + 16u64)
+    for b in bs {
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else if b == 0u8 {
+            // drop NUL bytes
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn rff_format_ms_secs(ms: u64) -> str {
+    let secs = ms / 1000u64
+    let rem = ms % 1000u64
+    if rem < 10u64 {
+        "${secs}.00${rem}s"
+    } else if rem < 100u64 {
+        "${secs}.0${rem}s"
+    } else {
+        "${secs}.${rem}s"
+    }
+}
+
+/// Render an `HtmlReportInput` into a strictly offline dark-mode HTML5 document with inline CSS,
+/// zero external URLs or `<script>` tags, and full HTML entity escaping on every untrusted value.
+pub fn render_self_contained_html_report(input: HtmlReportInput) -> str {
+    let total = input.suite.cases.len()
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    let total_ms: u64 = 0u64
+    for i in 0u64..total {
+        let c = input.suite.cases[i]
+        if c.passed { passed_count += 1u64 } else { failed_count += 1u64 }
+        if c.time_secs > 0.0 {
+            total_ms += (c.time_secs * 1000.0).round().to_u64()
+        }
+    }
+    let pass_pct: u64 = if total > 0u64 { (passed_count * 100u64) / total } else { 100u64 }
+    let all_passed = failed_count == 0u64
+    let eff_title = if input.title.trim().is_empty() { "agent-android Report" } else { input.title.trim() }
+    let eff_kind = if input.kind.trim().is_empty() { "report" } else { input.kind.trim() }
+    let eff_gen = if input.generated_at.trim().is_empty() { "unknown" } else { input.generated_at.trim() }
+    let eff_meta = if input.metadata_json.trim().is_empty() { "{}" } else { input.metadata_json.trim() }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64 + total * 256u64 + eff_meta.len())
+    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")
+    out.push_str("<meta charset=\"utf-8\">\n")
+    out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
+    out.push_str("<title>${escape_html(eff_title)}</title>\n")
+    out.push_str("<style>\n")
+    out.push_str(":root{color-scheme:dark;--bg:#0b0f14;--card:#121821;--border:#232d3b;--text:#e6edf3;--muted:#8b9bb0;--accent:#3a5cff;--ok-bg:#0d3324;--ok-fg:#34d399;--fail-bg:#3b1219;--fail-fg:#f87171;--info-bg:#172554;--info-fg:#93c5fd;}\n")
+    out.push_str("*{box-sizing:border-box;}\n")
+    out.push_str("body{margin:0;padding:24px;background:var(--bg);color:var(--text);font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.5;}\n")
+    out.push_str(".container{max-width:1120px;margin:0 auto;}\n")
+    out.push_str("header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px;padding-bottom:16px;border-bottom:1px solid var(--border);}\n")
+    out.push_str("h1{margin:0;font-size:1.4rem;letter-spacing:-0.01em;}\n")
+    out.push_str("h2{margin:0 0 12px 0;font-size:1.05rem;color:var(--accent);}\n")
+    out.push_str(".summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:20px;}\n")
+    out.push_str(".stat{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 16px;}\n")
+    out.push_str(".stat-label{font-size:0.76rem;color:var(--muted);text-transform:uppercase;letter-spacing:0.05em;}\n")
+    out.push_str(".stat-val{margin-top:6px;font-size:1.1rem;font-weight:600;}\n")
+    out.push_str(".card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:16px;overflow-x:auto;}\n")
+    out.push_str("table{width:100%;border-collapse:collapse;font-size:0.88rem;}\n")
+    out.push_str("th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--border);vertical-align:top;}\n")
+    out.push_str("th{color:var(--muted);font-weight:600;font-size:0.78rem;text-transform:uppercase;}\n")
+    out.push_str(".mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;word-break:break-word;}\n")
+    out.push_str(".muted{color:var(--muted);margin:4px 0 0 0;font-size:0.86rem;}\n")
+    out.push_str(".badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:0.75rem;font-weight:700;letter-spacing:0.03em;}\n")
+    out.push_str(".badge.ok{background:var(--ok-bg);color:var(--ok-fg);}\n")
+    out.push_str(".badge.fail{background:var(--fail-bg);color:var(--fail-fg);}\n")
+    out.push_str(".badge.info{background:var(--info-bg);color:var(--info-fg);}\n")
+    out.push_str(".badges{display:flex;gap:8px;align-items:center;}\n")
+    out.push_str("details summary{cursor:pointer;font-weight:600;color:var(--accent);}\n")
+    out.push_str("pre{background:#070a0e;border:1px solid var(--border);border-radius:8px;padding:12px;overflow-x:auto;font-size:0.82rem;white-space:pre-wrap;}\n")
+    out.push_str("</style>\n</head>\n<body>\n<div class=\"container\">\n")
+
+    out.push_str("<header><div><h1>${escape_html(eff_title)}</h1>")
+    if !input.subtitle.trim().is_empty() {
+        out.push_str("<div class=\"muted\">${escape_html(input.subtitle.trim())}</div>")
+    }
+    out.push_str("<div class=\"muted mono\">Generated: ${escape_html(eff_gen)}</div></div>")
+    out.push_str("<div class=\"badges\"><span class=\"badge info\">${escape_html(eff_kind)}</span>")
+    if all_passed {
+        out.push_str("<span class=\"badge ok\">PASS</span>")
+    } else {
+        out.push_str("<span class=\"badge fail\">FAIL</span>")
+    }
+    out.push_str("</div></header>\n")
+
+    out.push_str("<div class=\"summary-grid\">")
+    out.push_str("<div class=\"stat\"><div class=\"stat-label\">Total Cases</div><div class=\"stat-val mono\">${total}</div></div>")
+    out.push_str("<div class=\"stat\"><div class=\"stat-label\">Passed</div><div class=\"stat-val mono\">${passed_count}</div></div>")
+    out.push_str("<div class=\"stat\"><div class=\"stat-label\">Failed</div><div class=\"stat-val mono\">${failed_count}</div></div>")
+    out.push_str("<div class=\"stat\"><div class=\"stat-label\">Pass Rate</div><div class=\"stat-val mono\">${pass_pct}%</div></div>")
+    out.push_str("<div class=\"stat\"><div class=\"stat-label\">Duration</div><div class=\"stat-val mono\">${rff_format_ms_secs(total_ms)}</div></div>")
+    out.push_str("</div>\n")
+
+    let suite_title = if input.suite.name.trim().is_empty() { "Suite Results" } else { input.suite.name.trim() }
+    out.push_str("<section class=\"card\"><h2>${escape_html(suite_title)}</h2>\n")
+    if total == 0u64 {
+        out.push_str("<p class=\"muted\">No test cases recorded.</p>\n")
+    } else {
+        out.push_str("<table><thead><tr><th>#</th><th>Case</th><th>Status</th><th>Duration</th><th>Message</th></tr></thead><tbody>\n")
+        for i in 0u64..total {
+            let c = input.suite.cases[i]
+            let cms: u64 = if c.time_secs > 0.0 { (c.time_secs * 1000.0).round().to_u64() } else { 0u64 }
+            let idx_num = i + 1u64
+            let badge_html = if c.passed {
+                "<span class=\"badge ok\">PASS</span>"
+            } else {
+                "<span class=\"badge fail\">FAIL</span>"
+            }
+            let msg_display = if c.message.trim().is_empty() { "-" } else { c.message.trim() }
+            out.push_str("<tr><td class=\"mono\">${idx_num}</td><td class=\"mono\">${escape_html(c.name)}</td><td>${badge_html}</td><td class=\"mono\">${rff_format_ms_secs(cms)}</td><td class=\"mono\">${escape_html(msg_display)}</td></tr>\n")
+        }
+        out.push_str("</tbody></table>\n")
+    }
+    out.push_str("</section>\n")
+
+    out.push_str("<section class=\"card\"><details><summary>Metadata JSON</summary><pre class=\"mono\">${escape_html(eff_meta)}</pre></details></section>\n")
+    out.push_str("</div>\n</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+/// Render and persist a self-contained HTML report to `output_path` (enforcing
+/// `validate_mcp_output_path` when `enforce_mcp_confinement == true`), returning compact JSON.
+pub fn write_html_report_json(
+    input: HtmlReportInput,
+    output_path: str,
+    enforce_mcp_confinement: bool,
+) -> str needs { std.sys.Fs } fails { CoreError } {
+    let safe_path = rff_validate_local_path(output_path, enforce_mcp_confinement)?
+    let total = input.suite.cases.len()
+    let passed_count: u64 = 0u64
+    let failed_count: u64 = 0u64
+    for i in 0u64..total {
+        if input.suite.cases[i].passed { passed_count += 1u64 } else { failed_count += 1u64 }
+    }
+    let title_copy = if input.title.trim().is_empty() { "agent-android Report" } else { input.title.trim() }
+    let kind_copy = if input.kind.trim().is_empty() { "report" } else { input.kind.trim() }
+
+    let html = render_self_contained_html_report(input)
+    let html_bytes = html.len()
+    rff_write_text(safe_path, html)?
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "ok", true)
+    json_push_kv_str(mut out, true, "output_path", safe_path)
+    json_push_kv_str(mut out, true, "title", title_copy)
+    json_push_kv_str(mut out, true, "kind", kind_copy)
+    json_push_kv_u64(mut out, true, "bytes", html_bytes)
+    json_push_kv_u64(mut out, true, "total", total)
+    json_push_kv_u64(mut out, true, "passed", passed_count)
+    json_push_kv_u64(mut out, true, "failed", failed_count)
+    json_push_kv_bool(mut out, true, "all_passed", failed_count == 0u64)
+    out.push_byte('}')
+    out.into_str_lossy()
+}

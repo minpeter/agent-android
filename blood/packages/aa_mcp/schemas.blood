@@ -1,10 +1,14 @@
-/// MCP tool catalog, schema target profiles, annotations, catalog validator, and JSON renderers
-/// for all 41 `android_*` tools (plus the 5-tool `compact` profile).
+/// MCP tool catalog, schema target profiles, annotations, SEP-1865 `_meta.ui` hints,
+/// MCP 2025-11-25 Tasks & Elicitation primitives, catalog validator, and JSON renderers
+/// for all 42 `android_*` tools (plus `compact`, `code`, and `repl` profiles).
 ///
 /// Hard invariants:
 /// - `resume`, `estop_clear`, and `quarantine_clear` are NEVER exposed in the catalog (`OPERATOR_ONLY`).
-/// - Every serialized tool definition and print-tools output is compact single-line JSON (zero `\n`/`\r`).
+/// - Every serialized tool definition, task/elicitation payload, and print-tools output is compact
+///   single-line JSON (zero `\n`/`\r`).
 namespace aa_mcp;
+
+pub const MCP_SERVER_VERSION: str = "0.11.0"
 
 /// Target LLM / gateway JSON Schema dialect.
 @derive(Copy, Eq, Show)
@@ -54,8 +58,14 @@ pub fn SchemaProfile.as_str(p: SchemaProfile) -> str {
 /// Which subset of the catalog `tools/list` exposes.
 @derive(Copy, Eq, Show)
 pub enum ToolProfile {
+    /// All 42 `android_*` tools (41 core/vision/safety/diagnostics/flow tools + `repl`).
     Full
+    /// 5 multiplexed high-leverage tools (`describe`, `observe`, `act`, `eval`, `control`).
     Compact
+    /// 2-tool Code Mode surface (`observe`, `script`).
+    Code
+    /// 1-tool Sticky QuickJS REPL surface (`repl`).
+    Repl
 }
 
 pub fn ToolProfile.parse(raw: str) -> Option<ToolProfile> {
@@ -66,6 +76,12 @@ pub fn ToolProfile.parse(raw: str) -> Option<ToolProfile> {
     if low == "compact" {
         return .Some(.Compact)
     }
+    if low == "code" {
+        return .Some(.Code)
+    }
+    if low == "repl" {
+        return .Some(.Repl)
+    }
     .None
 }
 
@@ -73,6 +89,8 @@ pub fn ToolProfile.as_str(p: ToolProfile) -> str {
     match p {
         .Full => "full",
         .Compact => "compact",
+        .Code => "code",
+        .Repl => "repl",
     }
 }
 
@@ -82,13 +100,31 @@ pub fn ToolProfile.includes(p: ToolProfile, suffix: str) -> bool {
         return false
     }
     match p {
-        .Full => true,
-        .Compact => s == "status"
+        .Full => s != "describe" && s != "control",
+        .Compact => s == "describe"
             || s == "observe"
             || s == "act"
-            || s == "wait"
-            || s == "script",
+            || s == "eval"
+            || s == "control",
+        .Code => s == "observe" || s == "script",
+        .Repl => s == "repl",
     }
+}
+
+/// Optional SEP-1865 `_meta.ui` JSON fragment linking UI-bearing tools to `ui://agent-android/live-mirror`.
+pub fn tool_ui_meta(suffix: str) -> Option<str> {
+    let s = mcp_ascii_lower(suffix.trim())
+    if s == "observe" || s == "status" || s == "canvas" {
+        return .Some("{\"ui\":{\"resourceUri\":\"ui://agent-android/live-mirror\"}}")
+    }
+    .None
+}
+
+/// Whether the tool `suffix` (without `android_` / `phone_` prefix) supports MCP 2025-11-25
+/// task-augmented execution (`execution.taskSupport = "optional"`).
+pub fn tool_supports_task(suffix: str) -> bool {
+    let s = mcp_ascii_lower(suffix.trim())
+    s == "wait" || s == "flow" || s == "bench" || s == "qa"
 }
 
 /// MCP tool behaviour hints (advisory; server still enforces safety policy itself).
@@ -127,11 +163,13 @@ pub struct McpToolDefinition {
     pub description: str
     pub input_schema_json: str
     pub annotations: McpToolAnnotations
+    pub task_support: bool = false
+    pub ui_meta_json: Option<str> = .None
 }
 
 /// Serialize `McpToolDefinition` as compact single-line JSON (zero embedded `\n`/`\r`).
 pub fn McpToolDefinition.to_json_str(t: McpToolDefinition) -> str {
-    let out = std.bytes.Bytes.with_capacity(t.name.len() + t.title.len() + t.description.len() + t.input_schema_json.len() + 192)
+    let out = std.bytes.Bytes.with_capacity(t.name.len() + t.title.len() + t.description.len() + t.input_schema_json.len() + 256)
     push_tool_json_into(t, mut out)
     out.into_str_lossy()
 }
@@ -153,7 +191,17 @@ priv fn push_tool_json_into(t: McpToolDefinition, mut out: std.bytes.Bytes) {
     out.push_str(if t.annotations.idempotent_hint { "true" } else { "false" })
     out.push_str(",\"openWorldHint\":")
     out.push_str(if t.annotations.open_world_hint { "true" } else { "false" })
-    out.push_str("}}")
+    out.push_byte('}')
+    if t.task_support {
+        out.push_str(",\"execution\":{\"taskSupport\":\"optional\"}")
+    }
+    if t.ui_meta_json is .Some(meta_j) {
+        if !meta_j.trim().is_empty() {
+            out.push_str(",\"_meta\":")
+            out.push_str(meta_j.trim())
+        }
+    }
+    out.push_byte('}')
 }
 
 // ---------------------------------------------------------------------------
@@ -183,10 +231,14 @@ priv fn is_forbidden_operator_suffix(raw: str) -> bool {
     let s = mcp_ascii_lower(raw.trim())
     s == "resume"
         || s == "estop_clear"
+        || s == "estop_clear_local"
         || s == "quarantine_clear"
+        || s == "quarantine_clear_local"
         || s.ends_with("_resume")
         || s.ends_with("_estop_clear")
+        || s.ends_with("_estop_clear_local")
         || s.ends_with("_quarantine_clear")
+        || s.ends_with("_quarantine_clear_local")
 }
 
 priv fn strip_tool_prefix(name: str, prefix: str) -> str {
@@ -284,6 +336,7 @@ priv fn push_if_selected(
     let full_name = "${prefix}${suffix}"
     if !filter_matches(filter, full_name, suffix) { return }
     let schema = build_obj_schema(schema_profile, props_json, req_json)
+    let supports_t = tool_supports_task(suffix) || (tool_profile == .Compact && suffix == "control")
     out.push(McpToolDefinition {
         suffix: suffix.clone(),
         name: full_name,
@@ -291,13 +344,19 @@ priv fn push_if_selected(
         description: description.clone(),
         input_schema_json: schema,
         annotations,
+        task_support: supports_t,
+        ui_meta_json: tool_ui_meta(suffix),
     })
 }
 
 priv const COMMON_SESSION_PROPS: str = "\"serial\":{\"type\":\"string\",\"description\":\"Target Android device serial.\"},\"session_key\":{\"type\":\"string\",\"description\":\"Per-worker key for cooperative control_lock coordination.\"}"
 
-/// Build the MCP tool catalog (all 41 tools in `ToolProfile.Full`, 5 tools in `ToolProfile.Compact`),
-/// optionally filtered by `filter` when non-empty.
+/// Build the MCP tool catalog:
+/// - `ToolProfile.Full`: 42 tools (existing 41 + `repl` sticky QuickJS REPL)
+/// - `ToolProfile.Compact`: 5 multiplexed tools (`describe`, `observe`, `act`, `eval`, `control`)
+/// - `ToolProfile.Code`: 2 Code Mode tools (`observe`, `script`)
+/// - `ToolProfile.Repl`: 1 Sticky QuickJS REPL tool (`repl`)
+/// Optionally filtered by `filter` when non-empty.
 pub fn build_tool_catalog(
     prefix: str,
     tool_profile: ToolProfile,
@@ -305,7 +364,63 @@ pub fn build_tool_catalog(
     filter: [str],
 ) -> Vec<McpToolDefinition> {
     let eff_prefix = if prefix.trim().is_empty() { "android_" } else { prefix.trim() }
-    let out: Vec<McpToolDefinition> = Vec.with_capacity(41)
+
+    if tool_profile == .Compact {
+        let compact_out: Vec<McpToolDefinition> = Vec.with_capacity(5)
+        // 1. describe
+        push_if_selected(
+            mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
+            "describe",
+            "Describe device state",
+            "Inspect read-only Android state multiplexed by op: status, devices, capabilities, apps, icons, read, read_tree, read_fast, ax, find, logcat, doctor, diagnose, qa, eval_task, audio_listen, visual_assert, cameras, bench, steering, or canvas. Read-only.",
+            ann_ro(true),
+            "\"op\":{\"type\":\"string\",\"description\":\"Read-only operation: status|devices|capabilities|apps|icons|read|read_tree|read_fast|ax|find|logcat|doctor|diagnose|qa|eval_task|audio_listen|visual_assert|cameras|bench|steering|canvas.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
+            "\"op\"",
+        )
+        // 2. observe
+        push_if_selected(
+            mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
+            "observe",
+            "Observe screen",
+            "Capture the Android screen image and extract interactive @e1..@eN element refs via AX, Vision, or OCR fallback. Read-only; refuses raw pixels on FLAG_SECURE.",
+            ann_ro(true),
+            "\"serial\":{\"type\":\"string\"},\"include_som\":{\"type\":\"boolean\"},\"privacy_redact\":{\"type\":\"boolean\"},\"include_image\":{\"type\":\"boolean\"},\"session_key\":{\"type\":\"string\"}",
+            "",
+        )
+        // 3. act
+        push_if_selected(
+            mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
+            "act",
+            "Perform device action",
+            "Perform Android UI, app, file, DND, OTG, VirtualDisplay, secret-fill, or batched actions with pinned @eN refs or selectors. Never auto-retry outcome=unknown.",
+            ann_mut(true, false, true),
+            "\"action\":{\"type\":\"string\",\"description\":\"Action verb (tap, type, back, home, launch_app, open_uri, swipe, scroll, batch, fill_secret, push, pull, dnd, otg, vdisplay, visual_query, vision_dag, canvas).\"},\"ref\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"text\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"confirm_risky\":{\"type\":\"boolean\"},\"expected_gen\":{\"type\":\"integer\"},\"control_epoch\":{\"type\":\"integer\"},\"params\":{\"type\":\"object\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+            "\"action\"",
+        )
+        // 4. eval
+        push_if_selected(
+            mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
+            "eval",
+            "Evaluate QuickJS Code Mode or TaskEval",
+            "Run an embedded synchronous QuickJS Code Mode automation script (code/name/list_only/show) or evaluate a deterministic TaskEval postcondition spec. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED).",
+            ann_mut(true, false, true),
+            "\"code\":{\"type\":\"string\",\"description\":\"Synchronous JavaScript source code.\"},\"script\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"show\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"},\"timeout_ms\":{\"type\":\"integer\"},\"max_host_calls\":{\"type\":\"integer\"},\"spec\":{\"type\":\"object\",\"description\":\"Optional TaskEval postcondition specification.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+            "",
+        )
+        // 5. control
+        push_if_selected(
+            mut compact_out, eff_prefix, tool_profile, schema_profile, filter,
+            "control",
+            "Device control & sync",
+            "Coordinate device lifecycle and synchronization multiplexed by op: control_lock (or lock), pause, estop (status only), steering, wait, wait_auth, wait_ready, connect, record, flow, vdisplay, dnd, otg, or manage_workflows. Operator-only halts remain local CLI only.",
+            ann_mut(false, false, true),
+            "\"op\":{\"type\":\"string\",\"description\":\"Control operation: control_lock|lock|pause|estop|steering|wait|wait_auth|wait_ready|connect|record|flow|vdisplay|dnd|otg|manage_workflows.\"},\"serial\":{\"type\":\"string\",\"description\":\"Optional target device serial.\"},\"params\":{\"type\":\"object\",\"description\":\"Operation-specific parameters object.\"},\"session_key\":{\"type\":\"string\"}",
+            "\"op\"",
+        )
+        return compact_out
+    }
+
+    let out: Vec<McpToolDefinition> = Vec.with_capacity(42)
 
     // 1. devices
     push_if_selected(
@@ -484,7 +599,7 @@ pub fn build_tool_catalog(
         "Read screen text",
         "Read normalized, human-readable screen text and interactive element summaries without capturing pixels. Read-only; password fields redacted.",
         ann_ro(true),
-        "\"privacy_redact\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "\"privacy_redact\":{\"type\":\"boolean\"},\"format\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
     // 19. find
@@ -527,7 +642,17 @@ pub fn build_tool_catalog(
         "\"code\":{\"type\":\"string\",\"description\":\"Synchronous JavaScript source code.\"},\"script\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"list_only\":{\"type\":\"boolean\"},\"show\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 23. dnd
+    // 23. repl (v0.11.0 Sticky QuickJS REPL)
+    push_if_selected(
+        mut out, eff_prefix, tool_profile, schema_profile, filter,
+        "repl",
+        "Persistent QuickJS REPL",
+        "Evaluate synchronous JavaScript in a persistent per-session QuickJS REPL exposing android.* / phone.* with persisted state across turns, FIDES-Lite taint tracking, and monotonic read-only clamping. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED).",
+        ann_mut(true, false, true),
+        "\"code\":{\"type\":\"string\",\"description\":\"Synchronous JavaScript expression or statements to evaluate.\"},\"session_id\":{\"type\":\"string\",\"description\":\"Persistent REPL session identifier.\"},\"reset\":{\"type\":\"boolean\",\"description\":\"Reset and wipe persistent REPL state before evaluating.\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"Per-turn timeout in milliseconds.\"},\"max_calls\":{\"type\":\"integer\",\"description\":\"Maximum host SDK calls per turn.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
+        "",
+    )
+    // 24. dnd
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "dnd",
@@ -537,7 +662,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\",\"description\":\"Operation: status, on, off, priority, alarms, or none.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"action\"",
     )
-    // 24. connect
+    // 25. connect
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "connect",
@@ -547,7 +672,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"port\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 25. diagnose
+    // 26. diagnose
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "diagnose",
@@ -557,7 +682,7 @@ pub fn build_tool_catalog(
         "\"output_path\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 26. fill_secret
+    // 27. fill_secret
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "fill_secret",
@@ -567,7 +692,7 @@ pub fn build_tool_catalog(
         "\"alias\":{\"type\":\"string\",\"description\":\"Opaque secret alias in local secret store.\"},\"ref\":{\"type\":\"string\"},\"selector\":{\"type\":\"string\"},\"control_epoch\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"alias\"",
     )
-    // 27. qa
+    // 28. qa
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "qa",
@@ -577,7 +702,7 @@ pub fn build_tool_catalog(
         COMMON_SESSION_PROPS,
         "",
     )
-    // 28. eval
+    // 29. eval
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "eval",
@@ -587,7 +712,7 @@ pub fn build_tool_catalog(
         "\"spec\":{\"type\":\"object\",\"description\":\"TaskEval postcondition specification.\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"spec\"",
     )
-    // 29. audio_listen
+    // 30. audio_listen
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "audio_listen",
@@ -597,7 +722,7 @@ pub fn build_tool_catalog(
         "\"duration_s\":{\"type\":\"number\"},\"source\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 30. manage_workflows
+    // 31. manage_workflows
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "manage_workflows",
@@ -607,7 +732,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\",\"description\":\"Operation: list, enable, disable, set, or reset.\"},\"workflows\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"session_key\":{\"type\":\"string\"}",
         "\"action\"",
     )
-    // 31. visual_assert
+    // 32. visual_assert
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "visual_assert",
@@ -617,7 +742,7 @@ pub fn build_tool_catalog(
         "\"prompt\":{\"type\":\"string\",\"description\":\"Yes/no visual assertion prompt.\"},\"allow_vlm\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"prompt\"",
     )
-    // 32. visual_query
+    // 33. visual_query
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "visual_query",
@@ -627,7 +752,7 @@ pub fn build_tool_catalog(
         "\"prompt\":{\"type\":\"string\",\"description\":\"Visual question or grounding prompt.\"},\"allow_vlm\":{\"type\":\"boolean\"},\"ground\":{\"type\":\"boolean\"},\"execute\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"prompt\"",
     )
-    // 33. vision_dag
+    // 34. vision_dag
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "vision_dag",
@@ -637,7 +762,7 @@ pub fn build_tool_catalog(
         "\"dag\":{\"type\":\"object\"},\"execute\":{\"type\":\"boolean\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 34. otg
+    // 35. otg
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "otg",
@@ -647,7 +772,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 35. vdisplay
+    // 36. vdisplay
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "vdisplay",
@@ -657,7 +782,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\",\"description\":\"Operation: list, capture, create, handoff, park, unpark, or destroy.\"},\"display_id\":{\"type\":\"integer\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "\"action\"",
     )
-    // 36. cameras
+    // 37. cameras
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "cameras",
@@ -667,7 +792,7 @@ pub fn build_tool_catalog(
         COMMON_SESSION_PROPS,
         "",
     )
-    // 37. flow
+    // 38. flow
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "flow",
@@ -677,7 +802,7 @@ pub fn build_tool_catalog(
         "\"flow\":{\"type\":\"string\",\"description\":\"Maestro YAML flow text.\"},\"yaml\":{\"type\":\"string\"},\"serial\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 38. bench
+    // 39. bench
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "bench",
@@ -687,7 +812,7 @@ pub fn build_tool_catalog(
         "\"suite\":{\"type\":\"string\"},\"junit_path\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 39. estop
+    // 40. estop
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "estop",
@@ -697,7 +822,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\",\"description\":\"status (read-only) or trigger; clear is OPERATOR_ONLY.\"},\"reason\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 40. steering
+    // 41. steering
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "steering",
@@ -707,7 +832,7 @@ pub fn build_tool_catalog(
         "\"action\":{\"type\":\"string\"},\"session_key\":{\"type\":\"string\"}",
         "",
     )
-    // 41. canvas
+    // 42. canvas
     push_if_selected(
         mut out, eff_prefix, tool_profile, schema_profile, filter,
         "canvas",
@@ -827,5 +952,732 @@ pub fn render_print_tools_json(
         push_tool_json_into(tools[i], mut out)
     }
     out.push_str("]}")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// MCP 2025-11-25 Tasks (`TaskStatus`, `TaskSnapshot`, `TaskRegistry`)
+// ---------------------------------------------------------------------------
+
+pub const TASK_DEFAULT_TTL_MS: u64 = 600_000u64
+pub const TASK_MIN_TTL_MS: u64 = 1_000u64
+pub const TASK_MAX_TTL_MS: u64 = 3_600_000u64
+pub const TASK_POLL_INTERVAL_MS: u64 = 1_000u64
+pub const MAX_TASKS: u64 = 128u64
+pub const TASK_LIST_PAGE_SIZE: u64 = 50u64
+pub const RELATED_TASK_META_KEY: str = "io.modelcontextprotocol/related-task"
+pub const TASK_PROGRESS_META_KEY: str = "agent-android/progress"
+
+@derive(Copy, Eq, Show)
+pub enum TaskStatus {
+    Working
+    InputRequired
+    Completed
+    Failed
+    Cancelled
+}
+
+pub fn TaskStatus.is_terminal(s: TaskStatus) -> bool {
+    match s {
+        .Completed | .Failed | .Cancelled => true,
+        .Working | .InputRequired => false,
+    }
+}
+
+pub fn TaskStatus.as_str(s: TaskStatus) -> str {
+    match s {
+        .Working => "working",
+        .InputRequired => "input_required",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn TaskStatus.parse(raw: str) -> Option<TaskStatus> {
+    let low = mcp_ascii_lower(raw.trim())
+    if low == "working" { return .Some(.Working) }
+    if low == "input_required" { return .Some(.InputRequired) }
+    if low == "completed" { return .Some(.Completed) }
+    if low == "failed" { return .Some(.Failed) }
+    if low == "cancelled" { return .Some(.Cancelled) }
+    .None
+}
+
+priv fn pad2_i64(v: i64) -> str {
+    if v < 10i64 { "0${v}" } else { "${v}" }
+}
+
+priv fn pad4_i64(v: i64) -> str {
+    if v < 10i64 { return "000${v}" }
+    if v < 100i64 { return "00${v}" }
+    if v < 1000i64 { return "0${v}" }
+    "${v}"
+}
+
+priv fn pad8_u64(v: u64) -> str {
+    let s = "${v}"
+    let bs: [u8] = s
+    if bs.len >= 8u64 { return s }
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for _ in 0u64..(8u64 - bs.len) {
+        out.push_byte('0')
+    }
+    out.push_str(s)
+    out.into_str_lossy()
+}
+
+/// Format an epoch millisecond timestamp as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_iso_from_ms(epoch_ms: u64) -> str {
+    let secs = (epoch_ms / 1_000u64).to_i64()
+    let days = secs / 86_400i64
+    let rem = secs % 86_400i64
+    let z = days + 719_468i64
+    let era = z / 146_097i64
+    let doe = z % 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    let hh = rem / 3_600i64
+    let mm = (rem % 3_600i64) / 60i64
+    let ss = rem % 60i64
+    "${pad4_i64(y)}-${pad2_i64(m)}-${pad2_i64(d)}T${pad2_i64(hh)}:${pad2_i64(mm)}:${pad2_i64(ss)}Z"
+}
+
+/// Immutable point-in-time snapshot of an MCP 2025-11-25 task.
+@derive(Eq, Show)
+pub struct TaskSnapshot {
+    pub task_id: str
+    pub owner: str = "local"
+    pub tool: str
+    pub status: TaskStatus
+    pub status_message: Option<str> = .None
+    pub created_at: str
+    pub last_updated_at: str
+    pub created_ms: u64 = 0u64
+    pub ttl_ms: u64 = 600_000u64
+    pub poll_interval_ms: u64 = 1_000u64
+    pub result_json: Option<str> = .None
+    pub is_error: bool = false
+}
+
+priv fn clone_task_snapshot(t: TaskSnapshot) -> TaskSnapshot {
+    TaskSnapshot {
+        task_id: t.task_id.clone(),
+        owner: t.owner.clone(),
+        tool: t.tool.clone(),
+        status: t.status,
+        status_message: t.status_message.clone(),
+        created_at: t.created_at.clone(),
+        last_updated_at: t.last_updated_at.clone(),
+        created_ms: t.created_ms,
+        ttl_ms: t.ttl_ms,
+        poll_interval_ms: t.poll_interval_ms,
+        result_json: t.result_json.clone(),
+        is_error: t.is_error,
+    }
+}
+
+/// Serialize `TaskSnapshot` as a compact single-line MCP 2025-11-25 `Task` JSON object.
+pub fn TaskSnapshot.to_json_str(t: TaskSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"taskId\":")
+    std.json.push_str(mut out, t.task_id)
+    out.push_str(",\"status\":")
+    std.json.push_str(mut out, t.status.as_str())
+    if t.status_message is .Some(msg) {
+        out.push_str(",\"statusMessage\":")
+        std.json.push_str(mut out, msg)
+    }
+    out.push_str(",\"createdAt\":")
+    std.json.push_str(mut out, t.created_at)
+    out.push_str(",\"lastUpdatedAt\":")
+    std.json.push_str(mut out, t.last_updated_at)
+    out.push_str(",\"ttl\":")
+    out.push_u64(t.ttl_ms)
+    out.push_str(",\"pollInterval\":")
+    out.push_u64(t.poll_interval_ms)
+    out.push_str(",\"_meta\":{\"agent-android/tool\":")
+    std.json.push_str(mut out, t.tool)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Bounded in-memory MCP task registry with monotonic task IDs, TTL eviction,
+/// per-owner session isolation, and state-machine enforcement.
+@derive(Show)
+pub struct TaskRegistry {
+    pub max_tasks: u64 = 128u64
+    pub next_seq: u64 = 0u64
+    pub tasks: Vec<TaskSnapshot> = []
+}
+
+pub fn TaskRegistry.new(max_tasks: u64) -> TaskRegistry {
+    let cap = if max_tasks == 0u64 { 1u64 } else { max_tasks }
+    TaskRegistry {
+        max_tasks: cap,
+        next_seq: 0u64,
+        tasks: [],
+    }
+}
+
+pub fn TaskRegistry.default_new() -> TaskRegistry {
+    TaskRegistry.new(MAX_TASKS)
+}
+
+pub fn TaskRegistry.clamp_ttl_ms(requested: Option<u64>) -> u64 {
+    let raw = requested ?? TASK_DEFAULT_TTL_MS
+    std.num.clamp<u64>(raw, TASK_MIN_TTL_MS, TASK_MAX_TTL_MS)
+}
+
+pub fn TaskRegistry.len(r: TaskRegistry) -> u64 {
+    r.tasks.len()
+}
+
+pub fn TaskRegistry.is_empty(r: TaskRegistry) -> bool {
+    r.tasks.is_empty()
+}
+
+/// Evict all tasks whose TTL elapsed at `now_ms`. Returns the number evicted.
+pub fn TaskRegistry.sweep_expired(mut r: TaskRegistry, now_ms: u64) -> u64 {
+    let kept: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+    let evicted: u64 = 0u64
+    for i in 0u64..r.tasks.len() {
+        let elapsed = if now_ms >= r.tasks[i].created_ms {
+            now_ms - r.tasks[i].created_ms
+        } else {
+            0u64
+        }
+        if elapsed >= r.tasks[i].ttl_ms {
+            evicted += 1u64
+        } else {
+            kept.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    if evicted > 0u64 {
+        r.tasks = move kept
+    }
+    evicted
+}
+
+/// Create a `Working` task owned by `owner`. Evicts expired tasks first and oldest terminal task
+/// when full; fails with `TASK_LIMIT_REACHED` if all slots are active.
+pub fn TaskRegistry.create(
+    mut r: TaskRegistry,
+    owner: str,
+    tool: str,
+    ttl_ms: Option<u64>,
+    now_ms: u64,
+) -> TaskSnapshot fails { aa_core.CoreError } {
+    let _ = r.sweep_expired(now_ms)
+    while r.tasks.len() >= r.max_tasks {
+        let evict_idx: Option<u64> = .None
+        for i in 0u64..r.tasks.len() {
+            if r.tasks[i].status.is_terminal() {
+                evict_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(drop_i) = evict_idx else {
+            fail aa_core.CoreError.coded(
+                "TASK_LIMIT_REACHED",
+                "Task registry is full; retry after an active task finishes.",
+            )
+        }
+        let next: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+        for i in 0u64..r.tasks.len() {
+            if i != drop_i {
+                next.push(clone_task_snapshot(r.tasks[i]))
+            }
+        }
+        r.tasks = move next
+    }
+    r.next_seq += 1u64
+    let id = "task-${pad8_u64(r.next_seq)}"
+    let ts = format_utc_iso_from_ms(now_ms)
+    let clamped_ttl = TaskRegistry.clamp_ttl_ms(ttl_ms)
+    let snap = TaskSnapshot {
+        task_id: id,
+        owner: owner.clone(),
+        tool: tool.clone(),
+        status: .Working,
+        status_message: .Some("${tool} is running"),
+        created_at: ts.clone(),
+        last_updated_at: ts,
+        created_ms: now_ms,
+        ttl_ms: clamped_ttl,
+        poll_interval_ms: TASK_POLL_INTERVAL_MS,
+        result_json: .None,
+        is_error: false,
+    }
+    r.tasks.push(clone_task_snapshot(snap))
+    snap
+}
+
+/// Retrieve one task owned by `owner`. Fails with `TASK_NOT_FOUND` if missing, expired, or foreign.
+pub fn TaskRegistry.get(
+    mut r: TaskRegistry,
+    owner: str,
+    task_id: str,
+    now_ms: u64,
+) -> TaskSnapshot fails { aa_core.CoreError } {
+    let _ = r.sweep_expired(now_ms)
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].task_id == task_id && r.tasks[i].owner == owner {
+            return clone_task_snapshot(r.tasks[i])
+        }
+    }
+    fail aa_core.CoreError.coded(
+        "TASK_NOT_FOUND",
+        "Task '${task_id}' not found (unknown, expired, or owned by another session).",
+    )
+}
+
+/// List all non-expired tasks owned by `owner`.
+pub fn TaskRegistry.list(mut r: TaskRegistry, owner: str, now_ms: u64) -> Vec<TaskSnapshot> {
+    let _ = r.sweep_expired(now_ms)
+    let out: Vec<TaskSnapshot> = []
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].owner == owner {
+            out.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    out
+}
+
+/// Render `tasks/list` payload as compact single-line JSON for `owner`.
+pub fn TaskRegistry.list_json(mut r: TaskRegistry, owner: str, now_ms: u64) -> str {
+    let items = r.list(owner, now_ms)
+    let out = std.bytes.Bytes.with_capacity(items.len() * 256 + 32)
+    out.push_str("{\"tasks\":[")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(items[i].to_json_str())
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// Cancel a non-terminal task owned by `owner`. Fails with `TASK_ALREADY_TERMINAL` if already finished.
+pub fn TaskRegistry.cancel(
+    mut r: TaskRegistry,
+    owner: str,
+    task_id: str,
+    now_ms: u64,
+) -> TaskSnapshot fails { aa_core.CoreError } {
+    let _ = r.sweep_expired(now_ms)
+    let found_idx: Option<u64> = .None
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].task_id == task_id && r.tasks[i].owner == owner {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        fail aa_core.CoreError.coded("TASK_NOT_FOUND", "Task '${task_id}' not found.")
+    }
+    if r.tasks[idx].status.is_terminal() {
+        let cur_st = r.tasks[idx].status.as_str()
+        fail aa_core.CoreError.coded(
+            "TASK_ALREADY_TERMINAL",
+            "Cannot cancel task '${task_id}' already in terminal status '${cur_st}'.",
+        )
+    }
+    let updated = clone_task_snapshot(r.tasks[idx])
+    updated.status = .Cancelled
+    updated.status_message = .Some("Cancelled by client request")
+    updated.result_json = .None
+    updated.last_updated_at = format_utc_iso_from_ms(now_ms)
+
+    let next: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+    for i in 0u64..r.tasks.len() {
+        if i == idx {
+            next.push(clone_task_snapshot(updated))
+        } else {
+            next.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    r.tasks = move next
+    updated
+}
+
+/// Transition a live task to `Completed` (or `Failed` when `is_error == true`).
+/// Returns `.None` without resurrecting if the task is already terminal or missing.
+pub fn TaskRegistry.complete(
+    mut r: TaskRegistry,
+    task_id: str,
+    result_json: str,
+    is_error: bool,
+    now_ms: u64,
+) -> Option<TaskSnapshot> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].task_id == task_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return .None }
+    if r.tasks[idx].status.is_terminal() { return .None }
+
+    let updated = clone_task_snapshot(r.tasks[idx])
+    updated.status = if is_error { .Failed } else { .Completed }
+    updated.status_message = .Some(if is_error { "Tool returned an error result" } else { "Completed" })
+    updated.result_json = .Some(result_json.clone())
+    updated.is_error = is_error
+    updated.last_updated_at = format_utc_iso_from_ms(now_ms)
+
+    let next: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+    for i in 0u64..r.tasks.len() {
+        if i == idx {
+            next.push(clone_task_snapshot(updated))
+        } else {
+            next.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    r.tasks = move next
+    .Some(updated)
+}
+
+priv fn TaskRegistry.transition_live(
+    mut r: TaskRegistry,
+    task_id: str,
+    to_status: TaskStatus,
+    message: str,
+    now_ms: u64,
+) -> Option<TaskSnapshot> {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].task_id == task_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return .None }
+    if r.tasks[idx].status.is_terminal() { return .None }
+
+    let updated = clone_task_snapshot(r.tasks[idx])
+    updated.status = to_status
+    updated.status_message = .Some(message.clone())
+    updated.last_updated_at = format_utc_iso_from_ms(now_ms)
+
+    let next: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+    for i in 0u64..r.tasks.len() {
+        if i == idx {
+            next.push(clone_task_snapshot(updated))
+        } else {
+            next.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    r.tasks = move next
+    .Some(updated)
+}
+
+pub fn TaskRegistry.set_input_required(
+    mut r: TaskRegistry,
+    task_id: str,
+    message: str,
+    now_ms: u64,
+) -> Option<TaskSnapshot> {
+    r.transition_live(task_id, .InputRequired, message, now_ms)
+}
+
+pub fn TaskRegistry.resume_working(
+    mut r: TaskRegistry,
+    task_id: str,
+    message: str,
+    now_ms: u64,
+) -> Option<TaskSnapshot> {
+    r.transition_live(task_id, .Working, message, now_ms)
+}
+
+pub fn TaskRegistry.remove_owner(mut r: TaskRegistry, owner: str) -> u64 {
+    let kept: Vec<TaskSnapshot> = Vec.with_capacity(r.tasks.len())
+    let removed: u64 = 0u64
+    for i in 0u64..r.tasks.len() {
+        if r.tasks[i].owner == owner {
+            removed += 1u64
+        } else {
+            kept.push(clone_task_snapshot(r.tasks[i]))
+        }
+    }
+    r.tasks = move kept
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// MCP 2025-11-25 Elicitation builders & safety guards
+// ---------------------------------------------------------------------------
+
+/// Client-declared elicitation support (`initialize.params.capabilities.elicitation`).
+@derive(Copy, Eq, Show)
+pub struct ClientElicitationCaps {
+    pub form: bool = false
+    pub url: bool = false
+}
+
+pub fn ClientElicitationCaps.any(c: ClientElicitationCaps) -> bool {
+    c.form || c.url
+}
+
+/// Parse client capabilities JSON object. `"elicitation": {}` enables form mode (MCP back-compat).
+pub fn ClientElicitationCaps.from_capabilities_json(caps_json: str) -> ClientElicitationCaps {
+    let doc_res = try {
+        Result.Ok<std.json.Doc, std.json.Bad>(std.json.Doc.parse(caps_json)?)
+    } catch {
+        e => Result.Err<std.json.Doc, std.json.Bad>(move e),
+    }
+    let .Ok(doc) = doc_res else { return ClientElicitationCaps {} }
+    let root = doc.root()
+    let .Some(el) = root.get("elicitation") else { return ClientElicitationCaps {} }
+    if !el.is_object() { return ClientElicitationCaps {} }
+    let has_form = el.get("form").is_some()
+    let has_url = el.get("url").is_some()
+    let is_empty_obj = el.encode().trim() == "{}"
+    ClientElicitationCaps {
+        form: has_form || is_empty_obj,
+        url: has_url,
+    }
+}
+
+/// Return `true` when `action` names a local-terminal-only `OPERATOR_ONLY` control that must
+/// never be delegated or approved via MCP elicitation.
+pub fn is_operator_only_action(action: str) -> bool {
+    let low = mcp_ascii_lower(action.trim())
+    let stripped = if low.starts_with("android_") {
+        let bs: [u8] = low
+        mcp_slice_str(bs, 8u64, bs.len)
+    } else if low.starts_with("phone_") {
+        let bs: [u8] = low
+        mcp_slice_str(bs, 6u64, bs.len)
+    } else {
+        low
+    }
+    stripped == "resume"
+        || stripped == "estop_clear"
+        || stripped == "estop_clear_local"
+        || stripped == "quarantine_clear"
+        || stripped == "quarantine_clear_local"
+}
+
+/// Return `true` when a form elicitation field name looks like a secret/credential
+/// (PIN, OTP, password, token, CVV, etc.) that MUST NOT be requested via form elicitation.
+pub fn is_sensitive_elicitation_field(name: str) -> bool {
+    let low = mcp_ascii_lower(name.trim())
+    let bs: [u8] = low
+    // Split on non-alphanumeric to check exact token segments
+    let seg_buf = std.bytes.Bytes.with_capacity(bs.len)
+    let compact_buf = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0u64..bs.len {
+        let b = bs[i]
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            seg_buf.push_byte(b)
+            compact_buf.push_byte(b)
+        } else {
+            if !seg_buf.is_empty() {
+                let seg = std.text.from_utf8_lossy(seg_buf.view_of())
+                if seg == "pin" || seg == "otp" || seg == "cvv" || seg == "cvc"
+                    || seg == "ssn" || seg == "2fa" || seg == "mfa" || seg == "totp"
+                {
+                    return true
+                }
+                seg_buf.clear()
+            }
+            if b != '_' && b != '-' {
+                compact_buf.push_byte(b)
+            }
+        }
+    }
+    if !seg_buf.is_empty() {
+        let seg = seg_buf.into_str_lossy()
+        if seg == "pin" || seg == "otp" || seg == "cvv" || seg == "cvc"
+            || seg == "ssn" || seg == "2fa" || seg == "mfa" || seg == "totp"
+        {
+            return true
+        }
+    }
+    let compact = compact_buf.into_str_lossy()
+    compact.contains("password")
+        || compact.contains("passwd")
+        || compact.contains("passcode")
+        || compact.contains("secret")
+        || compact.contains("token")
+        || compact.contains("credential")
+        || compact.contains("apikey")
+        || compact.contains("seed")
+        || compact.contains("mnemonic")
+        || compact.contains("privatekey")
+}
+
+/// Build a compact single-line JSON-RPC 2.0 `elicitation/create` form-mode request for `ask_human`.
+pub fn build_ask_human_elicitation_request(
+    id_str: str,
+    question: str,
+    choices: [str],
+    caps: ClientElicitationCaps,
+) -> str fails { aa_core.CoreError } {
+    if !caps.form {
+        fail aa_core.CoreError.coded(
+            "ELICITATION_UNSUPPORTED",
+            "Client does not support elicitation mode 'form'.",
+        )
+    }
+    let q = if question.trim().is_empty() {
+        "Provide human guidance for the Android automation step"
+    } else {
+        question.trim()
+    }
+    let out = std.bytes.Bytes.with_capacity(q.len() + 384)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    std.json.push_str(mut out, id_str)
+    out.push_str(",\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":")
+    std.json.push_str(mut out, q)
+    out.push_str(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{")
+    if choices.len > 0u64 {
+        out.push_str("\"choice\":{\"type\":\"string\",\"title\":\"Selection\",\"description\":")
+        std.json.push_str(mut out, q)
+        out.push_str(",\"enum\":[")
+        for i in 0u64..choices.len {
+            if i > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, choices[i])
+        }
+        out.push_str("]},\"note\":{\"type\":\"string\",\"title\":\"Additional Note\",\"description\":\"Optional non-sensitive context\",\"maxLength\":280}},\"required\":[\"choice\"]}}}")
+    } else {
+        out.push_str("\"answer\":{\"type\":\"string\",\"title\":\"Answer\",\"description\":")
+        std.json.push_str(mut out, q)
+        out.push_str(",\"minLength\":1,\"maxLength\":500},\"note\":{\"type\":\"string\",\"title\":\"Additional Note\",\"description\":\"Optional non-sensitive context\",\"maxLength\":280}},\"required\":[\"answer\"]}}}")
+    }
+    out.into_str_lossy().trim()
+}
+
+/// Build a compact single-line JSON-RPC 2.0 `elicitation/create` form-mode request for
+/// high-risk action approval. Strictly refuses `OPERATOR_ONLY` controls.
+pub fn build_high_risk_approval_elicitation_request(
+    id_str: str,
+    action_name: str,
+    summary: str,
+    caps: ClientElicitationCaps,
+) -> str fails { aa_core.CoreError } {
+    if is_operator_only_action(action_name) {
+        fail aa_core.CoreError.policy(
+            "OPERATOR_ONLY",
+            "OPERATOR_ONLY actions cannot be approved or unlocked via MCP elicitation.",
+        )
+    }
+    if !caps.form {
+        fail aa_core.CoreError.coded(
+            "ELICITATION_UNSUPPORTED",
+            "Client does not support elicitation mode 'form'.",
+        )
+    }
+    let msg = if summary.trim().is_empty() {
+        "Approve this high-risk Android action?"
+    } else {
+        summary.trim()
+    }
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 384)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    std.json.push_str(mut out, id_str)
+    out.push_str(",\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":")
+    std.json.push_str(mut out, msg)
+    out.push_str(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"confirm\":{\"type\":\"boolean\",\"default\":false,\"title\":\"Approve High-Risk Action\",\"description\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("},\"reason\":{\"type\":\"string\",\"title\":\"Reason\",\"description\":\"Optional audit reason for approval or rejection\",\"maxLength\":280}},\"required\":[\"confirm\"]}}}")
+    out.into_str_lossy()
+}
+
+/// Build a compact single-line JSON-RPC 2.0 `elicitation/create` URL-mode request for
+/// out-of-band authentication handoff. Only `https://` or loopback `http://` URLs without
+/// userinfo or control characters are accepted.
+pub fn build_auth_handoff_elicitation_request(
+    id_str: str,
+    message: str,
+    handoff_url: str,
+    elicitation_id: str,
+    caps: ClientElicitationCaps,
+) -> str fails { aa_core.CoreError } {
+    if !caps.url {
+        fail aa_core.CoreError.coded(
+            "ELICITATION_UNSUPPORTED",
+            "Client does not support elicitation mode 'url'.",
+        )
+    }
+    let u = handoff_url.trim()
+    let ubs: [u8] = u
+    for b in ubs {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid elicitation URL: control characters forbidden.")
+        }
+    }
+    let is_https = u.starts_with("https://")
+    let is_http = u.starts_with("http://")
+    if !is_https && !is_http {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid elicitation URL: scheme must be https or loopback http.")
+    }
+    let rest = if is_https { mcp_slice_str(ubs, 8u64, ubs.len) } else { mcp_slice_str(ubs, 7u64, ubs.len) }
+    let rbs: [u8] = rest
+    let auth_end = rbs.len
+    for i in 0u64..rbs.len {
+        if rbs[i] == '/' || rbs[i] == '?' || rbs[i] == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = mcp_slice_str(rbs, 0u64, auth_end)
+    if authority.is_empty() || authority.contains("@") {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid elicitation URL: empty host or userinfo forbidden.")
+    }
+    if is_http && !is_valid_loopback_authority(authority) {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Invalid elicitation URL: plain http is only allowed for loopback hosts.")
+    }
+    if elicitation_id.trim().is_empty() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "elicitation_id must not be empty.")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(message.len() + u.len() + 192)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    std.json.push_str(mut out, id_str)
+    out.push_str(",\"method\":\"elicitation/create\",\"params\":{\"mode\":\"url\",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, u)
+    out.push_str(",\"elicitationId\":")
+    std.json.push_str(mut out, elicitation_id.trim())
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Build a structured graceful-fallback compact JSON payload when the MCP client does not
+/// advertise elicitation support (or declines the required mode).
+pub fn build_elicitation_fallback(
+    kind: str,
+    message: str,
+    url: Option<str>,
+    reason: str,
+) -> str {
+    let k = mcp_ascii_lower(kind.trim())
+    let recommended = if k == "auth_handoff" { "android_wait_auth" } else { "android_pause" }
+    let out = std.bytes.Bytes.with_capacity(message.len() + reason.len() + 256)
+    out.push_str("{\"ok\":false,\"elicitation_supported\":false,\"fallback\":true,\"kind\":")
+    std.json.push_str(mut out, kind.trim())
+    out.push_str(",\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"recommended_tool\":")
+    std.json.push_str(mut out, recommended)
+    if url is .Some(u) {
+        let ut = u.trim()
+        if !ut.is_empty() {
+            out.push_str(",\"handoff_url\":")
+            std.json.push_str(mut out, ut)
+        }
+    }
+    out.push_byte('}')
     out.into_str_lossy()
 }

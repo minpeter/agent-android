@@ -1,13 +1,15 @@
 /// Embedded clean-room `agent-android-helper.dex` verifier, `sync:` deployer, and `app_process`
-/// `--once` / forwarded-socket client (zero APK installation, SHA-256 pinned to rev 8).
+/// `--once` / forwarded-socket client (zero APK installation, SHA-256 pinned to v0.11.0 rev 8).
 namespace aa_protocol;
 
 pub const HELPER_DEX_REV: u32 = 8u32
 pub const HELPER_V7_MIN_REV: u32 = 7u32
 pub const EMBEDDED_HELPER_DEX_SHA256: str =
-    "11461d2b8f2e3f6aaad46f922a9ae1127350a5aa9a1cb3da632cc410badd37db"
+    "bdf215e8fa774b26734132a3786b0ea9c46d74be1a56b2ce05bc35059dba1999"
 pub const HELPER_REMOTE_DEX: str = "/data/local/tmp/agent-android-helper.dex"
+pub const HELPER_REMOTE_DEX_ENV: str = "AGENT_ANDROID_REMOTE_DEX"
 pub const HELPER_DEX_ENV: str = "AGENT_ANDROID_HELPER_DEX"
+pub const HELPER_SOCKET_PREFIX: str = "agent_android_helper_"
 
 /// Standard base64 encoder for passing UTF-8 JSON payloads to `AgentHelper --once`.
 pub fn base64_encode_std(data: [u8]) -> str {
@@ -107,11 +109,308 @@ priv fn file_exists_proto(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Startup phase telemetry & two-tier `ServerWatchdog` status parsed from helper `ping` replies.
+@derive(Copy, Eq, Show)
+pub struct HelperStartupTimings {
+    pub push_ms: u64 = 0u64
+    pub spawn_ms: u64 = 0u64
+    pub auth_ms: u64 = 0u64
+    pub ping_ms: u64 = 0u64
+    pub helper_init_ms: u64 = 0u64
+    pub helper_uiautomation_ms: u64 = 0u64
+    pub helper_socket_ms: u64 = 0u64
+    pub watchdog_active: bool = false
+    pub watchdog_beats: u64 = 0u64
+}
+
+/// Protocol version, watchdog, and capability metadata returned by helper `ping`.
+@derive(Eq, Show)
+pub struct HelperCapabilities {
+    pub ok: bool = false
+    pub helper_rev: u32 = 0u32
+    pub api_level: u32 = 0u32
+    pub supports_fast_mode: bool = false
+    pub supports_vdisplay_resize: bool = false
+    pub supports_keep_active: bool = false
+    pub watchdog_active: bool = false
+    pub watchdog_beats: u64 = 0u64
+    pub timings: HelperStartupTimings = HelperStartupTimings {}
+}
+
+/// Resolve the remote DEX path on Android, honoring `AGENT_ANDROID_REMOTE_DEX` when valid.
+pub fn resolve_remote_helper_dex() -> str needs { std.sys.Env } {
+    if std.sys.Env.var(HELPER_REMOTE_DEX_ENV) is .Some(raw) {
+        let trimmed = raw.trim()
+        let has_ws = false
+        let bs: [u8] = trimmed
+        for b in bs {
+            if is_ascii_ws(b) { has_ws = true; break }
+        }
+        if !trimmed.is_empty() && !has_ws {
+            let valid = try {
+                let _ = validate_remote_push_path(trimmed)?
+                true
+            } catch {
+                _ => false,
+            }
+            if valid {
+                return trimmed
+            }
+        }
+    }
+    HELPER_REMOTE_DEX
+}
+
+/// Build a sanitized abstract Unix socket name (`agent_android_helper_<suffix>`).
+pub fn build_helper_socket_name(suffix: str) -> str {
+    let cleaned = std.bytes.Bytes.new()
+    let bs: [u8] = suffix.trim()
+    for b in bs {
+        if is_ascii_alnum(b) || b == '_' || b == '-' {
+            cleaned.push_byte(b)
+            if cleaned.len() >= 32u64 { break }
+        }
+    }
+    let tail = cleaned.into_str_lossy()
+    if tail.is_empty() {
+        "${HELPER_SOCKET_PREFIX}default"
+    } else {
+        "${HELPER_SOCKET_PREFIX}${tail}"
+    }
+}
+
+/// Returns `true` for helper commands that depend on long-lived in-memory helper state
+/// (virtual displays, video/audio/input_fast streams, UHID devices, `release_all`, target UID)
+/// and therefore MUST NEVER fall back to `--once`.
+pub fn helper_cmd_requires_persistent_socket(cmd: str) -> bool {
+    cmd == "vdisplay_create"
+        || cmd == "vdisplay_resize"
+        || cmd == "vdisplay_capture"
+        || cmd == "vdisplay_handoff"
+        || cmd == "vdisplay_destroy"
+        || cmd == "vdisplay_list"
+        || cmd == "vdisplay_park"
+        || cmd == "video_stream_start"
+        || cmd == "video_stream_stop"
+        || cmd == "video_request_sync"
+        || cmd == "audio_stream_start"
+        || cmd == "audio_stream_stop"
+        || cmd == "input_fast_start"
+        || cmd == "input_fast_stop"
+        || cmd == "uhid_create"
+        || cmd == "uhid_input"
+        || cmd == "uhid_destroy"
+        || cmd == "release_all"
+        || cmd == "set_target_uid"
+}
+
+/// Returns `true` only for strictly read-only, idempotent helper commands safe to retry via `--once`.
+pub fn helper_cmd_is_read_only(cmd: str) -> bool {
+    cmd == "ping"
+        || cmd == "dump"
+        || cmd == "display_info"
+        || cmd == "window_state"
+        || cmd == "get_clipboard"
+}
+
+/// Build the newline-delimited helper socket auth handshake command (`auth <token>\n`).
+pub fn build_helper_auth_cmd(token: str) -> str fails { ProtocolError } {
+    let clean = token.trim()
+    if clean.is_empty() {
+        fail ProtocolError.Crypto { msg: "Helper auth token must not be empty" }
+    }
+    let bs: [u8] = clean
+    for b in bs {
+        if is_ascii_ws(b) || b < 0x20u8 || b == 0x7Fu8 {
+            fail ProtocolError.Crypto { msg: "Helper auth token contains invalid whitespace or control character" }
+        }
+    }
+    "auth ${clean}\n"
+}
+
+/// Parse a helper `auth` JSON response line and verify `{"ok":true}`.
+pub fn parse_helper_auth_response(raw_json: str) -> bool fails { ProtocolError } {
+    let line = extract_helper_json_line(raw_json)?
+    let doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid helper auth JSON response" },
+    }
+    let root = doc.root()
+    if root.get("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+/// Build a single newline-delimited persistent-socket wire request (`<cmd>\n` or `<cmd> <b64>\n`).
+pub fn build_helper_wire_line(cmd: str, payload: str) -> str {
+    if payload.is_empty() {
+        "${cmd}\n"
+    } else {
+        let b64 = base64_encode_std(payload)
+        "${cmd} ${b64}\n"
+    }
+}
+
+/// Build the `vdisplay_create` payload (JSON when `desktop_mode` or custom `name` is set, else `"W H DPI"`).
+pub fn build_vdisplay_create_payload(
+    width: u32,
+    height: u32,
+    dpi: u32,
+    desktop_mode: bool,
+    name: Option<str>,
+) -> str {
+    let clean_name = match name {
+        .Some(n) => n.trim(),
+        .None => "",
+    }
+    if desktop_mode || !clean_name.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(96)
+        out.push_str("{\"width\":${width},\"height\":${height},\"dpi\":${dpi},\"desktop_mode\":${desktop_mode}")
+        if !clean_name.is_empty() {
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, clean_name)
+        }
+        out.push_byte('}')
+        out.into_str_lossy()
+    } else {
+        "${width} ${height} ${dpi}"
+    }
+}
+
+/// Build the `vdisplay_resize` payload (`"<display_id> <width> <height> [dpi]"`).
+pub fn build_vdisplay_resize_payload(
+    display_id: u32,
+    width: u32,
+    height: u32,
+    dpi: Option<u32>,
+) -> str {
+    match dpi {
+        .Some(d) => "${display_id} ${width} ${height} ${d}",
+        .None => "${display_id} ${width} ${height}",
+    }
+}
+
+/// Build the `keep_active` payload (`"<display_id>"`, defaulting to `"0"`).
+pub fn build_keep_active_payload(display_id: Option<u32>) -> str {
+    let did = display_id ?? 0u32
+    "${did}"
+}
+
+priv fn hdex_json_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn hdex_json_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// Parse `timings` (`init_ms`, `uiautomation_ms`, `socket_ms`) and watchdog fields
+/// (`watchdog_active`, `watchdog_beats`) from a helper `ping` JSON reply into `timings`.
+pub fn apply_helper_ping_timings(raw_json: str, mut timings: HelperStartupTimings) {
+    let line = try { extract_helper_json_line(raw_json)? } catch { _ => return }
+    let doc = try { std.json.Doc.parse(line)? } catch { _ => return }
+    let root = doc.root()
+    if root.get("timings") is .Some(t) {
+        if hdex_json_u64(t, "init_ms") is .Some(v) { timings.helper_init_ms = v }
+        if hdex_json_u64(t, "uiautomation_ms") is .Some(v) { timings.helper_uiautomation_ms = v }
+        if hdex_json_u64(t, "socket_ms") is .Some(v) { timings.helper_socket_ms = v }
+    }
+    if hdex_json_bool(root, "watchdog_active") is .Some(a) { timings.watchdog_active = a }
+    if hdex_json_u64(root, "watchdog_beats") is .Some(b) { timings.watchdog_beats = b }
+}
+
+/// Parse a helper `ping` JSON response into structured version, watchdog, and capability fields.
+pub fn parse_helper_ping_response(raw_json: str) -> HelperCapabilities fails { ProtocolError } {
+    let line = extract_helper_json_line(raw_json)?
+    let doc = try {
+        std.json.Doc.parse(line)?
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Parse { msg: "Invalid helper ping JSON response" },
+    }
+    let root = doc.root()
+    let ok = hdex_json_bool(root, "ok") ?? false
+    let helper_rev = (hdex_json_u64(root, "helper_rev") ?? 0u64).to_u32()
+    let api_level = (hdex_json_u64(root, "api_level") ?? (hdex_json_u64(root, "sdk_int") ?? 0u64)).to_u32()
+
+    let timings = HelperStartupTimings {}
+    apply_helper_ping_timings(line, mut timings)
+
+    let supports_fast_mode = hdex_json_bool(root, "fast_mode") ?? (helper_rev >= HELPER_V7_MIN_REV)
+    let supports_vdisplay_resize = hdex_json_bool(root, "vdisplay_resize") ?? (helper_rev >= HELPER_DEX_REV)
+    let supports_keep_active = hdex_json_bool(root, "keep_active") ?? (helper_rev >= HELPER_DEX_REV)
+
+    if root.get("capabilities") is .Some(caps) {
+        if hdex_json_bool(caps, "fast_mode") is .Some(b) { supports_fast_mode = b }
+        if hdex_json_bool(caps, "vdisplay_resize") is .Some(b) { supports_vdisplay_resize = b }
+        if hdex_json_bool(caps, "keep_active") is .Some(b) { supports_keep_active = b }
+    }
+
+    HelperCapabilities {
+        ok,
+        helper_rev,
+        api_level,
+        supports_fast_mode,
+        supports_vdisplay_resize,
+        supports_keep_active,
+        watchdog_active: timings.watchdog_active,
+        watchdog_beats: timings.watchdog_beats,
+        timings,
+    }
+}
+
+priv fn hdex_net_read_line(fd: std.os.Fd, max_bytes: u64) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let cap = if max_bytes == 0u64 { 65536u64 } else { max_bytes }
+    let line = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.with_capacity(1)
+    while line.len() < cap {
+        one.clear()
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut one, 1u64)?
+        } catch {
+            std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Helper socket read failed" },
+        }
+        if got == 0u64 {
+            if line.len() == 0u64 {
+                fail ProtocolError.Io { msg: "Helper closed socket before newline" }
+            }
+            break
+        }
+        let b = one.view_of()[0]
+        if b == '\n' { break }
+        line.push_byte(b)
+    }
+    line.into_str_lossy()
+}
+
+/// Perform the `auth <token>\n` handshake on an open persistent helper socket.
+pub fn authenticate_helper_socket(fd: std.os.Fd, token: str) needs { std.sys.Net } fails { ProtocolError } {
+    let wire = build_helper_auth_cmd(token)?
+    try {
+        std.sys.Net.send(fd, wire)?
+    } catch {
+        std.sys.IoError { .. } => fail ProtocolError.Io { msg: "Failed sending helper auth command" },
+    }
+    let resp = hdex_net_read_line(fd, 8192u64)?
+    if !parse_helper_auth_response(resp)? {
+        fail ProtocolError.Crypto { msg: "Helper rejected auth token" }
+    }
+}
+
 /// Clean-room `AgentHelper` controller backed by `AdbClient` (`sync:` push + `app_process`).
 @derive(Eq, Show)
 pub struct HelperDexClient {
     pub adb: AdbClient
     pub remote_dex: str = "/data/local/tmp/agent-android-helper.dex"
+    pub socket_name: str = ""
+    pub auth_token: Option<str> = .None
 }
 
 pub fn HelperDexClient.new(adb: AdbClient) -> HelperDexClient {
@@ -167,4 +466,13 @@ pub fn HelperDexClient.ping_once_json(h: HelperDexClient) -> str needs { std.sys
 /// Run a read-only `dump_ax` against the on-device Helper DEX (returns raw JSON string).
 pub fn HelperDexClient.dump_ax_once_json(h: HelperDexClient) -> str needs { std.sys.Net } fails { ProtocolError } {
     h.run_once_json("dump_ax", "")?
+}
+
+/// Pulse `IPowerManager.userActivity(display_id)` via `--once keep_active`.
+pub fn HelperDexClient.keep_active_once_json(
+    h: HelperDexClient,
+    display_id: Option<u32>,
+) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let payload = build_keep_active_payload(display_id)
+    h.run_once_json("keep_active", payload)?
 }

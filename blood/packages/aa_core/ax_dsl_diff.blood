@@ -1,0 +1,1530 @@
+/// v0.11.0 Compact AX-DSL formatter & query evaluator, structural AX tree diff, and
+/// multi-pass fingerprint + spatial/row-anchor `@eN` reference stabilizer for `aa_core`.
+namespace aa_core;
+
+priv const AXD_DEFAULT_GRID_CELL_PX: i64 = 64i64
+priv const AXD_DEFAULT_MAX_LABEL_CHARS: u64 = 80u64
+
+// ---------------------------------------------------------------------------
+// Internal pure helpers (strictly `axd_`-prefixed to avoid namespace collisions)
+// ---------------------------------------------------------------------------
+
+priv fn axd_abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn axd_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn axd_max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn axd_escape_inline(raw: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = true
+    let emitted: u64 = 0u64
+    let truncated = false
+
+    for cp in raw.chars() {
+        let is_ws = cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+        if is_ws {
+            if !prev_space {
+                if max_chars > 0u64 && emitted >= max_chars {
+                    truncated = true
+                    break
+                }
+                out.push_byte(' ')
+                emitted += 1u64
+                prev_space = true
+            }
+            continue
+        }
+        if cp < 0x20u32 || cp == 0x7Fu32 {
+            continue
+        }
+        if max_chars > 0u64 && emitted >= max_chars {
+            truncated = true
+            break
+        }
+        if cp == 0x22u32 {
+            out.push_byte('\'')
+        } else {
+            push_utf8_char(mut out, cp)
+        }
+        emitted += 1u64
+        prev_space = false
+    }
+    let trimmed = out.into_str_lossy().trim()
+    if truncated {
+        "${trimmed}..."
+    } else {
+        trimmed
+    }
+}
+
+priv fn axd_effective_label(el: aa_vision.UiElement) -> str {
+    axd_escape_inline(aa_vision.effective_label(el), 0u64)
+}
+
+priv fn axd_strip_switch_suffix(raw: str) -> str {
+    let t = raw.trim()
+    let suffixes: [str; 8] = [
+        " [ON]",
+        " [OFF]",
+        " (ON)",
+        " (OFF)",
+        " [on]",
+        " [off]",
+        " (on)",
+        " (off)",
+    ]
+    let bs: [u8] = t
+    for suf in suffixes {
+        if t.ends_with(suf) && bs.len >= suf.len() {
+            return slice_str(bs, 0u64, bs.len - suf.len()).trim()
+        }
+    }
+    t
+}
+
+priv fn axd_normalize_label(raw: str) -> str {
+    ascii_lower(axd_escape_inline(axd_strip_switch_suffix(raw), 0u64))
+}
+
+priv fn axd_short_resource_id(rid: str) -> str {
+    let t = rid.trim()
+    if t.is_empty() { return "" }
+    let bs: [u8] = t
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' {
+            return slice_str(bs, i + 1u64, bs.len)
+        }
+    }
+    t
+}
+
+priv fn axd_canonical_role(raw_role: str) -> str {
+    let r = ascii_lower(raw_role.trim())
+    if r == "btn" || r == "button" { return "button" }
+    if r == "sw" || r == "switch" || r == "toggle" { return "switch" }
+    if r == "chk" || r == "checkbox" { return "checkbox" }
+    if r == "in" || r == "input" || r == "edittext" || r == "textbox" || r == "searchbox" { return "input" }
+    if r == "txt" || r == "text" || r == "textview" { return "text" }
+    if r == "img" || r == "image" || r == "imageview" { return "image" }
+    if r == "lst" || r == "list" { return "list" }
+    if r == "rad" || r == "radio" || r == "radiobutton" { return "radio" }
+    if r == "sld" || r == "slider" || r == "seekbar" { return "slider" }
+    if r == "hdr" || r == "heading" { return "heading" }
+    if r.is_empty() { return "view" }
+    r
+}
+
+priv fn axd_compact_role_tag(raw_role: str) -> str {
+    let c = axd_canonical_role(raw_role)
+    if c == "button" { return "btn" }
+    if c == "image" { return "img" }
+    c
+}
+
+priv fn axd_is_interactive(el: aa_vision.UiElement) -> bool {
+    if el.clickable || el.focused || el.checked { return true }
+    let r = axd_canonical_role(el.role)
+    r == "button"
+        || r == "switch"
+        || r == "checkbox"
+        || r == "radio"
+        || r == "input"
+        || r == "slider"
+        || r == "tab"
+        || r == "link"
+        || r == "menuitem"
+        || r == "spinner"
+        || r == "heading"
+}
+
+priv fn axd_is_volatile_systemui(el: aa_vision.UiElement) -> bool {
+    if ascii_lower(el.package_name.trim()) != "com.android.systemui" {
+        return false
+    }
+    let lbl = axd_effective_label(el)
+    if lbl.is_empty() { return false }
+    let bs: [u8] = lbl
+    // Battery percentage like "85%"
+    if bs.len >= 2u64 && bs[bs.len - 1u64] == '%' {
+        let all_digits = true
+        for i in 0u64..(bs.len - 1u64) {
+            if !is_ascii_digit(bs[i]) { all_digits = false; break }
+        }
+        if all_digits { return true }
+    }
+    // Status-bar clock like "9:41" or "12:30"
+    let colon_idx: u64 = 0u64
+    let colon_count: u64 = 0u64
+    for i in 0u64..bs.len {
+        if bs[i] == ':' {
+            colon_idx = i
+            colon_count += 1u64
+        }
+    }
+    if colon_count == 1u64 && (colon_idx == 1u64 || colon_idx == 2u64) && (bs.len - colon_idx - 1u64) == 2u64 {
+        let ok = true
+        for i in 0u64..bs.len {
+            if i == colon_idx { continue }
+            if !is_ascii_digit(bs[i]) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    let low = ascii_lower(lbl)
+    low.contains("battery") || low.contains("wifi signal") || low.contains("mobile signal")
+}
+
+priv fn axd_format_bounds(b: aa_vision.BBox) -> str {
+    "(${b.x},${b.y},${b.width}x${b.height})"
+}
+
+priv fn axd_compute_row_hints(elements: [aa_vision.UiElement]) -> Vec<str> {
+    let n = elements.len
+    let hints: Vec<str> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        hints.push("")
+    }
+    if n < 2u64 { return hints }
+
+    // Identify duplicate (canonical_role, normalized_label) interactive controls.
+    let is_dup: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..n {
+        if !axd_is_interactive(elements[i]) { continue }
+        let li = axd_normalize_label(axd_effective_label(elements[i]))
+        if li.is_empty() { continue }
+        let ri = axd_canonical_role(elements[i].role)
+        let count: u64 = 0u64
+        for j in 0u64..n {
+            if !axd_is_interactive(elements[j]) { continue }
+            if axd_canonical_role(elements[j].role) == ri
+                && axd_normalize_label(axd_effective_label(elements[j])) == li
+            {
+                count += 1u64
+                if count >= 2u64 { break }
+            }
+        }
+        if count >= 2u64 {
+            is_dup[i] = true
+        }
+    }
+
+    for i in 0u64..n {
+        if !is_dup[i] { continue }
+        let el = elements[i]
+        let cy = el.bounds.center_y()
+        let h = axd_max_i64(el.bounds.height, 24i64)
+        let band = axd_max_i64((h * 3i64) / 4i64, 28i64)
+        let self_lbl = axd_normalize_label(axd_effective_label(el))
+        let best_hint = ""
+        let best_dist: i64 = 1_000_000i64
+        for j in 0u64..n {
+            if i == j { continue }
+            let sib = elements[j]
+            if axd_is_interactive(sib) { continue }
+            let slbl = axd_effective_label(sib)
+            if slbl.is_empty() || axd_normalize_label(slbl) == self_lbl { continue }
+            let dy = axd_abs_i64(sib.bounds.center_y() - cy)
+            if dy <= band && dy < best_dist {
+                best_dist = dy
+                best_hint = axd_escape_inline(slbl, 36u64)
+            }
+        }
+        if !best_hint.is_empty() {
+            hints[i] = best_hint
+        }
+    }
+    hints
+}
+
+priv fn axd_compute_sibling_context(elements: [aa_vision.UiElement], idx: u64) -> str {
+    let target = elements[idx]
+    let cy = target.bounds.center_y()
+    let h = axd_max_i64(target.bounds.height, 24i64)
+    let row_band = axd_max_i64((h * 3i64) / 4i64, 28i64)
+    let max_sib_h = axd_max_i64(target.bounds.height, 1i64) * 3i64
+
+    let parts: Vec<str> = []
+    for j in 0u64..elements.len {
+        if j == idx { continue }
+        let sib = elements[j]
+        if axd_abs_i64(sib.bounds.center_y() - cy) > row_band { continue }
+        if sib.bounds.height > max_sib_h { continue }
+        let lbl = axd_normalize_label(axd_effective_label(sib))
+        let rid = ascii_lower(axd_short_resource_id(sib.resource_id))
+        if lbl.is_empty() && rid.is_empty() { continue }
+        let role = axd_canonical_role(sib.role)
+        parts.push("${role}:${rid}:${lbl}")
+    }
+    if parts.is_empty() {
+        return ""
+    }
+    parts.sort_by({ (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) })
+    std.text.join(parts, ";")
+}
+
+priv fn axd_read_token(bs: [u8], start: u64) -> (str, u64) {
+    let n = bs.len
+    let i = start
+    let out = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let in_slash = false
+
+    while i < n {
+        let b = bs[i]
+        if quote != 0u8 {
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(bs[i + 1u64])
+                i += 2u64
+            } else if b == quote {
+                quote = 0u8
+                i += 1u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+            continue
+        }
+        if in_slash {
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(b)
+                out.push_byte(bs[i + 1u64])
+                i += 2u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+                if b == '/' {
+                    // consume optional trailing regex flags like `i`
+                    while i < n && is_ascii_alpha(bs[i]) {
+                        out.push_byte(bs[i])
+                        i += 1u64
+                    }
+                    in_slash = false
+                }
+            }
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            i += 1u64
+        } else if b == '/' && out.is_empty() {
+            in_slash = true
+            out.push_byte(b)
+            i += 1u64
+        } else if is_ascii_ws(b) {
+            break
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    (out.into_str_lossy(), i)
+}
+
+priv fn axd_split_kv(tok: str) -> Option<(str, str)> {
+    let bs: [u8] = tok
+    if bs.len < 2u64 || !is_ascii_alpha(bs[0]) { return .None }
+    let i: u64 = 1u64
+    while i < bs.len && (is_ascii_alnum(bs[i]) || bs[i] == '_' || bs[i] == '-') {
+        i += 1u64
+    }
+    if i < bs.len && (bs[i] == ':' || bs[i] == '=') {
+        let k = ascii_lower(slice_str(bs, 0u64, i))
+        let v = slice_str(bs, i + 1u64, bs.len)
+        return .Some((k, v))
+    }
+    .None
+}
+
+priv fn axd_parse_bool(raw: str) -> bool fails { CoreError } {
+    let low = ascii_lower(raw.trim())
+    if low == "true" || low == "1" || low == "yes" { return true }
+    if low == "false" || low == "0" || low == "no" { return false }
+    fail CoreError.coded("INVALID_AX_DSL_FILTER", "Expected boolean in AX-DSL filter, got '${raw}'")
+}
+
+priv fn axd_parse_regex_literal(tok: str) -> Option<str> fails { CoreError } {
+    let t = tok.trim()
+    let bs: [u8] = t
+    if bs.len < 2u64 || bs[0] != '/' { return .None }
+    // Find last '/'
+    let end_slash: u64 = 0u64
+    let i = bs.len
+    while i > 1u64 {
+        i -= 1u64
+        if bs[i] == '/' {
+            end_slash = i
+            break
+        }
+    }
+    if end_slash == 0u64 {
+        fail CoreError.coded("INVALID_AX_DSL_FILTER", "Unterminated regex literal '${tok}'")
+    }
+    let pat = slice_str(bs, 1u64, end_slash)
+    let flags = ascii_lower(slice_str(bs, end_slash + 1u64, bs.len))
+    let compiled_pat = if flags.contains("i") || flags.is_empty() {
+        "(?i)${pat}"
+    } else {
+        pat.clone()
+    }
+    let opts = regex.CompileOptions {}
+    try {
+        let _ = regex.Matcher.compile(compiled_pat, opts)?
+    } catch {
+        _ => fail CoreError.coded("INVALID_AX_DSL_FILTER", "Invalid regex /${pat}/ in AX-DSL filter"),
+    }
+    .Some(compiled_pat)
+}
+
+priv fn axd_regex_matches(compiled_pat: str, cand: str) -> bool {
+    if cand.is_empty() { return false }
+    let opts = regex.CompileOptions {}
+    try {
+        let m = regex.Matcher.compile(compiled_pat, opts)?
+        m.find_bytes_at(cand, 0u64).is_some()
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn axd_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn axd_encode_diff_entries_json(entries: [AxDiffEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(entries.len * 160u64 + 4u64)
+    out.push_byte('[')
+    for i in 0u64..entries.len {
+        let e = entries[i]
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        json_push_kv_str(mut out, false, "kind", e.kind.as_str())
+        json_push_kv_str(mut out, true, "ref_id", e.ref_id)
+        json_push_kv_str(mut out, true, "role", e.role)
+        json_push_kv_str(mut out, true, "label", e.label)
+        if !e.before_label.is_empty() {
+            json_push_kv_str(mut out, true, "before_label", e.before_label)
+        }
+        if !e.after_label.is_empty() {
+            json_push_kv_str(mut out, true, "after_label", e.after_label)
+        }
+        json_push_kv_bool(mut out, true, "bounds_changed", e.bounds_changed)
+        json_push_kv_bool(mut out, true, "text_changed", e.text_changed)
+        json_push_kv_bool(mut out, true, "checked_changed", e.checked_changed)
+        json_push_kv_bool(mut out, true, "enabled_changed", e.enabled_changed)
+        json_push_kv_bool(mut out, true, "focused_changed", e.focused_changed)
+        json_push_kv_str(mut out, true, "detail", e.detail)
+        json_push_kv_str(mut out, true, "line", e.line)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn axd_parse_ref_num(ref_id: str) -> Option<u64> {
+    let t = ascii_lower(ref_id.trim())
+    let bs: [u8] = t
+    let start: u64 = 0u64
+    if start < bs.len && bs[start] == '@' { start += 1u64 }
+    if start < bs.len && bs[start] == 'e' { start += 1u64 }
+    if start >= bs.len { return .None }
+    parse_u64_opt(slice_str(bs, start, bs.len))
+}
+
+priv fn axd_dominant_package(elements: [aa_vision.UiElement]) -> str {
+    for el in elements {
+        let p = el.package_name.trim()
+        if !p.is_empty() && ascii_lower(p) != "com.android.systemui" {
+            return p
+        }
+    }
+    for el in elements {
+        let p = el.package_name.trim()
+        if !p.is_empty() { return p }
+    }
+    ""
+}
+
+priv fn axd_clone_ui_with_ref(el: aa_vision.UiElement, new_ref: str) -> aa_vision.UiElement {
+    aa_vision.UiElement {
+        ref_id: new_ref.clone(),
+        label: el.label.clone(),
+        role: el.role.clone(),
+        bounds: el.bounds,
+        source: el.source.clone(),
+        confidence: el.confidence,
+        clickable: el.clickable,
+        enabled: el.enabled,
+        focused: el.focused,
+        checked: el.checked,
+        password: el.password,
+        package_name: el.package_name.clone(),
+        resource_id: el.resource_id.clone(),
+        text: el.text.clone(),
+        content_desc: el.content_desc.clone(),
+    }
+}
+
+priv fn axd_add_retired_unique(retired: [str], ref_id: str) -> Vec<str> {
+    let t = ref_id.trim()
+    let out: Vec<str> = Vec.with_capacity(retired.len + 1u64)
+    let low = ascii_lower(t)
+    let exists = false
+    for r in retired {
+        if !t.is_empty() && ascii_lower(r) == low {
+            exists = true
+        }
+        out.push(r.clone())
+    }
+    if !t.is_empty() && !exists {
+        out.push(t)
+    }
+    out
+}
+
+priv fn axd_remove_retired(retired: [str], ref_id: str) -> Vec<str> {
+    let low = ascii_lower(ref_id.trim())
+    let out: Vec<str> = Vec.with_capacity(retired.len)
+    for r in retired {
+        if ascii_lower(r) != low {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv struct AxdCandidatePair {
+    score: i64
+    curr_idx: u64
+    prev_idx: u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. Compact AX-DSL Formatter & Query Evaluator
+// ---------------------------------------------------------------------------
+
+/// Rendering and filtering options for `format_ax_dsl`.
+@derive(Eq, Show)
+pub struct AxDslOptions {
+    pub query: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub interactive_only: bool = false
+    pub include_bounds: bool = true
+    pub include_resource_id: bool = false
+    pub max_lines: u64 = 0u64
+    pub max_label_chars: u64 = AXD_DEFAULT_MAX_LABEL_CHARS
+    pub group_rows: bool = true
+}
+
+pub fn AxDslOptions.default() -> AxDslOptions {
+    AxDslOptions {}
+}
+
+pub fn AxDslOptions.compact() -> AxDslOptions {
+    AxDslOptions {
+        query: .None,
+        scope: .None,
+        interactive_only: false,
+        include_bounds: true,
+        include_resource_id: false,
+        max_lines: 0u64,
+        max_label_chars: AXD_DEFAULT_MAX_LABEL_CHARS,
+        group_rows: true,
+    }
+}
+
+/// Parsed AX-DSL query filter supporting `role:<name>`, `pkg:<name>`, `id:<name>`, `@eN`,
+/// boolean flags (`clickable`, `checked`, `enabled`, `disabled`, `focused`), `/regex/i`,
+/// and bare substring terms.
+@derive(Eq, Show)
+pub struct AxDslFilter {
+    pub raw: str = ""
+    pub ref_id: Option<str> = .None
+    pub role: Option<str> = .None
+    pub package_substr: Option<str> = .None
+    pub resource_id_substr: Option<str> = .None
+    pub regex_pattern: Option<str> = .None
+    pub text_terms: Vec<str> = []
+    pub clickable: Option<bool> = .None
+    pub enabled: Option<bool> = .None
+    pub focused: Option<bool> = .None
+    pub checked: Option<bool> = .None
+}
+
+/// Parse an AX-DSL filter string into a structured `AxDslFilter`.
+pub fn parse_ax_dsl_filter(raw: str) -> AxDslFilter fails { CoreError } {
+    let trimmed = raw.trim()
+    let f = AxDslFilter { raw: trimmed.clone() }
+    if trimmed.is_empty() {
+        return f
+    }
+
+    let bs: [u8] = trimmed
+    let n = bs.len
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && is_ascii_ws(bs[i]) { i += 1u64 }
+        if i >= n { break }
+        let (tok, next_i) = axd_read_token(bs, i)
+        i = next_i
+        let t = tok.trim()
+        if t.is_empty() { continue }
+
+        if t.starts_with("/") {
+            if axd_parse_regex_literal(t)? is .Some(pat) {
+                f.regex_pattern = .Some(pat)
+                continue
+            }
+        }
+
+        if t.starts_with("@") {
+            f.ref_id = .Some(ascii_lower(t))
+            continue
+        }
+
+        if axd_split_kv(t) is .Some((k, v)) {
+            if k == "role" {
+                f.role = .Some(axd_canonical_role(v))
+            } else if k == "ref" || k == "ref_id" {
+                f.ref_id = .Some(ascii_lower(v.trim()))
+            } else if k == "id" || k == "rid" || k == "resource_id" {
+                f.resource_id_substr = .Some(ascii_lower(v.trim()))
+            } else if k == "pkg" || k == "package" {
+                f.package_substr = .Some(ascii_lower(v.trim()))
+            } else if k == "clickable" {
+                f.clickable = .Some(axd_parse_bool(v)?)
+            } else if k == "enabled" {
+                f.enabled = .Some(axd_parse_bool(v)?)
+            } else if k == "focused" {
+                f.focused = .Some(axd_parse_bool(v)?)
+            } else if k == "checked" {
+                f.checked = .Some(axd_parse_bool(v)?)
+            } else if k == "text" || k == "label" {
+                let lv = ascii_lower(v.trim())
+                if !lv.is_empty() { f.text_terms.push(lv) }
+            } else {
+                fail CoreError.coded("INVALID_AX_DSL_FILTER", "Unknown AX-DSL filter key '${k}'")
+            }
+            continue
+        }
+
+        let low = ascii_lower(t)
+        if low == "clickable" {
+            f.clickable = .Some(true)
+        } else if low == "checked" {
+            f.checked = .Some(true)
+        } else if low == "focused" {
+            f.focused = .Some(true)
+        } else if low == "enabled" {
+            f.enabled = .Some(true)
+        } else if low == "disabled" {
+            f.enabled = .Some(false)
+        } else {
+            f.text_terms.push(low)
+        }
+    }
+    f
+}
+
+/// Evaluate whether `el` satisfies all predicates in `f`.
+pub fn AxDslFilter.matches(f: AxDslFilter, el: aa_vision.UiElement) -> bool {
+    if f.ref_id is .Some(want_ref) {
+        if ascii_lower(el.ref_id.trim()) != want_ref { return false }
+    }
+    if f.role is .Some(want_role) {
+        if axd_canonical_role(el.role) != want_role { return false }
+    }
+    if f.package_substr is .Some(pkg_sub) {
+        if !ascii_lower(el.package_name).contains(pkg_sub) { return false }
+    }
+    if f.resource_id_substr is .Some(rid_sub) {
+        let rid_l = ascii_lower(el.resource_id)
+        let short_l = ascii_lower(axd_short_resource_id(el.resource_id))
+        if !rid_l.contains(rid_sub) && !short_l.contains(rid_sub) { return false }
+    }
+    if f.clickable is .Some(want) {
+        if el.clickable != want { return false }
+    }
+    if f.enabled is .Some(want) {
+        if el.enabled != want { return false }
+    }
+    if f.focused is .Some(want) {
+        if el.focused != want { return false }
+    }
+    if f.checked is .Some(want) {
+        if el.checked != want { return false }
+    }
+    let eff_lbl = axd_effective_label(el)
+    if f.regex_pattern is .Some(pat) {
+        let hit = axd_regex_matches(pat, eff_lbl)
+            || axd_regex_matches(pat, el.text)
+            || axd_regex_matches(pat, el.content_desc)
+            || axd_regex_matches(pat, el.resource_id)
+        if !hit { return false }
+    }
+    for term in f.text_terms {
+        let hit = ascii_lower(eff_lbl).contains(term)
+            || ascii_lower(el.text).contains(term)
+            || ascii_lower(el.content_desc).contains(term)
+            || ascii_lower(el.role).contains(term)
+            || axd_compact_role_tag(el.role).contains(term)
+            || ascii_lower(el.resource_id).contains(term)
+            || ascii_lower(el.ref_id).contains(term)
+        if !hit { return false }
+    }
+    true
+}
+
+/// Filter `elements` using an AX-DSL filter expression, preserving original `@eN` ref IDs.
+pub fn filter_elements_by_dsl(
+    elements: [aa_vision.UiElement],
+    filter_expr: str,
+) -> Vec<aa_vision.UiElement> fails { CoreError } {
+    let f = parse_ax_dsl_filter(filter_expr)?
+    let out: Vec<aa_vision.UiElement> = []
+    for el in elements {
+        if f.matches(el) {
+            out.push(el.clone())
+        }
+    }
+    out
+}
+
+/// Apply 80% head / 20% tail line budget truncation so bottom CTAs (`Checkout`, `Confirm`,
+/// tab bars) survive long feeds.
+pub fn truncate_dsl_lines_80_20(lines: [str], max_lines: u64) -> (Vec<str>, u64) {
+    if max_lines == 0u64 || lines.len <= max_lines {
+        let copy: Vec<str> = Vec.with_capacity(lines.len)
+        for l in lines { copy.push(l.clone()) }
+        return (copy, 0u64)
+    }
+    if max_lines <= 3u64 {
+        let out: Vec<str> = Vec.with_capacity(max_lines)
+        for i in 0u64..max_lines {
+            out.push(lines[i].clone())
+        }
+        return (out, lines.len - max_lines)
+    }
+    let budget = max_lines - 1u64
+    let raw_head = (budget * 4u64) / 5u64
+    let head = if raw_head < 1u64 { 1u64 } else { raw_head }
+    let raw_tail = if budget > head { budget - head } else { 1u64 }
+    let tail = if raw_tail < 1u64 { 1u64 } else { raw_tail }
+    let final_head = if budget > tail { budget - tail } else { 1u64 }
+    let kept = final_head + tail
+    let cut = if lines.len > kept { lines.len - kept } else { 0u64 }
+
+    let out: Vec<str> = Vec.with_capacity(max_lines)
+    for i in 0u64..final_head {
+        out.push(lines[i].clone())
+    }
+    out.push("... ${cut} lines cut (pass query= or scope= to expand) ...")
+    let tail_start = lines.len - tail
+    for i in tail_start..lines.len {
+        out.push(lines[i].clone())
+    }
+    (out, cut)
+}
+
+/// Format UI elements into a compact, token-efficient AX-DSL string:
+/// `@e1 [btn] "Wi-Fi" (10,20,100x40) clickable checked`
+pub fn format_ax_dsl(elements: [aa_vision.UiElement], opts: AxDslOptions) -> str {
+    if elements.len == 0u64 { return "" }
+
+    let scope_norm = ""
+    if opts.scope is .Some(sc) {
+        scope_norm = ascii_lower(sc.trim())
+    }
+    let filter_opt: Option<AxDslFilter> = .None
+    if opts.query is .Some(q) {
+        let qt = q.trim()
+        if !qt.is_empty() {
+            let parsed = try {
+                Result.Ok<AxDslFilter, CoreError>(parse_ax_dsl_filter(qt)?)
+            } catch {
+                e => Result.Err<AxDslFilter, CoreError>(move e),
+            }
+            match parsed {
+                .Ok(fl) => { filter_opt = .Some(fl) }
+                .Err(_) => {
+                    let fb = AxDslFilter { raw: qt.clone(), text_terms: [ascii_lower(qt)] }
+                    filter_opt = .Some(fb)
+                }
+            }
+        }
+    }
+
+    let row_hints = if opts.group_rows {
+        axd_compute_row_hints(elements)
+    } else {
+        let empty: Vec<str> = Vec.with_capacity(elements.len)
+        for _ in 0u64..elements.len { empty.push("") }
+        empty
+    }
+
+    let rendered: Vec<str> = []
+    let focused_ref = ""
+
+    for i in 0u64..elements.len {
+        let el = elements[i]
+        if !scope_norm.is_empty() && ascii_lower(el.ref_id.trim()) != scope_norm {
+            continue
+        }
+        if opts.interactive_only && !axd_is_interactive(el) {
+            continue
+        }
+        if filter_opt is .Some(fl) {
+            if !fl.matches(el) { continue }
+        }
+        if el.focused && focused_ref.is_empty() && !el.ref_id.trim().is_empty() {
+            focused_ref = el.ref_id.trim()
+        }
+
+        let line = std.bytes.Bytes.with_capacity(96u64)
+        let ref_t = el.ref_id.trim()
+        if !ref_t.is_empty() {
+            line.push_str(ref_t)
+            line.push_byte(' ')
+        }
+        line.push_byte('[')
+        line.push_str(axd_compact_role_tag(el.role))
+        line.push_byte(']')
+
+        let lbl = axd_escape_inline(aa_vision.effective_label(el), opts.max_label_chars)
+        if !lbl.is_empty() {
+            line.push_str(" \"")
+            line.push_str(lbl)
+            line.push_byte('"')
+        }
+
+        if !row_hints[i].is_empty() {
+            line.push_str(" in:\"")
+            line.push_str(row_hints[i])
+            line.push_byte('"')
+        }
+
+        if opts.include_bounds && (el.bounds.width > 0i64 || el.bounds.height > 0i64) {
+            line.push_byte(' ')
+            line.push_str(axd_format_bounds(el.bounds))
+        }
+
+        if opts.include_resource_id {
+            let short_rid = axd_short_resource_id(el.resource_id)
+            if !short_rid.is_empty() {
+                line.push_str(" id=")
+                line.push_str(short_rid)
+            }
+        }
+
+        if el.clickable { line.push_str(" clickable") }
+        if el.checked { line.push_str(" checked") }
+        if el.focused { line.push_str(" focused") }
+        if !el.enabled { line.push_str(" disabled") }
+        if el.password { line.push_str(" password") }
+
+        rendered.push(line.into_str_lossy())
+    }
+
+    let (body_raw, _) = truncate_dsl_lines_80_20(rendered.view_of(), opts.max_lines)
+    let body = body_raw
+    if !focused_ref.is_empty() {
+        body.push("Focused: ${focused_ref}")
+    }
+    std.text.join(body, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// 2. Structural AX Diff (`AxDiffEntry`, `AxDiffSummary`, `diff_ax_trees`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AxDiffKind {
+    Added
+    Removed
+    Changed
+}
+
+pub fn AxDiffKind.as_str(k: AxDiffKind) -> str {
+    match k {
+        .Added => "added",
+        .Removed => "removed",
+        .Changed => "changed",
+    }
+}
+
+/// One structural delta entry in `AxDiffSummary`.
+@derive(Eq, Show)
+pub struct AxDiffEntry {
+    pub kind: AxDiffKind
+    pub ref_id: str = ""
+    pub role: str = ""
+    pub label: str = ""
+    pub before_label: str = ""
+    pub after_label: str = ""
+    pub bounds_changed: bool = false
+    pub text_changed: bool = false
+    pub checked_changed: bool = false
+    pub enabled_changed: bool = false
+    pub focused_changed: bool = false
+    pub detail: str = ""
+    pub line: str = ""
+}
+
+/// Complete structural diff between two UI element snapshots.
+@derive(Eq, Show)
+pub struct AxDiffSummary {
+    pub added: Vec<AxDiffEntry> = []
+    pub removed: Vec<AxDiffEntry> = []
+    pub changed: Vec<AxDiffEntry> = []
+    pub unchanged_count: u64 = 0u64
+    pub screen_changed: bool = false
+    pub diff_text: str = ""
+}
+
+priv fn axd_format_element_brief(el: aa_vision.UiElement) -> str {
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    let r = el.ref_id.trim()
+    if !r.is_empty() {
+        out.push_str(r)
+        out.push_byte(' ')
+    }
+    out.push_byte('[')
+    out.push_str(axd_compact_role_tag(el.role))
+    out.push_byte(']')
+    let lbl = axd_effective_label(el)
+    if !lbl.is_empty() {
+        out.push_str(" \"")
+        out.push_str(lbl)
+        out.push_byte('"')
+    }
+    if el.bounds.width > 0i64 || el.bounds.height > 0i64 {
+        out.push_byte(' ')
+        out.push_str(axd_format_bounds(el.bounds))
+    }
+    out.into_str_lossy()
+}
+
+/// Compute a structural diff between `before` and `after` UI element trees,
+/// filtering volatile `com.android.systemui` status-bar clock/battery/signal elements.
+pub fn diff_ax_trees(
+    before: [aa_vision.UiElement],
+    after: [aa_vision.UiElement],
+) -> AxDiffSummary {
+    let b_els: Vec<aa_vision.UiElement> = []
+    for el in before {
+        if !axd_is_volatile_systemui(el) {
+            b_els.push(el.clone())
+        }
+    }
+    let a_els: Vec<aa_vision.UiElement> = []
+    for el in after {
+        if !axd_is_volatile_systemui(el) {
+            a_els.push(el.clone())
+        }
+    }
+
+    let bn = b_els.len()
+    let an = a_els.len()
+    let used_b: Vec<bool> = Vec.filled(bn, false)
+    let match_a: Vec<i64> = Vec.filled(an, -1i64)
+
+    // Pass 1: exact ref_id match
+    for ai in 0u64..an {
+        let aref = ascii_lower(a_els[ai].ref_id.trim())
+        if aref.is_empty() { continue }
+        for bi in 0u64..bn {
+            if used_b[bi] { continue }
+            if ascii_lower(b_els[bi].ref_id.trim()) == aref {
+                match_a[ai] = bi.to_i64()
+                used_b[bi] = true
+                break
+            }
+        }
+    }
+
+    // Pass 2: exact (package_name, resource_id, canonical_role) match when resource_id is non-empty
+    for ai in 0u64..an {
+        if match_a[ai] >= 0i64 { continue }
+        let arid = ascii_lower(a_els[ai].resource_id.trim())
+        if arid.is_empty() { continue }
+        let arole = axd_canonical_role(a_els[ai].role)
+        let apkg = ascii_lower(a_els[ai].package_name.trim())
+        for bi in 0u64..bn {
+            if used_b[bi] { continue }
+            if ascii_lower(b_els[bi].resource_id.trim()) == arid
+                && axd_canonical_role(b_els[bi].role) == arole
+                && ascii_lower(b_els[bi].package_name.trim()) == apkg
+            {
+                match_a[ai] = bi.to_i64()
+                used_b[bi] = true
+                break
+            }
+        }
+    }
+
+    // Pass 3: exact (package_name, canonical_role, normalized_label) match
+    for ai in 0u64..an {
+        if match_a[ai] >= 0i64 { continue }
+        let albl = axd_normalize_label(axd_effective_label(a_els[ai]))
+        if albl.is_empty() { continue }
+        let arole = axd_canonical_role(a_els[ai].role)
+        let apkg = ascii_lower(a_els[ai].package_name.trim())
+        for bi in 0u64..bn {
+            if used_b[bi] { continue }
+            if axd_canonical_role(b_els[bi].role) == arole
+                && ascii_lower(b_els[bi].package_name.trim()) == apkg
+                && axd_normalize_label(axd_effective_label(b_els[bi])) == albl
+            {
+                match_a[ai] = bi.to_i64()
+                used_b[bi] = true
+                break
+            }
+        }
+    }
+
+    let added: Vec<AxDiffEntry> = []
+    let removed: Vec<AxDiffEntry> = []
+    let changed: Vec<AxDiffEntry> = []
+    let unchanged_count: u64 = 0u64
+    let diff_lines: Vec<str> = []
+
+    for ai in 0u64..an {
+        let a = a_els[ai]
+        let mbi = match_a[ai]
+        if mbi < 0i64 {
+            let lbl = axd_effective_label(a)
+            let line = "+ ${axd_format_element_brief(a)}"
+            diff_lines.push(line.clone())
+            added.push(AxDiffEntry {
+                kind: .Added,
+                ref_id: a.ref_id.clone(),
+                role: axd_canonical_role(a.role),
+                label: lbl.clone(),
+                after_label: lbl,
+                detail: "added",
+                line,
+            })
+            continue
+        }
+
+        let b = b_els[mbi.to_u64()]
+        let b_lbl = axd_effective_label(b)
+        let a_lbl = axd_effective_label(a)
+        let text_changed = b_lbl != a_lbl || b.text.trim() != a.text.trim()
+        let bounds_changed = b.bounds.x != a.bounds.x
+            || b.bounds.y != a.bounds.y
+            || b.bounds.width != a.bounds.width
+            || b.bounds.height != a.bounds.height
+        let checked_changed = b.checked != a.checked
+        let enabled_changed = b.enabled != a.enabled
+        let focused_changed = b.focused != a.focused
+
+        if !text_changed && !bounds_changed && !checked_changed && !enabled_changed && !focused_changed {
+            unchanged_count += 1u64
+            continue
+        }
+
+        let deltas: Vec<str> = []
+        if text_changed {
+            deltas.push("text: \"${b_lbl}\" -> \"${a_lbl}\"")
+        }
+        if checked_changed {
+            deltas.push("checked: ${axd_bool_str(b.checked)} -> ${axd_bool_str(a.checked)}")
+        }
+        if enabled_changed {
+            deltas.push("enabled: ${axd_bool_str(b.enabled)} -> ${axd_bool_str(a.enabled)}")
+        }
+        if focused_changed {
+            deltas.push("focused: ${axd_bool_str(b.focused)} -> ${axd_bool_str(a.focused)}")
+        }
+        if bounds_changed {
+            deltas.push("bounds: ${axd_format_bounds(b.bounds)} -> ${axd_format_bounds(a.bounds)}")
+        }
+        let detail = std.text.join(deltas, ", ")
+        let ref_part = if a.ref_id.trim().is_empty() { "" } else { "${a.ref_id.trim()} " }
+        let line = "~ ${ref_part}[${axd_compact_role_tag(a.role)}] \"${a_lbl}\" [${detail}]"
+        diff_lines.push(line.clone())
+        changed.push(AxDiffEntry {
+            kind: .Changed,
+            ref_id: a.ref_id.clone(),
+            role: axd_canonical_role(a.role),
+            label: a_lbl.clone(),
+            before_label: b_lbl,
+            after_label: a_lbl,
+            bounds_changed,
+            text_changed,
+            checked_changed,
+            enabled_changed,
+            focused_changed,
+            detail,
+            line,
+        })
+    }
+
+    for bi in 0u64..bn {
+        if used_b[bi] { continue }
+        let b = b_els[bi]
+        let lbl = axd_effective_label(b)
+        let line = "- ${axd_format_element_brief(b)}"
+        diff_lines.push(line.clone())
+        removed.push(AxDiffEntry {
+            kind: .Removed,
+            ref_id: b.ref_id.clone(),
+            role: axd_canonical_role(b.role),
+            label: lbl.clone(),
+            before_label: lbl,
+            detail: "removed",
+            line,
+        })
+    }
+
+    let screen_changed = !added.is_empty() || !removed.is_empty() || !changed.is_empty()
+    let diff_text = if !screen_changed {
+        "(unchanged; ${unchanged_count} elements)"
+    } else {
+        let header = "# diff (+${added.len()} -${removed.len()} ~${changed.len()}, unchanged=${unchanged_count})"
+        let all: Vec<str> = Vec.with_capacity(diff_lines.len() + 1u64)
+        all.push(header)
+        for dl in diff_lines { all.push(dl.clone()) }
+        std.text.join(all, "\n")
+    }
+
+    AxDiffSummary {
+        added: move added,
+        removed: move removed,
+        changed: move changed,
+        unchanged_count,
+        screen_changed,
+        diff_text,
+    }
+}
+
+/// Serialize `AxDiffSummary` as compact single-line JSON (zero embedded newlines).
+pub fn AxDiffSummary.to_json_str(s: AxDiffSummary) -> str {
+    let added_json = axd_encode_diff_entries_json(s.added.view_of())
+    let removed_json = axd_encode_diff_entries_json(s.removed.view_of())
+    let changed_json = axd_encode_diff_entries_json(s.changed.view_of())
+
+    let cap = added_json.len() + removed_json.len() + changed_json.len() + s.diff_text.len() + 192u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte('{')
+    json_push_kv_bool(mut out, false, "screen_changed", s.screen_changed)
+    json_push_kv_u64(mut out, true, "unchanged_count", s.unchanged_count)
+    json_push_kv_u64(mut out, true, "added_count", s.added.len())
+    json_push_kv_u64(mut out, true, "removed_count", s.removed.len())
+    json_push_kv_u64(mut out, true, "changed_count", s.changed.len())
+    json_push_kv_raw(mut out, true, "added", added_json)
+    json_push_kv_raw(mut out, true, "removed", removed_json)
+    json_push_kv_raw(mut out, true, "changed", changed_json)
+    json_push_kv_str(mut out, true, "diff_text", s.diff_text)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Ref Stabilizer (`StableRefEntry`, `RefStabilizer`)
+// ---------------------------------------------------------------------------
+
+/// Compute a deterministic element fingerprint over
+/// `(package, resource_id, role, normalized_label, approx_grid_cell)`.
+pub fn element_fingerprint(el: aa_vision.UiElement, grid_cell_px: i64) -> str {
+    let cell = if grid_cell_px <= 0i64 { AXD_DEFAULT_GRID_CELL_PX } else { grid_cell_px }
+    let pkg = ascii_lower(el.package_name.trim())
+    let rid = ascii_lower(axd_short_resource_id(el.resource_id))
+    let role = axd_canonical_role(el.role)
+    let lbl = axd_normalize_label(axd_effective_label(el))
+    let gx = el.bounds.center_x() / cell
+    let gy = el.bounds.center_y() / cell
+    "${pkg}|${rid}|${role}|${lbl}|${gx},${gy}"
+}
+
+/// Active stable-reference metadata tracked per `@eN` across `observe` generations.
+@derive(Eq, Show)
+pub struct StableRefEntry {
+    pub ref_id: str = ""
+    pub fingerprint: str = ""
+    pub package_name: str = ""
+    pub resource_id: str = ""
+    pub role: str = ""
+    pub label: str = ""
+    pub grid_x: i64 = 0i64
+    pub grid_y: i64 = 0i64
+    pub bounds: aa_vision.BBox = aa_vision.BBox { x: 0, y: 0, width: 0, height: 0 }
+    pub sibling_context: str = ""
+    pub last_seen_gen: u64 = 0u64
+}
+
+/// Stateful multi-pass `@eN` reference stabilizer.
+/// Fingerprints elements by `(package, resource_id, role, label, approximate_grid_cell)` and
+/// applies spatial + row-anchor fallback matching so identical UI controls preserve stable `@eN`
+/// refs across consecutive `observe` generations without recycling retired refs on the same screen.
+@derive(Eq, Show)
+pub struct RefStabilizer {
+    pub next_id: u64 = 1u64
+    pub generation: u64 = 0u64
+    pub grid_cell_px: i64 = AXD_DEFAULT_GRID_CELL_PX
+    pub last_package: str = ""
+    pub entries: Vec<StableRefEntry> = []
+    pub retired_refs: Vec<str> = []
+}
+
+pub fn RefStabilizer.new() -> RefStabilizer {
+    RefStabilizer {}
+}
+
+pub fn RefStabilizer.with_grid_cell(grid_cell_px: i64) -> RefStabilizer {
+    let cell = if grid_cell_px <= 0i64 { AXD_DEFAULT_GRID_CELL_PX } else { grid_cell_px }
+    RefStabilizer { grid_cell_px: cell }
+}
+
+pub fn RefStabilizer.reset(mut s: RefStabilizer) {
+    let retired = s.retired_refs.clone()
+    for i in 0u64..s.entries.len() {
+        retired = axd_add_retired_unique(retired.view_of(), s.entries[i].ref_id)
+    }
+    s.retired_refs = move retired
+    s.next_id = 1u64
+    s.entries = []
+}
+
+/// Classify a missing `@eN` ref as `"ref_retired"` (previously issued on this session)
+/// or `"ref_unknown"`.
+pub fn RefStabilizer.classify_missing(s: RefStabilizer, ref_id: str) -> str {
+    let low = ascii_lower(ref_id.trim())
+    for r in s.retired_refs {
+        if ascii_lower(r) == low {
+            return "ref_retired"
+        }
+    }
+    "ref_unknown"
+}
+
+/// Stabilize `@eN` refs for `elements` across consecutive `observe` generations.
+pub fn RefStabilizer.stabilize(
+    mut s: RefStabilizer,
+    elements: [aa_vision.UiElement],
+) -> Vec<aa_vision.UiElement> {
+    let n = elements.len
+    s.generation += 1u64
+    let cur_gen = s.generation
+    let cell = if s.grid_cell_px <= 0i64 { AXD_DEFAULT_GRID_CELL_PX } else { s.grid_cell_px }
+
+    if n == 0u64 {
+        let retired = s.retired_refs.clone()
+        for i in 0u64..s.entries.len() {
+            retired = axd_add_retired_unique(retired.view_of(), s.entries[i].ref_id)
+        }
+        s.retired_refs = move retired
+        s.entries = []
+        return []
+    }
+
+    let dom_pkg = axd_dominant_package(elements)
+    let fg_switched = !s.last_package.is_empty()
+        && !dom_pkg.is_empty()
+        && ascii_lower(s.last_package) != ascii_lower(dom_pkg)
+
+    // Precompute current fingerprints and same-row sibling contexts.
+    let curr_fps: Vec<str> = Vec.with_capacity(n)
+    let curr_sibs: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        curr_fps.push(element_fingerprint(elements[i], cell))
+        curr_sibs.push(axd_compute_sibling_context(elements, i))
+    }
+
+    if fg_switched || s.entries.is_empty() {
+        let retired = s.retired_refs.clone()
+        for i in 0u64..s.entries.len() {
+            retired = axd_add_retired_unique(retired.view_of(), s.entries[i].ref_id)
+        }
+        s.next_id = 1u64
+        let out_els: Vec<aa_vision.UiElement> = Vec.with_capacity(n)
+        let next_entries: Vec<StableRefEntry> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let assigned = "@e${s.next_id}"
+            s.next_id += 1u64
+            retired = axd_remove_retired(retired.view_of(), assigned)
+            let el = elements[i]
+            out_els.push(axd_clone_ui_with_ref(el, assigned))
+            next_entries.push(StableRefEntry {
+                ref_id: assigned,
+                fingerprint: curr_fps[i].clone(),
+                package_name: ascii_lower(el.package_name.trim()),
+                resource_id: ascii_lower(axd_short_resource_id(el.resource_id)),
+                role: axd_canonical_role(el.role),
+                label: axd_normalize_label(axd_effective_label(el)),
+                grid_x: el.bounds.center_x() / cell,
+                grid_y: el.bounds.center_y() / cell,
+                bounds: el.bounds,
+                sibling_context: curr_sibs[i].clone(),
+                last_seen_gen: cur_gen,
+            })
+        }
+        s.retired_refs = move retired
+        s.entries = move next_entries
+        if !dom_pkg.is_empty() { s.last_package = dom_pkg }
+        return out_els
+    }
+
+    let pn = s.entries.len()
+    let used_prev: Vec<bool> = Vec.filled(pn, false)
+    let matched: Vec<i64> = Vec.filled(n, -1i64)
+
+    // Pass 0: Exact fingerprint match `(package, resource_id, role, label, grid_x, grid_y)`.
+    for ci in 0u64..n {
+        for pi in 0u64..pn {
+            if used_prev[pi] { continue }
+            if s.entries[pi].fingerprint == curr_fps[ci] {
+                matched[ci] = pi.to_i64()
+                used_prev[pi] = true
+                break
+            }
+        }
+    }
+
+    // Pass 1: Exact `(package, resource_id, role)` + nearest centroid (`<= 160px`).
+    let pass1: Vec<AxdCandidatePair> = []
+    for ci in 0u64..n {
+        if matched[ci] >= 0i64 { continue }
+        let crid = ascii_lower(axd_short_resource_id(elements[ci].resource_id))
+        if crid.is_empty() { continue }
+        let crole = axd_canonical_role(elements[ci].role)
+        let cpkg = ascii_lower(elements[ci].package_name.trim())
+        let cx = elements[ci].bounds.center_x()
+        let cy = elements[ci].bounds.center_y()
+        for pi in 0u64..pn {
+            if used_prev[pi] { continue }
+            let pe = s.entries[pi]
+            if pe.resource_id != crid || pe.role != crole || pe.package_name != cpkg { continue }
+            let dx = cx - pe.bounds.center_x()
+            let dy = cy - pe.bounds.center_y()
+            let d2 = dx * dx + dy * dy
+            if d2 <= 25_600i64 {
+                pass1.push(AxdCandidatePair { score: d2, curr_idx: ci, prev_idx: pi })
+            }
+        }
+    }
+    pass1.sort_by({ (a: AxdCandidatePair, b: AxdCandidatePair) -> std.Ordering =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.curr_idx < b.curr_idx { .Less }
+        else if a.curr_idx > b.curr_idx { .Greater }
+        else if a.prev_idx < b.prev_idx { .Less }
+        else if a.prev_idx > b.prev_idx { .Greater }
+        else { .Equal }
+    })
+    for p in pass1 {
+        if matched[p.curr_idx] < 0i64 && !used_prev[p.prev_idx] {
+            matched[p.curr_idx] = p.prev_idx.to_i64()
+            used_prev[p.prev_idx] = true
+        }
+    }
+
+    // Pass 2: Row-anchor scroll survival `(role, package, sibling_context, label|rid)` with small |dx|.
+    let pass2: Vec<AxdCandidatePair> = []
+    for ci in 0u64..n {
+        if matched[ci] >= 0i64 { continue }
+        if curr_sibs[ci].is_empty() { continue }
+        let clbl = axd_normalize_label(axd_effective_label(elements[ci]))
+        let crid = ascii_lower(axd_short_resource_id(elements[ci].resource_id))
+        if clbl.is_empty() && crid.is_empty() { continue }
+        let crole = axd_canonical_role(elements[ci].role)
+        let cpkg = ascii_lower(elements[ci].package_name.trim())
+        let cx = elements[ci].bounds.center_x()
+        let cy = elements[ci].bounds.center_y()
+        for pi in 0u64..pn {
+            if used_prev[pi] { continue }
+            let pe = s.entries[pi]
+            if pe.role != crole || pe.package_name != cpkg || pe.sibling_context != curr_sibs[ci] {
+                continue
+            }
+            let id_or_lbl_ok = if !clbl.is_empty() && !pe.label.is_empty() {
+                clbl == pe.label
+            } else {
+                !crid.is_empty() && crid == pe.resource_id
+            }
+            if !id_or_lbl_ok { continue }
+            let dx = axd_abs_i64(cx - pe.bounds.center_x())
+            let dy = axd_abs_i64(cy - pe.bounds.center_y())
+            if dx <= 96i64 {
+                pass2.push(AxdCandidatePair { score: dx * 4i64 + dy, curr_idx: ci, prev_idx: pi })
+            }
+        }
+    }
+    pass2.sort_by({ (a: AxdCandidatePair, b: AxdCandidatePair) -> std.Ordering =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.curr_idx < b.curr_idx { .Less }
+        else if a.curr_idx > b.curr_idx { .Greater }
+        else { .Equal }
+    })
+    for p in pass2 {
+        if matched[p.curr_idx] < 0i64 && !used_prev[p.prev_idx] {
+            matched[p.curr_idx] = p.prev_idx.to_i64()
+            used_prev[p.prev_idx] = true
+        }
+    }
+
+    // Pass 3: Exact `(role, normalized_label)` + spatial proximity (`IoU >= 0.25` or dist <= 120px).
+    let pass3: Vec<AxdCandidatePair> = []
+    for ci in 0u64..n {
+        if matched[ci] >= 0i64 { continue }
+        let clbl = axd_normalize_label(axd_effective_label(elements[ci]))
+        if clbl.is_empty() { continue }
+        let crole = axd_canonical_role(elements[ci].role)
+        let cx = elements[ci].bounds.center_x()
+        let cy = elements[ci].bounds.center_y()
+        for pi in 0u64..pn {
+            if used_prev[pi] { continue }
+            let pe = s.entries[pi]
+            if pe.role != crole || pe.label != clbl { continue }
+            let ov = aa_vision.iou(elements[ci].bounds, pe.bounds)
+            let dx = cx - pe.bounds.center_x()
+            let dy = cy - pe.bounds.center_y()
+            let d2 = dx * dx + dy * dy
+            if ov >= 0.25 || d2 <= 14_400i64 {
+                pass3.push(AxdCandidatePair { score: d2, curr_idx: ci, prev_idx: pi })
+            }
+        }
+    }
+    pass3.sort_by({ (a: AxdCandidatePair, b: AxdCandidatePair) -> std.Ordering =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.curr_idx < b.curr_idx { .Less }
+        else if a.curr_idx > b.curr_idx { .Greater }
+        else { .Equal }
+    })
+    for p in pass3 {
+        if matched[p.curr_idx] < 0i64 && !used_prev[p.prev_idx] {
+            matched[p.curr_idx] = p.prev_idx.to_i64()
+            used_prev[p.prev_idx] = true
+        }
+    }
+
+    // Pass 4: Same `role` + strong geometric overlap (`IoU >= 0.60`, survives in-place text edits).
+    let pass4: Vec<AxdCandidatePair> = []
+    for ci in 0u64..n {
+        if matched[ci] >= 0i64 { continue }
+        let crole = axd_canonical_role(elements[ci].role)
+        for pi in 0u64..pn {
+            if used_prev[pi] { continue }
+            let pe = s.entries[pi]
+            if pe.role != crole { continue }
+            let ov = aa_vision.iou(elements[ci].bounds, pe.bounds)
+            if ov >= 0.60 {
+                let score_inv = 0i64 - (ov * 10000.0).round().to_i64()
+                pass4.push(AxdCandidatePair { score: score_inv, curr_idx: ci, prev_idx: pi })
+            }
+        }
+    }
+    pass4.sort_by({ (a: AxdCandidatePair, b: AxdCandidatePair) -> std.Ordering =>
+        if a.score < b.score { .Less }
+        else if a.score > b.score { .Greater }
+        else if a.curr_idx < b.curr_idx { .Less }
+        else if a.curr_idx > b.curr_idx { .Greater }
+        else { .Equal }
+    })
+    for p in pass4 {
+        if matched[p.curr_idx] < 0i64 && !used_prev[p.prev_idx] {
+            matched[p.curr_idx] = p.prev_idx.to_i64()
+            used_prev[p.prev_idx] = true
+        }
+    }
+
+    // Wholesale screen-change detection: `< 20%` match ratio resets sequence to `@e1`.
+    let match_count: u64 = 0u64
+    for ci in 0u64..n {
+        if matched[ci] >= 0i64 { match_count += 1u64 }
+    }
+    let denom = axd_max_u64(n, pn)
+    if match_count * 5u64 < denom {
+        let retired = s.retired_refs.clone()
+        for i in 0u64..s.entries.len() {
+            retired = axd_add_retired_unique(retired.view_of(), s.entries[i].ref_id)
+        }
+        s.next_id = 1u64
+        let out_reset: Vec<aa_vision.UiElement> = Vec.with_capacity(n)
+        let reset_entries: Vec<StableRefEntry> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let assigned = "@e${s.next_id}"
+            s.next_id += 1u64
+            retired = axd_remove_retired(retired.view_of(), assigned)
+            let el = elements[i]
+            out_reset.push(axd_clone_ui_with_ref(el, assigned))
+            reset_entries.push(StableRefEntry {
+                ref_id: assigned,
+                fingerprint: curr_fps[i].clone(),
+                package_name: ascii_lower(el.package_name.trim()),
+                resource_id: ascii_lower(axd_short_resource_id(el.resource_id)),
+                role: axd_canonical_role(el.role),
+                label: axd_normalize_label(axd_effective_label(el)),
+                grid_x: el.bounds.center_x() / cell,
+                grid_y: el.bounds.center_y() / cell,
+                bounds: el.bounds,
+                sibling_context: curr_sibs[i].clone(),
+                last_seen_gen: cur_gen,
+            })
+        }
+        s.retired_refs = move retired
+        s.entries = move reset_entries
+        if !dom_pkg.is_empty() { s.last_package = dom_pkg }
+        return out_reset
+    }
+
+    // Ensure next_id stays strictly above all previously issued refs so retired IDs are never recycled.
+    for i in 0u64..s.entries.len() {
+        if axd_parse_ref_num(s.entries[i].ref_id) is .Some(num) {
+            if num >= s.next_id {
+                s.next_id = num + 1u64
+            }
+        }
+    }
+
+    let retired = s.retired_refs.clone()
+    let out_els: Vec<aa_vision.UiElement> = Vec.with_capacity(n)
+    let next_entries: Vec<StableRefEntry> = Vec.with_capacity(n)
+    for ci in 0u64..n {
+        let assigned = if matched[ci] >= 0i64 {
+            s.entries[matched[ci].to_u64()].ref_id.clone()
+        } else {
+            let fresh = "@e${s.next_id}"
+            s.next_id += 1u64
+            fresh
+        }
+        retired = axd_remove_retired(retired.view_of(), assigned)
+        let el = elements[ci]
+        out_els.push(axd_clone_ui_with_ref(el, assigned))
+        next_entries.push(StableRefEntry {
+            ref_id: assigned,
+            fingerprint: curr_fps[ci].clone(),
+            package_name: ascii_lower(el.package_name.trim()),
+            resource_id: ascii_lower(axd_short_resource_id(el.resource_id)),
+            role: axd_canonical_role(el.role),
+            label: axd_normalize_label(axd_effective_label(el)),
+            grid_x: el.bounds.center_x() / cell,
+            grid_y: el.bounds.center_y() / cell,
+            bounds: el.bounds,
+            sibling_context: curr_sibs[ci].clone(),
+            last_seen_gen: cur_gen,
+        })
+    }
+
+    for pi in 0u64..pn {
+        if !used_prev[pi] {
+            retired = axd_add_retired_unique(retired.view_of(), s.entries[pi].ref_id)
+        }
+    }
+
+    s.retired_refs = move retired
+    s.entries = move next_entries
+    if !dom_pkg.is_empty() { s.last_package = dom_pkg }
+    out_els
+}

@@ -1,0 +1,1017 @@
+/// v0.11.0 Per-serial runtime paths (respecting Unix `SUN_LEN < 100` bytes via SHA-256 prefix),
+/// RFC 2104 HMAC-SHA256 `SecurityBinding` (strictly over OpenSSL `aa_ffi.sha256` with constant-time
+/// compare, zero unsafe code, zero unaudited crypto), and persistent replay-protected HMAC Push Approvals.
+namespace aa_core;
+
+pub const UNIX_SOCKET_MAX_LEN: u64 = 99u64
+pub const DEFAULT_SECURITY_BINDING_TTL_S: u64 = 60u64
+pub const DEFAULT_PUSH_APPROVAL_TTL_S: u64 = 300u64
+
+priv const SPA_PUSH_APPROVALS_FILENAME: str = "push_approvals.json"
+priv const SPA_HMAC_BLOCK_SIZE: u64 = 64u64
+priv const SPA_BINDING_DOMAIN: str = "agent-android.security-binding.v1\0"
+priv const SPA_PUSH_DOMAIN: str = "agent-android.push-approval.v1\0"
+
+// ---------------------------------------------------------------------------
+// Internal helpers (strictly `spa_`-prefixed to avoid namespace collisions)
+// ---------------------------------------------------------------------------
+
+priv fn spa_map_ffi_err(err: aa_ffi.FfiError, ctx: str) -> CoreError {
+    CoreError.coded("CRYPTO_ERROR", "${ctx}: ${std.text.show<aa_ffi.FfiError>(err)}")
+}
+
+priv fn spa_ct_eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len {
+        diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0u8
+}
+
+/// Constant-time string equality check (UTF-8 byte comparison without early exit).
+pub fn constant_time_eq_str(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    spa_ct_eq_bytes(ab, bb)
+}
+
+/// Pure RFC 2104 HMAC-SHA256 over audited OpenSSL `aa_ffi.sha256` (no unaudited crypto or unsafe code).
+/// Returns lowercase 64-character hex digest.
+pub fn hmac_sha256_hex(
+    secret: [u8],
+    message: [u8],
+) -> str needs { aa_ffi.Native } fails { CoreError } {
+    // 1. Derive 64-byte key block K0.
+    let key_block: Vec<u8> = Vec.filled(SPA_HMAC_BLOCK_SIZE, 0u8)
+    if secret.len > SPA_HMAC_BLOCK_SIZE {
+        let hashed = try {
+            aa_ffi.sha256(secret)?
+        } catch {
+            e => fail spa_map_ffi_err(e, "HMAC-SHA256 key hash failed"),
+        }
+        let lim = if hashed.len() < SPA_HMAC_BLOCK_SIZE { hashed.len() } else { SPA_HMAC_BLOCK_SIZE }
+        for i in 0u64..lim {
+            key_block[i] = hashed[i]
+        }
+    } else {
+        for i in 0u64..secret.len {
+            key_block[i] = secret[i]
+        }
+    }
+
+    // 2. Inner hash: SHA256((K0 ^ 0x36) || message)
+    let inner_in = std.bytes.Bytes.with_capacity(SPA_HMAC_BLOCK_SIZE + message.len)
+    for i in 0u64..SPA_HMAC_BLOCK_SIZE {
+        inner_in.push_byte(key_block[i] ^ 0x36u8)
+    }
+    inner_in.push_bytes(message)
+    let inner_digest = try {
+        aa_ffi.sha256(inner_in.view_of())?
+    } catch {
+        e => fail spa_map_ffi_err(e, "HMAC-SHA256 inner hash failed"),
+    }
+
+    // 3. Outer hash: SHA256((K0 ^ 0x5c) || inner_digest)
+    let outer_in = std.bytes.Bytes.with_capacity(SPA_HMAC_BLOCK_SIZE + inner_digest.len())
+    for i in 0u64..SPA_HMAC_BLOCK_SIZE {
+        outer_in.push_byte(key_block[i] ^ 0x5Cu8)
+    }
+    outer_in.push_bytes(inner_digest.view_of())
+    let mac = try {
+        aa_ffi.sha256(outer_in.view_of())?
+    } catch {
+        e => fail spa_map_ffi_err(e, "HMAC-SHA256 outer hash failed"),
+    }
+
+    // Scrub key_block bytes before returning.
+    for i in 0u64..SPA_HMAC_BLOCK_SIZE {
+        key_block[i] = 0u8
+    }
+    aa_ffi.hex_lower(mac.view_of())
+}
+
+/// Constant-time verification of a lowercase/uppercase hex HMAC-SHA256 signature
+/// (accepts either bare `<64-hex>` or `sha256=<64-hex>`).
+pub fn verify_hmac_sha256_hex(
+    secret: [u8],
+    message: [u8],
+    signature_hex: str,
+) -> bool needs { aa_ffi.Native } fails { CoreError } {
+    let trimmed = signature_hex.trim()
+    let stripped = if trimmed.starts_with("sha256=") || trimmed.starts_with("SHA256=") {
+        let bs: [u8] = trimmed
+        slice_str(bs, 7u64, bs.len)
+    } else {
+        trimmed
+    }
+    let norm_sig = ascii_lower(stripped)
+    if norm_sig.len() != 64u64 { return false }
+    let expected = hmac_sha256_hex(secret, message)?
+    constant_time_eq_str(expected, norm_sig)
+}
+
+priv fn spa_push_len_prefixed(mut buf: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    buf.push_u64_be(bs.len)
+    buf.push_bytes(bs)
+}
+
+priv fn spa_sha256_prefix(input: str, hex_chars: u64) -> str needs { aa_ffi.Native } {
+    let bs: [u8] = input
+    let full = try {
+        aa_ffi.sha256_hex(bs)?
+    } catch {
+        _ => {
+            // Deterministic overflow-safe fallback if FFI is unavailable (never reached under normal OpenSSL).
+            let h: u64 = 0x9e3779b97f4a7c15u64
+            for b in bs {
+                let rot = ((h & 0x07FF_FFFF_FFFF_FFFFu64) << 5) | (h >> 59)
+                h = rot ^ b.to_u64() ^ 0x517cc1b727220a95u64
+            }
+            let out = std.bytes.Bytes.with_capacity(16u64)
+            let digits: [u8] = "0123456789abcdef"
+            let shift: u64 = 60u64
+            for _ in 0u64..16u64 {
+                out.push_byte(digits[((h >> shift) & 0x0Fu64)])
+                if shift >= 4u64 { shift -= 4u64 }
+            }
+            out.into_str_lossy()
+        }
+    }
+    let fbs: [u8] = full
+    let take = if hex_chars < fbs.len { hex_chars } else { fbs.len }
+    slice_str(fbs, 0u64, take)
+}
+
+priv fn spa_rand_hex(n_bytes: u64) -> str needs { aa_ffi.Native } fails { CoreError } {
+    let raw = try {
+        aa_ffi.rand_bytes(n_bytes)?
+    } catch {
+        e => fail spa_map_ffi_err(e, "CSPRNG rand_bytes failed"),
+    }
+    aa_ffi.hex_lower(raw.view_of())
+}
+
+priv fn spa_doc_str(node: std.json.DocNode, key: str, fallback: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s }
+    }
+    fallback.clone()
+}
+
+priv fn spa_doc_u64(node: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) { return n }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// 1. Per-Serial Runtime Paths & SUN_LEN-Safe Unix Socket Endpoints
+// ---------------------------------------------------------------------------
+
+/// Sanitize an Android device serial (USB serial, `emulator-5554`, or TCP `host:port`) into a
+/// collision-resistant single path component safe for `<runtime_dir>/devices/<serial>/`.
+pub fn sanitize_serial_for_path(serial: str) -> str needs { aa_ffi.Native } {
+    let trimmed = serial.trim()
+    if trimmed.is_empty() {
+        return "default"
+    }
+    let bs: [u8] = trimmed
+    let cleaned_buf = std.bytes.Bytes.with_capacity(48u64)
+    let modified = false
+    for b in bs {
+        if is_ascii_alnum(b) || b == '-' || b == '_' {
+            if cleaned_buf.len() < 48u64 {
+                cleaned_buf.push_byte(b)
+            } else {
+                modified = true
+            }
+        } else {
+            modified = true
+            if cleaned_buf.len() < 48u64 {
+                cleaned_buf.push_byte('_')
+            }
+        }
+    }
+    let cleaned = cleaned_buf.into_str_lossy()
+    let all_placeholder = true
+    let cbs: [u8] = cleaned
+    for b in cbs {
+        if b != '_' && b != '.' {
+            all_placeholder = false
+            break
+        }
+    }
+    if cleaned.is_empty() || all_placeholder {
+        cleaned = "device"
+        modified = true
+    }
+    if modified {
+        let suffix = spa_sha256_prefix(trimmed, 12u64)
+        "${cleaned}-${suffix}"
+    } else {
+        cleaned
+    }
+}
+
+/// Resolve the per-serial runtime directory:
+/// - `serial == .None` or empty -> `base_runtime_dir` (single-device backward compatibility)
+/// - `serial == .Some(s)` -> `<base_runtime_dir>/devices/<sanitize_serial_for_path(s)>`
+pub fn serial_runtime_dir(base_runtime_dir: str, serial: Option<str>) -> str needs { aa_ffi.Native } {
+    let base = base_runtime_dir.trim()
+    let .Some(raw_serial) = serial else { return base }
+    let s = raw_serial.trim()
+    if s.is_empty() { return base }
+    let san = sanitize_serial_for_path(s)
+    path_join(path_join(base, "devices"), san)
+}
+
+/// Resolve the per-serial daemon Unix Domain Socket endpoint, strictly respecting
+/// `SUN_LEN < 100` bytes (`<= 99` bytes) via a deterministic SHA-256 prefix fallback when long.
+pub fn serial_ipc_endpoint(base_runtime_dir: str, serial: Option<str>) -> str needs { aa_ffi.Native } {
+    let base = base_runtime_dir.trim()
+    let rt = serial_runtime_dir(base, serial.clone())
+    let candidate = path_join(rt, "daemon.sock")
+    if candidate.len() <= UNIX_SOCKET_MAX_LEN {
+        return candidate
+    }
+    let key = "${base}|default"
+    if serial is .Some(s) {
+        key = "${base}|${s.trim()}"
+    }
+    let h16 = spa_sha256_prefix(key, 16u64)
+    let short_in_base = path_join(base, "aa-${h16}.sock")
+    if short_in_base.len() <= UNIX_SOCKET_MAX_LEN {
+        return short_in_base
+    }
+    "/tmp/aa-${h16}.sock"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Security Binding (`SecurityBinding`, `sign_security_binding`, `verify_security_binding`)
+// ---------------------------------------------------------------------------
+
+/// HMAC-SHA256 authenticated anti-TOCTOU security binding tying `(session_key, serial,
+/// control_epoch, bound_package, nonce, issued_at_s, expires_at_s)`.
+@derive(Eq, Show)
+pub struct SecurityBinding {
+    pub session_key: str
+    pub serial: str = ""
+    pub control_epoch: u64 = 0u64
+    pub bound_package: str = ""
+    pub nonce: str = ""
+    pub hmac_hex: str = ""
+    pub issued_at_s: u64 = 0u64
+    pub expires_at_s: u64 = 0u64
+}
+
+priv fn spa_binding_canonical_payload(b: SecurityBinding) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str(SPA_BINDING_DOMAIN)
+    spa_push_len_prefixed(mut buf, b.session_key)
+    spa_push_len_prefixed(mut buf, b.serial)
+    spa_push_len_prefixed(mut buf, ascii_lower(b.bound_package.trim()))
+    spa_push_len_prefixed(mut buf, b.nonce)
+    buf.push_u64_be(b.control_epoch)
+    buf.push_u64_be(b.issued_at_s)
+    buf.push_u64_be(b.expires_at_s)
+    buf.into_vec()
+}
+
+/// Deterministic signing helper for `SecurityBinding` with explicit `nonce` and `issued_at_s`.
+pub fn sign_security_binding_at(
+    secret_key: str,
+    session_key: str,
+    serial: str,
+    control_epoch: u64,
+    bound_package: str,
+    nonce: str,
+    issued_at_s: u64,
+    ttl_s: u64,
+) -> SecurityBinding needs { aa_ffi.Native } fails { CoreError } {
+    if secret_key.is_empty() {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "SecurityBinding secret_key must not be empty.")
+    }
+    let sk = session_key.trim()
+    if sk.is_empty() {
+        fail CoreError.coded("INVALID_PARAMS", "SecurityBinding session_key must not be empty.")
+    }
+    let eff_ttl = if ttl_s == 0u64 { DEFAULT_SECURITY_BINDING_TTL_S } else { ttl_s }
+    let eff_nonce = if nonce.trim().is_empty() { spa_rand_hex(16u64)? } else { nonce.trim() }
+    let unsigned = SecurityBinding {
+        session_key: sk,
+        serial: serial.trim(),
+        control_epoch,
+        bound_package: bound_package.trim(),
+        nonce: eff_nonce,
+        hmac_hex: "",
+        issued_at_s,
+        expires_at_s: issued_at_s + eff_ttl,
+    }
+    let payload = spa_binding_canonical_payload(unsigned)
+    let key_bs: [u8] = secret_key
+    let mac = hmac_sha256_hex(key_bs, payload.view_of())?
+    SecurityBinding {
+        session_key: unsigned.session_key.clone(),
+        serial: unsigned.serial.clone(),
+        control_epoch: unsigned.control_epoch,
+        bound_package: unsigned.bound_package.clone(),
+        nonce: unsigned.nonce.clone(),
+        hmac_hex: mac,
+        issued_at_s: unsigned.issued_at_s,
+        expires_at_s: unsigned.expires_at_s,
+    }
+}
+
+/// Sign a new `SecurityBinding` using a fresh 128-bit CSPRNG nonce and current wall clock.
+pub fn sign_security_binding(
+    secret_key: str,
+    session_key: str,
+    serial: str,
+    control_epoch: u64,
+    bound_package: str,
+    ttl_s: u64,
+) -> SecurityBinding needs { aa_ffi.Native, std.sys.Clock } fails { CoreError } {
+    let nonce = spa_rand_hex(16u64)?
+    let now_s = wall_now_secs()
+    sign_security_binding_at(
+        secret_key,
+        session_key,
+        serial,
+        control_epoch,
+        bound_package,
+        nonce,
+        now_s,
+        ttl_s,
+    )?
+}
+
+/// Verify a `SecurityBinding` at an explicit wall timestamp `now_s`.
+/// Fails closed on HMAC mismatch (`APPROVAL_BINDING_MISMATCH`), expiration (`APPROVAL_EXPIRED`),
+/// epoch drift (`EPOCH_MISMATCH`), or session/serial/package drift (`APPROVAL_CONTEXT_DRIFT`).
+pub fn verify_security_binding_at(
+    binding: SecurityBinding,
+    secret_key: str,
+    expected_session_key: str,
+    expected_serial: str,
+    expected_epoch: u64,
+    live_package: str,
+    now_s: u64,
+) needs { aa_ffi.Native } fails { CoreError } {
+    if secret_key.is_empty() {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "Cannot verify SecurityBinding with empty secret_key.")
+    }
+    if binding.hmac_hex.trim().len() != 64u64 {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "Malformed SecurityBinding HMAC digest.")
+    }
+    let payload = spa_binding_canonical_payload(binding)
+    let key_bs: [u8] = secret_key
+    let sig_ok = verify_hmac_sha256_hex(key_bs, payload.view_of(), binding.hmac_hex)?
+    if !sig_ok {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "SecurityBinding HMAC-SHA256 verification failed.")
+    }
+    if binding.expires_at_s <= binding.issued_at_s || now_s >= binding.expires_at_s {
+        fail CoreError.policy(
+            "APPROVAL_EXPIRED",
+            "SecurityBinding expired at ${binding.expires_at_s} (now=${now_s}).",
+        )
+    }
+    let exp_sk = expected_session_key.trim()
+    if !exp_sk.is_empty() && binding.session_key != exp_sk {
+        fail CoreError.policy(
+            "APPROVAL_CONTEXT_DRIFT",
+            "SecurityBinding session_key mismatch.",
+        )
+    }
+    let exp_ser = expected_serial.trim()
+    if !exp_ser.is_empty() && !binding.serial.trim().is_empty() && binding.serial != exp_ser {
+        fail CoreError.policy(
+            "APPROVAL_CONTEXT_DRIFT",
+            "SecurityBinding device serial drifted from '${binding.serial}' to '${exp_ser}'.",
+        )
+    }
+    if expected_epoch > 0u64 && binding.control_epoch != expected_epoch {
+        fail CoreError.policy(
+            "EPOCH_MISMATCH",
+            "SecurityBinding control_epoch mismatch: bound ${binding.control_epoch}, live ${expected_epoch}.",
+        )
+    }
+    let bound_pkg = ascii_lower(binding.bound_package.trim())
+    if !bound_pkg.is_empty() && bound_pkg != ascii_lower(live_package.trim()) {
+        fail CoreError.policy(
+            "APPROVAL_CONTEXT_DRIFT",
+            "Foreground package drifted from '${binding.bound_package}' to '${live_package}'.",
+        )
+    }
+}
+
+/// Verify a `SecurityBinding` against the current wall clock.
+pub fn verify_security_binding(
+    binding: SecurityBinding,
+    secret_key: str,
+    expected_session_key: str,
+    expected_serial: str,
+    expected_epoch: u64,
+    live_package: str,
+) needs { aa_ffi.Native, std.sys.Clock } fails { CoreError } {
+    verify_security_binding_at(
+        binding,
+        secret_key,
+        expected_session_key,
+        expected_serial,
+        expected_epoch,
+        live_package,
+        wall_now_secs(),
+    )?
+}
+
+/// Serialize `SecurityBinding` as compact single-line JSON.
+pub fn SecurityBinding.to_json_str(b: SecurityBinding) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "session_key", b.session_key)
+    json_push_kv_str(mut out, true, "serial", b.serial)
+    json_push_kv_u64(mut out, true, "control_epoch", b.control_epoch)
+    json_push_kv_str(mut out, true, "bound_package", b.bound_package)
+    json_push_kv_str(mut out, true, "nonce", b.nonce)
+    json_push_kv_str(mut out, true, "hmac_hex", b.hmac_hex)
+    json_push_kv_u64(mut out, true, "issued_at_s", b.issued_at_s)
+    json_push_kv_u64(mut out, true, "expires_at_s", b.expires_at_s)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 3. HMAC Push Approvals (`PushApprovalRequest`, `PushApprovalDecision`, dispatch)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum PushApprovalDecision {
+    Pending
+    Approved
+    Denied
+    Expired
+}
+
+pub fn PushApprovalDecision.as_str(d: PushApprovalDecision) -> str {
+    match d {
+        .Pending => "pending",
+        .Approved => "approved",
+        .Denied => "denied",
+        .Expired => "expired",
+    }
+}
+
+pub fn PushApprovalDecision.parse(raw: str) -> Option<PushApprovalDecision> {
+    let low = ascii_lower(raw.trim())
+    if low == "pending" { return .Some(.Pending) }
+    if low == "approved" || low == "approve" { return .Some(.Approved) }
+    if low == "denied" || low == "deny" { return .Some(.Denied) }
+    if low == "expired" { return .Some(.Expired) }
+    .None
+}
+
+/// Persistent out-of-band HMAC push approval request.
+@derive(Eq, Show)
+pub struct PushApprovalRequest {
+    pub request_id: str
+    pub summary: str = ""
+    pub nonce: str = ""
+    pub decision: PushApprovalDecision = .Pending
+    pub created_at_s: u64 = 0u64
+    pub expires_at_s: u64 = 0u64
+    pub decided_at_s: u64 = 0u64
+    pub token_hmac: str = ""
+}
+
+priv fn spa_clone_push_req(r: PushApprovalRequest) -> PushApprovalRequest {
+    PushApprovalRequest {
+        request_id: r.request_id.clone(),
+        summary: r.summary.clone(),
+        nonce: r.nonce.clone(),
+        decision: r.decision,
+        created_at_s: r.created_at_s,
+        expires_at_s: r.expires_at_s,
+        decided_at_s: r.decided_at_s,
+        token_hmac: r.token_hmac.clone(),
+    }
+}
+
+/// Serialize `PushApprovalRequest` as compact single-line JSON.
+pub fn PushApprovalRequest.to_json_str(req: PushApprovalRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    json_push_kv_str(mut out, false, "request_id", req.request_id)
+    json_push_kv_str(mut out, true, "summary", req.summary)
+    json_push_kv_str(mut out, true, "nonce", req.nonce)
+    json_push_kv_str(mut out, true, "decision", req.decision.as_str())
+    json_push_kv_u64(mut out, true, "created_at_s", req.created_at_s)
+    json_push_kv_u64(mut out, true, "expires_at_s", req.expires_at_s)
+    json_push_kv_u64(mut out, true, "decided_at_s", req.decided_at_s)
+    json_push_kv_str(mut out, true, "token_hmac", req.token_hmac)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn spa_push_token_payload(
+    request_id: str,
+    decision: PushApprovalDecision,
+    nonce: str,
+    expires_at_s: u64,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(192u64)
+    buf.push_str(SPA_PUSH_DOMAIN)
+    spa_push_len_prefixed(mut buf, request_id)
+    spa_push_len_prefixed(mut buf, decision.as_str())
+    spa_push_len_prefixed(mut buf, nonce)
+    buf.push_u64_be(expires_at_s)
+    buf.into_vec()
+}
+
+priv fn spa_validate_request_id(raw: str) -> str fails { CoreError } {
+    let t = raw.trim()
+    if t.contains("..") {
+        fail CoreError.coded("INVALID_PARAMS", "Invalid push approval request_id '${t}'.")
+    }
+    let bs: [u8] = t
+    for b in bs {
+        if b == 0u8 || b == '/' || b == '\\' || is_ascii_ws(b) || b < 0x20u8 || b == 0x7Fu8 {
+            fail CoreError.coded("INVALID_PARAMS", "Invalid push approval request_id '${t}'.")
+        }
+    }
+    t
+}
+
+/// Create a new pending `PushApprovalRequest` with a fresh 128-bit CSPRNG nonce and
+/// PII-redacted summary. Auto-generates `request_id` (`apr-<hex>`) when empty.
+pub fn create_push_approval_request(
+    request_id: str,
+    summary: str,
+    ttl_s: u64,
+) -> PushApprovalRequest needs { aa_ffi.Native, std.sys.Clock } fails { CoreError } {
+    let rid = if request_id.trim().is_empty() {
+        "apr-${spa_rand_hex(8u64)?}"
+    } else {
+        spa_validate_request_id(request_id)?
+    }
+    let nonce = spa_rand_hex(16u64)?
+    let now_s = wall_now_secs()
+    let eff_ttl = if ttl_s == 0u64 { DEFAULT_PUSH_APPROVAL_TTL_S } else { ttl_s }
+    let safe_summary = redact_text(summary.trim())
+
+    PushApprovalRequest {
+        request_id: rid,
+        summary: safe_summary,
+        nonce,
+        decision: .Pending,
+        created_at_s: now_s,
+        expires_at_s: now_s + eff_ttl,
+        decided_at_s: 0u64,
+        token_hmac: "",
+    }
+}
+
+/// Sign an HMAC-SHA256 push approval token (`v1.<decision>.<nonce>.<expires_at_s>.<hmac_hex>`)
+/// for an `.Approved` or `.Denied` decision on `req`.
+pub fn sign_push_approval_token(
+    req: PushApprovalRequest,
+    decision: PushApprovalDecision,
+    secret_key: str,
+) -> str needs { aa_ffi.Native } fails { CoreError } {
+    if secret_key.is_empty() {
+        fail CoreError.policy("APPROVAL_INVALID_SECRET", "Push approval signing secret_key must not be empty.")
+    }
+    if !(decision is .Approved | .Denied) {
+        fail CoreError.coded("INVALID_PARAMS", "Push approval token decision must be approved or denied.")
+    }
+    let payload = spa_push_token_payload(req.request_id, decision, req.nonce, req.expires_at_s)
+    let key_bs: [u8] = secret_key
+    let mac = hmac_sha256_hex(key_bs, payload.view_of())?
+    "v1.${decision.as_str()}.${req.nonce}.${req.expires_at_s}.${mac}"
+}
+
+priv fn spa_extract_token_hmac(token: str) -> str {
+    let parts: Vec<str> = []
+    for p in token.trim().split(".") {
+        parts.push(p.clone())
+    }
+    if parts.len() == 5u64 {
+        return ascii_lower(parts[4])
+    }
+    ""
+}
+
+/// Verify an HMAC-SHA256 push approval token against `req`, `secret_key`, and `now_s`.
+/// Uses constant-time nonce and HMAC comparisons; fails closed on invalid format, signature
+/// mismatch, nonce/expiry mismatch, or expired TTL.
+pub fn verify_push_approval_token(
+    req: PushApprovalRequest,
+    token: str,
+    secret_key: str,
+    now_s: u64,
+) -> PushApprovalDecision needs { aa_ffi.Native } fails { CoreError } {
+    if secret_key.is_empty() {
+        fail CoreError.policy("APPROVAL_INVALID_SECRET", "Push approval secret_key must not be empty.")
+    }
+    let t = token.trim()
+    if t.is_empty() {
+        fail CoreError.policy("APPROVAL_INVALID_TOKEN", "Push approval token must not be empty.")
+    }
+
+    let parts: Vec<str> = []
+    for p in t.split(".") {
+        parts.push(p.clone())
+    }
+    if parts.len() != 5u64 || parts[0] != "v1" {
+        fail CoreError.policy("APPROVAL_INVALID_TOKEN", "Malformed push approval token format.")
+    }
+
+    let .Some(dec) = PushApprovalDecision.parse(parts[1]) else {
+        fail CoreError.policy("APPROVAL_INVALID_TOKEN", "Unknown decision in push approval token.")
+    }
+    if !(dec is .Approved | .Denied) {
+        fail CoreError.policy("APPROVAL_INVALID_TOKEN", "Push approval token must carry approved or denied decision.")
+    }
+
+    let tok_nonce = parts[2]
+    let .Some(tok_exp) = parse_u64_opt(parts[3]) else {
+        fail CoreError.policy("APPROVAL_INVALID_TOKEN", "Malformed expiry timestamp in push approval token.")
+    }
+    let tok_mac = ascii_lower(parts[4])
+    if tok_mac.len() != 64u64 {
+        fail CoreError.policy("APPROVAL_INVALID_SIGNATURE", "Malformed HMAC hex length in push approval token.")
+    }
+
+    if !constant_time_eq_str(tok_nonce, req.nonce) || tok_exp != req.expires_at_s {
+        fail CoreError.policy("APPROVAL_BINDING_MISMATCH", "Push approval token nonce or expiry does not match request.")
+    }
+
+    let payload = spa_push_token_payload(req.request_id, dec, req.nonce, req.expires_at_s)
+    let key_bs: [u8] = secret_key
+    let ok = verify_hmac_sha256_hex(key_bs, payload.view_of(), tok_mac)?
+    if !ok {
+        fail CoreError.policy("APPROVAL_INVALID_SIGNATURE", "Push approval HMAC-SHA256 signature verification failed.")
+    }
+
+    if now_s >= req.expires_at_s {
+        fail CoreError.policy(
+            "APPROVAL_EXPIRED",
+            "Push approval request '${req.request_id}' expired at ${req.expires_at_s}.",
+        )
+    }
+    dec
+}
+
+// ---------------------------------------------------------------------------
+// Persistent JSON Store & Replay Protection (`<runtime_dir>/push_approvals.json`)
+// ---------------------------------------------------------------------------
+
+priv struct SpaPushStore {
+    requests: Vec<PushApprovalRequest>
+    consumed_nonces: Vec<str>
+}
+
+priv fn spa_store_path(runtime_dir: str) -> str {
+    path_join(runtime_dir, SPA_PUSH_APPROVALS_FILENAME)
+}
+
+priv fn spa_nonce_consumed(consumed: [str], nonce: str) -> bool {
+    for c in consumed {
+        if constant_time_eq_str(c, nonce) { return true }
+    }
+    false
+}
+
+priv fn spa_load_store(runtime_dir: str) -> SpaPushStore needs { std.sys.Fs } fails { CoreError } {
+    let p = spa_store_path(runtime_dir)
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        e => fail map_io_error(e, "stat push_approvals.json"),
+    }
+    if !exists {
+        return SpaPushStore { requests: [], consumed_nonces: [] }
+    }
+    let text = try {
+        std.sys.Fs.read_text(p)?
+    } catch {
+        _ => fail CoreError.coded("APPROVAL_PERSIST_FAILED", "Failed to read push_approvals.json"),
+    }
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail CoreError.coded("APPROVAL_PERSIST_FAILED", "Corrupted push_approvals.json"),
+    }
+    let root = doc.root()
+    let reqs: Vec<PushApprovalRequest> = []
+    if root.get("requests") is .Some(rarr) {
+        let n = rarr.len()
+        for i in 0u64..n {
+            if rarr.at(i) is .Some(item) {
+                let rid = spa_doc_str(item, "request_id", "")
+                if !rid.is_empty() {
+                    let dec = PushApprovalDecision.parse(spa_doc_str(item, "decision", "pending")) ?? .Pending
+                    reqs.push(PushApprovalRequest {
+                        request_id: rid,
+                        summary: spa_doc_str(item, "summary", ""),
+                        nonce: spa_doc_str(item, "nonce", ""),
+                        decision: dec,
+                        created_at_s: spa_doc_u64(item, "created_at_s", 0u64),
+                        expires_at_s: spa_doc_u64(item, "expires_at_s", 0u64),
+                        decided_at_s: spa_doc_u64(item, "decided_at_s", 0u64),
+                        token_hmac: spa_doc_str(item, "token_hmac", ""),
+                    })
+                }
+            }
+        }
+    }
+
+    let consumed: Vec<str> = []
+    if root.get("consumed_nonces") is .Some(carr) {
+        let n = carr.len()
+        for i in 0u64..n {
+            if carr.at(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    if !s.is_empty() { consumed.push(s) }
+                }
+            }
+        }
+    }
+
+    SpaPushStore { requests: move reqs, consumed_nonces: move consumed }
+}
+
+priv fn spa_encode_requests_json(reqs: [PushApprovalRequest]) -> str {
+    let out = std.bytes.Bytes.with_capacity(reqs.len * 224u64 + 4u64)
+    out.push_byte('[')
+    for i in 0u64..reqs.len {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(reqs[i].to_json_str())
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn spa_encode_nonces_json(nonces: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(nonces.len * 36u64 + 4u64)
+    out.push_byte('[')
+    for i in 0u64..nonces.len {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, nonces[i])
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn spa_save_store(runtime_dir: str, store: SpaPushStore) needs { std.sys.Fs } fails { CoreError } {
+    ensure_dir_exists(runtime_dir)?
+    let reqs_raw = spa_encode_requests_json(store.requests.view_of())
+    let nonces_raw = spa_encode_nonces_json(store.consumed_nonces.view_of())
+    let out = std.bytes.Bytes.with_capacity(reqs_raw.len() + nonces_raw.len() + 64u64)
+    out.push_byte('{')
+    json_push_kv_raw(mut out, false, "requests", reqs_raw)
+    json_push_kv_raw(mut out, true, "consumed_nonces", nonces_raw)
+    out.push_byte('}')
+    try {
+        std.sys.write_text(spa_store_path(runtime_dir), out.into_str_lossy())?
+    } catch {
+        e => fail map_io_error(e, "Failed to save push_approvals.json"),
+    }
+}
+
+priv fn spa_find_request(reqs: [PushApprovalRequest], request_id: str) -> Option<PushApprovalRequest> {
+    let want = request_id.trim()
+    for r in reqs {
+        if r.request_id == want {
+            return .Some(spa_clone_push_req(r))
+        }
+    }
+    .None
+}
+
+/// Persistent HMAC Push Approval dispatcher supporting `create`, `verify`, `approve`, `deny`,
+/// `status`, and `list` with consumed-nonce replay protection and anti-self-approval enforcement.
+pub fn push_approval_dispatch_json(
+    runtime_dir: str,
+    action: str,
+    request_id: str,
+    secret_key: str,
+    token: str,
+    summary: str,
+    from_mcp: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock, aa_ffi.Native } fails { CoreError } {
+    let act = ascii_lower(action.trim())
+    let eff = if act.is_empty() { "status" } else { act }
+    let store = spa_load_store(runtime_dir)?
+    let now_s = wall_now_secs()
+
+    if eff == "create" {
+        let req = create_push_approval_request(request_id, summary, DEFAULT_PUSH_APPROVAL_TTL_S)?
+        if spa_find_request(store.requests.view_of(), req.request_id).is_some() {
+            fail CoreError.policy(
+                "DUPLICATE_REQUEST_ID",
+                "Push approval request_id '${req.request_id}' already exists.",
+            )
+        }
+        let next_reqs: Vec<PushApprovalRequest> = Vec.with_capacity(store.requests.len() + 1u64)
+        for r in store.requests { next_reqs.push(spa_clone_push_req(r)) }
+        next_reqs.push(spa_clone_push_req(req))
+        let next_nonces: Vec<str> = Vec.with_capacity(store.consumed_nonces.len())
+        for cn in store.consumed_nonces { next_nonces.push(cn.clone()) }
+        spa_save_store(runtime_dir, SpaPushStore { requests: move next_reqs, consumed_nonces: move next_nonces })?
+
+        let out = std.bytes.Bytes.with_capacity(320u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "create")
+        json_push_kv_str(mut out, true, "request_id", req.request_id)
+        json_push_kv_str(mut out, true, "nonce", req.nonce)
+        json_push_kv_str(mut out, true, "decision", req.decision.as_str())
+        json_push_kv_str(mut out, true, "summary", req.summary)
+        json_push_kv_u64(mut out, true, "created_at_s", req.created_at_s)
+        json_push_kv_u64(mut out, true, "expires_at_s", req.expires_at_s)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "list" {
+        let reqs_raw = spa_encode_requests_json(store.requests.view_of())
+        let out = std.bytes.Bytes.with_capacity(reqs_raw.len() + 128u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "list")
+        json_push_kv_u64(mut out, true, "count", store.requests.len())
+        json_push_kv_u64(mut out, true, "consumed_nonce_count", store.consumed_nonces.len())
+        json_push_kv_raw(mut out, true, "requests", reqs_raw)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "status" {
+        let rid = request_id.trim()
+        if rid.is_empty() {
+            let reqs_raw = spa_encode_requests_json(store.requests.view_of())
+            let out = std.bytes.Bytes.with_capacity(reqs_raw.len() + 128u64)
+            out.push_byte('{')
+            json_push_kv_bool(mut out, false, "ok", true)
+            json_push_kv_str(mut out, true, "action", "status")
+            json_push_kv_u64(mut out, true, "count", store.requests.len())
+            json_push_kv_u64(mut out, true, "consumed_nonce_count", store.consumed_nonces.len())
+            json_push_kv_raw(mut out, true, "requests", reqs_raw)
+            out.push_byte('}')
+            return out.into_str_lossy()
+        }
+        let found = spa_find_request(store.requests.view_of(), rid)
+        let out = std.bytes.Bytes.with_capacity(320u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "status")
+        json_push_kv_str(mut out, true, "request_id", rid)
+        match found {
+            .Some(req) => {
+                let eff_dec = if req.decision == .Pending && now_s >= req.expires_at_s {
+                    PushApprovalDecision.Expired
+                } else {
+                    req.decision
+                }
+                let consumed = spa_nonce_consumed(store.consumed_nonces.view_of(), req.nonce)
+                json_push_kv_bool(mut out, true, "found", true)
+                json_push_kv_str(mut out, true, "decision", eff_dec.as_str())
+                json_push_kv_bool(mut out, true, "consumed", consumed)
+                json_push_kv_str(mut out, true, "summary", req.summary)
+                json_push_kv_u64(mut out, true, "created_at_s", req.created_at_s)
+                json_push_kv_u64(mut out, true, "expires_at_s", req.expires_at_s)
+                json_push_kv_u64(mut out, true, "decided_at_s", req.decided_at_s)
+            }
+            .None => {
+                json_push_kv_bool(mut out, true, "found", false)
+                json_push_kv_str(mut out, true, "decision", "not_found")
+                json_push_kv_bool(mut out, true, "consumed", false)
+            }
+        }
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "verify" {
+        let rid = request_id.trim()
+        if rid.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "push_approval verify requires a non-empty request_id.")
+        }
+        let .Some(req) = spa_find_request(store.requests.view_of(), rid) else {
+            fail CoreError.policy("APPROVAL_NOT_FOUND", "Push approval request '${rid}' not found.")
+        }
+        if spa_nonce_consumed(store.consumed_nonces.view_of(), req.nonce) {
+            fail CoreError.policy(
+                "APPROVAL_REPLAY_DETECTED",
+                "Push approval nonce for '${rid}' has already been consumed.",
+            )
+        }
+        let verified_dec = verify_push_approval_token(req, token, secret_key, now_s)?
+        let out = std.bytes.Bytes.with_capacity(224u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", "verify")
+        json_push_kv_bool(mut out, true, "valid", true)
+        json_push_kv_str(mut out, true, "request_id", req.request_id)
+        json_push_kv_str(mut out, true, "decision", verified_dec.as_str())
+        json_push_kv_u64(mut out, true, "expires_at_s", req.expires_at_s)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    if eff == "approve" || eff == "deny" {
+        if from_mcp {
+            fail CoreError.policy(
+                "AGENT_SELF_APPROVAL_BLOCKED",
+                "MCP callers cannot ${eff} a push approval request; push approval decisions are OPERATOR_ONLY.",
+            )
+        }
+        let rid = request_id.trim()
+        if rid.is_empty() {
+            fail CoreError.coded("INVALID_PARAMS", "push_approval ${eff} requires a non-empty request_id.")
+        }
+        let wanted = if eff == "approve" { PushApprovalDecision.Approved } else { PushApprovalDecision.Denied }
+        let .Some(req) = spa_find_request(store.requests.view_of(), rid) else {
+            fail CoreError.policy("APPROVAL_NOT_FOUND", "Push approval request '${rid}' not found.")
+        }
+        if spa_nonce_consumed(store.consumed_nonces.view_of(), req.nonce) || req.decision != .Pending {
+            fail CoreError.policy(
+                "APPROVAL_REPLAY_DETECTED",
+                "Push approval request '${rid}' has already been decided or its nonce was consumed.",
+            )
+        }
+
+        let eff_token = token.trim()
+        let recorded_hmac = ""
+        if eff_token.is_empty() {
+            if from_mcp {
+                fail CoreError.policy(
+                    "AGENT_SELF_APPROVAL_BLOCKED",
+                    "MCP callers cannot ${eff} a push approval request without a verified human-signed HMAC token.",
+                )
+            }
+            if now_s >= req.expires_at_s {
+                fail CoreError.policy(
+                    "APPROVAL_EXPIRED",
+                    "Push approval request '${rid}' expired at ${req.expires_at_s}.",
+                )
+            }
+            // Local operator CLI decision: sign with secret_key if provided so audit record carries MAC.
+            if !secret_key.is_empty() {
+                let signed = sign_push_approval_token(req, wanted, secret_key)?
+                recorded_hmac = spa_extract_token_hmac(signed)
+            }
+        } else {
+            let verified_dec = verify_push_approval_token(req, eff_token, secret_key, now_s)?
+            if verified_dec != wanted {
+                fail CoreError.policy(
+                    "APPROVAL_DECISION_MISMATCH",
+                    "Push approval token authorizes '${verified_dec.as_str()}', not '${wanted.as_str()}'.",
+                )
+            }
+            recorded_hmac = spa_extract_token_hmac(eff_token)
+        }
+
+        let next_reqs: Vec<PushApprovalRequest> = Vec.with_capacity(store.requests.len())
+        for r in store.requests {
+            if r.request_id == rid {
+                next_reqs.push(PushApprovalRequest {
+                    request_id: r.request_id.clone(),
+                    summary: r.summary.clone(),
+                    nonce: r.nonce.clone(),
+                    decision: wanted,
+                    created_at_s: r.created_at_s,
+                    expires_at_s: r.expires_at_s,
+                    decided_at_s: now_s,
+                    token_hmac: recorded_hmac.clone(),
+                })
+            } else {
+                next_reqs.push(spa_clone_push_req(r))
+            }
+        }
+        let next_nonces: Vec<str> = Vec.with_capacity(store.consumed_nonces.len() + 1u64)
+        for cn in store.consumed_nonces { next_nonces.push(cn.clone()) }
+        next_nonces.push(req.nonce.clone())
+
+        spa_save_store(runtime_dir, SpaPushStore { requests: move next_reqs, consumed_nonces: move next_nonces })?
+
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_str(mut out, true, "action", eff)
+        json_push_kv_str(mut out, true, "request_id", rid)
+        json_push_kv_str(mut out, true, "decision", wanted.as_str())
+        json_push_kv_bool(mut out, true, "consumed", true)
+        json_push_kv_u64(mut out, true, "decided_at_s", now_s)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+
+    fail CoreError.coded(
+        "INVALID_PARAMS",
+        "Unsupported push_approval action '${action}'; expected create, verify, approve, deny, status, or list.",
+    )
+}

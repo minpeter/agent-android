@@ -78,6 +78,9 @@ pub fn is_policy_error_code(code: str) -> bool {
         || code == "SQLITE_WRITE_FORBIDDEN"
         || code == "CONTROL_LOCKED"
         || code == "CONTROL_LOCK_NOT_HELD"
+        || code == "FIDES_TAINT_BLOCKED"
+        || code == "SECURITY_BINDING_INVALID"
+        || code == "PUSH_APPROVAL_REPLAYED"
 }
 
 pub fn CoreError.coded(code: str, message: str) -> CoreError {

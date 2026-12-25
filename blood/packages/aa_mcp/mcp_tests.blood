@@ -30,35 +30,62 @@ priv fn make_test_server(allow_control: bool, rt: str, daemon_ep: Option<str>) -
 // 1. Tool catalog & schema profile parity (tests 1-5)
 // ---------------------------------------------------------------------------
 
-test "01 full catalog has exact 41 tools and excludes operator-only tools" {
+test "01 full catalog has exact 42 tools and excludes operator-only tools" {
     let tools = build_tool_catalog("android_", .Full, .StrictMcp, [])
-    assert tools.len() == 41u64
+    assert tools.len() == 42u64
     let violations = validate_catalog(tools.view_of(), .StrictMcp)
     assert violations.is_empty()
 
     let ro_count: u64 = 0u64
+    let has_repl = false
     for t in tools {
         assert t.name.starts_with("android_")
         assert t.suffix != "resume"
         assert t.suffix != "estop_clear"
         assert t.suffix != "quarantine_clear"
-        assert_single_line_json(t.to_json_str())
+        let j = t.to_json_str()
+        assert_single_line_json(j)
+        if t.suffix == "repl" {
+            has_repl = true
+        }
+        if t.suffix == "observe" || t.suffix == "status" || t.suffix == "canvas" {
+            assert t.ui_meta_json.is_some()
+            assert j.contains("\"_meta\":{\"ui\":{\"resourceUri\":\"ui://agent-android/live-mirror\"}}")
+        }
+        if t.suffix == "wait" || t.suffix == "flow" || t.suffix == "bench" || t.suffix == "qa" {
+            assert t.task_support
+            assert j.contains("\"execution\":{\"taskSupport\":\"optional\"}")
+        }
         if t.annotations.read_only_hint {
             ro_count += 1u64
         }
     }
+    assert has_repl
     assert ro_count == 21u64
 }
 
-test "02 compact catalog has exact 5 tools" {
-    let tools = build_tool_catalog("android_", .Compact, .StrictMcp, [])
-    assert tools.len() == 5u64
-    assert tools[0].suffix == "status"
-    assert tools[1].suffix == "observe"
-    assert tools[2].suffix == "act"
-    assert tools[3].suffix == "wait"
-    assert tools[4].suffix == "script"
-    assert validate_catalog(tools.view_of(), .StrictMcp).is_empty()
+test "02 compact code and repl catalogs match v0.11.0 tool profiles" {
+    let compact = build_tool_catalog("android_", .Compact, .StrictMcp, [])
+    assert compact.len() == 5u64
+    assert compact[0].suffix == "describe"
+    assert compact[1].suffix == "observe"
+    assert compact[2].suffix == "act"
+    assert compact[3].suffix == "eval"
+    assert compact[4].suffix == "control"
+    assert compact[1].ui_meta_json.is_some()
+    assert compact[4].task_support
+    assert validate_catalog(compact.view_of(), .StrictMcp).is_empty()
+
+    let code_tools = build_tool_catalog("android_", .Code, .StrictMcp, [])
+    assert code_tools.len() == 2u64
+    assert code_tools[0].suffix == "observe"
+    assert code_tools[1].suffix == "script"
+    assert validate_catalog(code_tools.view_of(), .StrictMcp).is_empty()
+
+    let repl_tools = build_tool_catalog("android_", .Repl, .StrictMcp, [])
+    assert repl_tools.len() == 1u64
+    assert repl_tools[0].suffix == "repl"
+    assert validate_catalog(repl_tools.view_of(), .StrictMcp).is_empty()
 }
 
 test "03 all 6 schema profiles parse roundtrip and pass validate_catalog" {
@@ -74,7 +101,7 @@ test "03 all 6 schema profiles parse roundtrip and pass validate_catalog" {
         let name = p.as_str()
         assert SchemaProfile.parse(name) == .Some(p)
         let catalog = build_tool_catalog("android_", .Full, p, [])
-        assert catalog.len() == 41u64
+        assert catalog.len() == 42u64
         let v = validate_catalog(catalog.view_of(), p)
         assert v.is_empty()
     }
@@ -82,6 +109,8 @@ test "03 all 6 schema profiles parse roundtrip and pass validate_catalog" {
     assert SchemaProfile.parse("unknown-profile").is_none()
     assert ToolProfile.parse("full") == .Some(.Full)
     assert ToolProfile.parse("COMPACT") == .Some(.Compact)
+    assert ToolProfile.parse("code") == .Some(.Code)
+    assert ToolProfile.parse("REPL") == .Some(.Repl)
     assert ToolProfile.parse("nope").is_none()
 }
 
@@ -99,7 +128,7 @@ test "04 tool filter and required fields match Rust schemas" {
     let rendered = render_print_tools_json(full.view_of(), .StrictMcp, .Full)
     assert_single_line_json(rendered)
     assert rendered.contains("\"ok\":true")
-    assert rendered.contains("\"tool_count\":41")
+    assert rendered.contains("\"tool_count\":42")
     assert rendered.contains("\"schema_profile\":\"strict_mcp\"")
     assert rendered.contains("\"tool_profile\":\"full\"")
 }
@@ -149,7 +178,19 @@ test "07 initialize notifications/initialized ping and tools/list compact single
         assert_single_line_json(init_resp)
         assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
         assert init_resp.contains("\"agent-android-mcp\"")
+        assert init_resp.contains("\"version\":\"0.11.0\"")
+        assert init_resp.contains(SEP_1865_EXTENSION_KEY)
+        assert init_resp.contains("\"prompts\"")
         assert !srv.initialized
+
+        let .Some(init_v2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"elicitation\":{\"form\":{},\"url\":{}}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(init_v2)
+        assert init_v2.contains("\"tasks\"")
+        assert init_v2.contains("agent-android/elicitation")
+        assert srv.client_elicitation.form
+        assert srv.client_elicitation.url
 
         let note_resp = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         assert note_resp.is_none()
@@ -170,6 +211,7 @@ test "07 initialize notifications/initialized ping and tools/list compact single
         }
         assert_single_line_json(list_resp)
         assert list_resp.contains("\"android_status\"")
+        assert list_resp.contains("\"android_repl\"")
         assert list_resp.contains("\"android_canvas\"")
         assert !list_resp.contains("\"android_resume\"")
         assert !list_resp.contains("\"android_estop_clear\"")
@@ -476,20 +518,20 @@ test "17 tools/call eval batch dnd flow visual_assert manage_workflows" {
         }
         assert_single_line_json(mw)
         assert mw.contains("\"isError\":false")
-        assert mw.contains("tool_count\\\":41")
+        assert mw.contains("tool_count\\\":42")
 
         let .Some(mw_dis) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"disable\",\"groups\":[\"vision\",\"diagnostics\"]}}}") else {
             assert false; return
         }
         assert_single_line_json(mw_dis)
         assert mw_dis.contains("\"isError\":false")
-        assert srv.tools.len() < 41u64
+        assert srv.tools.len() < 42u64
 
         let .Some(mw_rst) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"android_manage_workflows\",\"arguments\":{\"action\":\"reset\"}}}") else {
             assert false; return
         }
         assert_single_line_json(mw_rst)
-        assert srv.tools.len() == 41u64
+        assert srv.tools.len() == 42u64
     }
 }
 
@@ -780,4 +822,462 @@ test "23 serve_http_loopback rejects non-loopback host and enforces Bearer auth 
             assert served == 3u64
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. v0.11.0 Sticky QuickJS REPL, Compact Meta-Tools, SEP-1865 Apps, Prompts,
+//    MCP Tasks & Elicitation (tests 25-30)
+// ---------------------------------------------------------------------------
+
+test "25 tools/call android_repl persists QuickJS state across turns and enforces safety clamps" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-repl-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let rw = make_test_server(true, tmp.path(), .None)
+
+        // Turn 1: assign global variable
+        let .Some(t1) = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"s1\",\"code\":\"counter = 41; counter\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(t1)
+        assert t1.contains("\"isError\":false")
+        assert t1.contains("41")
+
+        // Turn 2: persisted state survives across turns
+        let .Some(t2) = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"s1\",\"code\":\"counter + 1\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(t2)
+        assert t2.contains("\"isError\":false")
+        assert t2.contains("42")
+
+        // Turn 3: reset wipes persisted variables
+        let .Some(t3) = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"s1\",\"reset\":true,\"code\":\"typeof counter\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(t3)
+        assert t3.contains("\"isError\":false")
+        assert t3.contains("undefined")
+
+        // Async/Promise rejected with SCRIPT_ASYNC_UNSUPPORTED
+        let .Some(t_async) = rw.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"s1\",\"code\":\"async function run() { return 1; }\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(t_async)
+        assert t_async.contains("\"isError\":true")
+        assert t_async.contains("SCRIPT_ASYNC_UNSUPPORTED")
+
+        // Read-only session clamps mutating REPL call
+        let ro = make_test_server(false, tmp.path(), .None)
+        let .Some(t_ro) = ro.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_repl\",\"arguments\":{\"session_id\":\"ro1\",\"code\":\"android.tap('@e4');\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(t_ro)
+        assert t_ro.contains("\"isError\":true")
+        assert t_ro.contains("CONTROL_DISABLED")
+    }
+}
+
+test "26 compact profile describe control eval and act multiplex cleanly with safety guards" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-compact-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        let client = aa_core.AndroidClient.mock(true, false, false, .None, tmp.path())
+        let srv = McpServer.new(
+            move client,
+            "android_",
+            .Compact,
+            .StrictMcp,
+            [],
+            .None,
+            .Auto,
+        )
+
+        // describe(op=status)
+        let .Some(d1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_describe\",\"arguments\":{\"op\":\"status\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(d1)
+        assert d1.contains("\"isError\":false")
+        assert d1.contains("mock-emulator-5554")
+
+        // describe(op=read_tree)
+        let .Some(d2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_describe\",\"arguments\":{\"op\":\"read_tree\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(d2)
+        assert d2.contains("\"isError\":false")
+
+        // describe(op=logcat, action=start) refused as read-only
+        let .Some(d3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"android_describe\",\"arguments\":{\"op\":\"logcat\",\"params\":{\"action\":\"start\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(d3)
+        assert d3.contains("\"isError\":true")
+        assert d3.contains("INVALID_PARAMS")
+
+        // describe(op=canvas, op=act) refused as read-only
+        let .Some(d4) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"android_describe\",\"arguments\":{\"op\":\"canvas\",\"params\":{\"op\":\"act\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(d4)
+        assert d4.contains("\"isError\":true")
+        assert d4.contains("INVALID_PARAMS")
+
+        // control(op=estop, status) succeeds; control(op=resume) and control(op=estop, clear) refused OPERATOR_ONLY
+        let .Some(c1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control\",\"arguments\":{\"op\":\"estop\",\"params\":{\"action\":\"status\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(c1)
+        assert c1.contains("\"isError\":false")
+
+        let .Some(c2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control\",\"arguments\":{\"op\":\"resume\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(c2)
+        assert c2.contains("\"isError\":true")
+        assert c2.contains("OPERATOR_ONLY")
+
+        let .Some(c3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control\",\"arguments\":{\"op\":\"estop\",\"params\":{\"action\":\"clear\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(c3)
+        assert c3.contains("\"isError\":true")
+        assert c3.contains("OPERATOR_ONLY")
+
+        // steering(action=push) refused OPERATOR_ONLY
+        let .Some(c4) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"android_control\",\"arguments\":{\"op\":\"steering\",\"params\":{\"action\":\"push\",\"message\":\"hi\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(c4)
+        assert c4.contains("\"isError\":true")
+        assert c4.contains("OPERATOR_ONLY")
+
+        // Compact eval executes QuickJS Code Mode script when `code` is provided
+        let .Some(ev_code) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"android_eval\",\"arguments\":{\"code\":\"1 + 2\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ev_code)
+        assert ev_code.contains("\"isError\":false")
+        assert ev_code.contains("3")
+
+        // Compact act multiplexes `dnd`
+        let .Some(act_dnd) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"android_act\",\"arguments\":{\"action\":\"dnd\",\"params\":{\"action\":\"priority\"}}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(act_dnd)
+        assert act_dnd.contains("\"isError\":false")
+        assert act_dnd.contains("priority")
+    }
+}
+
+test "27 SEP-1865 live mirror frame lease privacy curtain HTML XSS safety and click-to-context" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-ui-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        // Default PrivacyCurtainGate has zero hardcoded app blocklist
+        let def_gate = PrivacyCurtainGate.default_new()
+        assert !def_gate.is_blocked_package("com.android.settings")
+        let (c_none, _) = def_gate.evaluate(false, false, false, false, .Some("com.android.settings"))
+        assert !c_none
+        let (c_fs, r_fs) = def_gate.evaluate(true, false, false, false, .Some("com.android.settings"))
+        assert c_fs
+        assert r_fs == .Some("flag_secure")
+        let (c_es, r_es) = def_gate.evaluate(false, false, false, true, .None)
+        assert c_es
+        assert r_es == .Some("estop_active")
+
+        // Opt-in blocked prefix + 5-second FrameLeaseManager TTL expiry
+        let gate = PrivacyCurtainGate.new(["com.example.vault"])
+        let mgr = FrameLeaseManager.with_ttl_and_gate(DEFAULT_FRAME_LEASE_MS, move gate)
+        assert mgr.ttl_ms() == 5_000u64
+
+        let valid_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        assert is_valid_image_data_url(valid_png)
+        assert !is_valid_image_data_url("javascript:alert(1)")
+        assert !is_valid_image_data_url("https://example.com/a.png")
+
+        let good_f = LeasedFrame {
+            data_url: .Some(valid_png.clone()),
+            curtain_active: false,
+            curtain_reason: .None,
+            foreground_package: .Some("com.android.settings"),
+            width: 1080u32,
+            height: 2400u32,
+            captured_at_epoch_ms: 10_000u64,
+            expires_at_epoch_ms: 0u64,
+        }
+        mgr.lease_frame(move good_f, 10_000u64)
+        let active_opt = mgr.current_frame(14_999u64)
+        assert active_opt.is_some()
+        let html_live = render_live_mirror_resource_html(active_opt, "Pixel <script>alert(1)</script>")
+        assert html_live.contains("Content-Security-Policy")
+        assert html_live.contains("<img class=\"mirror-frame\"")
+        assert html_live.contains("&lt;script&gt;")
+        assert !html_live.contains("<script>")
+        assert !html_live.contains("http://")
+        assert !html_live.contains("https://")
+        assert !mcp_ascii_lower(html_live).contains("resume")
+
+        // Expires strictly at >= 5000ms
+        assert mgr.current_frame(15_000u64).is_none()
+
+        // Opt-in blocked package engages curtain and strips pixels
+        let blocked_f = LeasedFrame {
+            data_url: .Some(valid_png),
+            curtain_active: false,
+            curtain_reason: .None,
+            foreground_package: .Some("com.example.vault.app"),
+            width: 1080u32,
+            height: 2400u32,
+            captured_at_epoch_ms: 20_000u64,
+            expires_at_epoch_ms: 0u64,
+        }
+        mgr.lease_frame(move blocked_f, 20_000u64)
+        let cur_opt = mgr.current_frame(21_000u64)
+        let .Some(cf) = cur_opt else { assert false; return }
+        assert cf.curtain_active
+        assert cf.data_url.is_none()
+        let html_curtain = render_live_mirror_resource_html(.Some(move cf), "Pixel")
+        assert html_curtain.contains("PRIVACY CURTAIN ACTIVE")
+        assert !html_curtain.contains("<img")
+
+        // Click-to-context parser & fail-closed curtain payload
+        let pick = parse_ui_element_pick("{\"ref\":\"e7\",\"selector\":\"text=Wi-Fi\",\"label\":\"Wi-Fi\",\"x\":120,\"y\":340,\"bounds\":[10,20,100,40]}")?
+        assert pick.element_ref == .Some("@e7")
+        let ctx_ok = build_click_to_context_payload(.Some(move pick), false, .None)
+        assert_single_line_json(ctx_ok)
+        assert ctx_ok.contains("\"accepted\":true")
+        assert ctx_ok.contains("<untrusted>Wi-Fi</untrusted>")
+        assert ctx_ok.contains("agent-android tap --ref @e7")
+
+        let ctx_blocked = build_click_to_context_payload(.None, true, .Some("flag_secure"))
+        assert_single_line_json(ctx_blocked)
+        assert ctx_blocked.contains("\"accepted\":false")
+        assert ctx_blocked.contains("PRIVACY_CURTAIN_ACTIVE")
+
+        // JSON-RPC resources/templates/list, ui/initialize, ui/update-model-context
+        let srv = make_test_server(false, tmp.path(), .None)
+        let .Some(tpl_resp) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/templates/list\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(tpl_resp)
+        assert tpl_resp.contains(LIVE_MIRROR_RESOURCE_URI)
+
+        let .Some(ui_init) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ui/initialize\",\"params\":{\"protocolVersion\":\"2026-01-26\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ui_init)
+        assert ui_init.contains("\"protocol\":\"sep-1865\"")
+        assert ui_init.contains("\"operatorOnlyResumeBlocked\":true")
+
+        let .Some(ui_pick) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ui/update-model-context\",\"params\":{\"ref\":\"@e4\",\"label\":\"Wi-Fi\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(ui_pick)
+        assert ui_pick.contains("\"accepted\":true")
+        assert ui_pick.contains("@e4")
+    }
+}
+
+test "28 MCP prompts/list prompts/get and logging/setLevel" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-prompts-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let srv = make_test_server(false, tmp.path(), .None)
+
+        let .Some(plist) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(plist)
+        assert plist.contains("safe_observe_act")
+        assert plist.contains("run_verified_flow")
+        assert plist.contains("triage_android_error")
+
+        let .Some(p1) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prompts/get\",\"params\":{\"name\":\"safe_observe_act\",\"arguments\":{\"goal\":\"toggle Wi-Fi\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(p1)
+        assert p1.contains("toggle Wi-Fi")
+        assert p1.contains("android_wait_auth")
+
+        let .Some(p2) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"run_verified_flow\",\"arguments\":{\"package\":\"com.android.settings\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(p2)
+        assert p2.contains("com.android.settings")
+
+        let .Some(p3) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"prompts/get\",\"params\":{\"name\":\"triage_android_error\",\"arguments\":{\"error_code\":\"WAIT_TIMEOUT\"}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(p3)
+        assert p3.contains("WAIT_TIMEOUT")
+
+        let .Some(p_bad) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"nonexistent\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(p_bad)
+        assert p_bad.contains("\"error\"")
+
+        let .Some(log_ok) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"debug\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(log_ok)
+        assert srv.log_level == "debug"
+
+        let .Some(log_bad) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"verbose\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(log_bad)
+        assert log_bad.contains("\"error\"")
+    }
+}
+
+test "29 MCP 2025-11-25 TaskRegistry lifecycle and JSON-RPC task-augmented tools/call" {
+    provide { std.sys.Host, aa_ffi.Native, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("aa-mcp-tasks-")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+
+        // Unit lifecycle on TaskRegistry
+        let reg = TaskRegistry.new(2u64)
+        let t1 = reg.create("owner-a", "android_wait", .Some(5_000u64), 1_000u64)?
+        assert t1.task_id == "task-00000001"
+        assert t1.status == .Working
+        assert t1.ttl_ms == 5_000u64
+
+        // Owner isolation
+        let foreign = try {
+            let _ = reg.get("owner-b", t1.task_id, 1_500u64)?
+            false
+        } catch {
+            e => e.code == "TASK_NOT_FOUND",
+        }
+        assert foreign
+
+        // Live state transitions: Working -> InputRequired -> Working -> Cancelled (no resurrection)
+        let .Some(ir) = reg.set_input_required(t1.task_id, "Waiting for human auth", 2_000u64) else { assert false; return }
+        assert ir.status == .InputRequired
+        let .Some(wk) = reg.resume_working(t1.task_id, "Resumed", 2_500u64) else { assert false; return }
+        assert wk.status == .Working
+        let canc = reg.cancel("owner-a", t1.task_id, 3_000u64)?
+        assert canc.status == .Cancelled
+        assert reg.complete(t1.task_id, "{}", false, 3_500u64).is_none()
+
+        // Second cancel fails with TASK_ALREADY_TERMINAL
+        let already_term = try {
+            let _ = reg.cancel("owner-a", t1.task_id, 3_600u64)?
+            false
+        } catch {
+            e => e.code == "TASK_ALREADY_TERMINAL",
+        }
+        assert already_term
+
+        // TTL expiry sweeps finished task
+        assert reg.sweep_expired(7_000u64) == 1u64
+        assert reg.is_empty()
+
+        // JSON-RPC task-augmented tools/call on android_wait + tasks/get + tasks/list + tasks/result
+        let srv = make_test_server(false, tmp.path(), .None)
+        let .Some(non_task) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"android_status\",\"arguments\":{},\"task\":{}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(non_task)
+        assert non_task.contains("\"error\"")
+
+        let .Some(task_call) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"android_wait\",\"arguments\":{\"text\":\"Wi-Fi\"},\"task\":{\"ttl\":30000}}}") else {
+            assert false; return
+        }
+        assert_single_line_json(task_call)
+        assert task_call.contains("\"taskId\":\"task-00000001\"")
+        assert task_call.contains("\"status\":\"completed\"")
+
+        let .Some(tget) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tasks/get\",\"params\":{\"taskId\":\"task-00000001\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(tget)
+        assert tget.contains("\"taskId\":\"task-00000001\"")
+
+        let .Some(tlist) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tasks/list\"}") else {
+            assert false; return
+        }
+        assert_single_line_json(tlist)
+        assert tlist.contains("task-00000001")
+
+        let .Some(tres) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tasks/result\",\"params\":{\"taskId\":\"task-00000001\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(tres)
+        assert tres.contains(RELATED_TASK_META_KEY)
+        assert tres.contains("\"isError\":false")
+
+        // Cancelling already-completed task returns JSON-RPC error
+        let .Some(tcanc) = srv.handle_json_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tasks/cancel\",\"params\":{\"taskId\":\"task-00000001\"}}") else {
+            assert false; return
+        }
+        assert_single_line_json(tcanc)
+        assert tcanc.contains("\"error\"")
+    }
+}
+
+test "30 MCP 2025-11-25 elicitation builders capability gating and OPERATOR_ONLY guards" {
+    let none_caps = ClientElicitationCaps.from_capabilities_json("{}")
+    assert !none_caps.any()
+    let empty_el = ClientElicitationCaps.from_capabilities_json("{\"elicitation\":{}}")
+    assert empty_el.form && !empty_el.url
+    let both_caps = ClientElicitationCaps.from_capabilities_json("{\"elicitation\":{\"form\":{},\"url\":{}}}")
+    assert both_caps.form && both_caps.url
+
+    assert is_operator_only_action("resume")
+    assert is_operator_only_action("android_resume")
+    assert is_operator_only_action("phone_estop_clear")
+    assert !is_operator_only_action("android_tap")
+
+    assert is_sensitive_elicitation_field("otp")
+    assert is_sensitive_elicitation_field("user_pin")
+    assert is_sensitive_elicitation_field("api_key")
+    assert !is_sensitive_elicitation_field("confirm")
+    assert !is_sensitive_elicitation_field("selection_note")
+
+    // ask_human with choices
+    let ask_req = build_ask_human_elicitation_request("el-1", "Choose Wi-Fi network", ["Office", "Guest"], both_caps)?
+    assert_single_line_json(ask_req)
+    assert ask_req.contains("\"method\":\"elicitation/create\"")
+    assert ask_req.contains("\"mode\":\"form\"")
+    assert ask_req.contains("\"enum\":[\"Office\",\"Guest\"]")
+
+    // high-risk approval allowed for normal action, refused for OPERATOR_ONLY
+    let appr_req = build_high_risk_approval_elicitation_request("el-2", "android_act", "Confirm checkout tap?", both_caps)?
+    assert_single_line_json(appr_req)
+    assert appr_req.contains("\"confirm\"")
+
+    let op_refused = try {
+        let _ = build_high_risk_approval_elicitation_request("el-3", "android_resume", "Unlock", both_caps)?
+        false
+    } catch {
+        e => e.code == "OPERATOR_ONLY",
+    }
+    assert op_refused
+
+    // auth handoff accepts https and loopback http, rejects remote http
+    let url_req = build_auth_handoff_elicitation_request("el-4", "Complete sign-in", "https://auth.example/verify", "handoff-1", both_caps)?
+    assert_single_line_json(url_req)
+    assert url_req.contains("\"mode\":\"url\"")
+    assert url_req.contains("\"elicitationId\":\"handoff-1\"")
+
+    let remote_http_bad = try {
+        let _ = build_auth_handoff_elicitation_request("el-5", "Complete sign-in", "http://remote.example/verify", "handoff-2", both_caps)?
+        false
+    } catch {
+        e => e.code == "INVALID_PARAMS",
+    }
+    assert remote_http_bad
+
+    // graceful fallback when client lacks elicitation capability
+    let fb = build_elicitation_fallback("auth_handoff", "Complete sign-in on device", .Some("https://auth.example/verify"), "client_unsupported")
+    assert_single_line_json(fb)
+    assert fb.contains("\"fallback\":true")
+    assert fb.contains("\"recommended_tool\":\"android_wait_auth\"")
 }

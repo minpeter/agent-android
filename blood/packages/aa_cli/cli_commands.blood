@@ -1,9 +1,10 @@
-/// Extended CLI subcommands for 100% parity with Rust `agent-android` v0.10.12 (75 subcommands + aliases):
-/// schema, setup, repl, add-mcp, serve-mirror, eval, batch, wait/wait-auth/wait-ready, trajectory,
+/// Extended CLI subcommands for 100% parity with Rust `agent-android` v0.11.0 (78 subcommands + aliases):
+/// schema, setup, repl (--js sticky REPL + line REPL), add-mcp, serve-mirror/studio, completions,
+/// upgrade, share, eval, batch, wait/wait-auth/wait-ready, trajectory (incl. flywheel), push-approval,
 /// and all device/vision/safety/diagnostic subcommand dispatch helpers.
 namespace aa_cli;
 
-/// All 75 canonical CLI subcommands matching Rust `agent-android-cli/src/main.rs` `Commands` enum.
+/// All 78 canonical CLI subcommands matching Rust `agent-android-cli/src/main.rs` `Commands` enum.
 pub fn all_cli_subcommands() -> Vec<str> {
     [
         "doctor", "capabilities", "schema", "devices", "status",
@@ -21,7 +22,38 @@ pub fn all_cli_subcommands() -> Vec<str> {
         "bench", "flow", "assert-visual", "query-visual", "ground-visual",
         "audio", "otg", "vision-dag", "fleet", "canvas",
         "repl", "add-mcp", "serve-mirror", "mcp", "trajectory",
+        "completions", "upgrade", "share",
     ]
+}
+
+priv fn all_global_flags() -> Vec<str> {
+    [
+        "--serial", "--allow-control", "--strict-block", "--approval-mode",
+        "--approval-token", "--approval-receipt", "--lock-package", "--dry-run",
+        "--mock", "--direct-adb", "--runtime-dir", "--lock-policy",
+        "--session", "--session-key", "--control-epoch", "--trajectory-dir",
+        "--no-daemon", "--pretty", "--human", "--lang",
+        "--version", "--help",
+    ]
+}
+
+priv fn cli_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn cli_wall_now_iso() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let secs: u64 = if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1_000_000_000i64).to_u64() }
+    "epoch:${secs}"
 }
 
 priv fn flag_opt_val(args: [str], flag: str, short: str) -> Option<str> {
@@ -52,26 +84,36 @@ priv fn flag_has(args: [str], flag: str, short: str) -> bool {
     false
 }
 
+priv fn is_boolean_flag(a: str) -> bool {
+    a == "--allow-vlm"
+        || a == "--execute"
+        || a == "--confirm-risky"
+        || a == "--auto-acquire"
+        || a == "--force"
+        || a == "--som"
+        || a == "--include-som"
+        || a == "--redact"
+        || a == "--privacy-redact"
+        || a == "--read-only"
+        || a == "--no-device"
+        || a == "--print"
+        || a == "--once"
+        || a == "--check"
+        || a == "--js"
+        || a == "--reset"
+        || a == "--list"
+        || a == "--push"
+        || a == "--compact"
+        || a == "--remove"
+        || a == "--init-config"
+}
+
 priv fn first_positional(args: [str]) -> str {
     let i: u64 = 0u64
     while i < args.len {
         let a = args[i]
         if a.starts_with("--") {
-            if split_eq_flag(a).is_none()
-                && a != "--allow-vlm"
-                && a != "--execute"
-                && a != "--confirm-risky"
-                && a != "--auto-acquire"
-                && a != "--force"
-                && a != "--som"
-                && a != "--include-som"
-                && a != "--redact"
-                && a != "--privacy-redact"
-                && a != "--read-only"
-                && a != "--no-device"
-                && a != "--print"
-                && a != "--once"
-            {
+            if split_eq_flag(a).is_none() && !is_boolean_flag(a) {
                 i = i + 2u64
             } else {
                 i = i + 1u64
@@ -91,21 +133,7 @@ priv fn nth_positional(args: [str], target_idx: u64) -> str {
     while i < args.len {
         let a = args[i]
         if a.starts_with("--") {
-            if split_eq_flag(a).is_none()
-                && a != "--allow-vlm"
-                && a != "--execute"
-                && a != "--confirm-risky"
-                && a != "--auto-acquire"
-                && a != "--force"
-                && a != "--som"
-                && a != "--include-som"
-                && a != "--redact"
-                && a != "--privacy-redact"
-                && a != "--read-only"
-                && a != "--no-device"
-                && a != "--print"
-                && a != "--once"
-            {
+            if split_eq_flag(a).is_none() && !is_boolean_flag(a) {
                 i = i + 2u64
             } else {
                 i = i + 1u64
@@ -133,7 +161,7 @@ priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
     try { std.num.parse_u64(s.trim())? } catch { _ => fallback }
 }
 
-/// Emit CLI + MCP JSON schema catalog (`agent-android schema [--profile full|compact] [--schema-profile gemini]`).
+/// Emit CLI + MCP JSON schema catalog (`agent-android schema [--profile full|compact|code|repl] [--schema-profile gemini]`).
 pub fn handle_schema_cmd(rest: [str]) -> str {
     let sp_raw = flag_opt_val(rest, "--schema-profile", "") ?? "gemini"
     let tp_raw = flag_opt_val(rest, "--profile", "") ?? "full"
@@ -182,15 +210,26 @@ pub fn handle_setup_cmd(mut client: aa_core.AndroidClient, rest: [str]) -> str n
     out.into_str_lossy()
 }
 
-/// Generate or inspect MCP client configuration (`agent-android add-mcp [--client claude|codex|cursor|gemini] [--allow-control]`).
+/// Generate or inspect MCP client configuration (`agent-android add-mcp [--client claude|codex|cursor|gemini|antigravity|openclaw] [--profile full|compact|code|repl] [--allow-control]`).
 pub fn handle_add_mcp_cmd(g: GlobalOpts, rest: [str]) -> str {
     let target = flag_opt_val(rest, "--client", "") ?? first_positional(rest)
     if target.is_empty() { target = "claude" }
     let bin = flag_opt_val(rest, "--bin", "") ?? "agent-android-mcp"
-    let args_arr = std.bytes.Bytes.with_capacity(128)
+    let prof = if flag_has(rest, "--compact", "") {
+        "compact"
+    } else {
+        flag_opt_val(rest, "--profile", "") ?? "full"
+    }
+    let args_arr = std.bytes.Bytes.with_capacity(160)
     args_arr.push_byte('[')
     let first = true
+    if prof != "full" && !prof.trim().is_empty() {
+        args_arr.push_str("\"--profile\",")
+        std.json.push_str(mut args_arr, prof.trim())
+        first = false
+    }
     if g.allow_control {
+        if !first { args_arr.push_byte(',') }
         args_arr.push_str("\"--allow-control\"")
         first = false
     }
@@ -210,6 +249,8 @@ pub fn handle_add_mcp_cmd(g: GlobalOpts, rest: [str]) -> str {
     let out = std.bytes.Bytes.with_capacity(384)
     out.push_str("{\"ok\":true,\"client\":")
     std.json.push_str(mut out, target)
+    out.push_str(",\"profile\":")
+    std.json.push_str(mut out, prof)
     out.push_str(",\"server_name\":\"agent-android\",\"mcpServers\":{\"agent-android\":{\"command\":")
     std.json.push_str(mut out, bin)
     out.push_str(",\"args\":")
@@ -218,16 +259,425 @@ pub fn handle_add_mcp_cmd(g: GlobalOpts, rest: [str]) -> str {
     out.into_str_lossy()
 }
 
-/// Serve a real loopback HTTP live-mirror viewer (`agent-android serve-mirror [--host 127.0.0.1] [--port 8766] [--once]`).
+/// Generate shell completion script for all 78 canonical `agent-android` subcommands and global flags.
+pub fn handle_completions_cmd(rest: [str]) -> str fails { aa_core.CoreError } {
+    let raw_shell = flag_opt_val(rest, "--shell", "") ?? first_positional(rest)
+    let shell = cli_ascii_lower(raw_shell.trim())
+    let cmds = all_cli_subcommands()
+    let flags = all_global_flags()
+
+    if shell == "bash" {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_str("# bash completion for agent-android (generated by `agent-android completions bash`)\n")
+        out.push_str("_agent_android_completions() {\n")
+        out.push_str("    local cur=\"")
+        out.push_byte('$')
+        out.push_str("{COMP_WORDS[COMP_CWORD]}\"\n")
+        out.push_str("    local cmds=\"")
+        for i in 0u64..cmds.len() {
+            if i > 0u64 { out.push_byte(' ') }
+            out.push_str(cmds[i])
+        }
+        out.push_str("\"\n    local flags=\"")
+        for i in 0u64..flags.len() {
+            if i > 0u64 { out.push_byte(' ') }
+            out.push_str(flags[i])
+        }
+        out.push_str("\"\n    if [[ ")
+        out.push_byte('$')
+        out.push_str("{COMP_CWORD} -eq 1 ]]; then\n")
+        out.push_str("        COMPREPLY=( ")
+        out.push_byte('$')
+        out.push_str("(compgen -W \"")
+        out.push_byte('$')
+        out.push_str("{cmds} ")
+        out.push_byte('$')
+        out.push_str("{flags}\" -- \"")
+        out.push_byte('$')
+        out.push_str("{cur}\") )\n")
+        out.push_str("        return 0\n    fi\n")
+        out.push_str("    COMPREPLY=( ")
+        out.push_byte('$')
+        out.push_str("(compgen -W \"")
+        out.push_byte('$')
+        out.push_str("{flags} ")
+        out.push_byte('$')
+        out.push_str("{cmds}\" -- \"")
+        out.push_byte('$')
+        out.push_str("{cur}\") )\n")
+        out.push_str("}\ncomplete -F _agent_android_completions agent-android\n")
+        return out.into_str_lossy()
+    }
+
+    if shell == "zsh" {
+        let out = std.bytes.Bytes.with_capacity(2560)
+        out.push_str("#compdef agent-android\n# zsh completion for agent-android\n_agent_android() {\n")
+        out.push_str("    local -a commands\n    commands=(\n")
+        for i in 0u64..cmds.len() {
+            out.push_str("        '")
+            out.push_str(cmds[i])
+            out.push_str(":agent-android ")
+            out.push_str(cmds[i])
+            out.push_str("'\n")
+        }
+        out.push_str("    )\n    local -a global_flags\n    global_flags=(\n")
+        for i in 0u64..flags.len() {
+            out.push_str("        '")
+            out.push_str(flags[i])
+            out.push_str("'\n")
+        }
+        out.push_str("    )\n    _describe 'command' commands\n    _describe 'flag' global_flags\n}\n")
+        out.push_str("compdef _agent_android agent-android\n")
+        return out.into_str_lossy()
+    }
+
+    if shell == "fish" {
+        let out = std.bytes.Bytes.with_capacity(3072)
+        out.push_str("# fish completion for agent-android\n")
+        for i in 0u64..cmds.len() {
+            out.push_str("complete -c agent-android -n '__fish_use_subcommand' -a '")
+            out.push_str(cmds[i])
+            out.push_str("' -d 'agent-android ")
+            out.push_str(cmds[i])
+            out.push_str("'\n")
+        }
+        for i in 0u64..flags.len() {
+            let f = flags[i]
+            let fbs: [u8] = f
+            let bare = if fbs.len > 2u64 && fbs[0] == '-' && fbs[1] == '-' {
+                std.text.from_utf8_lossy(fbs[2u64..fbs.len])
+            } else {
+                f.clone()
+            }
+            out.push_str("complete -c agent-android -l '")
+            out.push_str(bare)
+            out.push_str("'\n")
+        }
+        return out.into_str_lossy()
+    }
+
+    if shell == "powershell" {
+        let out = std.bytes.Bytes.with_capacity(2048)
+        out.push_str("# PowerShell completion for agent-android\n")
+        out.push_str("Register-ArgumentCompleter -Native -CommandName 'agent-android' -ScriptBlock {\n")
+        out.push_str("    param("); out.push_byte('$'); out.push_str("wordToComplete, "); out.push_byte('$'); out.push_str("commandAst, "); out.push_byte('$'); out.push_str("cursorPosition)\n")
+        out.push_str("    "); out.push_byte('$'); out.push_str("commands = @(")
+        for i in 0u64..cmds.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_byte('\'')
+            out.push_str(cmds[i])
+            out.push_byte('\'')
+        }
+        out.push_str(")\n    "); out.push_byte('$'); out.push_str("commands | Where-Object { "); out.push_byte('$'); out.push_str("_ -like \""); out.push_byte('$'); out.push_str("wordToComplete*\" } | ForEach-Object {\n")
+        out.push_str("        [System.Management.Automation.CompletionResult]::new("); out.push_byte('$'); out.push_str("_, "); out.push_byte('$'); out.push_str("_, 'ParameterValue', "); out.push_byte('$'); out.push_str("_)\n")
+        out.push_str("    }\n}\n")
+        return out.into_str_lossy()
+    }
+
+    fail aa_core.CoreError.coded("INVALID_PARAMS", "Unsupported shell '${raw_shell}'; expected bash, zsh, fish, or powershell")
+}
+
+priv fn detect_platform_triple() -> (str, str) needs { std.sys.Env } {
+    let os_raw = cli_ascii_lower(std.sys.Env.var("OSTYPE") ?? "linux-gnu")
+    let arch_raw = cli_ascii_lower(std.sys.Env.var("HOSTTYPE") ?? "x86_64")
+    let is_arm = arch_raw.contains("aarch64") || arch_raw.contains("arm64")
+    if os_raw.contains("darwin") {
+        if is_arm {
+            return ("aarch64-apple-darwin", "darwin-arm64.tar.gz")
+        }
+        return ("x86_64-apple-darwin", "darwin-x86_64.tar.gz")
+    }
+    if os_raw.contains("msys") || os_raw.contains("cygwin") || os_raw.contains("win") {
+        if is_arm {
+            return ("aarch64-pc-windows-msvc", "windows-arm64.zip")
+        }
+        return ("x86_64-pc-windows-msvc", "windows-x86_64.zip")
+    }
+    if is_arm {
+        return ("aarch64-unknown-linux-gnu", "linux-arm64.tar.gz")
+    }
+    ("x86_64-unknown-linux-gnu", "linux-x86_64.tar.gz")
+}
+
+priv fn parse_semver_triplet(raw: str) -> Option<(u64, u64, u64)> {
+    let t = raw.trim()
+    let bs: [u8] = t
+    let start: u64 = if bs.len > 0u64 && (bs[0] == 'v' || bs[0] == 'V') { 1u64 } else { 0u64 }
+    let core = std.text.from_utf8_lossy(bs[start..bs.len])
+    let parts: Vec<str> = []
+    for seg in core.split(".") {
+        let s = seg.trim()
+        // Strip optional -pre / +build suffix on patch segment
+        let sbs: [u8] = s
+        let end: u64 = 0u64
+        while end < sbs.len && sbs[end] >= '0' && sbs[end] <= '9' {
+            end = end + 1u64
+        }
+        parts.push(std.text.from_utf8_lossy(sbs[0u64..end]))
+    }
+    if parts.len() < 3u64 { return .None }
+    let maj = try { std.num.parse_u64(parts[0])? } catch { _ => return .None }
+    let min = try { std.num.parse_u64(parts[1])? } catch { _ => return .None }
+    let pat = try { std.num.parse_u64(parts[2])? } catch { _ => return .None }
+    .Some((maj, min, pat))
+}
+
+priv fn semver_gt(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// Offline-safe upgrade check & release URL/version report (`agent-android upgrade [--check] [--version <v>] [--install-dir <dir>]`).
+pub fn handle_upgrade_cmd(rest: [str]) -> str needs { std.sys.Env } {
+    let check_only = flag_has(rest, "--check", "")
+    let req_ver = flag_opt_val(rest, "--version", "") ?? ""
+    let install_dir = flag_opt_val(rest, "--install-dir", "") ?? (match std.sys.Env.var("HOME") {
+        .Some(h) if !h.trim().is_empty() => "${h.trim()}/.local/bin",
+        _ => ".local/bin",
+    })
+    let (triple, archive_suffix) = detect_platform_triple()
+    let target_tag = if !req_ver.trim().is_empty() {
+        let tv = req_ver.trim()
+        if tv.starts_with("v") || tv.starts_with("V") { tv } else { "v${tv}" }
+    } else {
+        "v${VERSION}"
+    }
+    let latest_ver = if target_tag.starts_with("v") || target_tag.starts_with("V") {
+        let tbs: [u8] = target_tag
+        std.text.from_utf8_lossy(tbs[1u64..tbs.len])
+    } else {
+        target_tag.clone()
+    }
+    let update_available = false
+    if parse_semver_triplet(VERSION) is .Some(cur) {
+        if parse_semver_triplet(latest_ver) is .Some(lat) {
+            update_available = semver_gt(lat, cur)
+        }
+    }
+    let archive_name = "agent-android-${target_tag}-${archive_suffix}"
+    let release_url = "https://github.com/minpeter/agent-android/releases/tag/${target_tag}"
+    let archive_url = "https://github.com/minpeter/agent-android/releases/download/${target_tag}/${archive_name}"
+    let checksums_url = "https://github.com/minpeter/agent-android/releases/download/${target_tag}/SHA256SUMS"
+    let install_cmd = "AGENT_ANDROID_VERSION=${target_tag} AGENT_ANDROID_INSTALL_DIR=${install_dir} curl -LsSf https://raw.githubusercontent.com/minpeter/agent-android/main/scripts/install.sh | bash"
+
+    let out = std.bytes.Bytes.with_capacity(640)
+    out.push_str("{\"ok\":true,\"outcome\":\"done\",\"offline\":true,\"check_only\":")
+    out.push_str(if check_only { "true" } else { "false" })
+    out.push_str(",\"current\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"current_version\":")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\"latest_version\":")
+    std.json.push_str(mut out, latest_ver)
+    out.push_str(",\"latest_tag\":")
+    std.json.push_str(mut out, target_tag)
+    out.push_str(",\"update_available\":")
+    out.push_str(if update_available { "true" } else { "false" })
+    out.push_str(",\"platform_triple\":")
+    std.json.push_str(mut out, triple)
+    out.push_str(",\"archive_name\":")
+    std.json.push_str(mut out, archive_name)
+    out.push_str(",\"release_url\":")
+    std.json.push_str(mut out, release_url)
+    out.push_str(",\"archive_url\":")
+    std.json.push_str(mut out, archive_url)
+    out.push_str(",\"checksums_url\":")
+    std.json.push_str(mut out, checksums_url)
+    out.push_str(",\"install_dir\":")
+    std.json.push_str(mut out, install_dir)
+    out.push_str(",\"install_instructions\":")
+    std.json.push_str(mut out, install_cmd)
+    out.push_str(",\"recommended_command\":")
+    std.json.push_str(mut out, install_cmd)
+    out.push_str(",\"upgraded\":false}")
+    out.into_str_lossy()
+}
+
+/// Export a self-contained offline HTML report summarizing current status, QA, and trajectory (`agent-android share [--output <path>] [--title <t>]`).
+pub fn handle_share_cmd(
+    mut client: aa_core.AndroidClient,
+    rest: [str],
+) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
+    let out_opt: Option<str> = match flag_opt_val(rest, "--output", "-o") {
+        .Some(v) => .Some(v),
+        .None => flag_opt_val(rest, "--out", ""),
+    }
+    let title = flag_opt_val(rest, "--title", "") ?? "agent-android v${VERSION} Report"
+    let subtitle = flag_opt_val(rest, "--subtitle", "") ?? "Self-contained offline status, QA, and trajectory snapshot"
+    let kind = flag_opt_val(rest, "--kind", "") ?? "share"
+
+    let status_ok = true
+    let status_json = try {
+        client.status_json()?
+    } catch {
+        ce => {
+            status_ok = false
+            ce.to_json_str()
+        }
+    }
+
+    let qa_ok = true
+    let qa_json = try {
+        client.qa_read_only_json()?
+    } catch {
+        ce => {
+            qa_ok = false
+            ce.to_json_str()
+        }
+    }
+
+    let traj_json = client.trajectory.status_json()
+    let mode_s = if client.mode == .Mock { "mock" } else { "adb" }
+
+    let cases: Vec<aa_core.JunitCase> = [
+        aa_core.JunitCase {
+            name: "device_status",
+            passed: status_ok,
+            message: if status_ok { "mode=${mode_s}" } else { "status_unavailable" },
+            time_secs: 0.0,
+        },
+        aa_core.JunitCase {
+            name: "qa_read_only",
+            passed: qa_ok,
+            message: if qa_ok { "read-only QA smoke passed" } else { "qa_unavailable" },
+            time_secs: 0.0,
+        },
+        aa_core.JunitCase {
+            name: "trajectory_status",
+            passed: true,
+            message: if client.trajectory.config.enabled { "trajectory_enabled" } else { "trajectory_disabled" },
+            time_secs: 0.0,
+        },
+    ]
+
+    let meta_buf = std.bytes.Bytes.with_capacity(status_json.len() + qa_json.len() + traj_json.len() + 96u64)
+    meta_buf.push_str("{\"version\":")
+    std.json.push_str(mut meta_buf, VERSION)
+    meta_buf.push_str(",\"mode\":")
+    std.json.push_str(mut meta_buf, mode_s)
+    meta_buf.push_str(",\"status\":")
+    meta_buf.push_str(status_json)
+    meta_buf.push_str(",\"qa\":")
+    meta_buf.push_str(qa_json)
+    meta_buf.push_str(",\"trajectory\":")
+    meta_buf.push_str(traj_json)
+    meta_buf.push_byte('}')
+
+    let report_input = aa_core.HtmlReportInput {
+        title: title.clone(),
+        subtitle,
+        kind: kind.clone(),
+        suite: aa_core.JunitSuite {
+            name: "agent-android Share Summary",
+            cases: move cases,
+        },
+        metadata_json: meta_buf.into_str_lossy(),
+        generated_at: cli_wall_now_iso(),
+    }
+
+    if out_opt is .Some(op) {
+        if !op.trim().is_empty() {
+            return aa_core.write_html_report_json(report_input, op, false)?
+        }
+    }
+
+    let html = aa_core.render_self_contained_html_report(report_input)
+    let html_bytes = html.len()
+    let out = std.bytes.Bytes.with_capacity(html_bytes + 256u64)
+    out.push_str("{\"ok\":true,\"self_contained\":true,\"title\":")
+    std.json.push_str(mut out, title)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, kind)
+    out.push_str(",\"bytes\":")
+    out.push_u64(html_bytes)
+    out.push_str(",\"html\":")
+    std.json.push_str(mut out, html)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn http_extract_path_query(req_str: str) -> (str, str, str) {
+    let bs: [u8] = req_str
+    let line_end: u64 = 0u64
+    while line_end < bs.len && bs[line_end] != '\r' && bs[line_end] != '\n' {
+        line_end = line_end + 1u64
+    }
+    let first_line = std.text.from_utf8_lossy(bs[0u64..line_end])
+    let parts: Vec<str> = []
+    for p in first_line.split(" ") {
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.len() < 2u64 {
+        return ("GET", "/", "")
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let tbs: [u8] = target
+    let q_idx: u64 = 0u64
+    while q_idx < tbs.len && tbs[q_idx] != '?' {
+        q_idx = q_idx + 1u64
+    }
+    if q_idx < tbs.len {
+        let p = std.text.from_utf8_lossy(tbs[0u64..q_idx])
+        let q = std.text.from_utf8_lossy(tbs[(q_idx + 1u64)..tbs.len])
+        return (method, p, q)
+    }
+    (method, target, "")
+}
+
+priv fn http_query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    for pair in query.split("&") {
+        let pbs: [u8] = pair
+        let eq: u64 = 0u64
+        while eq < pbs.len && pbs[eq] != '=' {
+            eq = eq + 1u64
+        }
+        if eq < pbs.len {
+            let k = std.text.from_utf8_lossy(pbs[0u64..eq])
+            if k == key {
+                return .Some(std.text.from_utf8_lossy(pbs[(eq + 1u64)..pbs.len]))
+            }
+        }
+    }
+    .None
+}
+
+/// Serve a real loopback HTTP live-mirror & Studio viewer (`agent-android serve-mirror [--host 127.0.0.1] [--port 8766] [--once]`).
+/// Strictly loopback-only (`127.0.0.1`, `::1`, `localhost`). Exposes `/api/status`, `/api/observe`,
+/// `/api/studio/status`, `/api/ax-dsl`, and `/api/app-guides` (never `/api/resume`).
 pub fn handle_serve_mirror_cmd(
     mut client: aa_core.AndroidClient,
     rest: [str],
 ) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, aa_ffi.Native } fails { aa_core.CoreError } {
     let host = flag_opt_val(rest, "--host", "") ?? "127.0.0.1"
+    let port_u64 = parse_u64_or(flag_opt_val(rest, "--port", "") ?? "8766", 8766u64)
+    if flag_opt_val(rest, "--bind", "") is .Some(bind_raw) {
+        let bt = bind_raw.trim()
+        if bt.starts_with("[::1]:") {
+            host = "::1"
+            let bbs: [u8] = bt
+            port_u64 = parse_u64_or(std.text.from_utf8_lossy(bbs[6u64..bbs.len]), 8766u64)
+        } else {
+            let bbs: [u8] = bt
+            let colon: u64 = bbs.len
+            let idx = bbs.len
+            while idx > 0u64 {
+                idx = idx - 1u64
+                if bbs[idx] == ':' { colon = idx; break }
+            }
+            if colon < bbs.len {
+                host = std.text.from_utf8_lossy(bbs[0u64..colon])
+                port_u64 = parse_u64_or(std.text.from_utf8_lossy(bbs[(colon + 1u64)..bbs.len]), 8766u64)
+            } else {
+                host = bt
+            }
+        }
+    }
     if host != "127.0.0.1" && host != "::1" && host != "localhost" {
         fail aa_core.CoreError.policy("MIRROR_NON_LOOPBACK", "serve-mirror only binds to loopback hosts (127.0.0.1, ::1, localhost).")
     }
-    let port_u64 = parse_u64_or(flag_opt_val(rest, "--port", "") ?? "8766", 8766u64)
     let port = port_u64.to_u16()
     let max_reqs: u64 = if flag_has(rest, "--once", "") {
         1u64
@@ -255,13 +705,69 @@ pub fn handle_serve_mirror_cmd(
             let req_buf = std.bytes.Bytes.with_capacity(4096)
             let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)? } catch { _ => 0u64 }
             let req_str = std.text.from_utf8_lossy(req_buf.view_of())
-            let is_status = req_str.starts_with("GET /api/status")
-            let is_observe = req_str.starts_with("GET /api/observe")
-            let (ctype, body) = if is_status {
+            let (method, path, query) = http_extract_path_query(req_str)
+            let (ctype, body) = if method == "GET" && path == "/api/status" {
                 let b = try { client.status_json()? } catch { ce => ce.to_json_str() }
                 ("application/json", b)
-            } else if is_observe {
+            } else if method == "GET" && path == "/api/observe" {
                 let b = try { client.observe_json(false, false)? } catch { ce => ce.to_json_str() }
+                ("application/json", b)
+            } else if method == "GET" && path == "/api/studio/status" {
+                let dev_st = try { client.status_json()? } catch { ce => ce.to_json_str() }
+                let pause_rec = aa_core.load_pause(client.policy.runtime_dir)
+                let estop_rec = aa_core.EstopController.new(client.policy.runtime_dir).status()
+                let traj_st = client.trajectory.status_json()
+                let sb = std.bytes.Bytes.with_capacity(dev_st.len() + traj_st.len() + 256u64)
+                sb.push_str("{\"ok\":true,\"version\":")
+                std.json.push_str(mut sb, VERSION)
+                sb.push_str(",\"studio\":true,\"read_only\":")
+                sb.push_str(if client.policy.allow_control { "false" } else { "true" })
+                sb.push_str(",\"paused\":")
+                sb.push_str(if pause_rec.paused { "true" } else { "false" })
+                sb.push_str(",\"estop_active\":")
+                sb.push_str(if estop_rec.active { "true" } else { "false" })
+                sb.push_str(",\"lock_policy\":")
+                std.json.push_str(mut sb, client.lock_policy.as_str())
+                sb.push_str(",\"resume_over_http\":false,\"routes\":[\"/api/status\",\"/api/observe\",\"/api/studio/status\",\"/api/ax-dsl\",\"/api/app-guides\"],\"trajectory\":")
+                sb.push_str(traj_st)
+                sb.push_str(",\"device_status\":")
+                sb.push_str(dev_st)
+                sb.push_byte('}')
+                ("application/json", sb.into_str_lossy())
+            } else if method == "GET" && path == "/api/ax-dsl" {
+                if client.last_elements.is_empty() {
+                    let _ = try { client.observe_json(false, false)? } catch { _ => "" }
+                }
+                let q_opt = http_query_param(query, "query")
+                let inter_only = match http_query_param(query, "interactive") {
+                    .Some(iv) => iv == "1" || iv == "true",
+                    .None => false,
+                }
+                let dsl_opts = aa_core.AxDslOptions {
+                    query: q_opt,
+                    scope: http_query_param(query, "scope"),
+                    interactive_only: inter_only,
+                    include_bounds: true,
+                    include_resource_id: false,
+                    max_lines: 0u64,
+                    max_label_chars: 80u64,
+                    group_rows: true,
+                }
+                let dsl_text = aa_core.format_ax_dsl(client.last_elements.view_of(), dsl_opts)
+                let db = std.bytes.Bytes.with_capacity(dsl_text.len() + 128u64)
+                db.push_str("{\"ok\":true,\"format\":\"ax-dsl\",\"element_count\":")
+                db.push_u64(client.last_elements.len())
+                db.push_str(",\"dsl\":")
+                std.json.push_str(mut db, dsl_text)
+                db.push_byte('}')
+                ("application/json", db.into_str_lossy())
+            } else if method == "GET" && path == "/api/app-guides" {
+                let pkg_opt = http_query_param(query, "package")
+                let b = try {
+                    aa_core.app_guides_json(client.policy.runtime_dir, pkg_opt)?
+                } catch {
+                    ce => ce.to_json_str(),
+                }
                 ("application/json", b)
             } else {
                 ("application/json", aa_mcp.read_live_mirror_resource_json())
@@ -281,6 +787,46 @@ pub fn handle_serve_mirror_cmd(
         .Ok(n) => "{\"ok\":true,\"host\":\"${json_escape_str(host)}\",\"port\":${bound_port},\"requests_served\":${n}}",
         .Err(e) => fail aa_core.map_io_error(e, "serve-mirror accept"),
     }
+}
+
+/// Sticky QuickJS REPL mode (`agent-android repl --js [--session <id>] [--code <expr>] [--reset] [--list]`).
+pub fn handle_repl_js_cmd(
+    mut client: aa_core.AndroidClient,
+    g: GlobalOpts,
+    rest: [str],
+) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, aa_ffi.Native } fails { aa_core.CoreError } {
+    if flag_has(rest, "--list", "") {
+        return aa_core.sticky_repl_list_json(g.runtime_dir)
+    }
+    let sid = flag_opt_val(rest, "--session-id", "") ?? (flag_opt_val(rest, "--session", "") ?? "")
+    if sid.trim().is_empty() {
+        sid = if !g.session_key.trim().is_empty() && g.session_key != "cli-session" {
+            g.session_key.clone()
+        } else {
+            "default"
+        }
+    }
+    let reset = flag_has(rest, "--reset", "")
+    let code = flag_opt_val(rest, "--code", "-c") ?? ""
+    if code.is_empty() {
+        if flag_opt_val(rest, "--file", "-f") is .Some(fp) {
+            code = try {
+                std.sys.Fs.read_text(fp)?
+            } catch {
+                _ => fail aa_core.CoreError.coded("IO_ERROR", "Failed to read repl JS file '${fp}'"),
+            }
+        }
+    }
+    if code.is_empty() {
+        let p0 = first_positional(rest)
+        if !p0.is_empty() { code = p0 }
+    }
+    if code.trim().is_empty() && !reset {
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Usage: repl --js [--session <id>] [--code <expr>] [--reset] [--list]")
+    }
+    let timeout_ms = parse_u64_or(flag_opt_val(rest, "--timeout-ms", "") ?? "15000", 15000u64)
+    let max_calls = parse_u64_or(flag_opt_val(rest, "--max-calls", "") ?? "128", 128u64).to_u32()
+    client.sticky_repl_eval_json(sid, code, reset, timeout_ms, max_calls)?
 }
 
 /// Interactive/piped line-oriented REPL (`agent-android repl`).
@@ -388,10 +934,22 @@ pub fn dispatch_extended_cli(
     if subcmd == "add-mcp" {
         return .Some(handle_add_mcp_cmd(g, rest))
     }
-    if subcmd == "serve-mirror" {
+    if subcmd == "serve-mirror" || subcmd == "studio" {
         return .Some(handle_serve_mirror_cmd(mut client, rest)?)
     }
+    if subcmd == "completions" {
+        return .Some(handle_completions_cmd(rest)?)
+    }
+    if subcmd == "upgrade" {
+        return .Some(handle_upgrade_cmd(rest))
+    }
+    if subcmd == "share" {
+        return .Some(handle_share_cmd(mut client, rest)?)
+    }
     if subcmd == "repl" {
+        if flag_has(rest, "--js", "") {
+            return .Some(handle_repl_js_cmd(mut client, g, rest)?)
+        }
         return .Some(handle_repl_cmd(g))
     }
 
@@ -841,15 +1399,44 @@ pub fn dispatch_extended_cli(
         let msg = flag_opt_val(rest, "--message", "") ?? (if act == "push" && subcmd == "say" { p0.clone() } else { nth_positional(rest, 1u64) })
         return .Some(aa_core.steering_json(g.runtime_dir, act, msg, false)?)
     }
-    if subcmd == "approvals" {
+    if subcmd == "push-approval" || subcmd == "push-approvals" {
         let act = first_positional(rest)
         if act.is_empty() { act = "status" }
+        let req_id = flag_opt_val(rest, "--id", "") ?? (flag_opt_val(rest, "--request-id", "") ?? nth_positional(rest, 1u64))
+        let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
+        let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
+        let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
+        return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+    }
+    if subcmd == "approvals" {
+        let p0 = first_positional(rest)
+        if p0 == "push" {
+            let act = nth_positional(rest, 1u64)
+            if act.is_empty() { act = "status" }
+            let req_id = flag_opt_val(rest, "--id", "") ?? (flag_opt_val(rest, "--request-id", "") ?? nth_positional(rest, 2u64))
+            let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
+            let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
+            let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
+            return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+        }
+        let act = if p0.is_empty() { "status" } else { p0 }
+        let use_push = flag_has(rest, "--push", "")
+            || act == "verify"
+            || flag_opt_val(rest, "--secret", "").is_some()
+            || flag_opt_val(rest, "--token", "").is_some()
+        if use_push {
+            let req_id = flag_opt_val(rest, "--id", "") ?? (flag_opt_val(rest, "--request-id", "") ?? nth_positional(rest, 1u64))
+            let secret = flag_opt_val(rest, "--secret", "") ?? (std.sys.Env.var("AGENT_ANDROID_APPROVAL_SECRET") ?? "")
+            let token = flag_opt_val(rest, "--token", "") ?? (g.approval_token ?? "").clone()
+            let summary = flag_opt_val(rest, "--summary", "") ?? (flag_opt_val(rest, "--reason", "") ?? "")
+            return .Some(aa_core.push_approval_dispatch_json(g.runtime_dir, act, req_id, secret, token, summary, false)?)
+        }
         let req_id = flag_opt_val(rest, "--id", "") ?? nth_positional(rest, 1u64)
         let reason = flag_opt_val(rest, "--reason", "") ?? ""
         return .Some(aa_core.approvals_json(g.runtime_dir, act, req_id, reason, false)?)
     }
 
-    // PR #17 Trajectory engine CLI: `trajectory status|list|stats|export|prune|enable|disable`
+    // PR #17 & v0.11.0 Trajectory engine CLI: `trajectory status|list|stats|export|prune|flywheel|enable|disable`
     if subcmd == "trajectory" {
         let act = first_positional(rest)
         if act.is_empty() { act = "status" }
@@ -882,7 +1469,15 @@ pub fn dispatch_extended_cli(
             let keep = parse_u64_or(flag_opt_val(rest, "--keep", "") ?? "10", 10u64)
             return .Some(aa_core.trajectory_prune_json(dir, keep)?)
         }
-        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown trajectory action '${act}' (expected status|list|stats|export|prune|enable|disable)")
+        if act == "flywheel" {
+            let op: Option<str> = match flag_opt_val(rest, "--output", "-o") {
+                .Some(v) => .Some(v),
+                .None => flag_opt_val(rest, "--out", ""),
+            }
+            let min_steps = parse_u64_or(flag_opt_val(rest, "--min-steps", "") ?? "1", 1u64)
+            return .Some(aa_core.trajectory_flywheel_curate_json(dir, op, min_steps)?)
+        }
+        fail aa_core.CoreError.coded("INVALID_ARGS", "Unknown trajectory action '${act}' (expected status|list|stats|export|prune|flywheel|enable|disable)")
     }
 
     .None

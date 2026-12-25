@@ -646,7 +646,8 @@ test "adb sync wire encoding, forward commands, helper dex sha256 and scrcpy str
 
     let scfg = ScrcpyStreamConfig { scid: "0a1b2c3d", max_size: 1080u32, max_fps: 30u32 }
     let scmd = build_scrcpy_server_cmd(SCRCPY_REMOTE_SERVER_JAR, scfg)
-    assert scmd.contains("com.genymobile.scrcpy.Server 5.1")
+    assert scmd.contains("com.genymobile.scrcpy.Server 5.2")
+    assert scmd.contains("send_stream_meta=true")
     assert scmd.contains("scid=0a1b2c3d")
     assert scmd.contains(SCRCPY_BASELINE_CODEC_OPTIONS)
 
@@ -854,4 +855,425 @@ test "direct tcp adb full handshake (A_CNXN/A_AUTH/A_OPEN/A_WRTE/A_CLSE) and usb
         std.sys.Net.close_quiet(move listener)
         assert passed
     }
+}
+
+priv fn run_helper_auth_mock_server(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let ares = try {
+        Result.Ok<std.os.Fd, std.sys.IoError>(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err<std.os.Fd, std.sys.IoError>(move e),
+    }
+    let .Ok(conn) = move ares else { return false }
+
+    let ok = try {
+        let req = hdex_net_read_line(conn, 1024u64)?
+        if req == "auth sample-token-01" {
+            std.sys.Net.send(conn, "{\"ok\":true}\n")?
+            true
+        } else {
+            std.sys.Net.send(conn, "{\"ok\":false}\n")?
+            false
+        }
+    } catch {
+        _ => false
+    }
+    std.sys.Net.close_quiet(move conn)
+    ok
+}
+
+test "v0.11.0 helper dex sha256, auth handshake, capabilities, watchdog, and vdisplay payloads" {
+    assert EMBEDDED_HELPER_DEX_SHA256 == "bdf215e8fa774b26734132a3786b0ea9c46d74be1a56b2ce05bc35059dba1999"
+    assert build_helper_socket_name("dev#123_ab-c") == "agent_android_helper_dev123_ab-c"
+    assert build_helper_socket_name("   ") == "agent_android_helper_default"
+
+    assert helper_cmd_requires_persistent_socket("vdisplay_create")
+    assert helper_cmd_requires_persistent_socket("vdisplay_resize")
+    assert helper_cmd_requires_persistent_socket("set_target_uid")
+    assert !helper_cmd_requires_persistent_socket("ping")
+    assert helper_cmd_is_read_only("ping")
+    assert helper_cmd_is_read_only("dump")
+    assert !helper_cmd_is_read_only("tap")
+
+    assert build_helper_auth_cmd("sample-token-01")? == "auth sample-token-01\n"
+    let bad_auth_empty = try { let _ = build_helper_auth_cmd("   ")?; false } catch { _ => true }
+    assert bad_auth_empty
+    let bad_auth_ws = try { let _ = build_helper_auth_cmd("tok bad")?; false } catch { _ => true }
+    assert bad_auth_ws
+
+    assert parse_helper_auth_response("{\"ok\":true}\n")?
+    assert !parse_helper_auth_response("{\"ok\":false,\"error\":\"denied\"}\n")?
+    assert build_helper_wire_line("ping", "") == "ping\n"
+    assert build_helper_wire_line("vdisplay_resize", "2 1280 720") == "vdisplay_resize MiAxMjgwIDcyMA==\n"
+
+    assert build_vdisplay_create_payload(1080u32, 1920u32, 320u32, false, .None) == "1080 1920 320"
+    let vd_json = build_vdisplay_create_payload(1920u32, 1080u32, 240u32, true, .Some("agent-desk"))
+    assert vd_json.contains("\"desktop_mode\":true")
+    assert vd_json.contains("\"name\":\"agent-desk\"")
+    assert build_vdisplay_resize_payload(2u32, 1280u32, 720u32, .Some(240u32)) == "2 1280 720 240"
+    assert build_vdisplay_resize_payload(2u32, 1280u32, 720u32, .None) == "2 1280 720"
+    assert build_keep_active_payload(.None) == "0"
+    assert build_keep_active_payload(.Some(3u32)) == "3"
+
+    let ping_json = "{\"ok\":true,\"helper_rev\":8,\"api_level\":35,\"watchdog_active\":true,\"watchdog_beats\":12,\"timings\":{\"init_ms\":45,\"uiautomation_ms\":120,\"socket_ms\":8}}"
+    let caps = parse_helper_ping_response(ping_json)?
+    assert caps.ok && caps.helper_rev == 8u32 && caps.api_level == 35u32
+    assert caps.supports_fast_mode && caps.supports_vdisplay_resize && caps.supports_keep_active
+    assert caps.watchdog_active && caps.watchdog_beats == 12u64
+    assert caps.timings.helper_init_ms == 45u64
+    assert caps.timings.helper_uiautomation_ms == 120u64
+    assert caps.timings.helper_socket_ms == 8u64
+
+    // Live loopback helper auth handshake test
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 },
+        )?
+        let port_res = try {
+            Result.Ok<u16, std.sys.IoError>(std.sys.Net.local_port(listener)?)
+        } catch {
+            e => Result.Err<u16, std.sys.IoError>(move e),
+        }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            },
+        }
+
+        let passed = false
+        scope {
+            let srv = fork { run_helper_auth_mock_server(listener) }
+            let cli_ok = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                let authed = try {
+                    authenticate_helper_socket(fd, "sample-token-01")?
+                    true
+                } catch {
+                    _ => false
+                }
+                std.sys.Net.close_quiet(move fd)
+                authed
+            } catch {
+                _ => false
+            }
+            let srv_ok = try { srv.join()? } catch { _ => false }
+            passed = cli_ok && srv_ok
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert passed
+    }
+}
+
+test "v0.11.0 scrcpy v5.2 constants, sanitizer, and desktop mode command options" {
+    assert SCRCPY_SERVER_VERSION == "5.2"
+    assert SCRCPY_SERVER_URL == "https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-server-v5.2"
+    assert SCRCPY_SERVER_SHA256 == "24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56"
+
+    assert sanitize_scrcpy_vd_name("agent_vd-1.0") == .Some("agent_vd-1.0")
+    assert sanitize_scrcpy_vd_name("bad;rm -rf /") == .None
+    assert sanitize_scrcpy_vd_name("") == .None
+    assert sanitize_scrcpy_server_version("3.3.4") == "3.3.4"
+    assert sanitize_scrcpy_server_version("5.2;id") == "5.2"
+    assert scrcpy_version_is_v4_plus("5.2")
+    assert !scrcpy_version_is_v4_plus("3.3.4")
+    assert cached_scrcpy_jar_path("/tmp/cache") == "/tmp/cache/scrcpy-server-v5.2"
+
+    let v5_cfg = ScrcpyStreamConfig {
+        scid: "11223344",
+        vd_desktop_mode: true,
+        vd_name: .Some("work_vd"),
+        vd_system_decorations: .Some(true),
+    }
+    let v5_cmd = build_scrcpy_server_cmd(SCRCPY_REMOTE_SERVER_JAR, v5_cfg)
+    assert v5_cmd.contains("com.genymobile.scrcpy.Server 5.2")
+    assert v5_cmd.contains("send_stream_meta=true")
+    assert v5_cmd.contains("vd_desktop_mode=true")
+    assert v5_cmd.contains("vd_name=work_vd")
+    assert v5_cmd.contains("vd_system_decorations=true")
+
+    let v3_cfg = ScrcpyStreamConfig {
+        scid: "11223344",
+        server_version: "3.3.4",
+        vd_desktop_mode: true,
+        vd_name: .Some("ignored_v3"),
+    }
+    let v3_cmd = build_scrcpy_server_cmd(SCRCPY_REMOTE_SERVER_JAR, v3_cfg)
+    assert v3_cmd.contains("com.genymobile.scrcpy.Server 3.3.4")
+    assert v3_cmd.contains("send_codec_meta=true")
+    assert !v3_cmd.contains("vd_desktop_mode=true")
+    assert !v3_cmd.contains("vd_name=")
+}
+
+test "v0.11.0 webview cdp socket discovery, work-profile uid filter, http/ws frames, and json snapshots" {
+    let proc_unix = "Num RefCount Protocol Flags Type St Inode Path\n00000000: 00000002 00000000 00010000 0001 01 12345 @webview_devtools_remote_4242\n00000001: 00000002 00000000 00010000 0001 01 12346 @webview_devtools_remote_4242\n00000002: 00000002 00000000 00010000 0001 01 12347 @chrome_devtools_remote\n00000003: 00000002 00000000 00010000 0001 01 12348 @unrelated_sock\n"
+    let socks = parse_devtools_unix_sockets(proc_unix)
+    assert socks.len() == 2
+    assert socks[0].socket_name == "webview_devtools_remote_4242"
+    assert socks[0].kind == .WebView && socks[0].pid == .Some(4242u32)
+    assert socks[1].socket_name == "chrome_devtools_remote"
+    assert socks[1].kind == .Chrome && socks[1].pid == .None
+
+    let pm_out = "package:com.example.shop uid:10234,1010234\npackage:com.other.app uid:10500\n"
+    assert app_id_from_uid(1010234u32) == 10234u32
+    assert lookup_package_app_id(pm_out, "com.example.shop") == .Some(10234u32)
+
+    let probe = build_proc_identity_probe_script([4242u32, 4242u32, 5151u32])
+    assert probe.contains("===PID 4242===") && probe.contains("===PID 5151===")
+    let batch = "===PID 4242===\nUid:\t1010234\t1010234\t1010234\t1010234\nCmdline:com.example.shop:web\n===PID 5151===\nUid:\t10500\t10500\nCmdline:com.other.app\n"
+    let idents = parse_proc_pid_identities(batch)
+    assert idents.len() == 2
+    assert idents[0].pid == 4242u32 && idents[0].uid == .Some(1010234u32)
+
+    // Work-profile UID 1010234 matches appId 10234
+    let filtered = filter_devtools_sockets_for_package(socks.view_of(), "com.example.shop", .Some(10234u32), idents.view_of())
+    assert filtered.len() == 1 && filtered[0].socket_name == "webview_devtools_remote_4242"
+
+    // Chrome browser matches @chrome_devtools_remote
+    let chrome_match = filter_devtools_sockets_for_package(socks.view_of(), "com.android.chrome", .None, idents.view_of())
+    assert chrome_match.len() == 1 && chrome_match[0].socket_name == "chrome_devtools_remote"
+
+    // hidepid fallback when /proc is unreadable
+    let hidepid_match = filter_devtools_sockets_for_package(socks.view_of(), "com.example.shop", .Some(10234u32), [])
+    assert hidepid_match.len() == 1 && hidepid_match[0].socket_name == "webview_devtools_remote_4242"
+
+    // HTTP /json/list plain & chunked
+    let req = build_cdp_http_get_request("/json/list")
+    assert req.starts_with("GET /json/list HTTP/1.1\r\n")
+    let plain_body = extract_cdp_http_body("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"id\":\"t1\"}]")?
+    assert plain_body == "[{\"id\":\"t1\"}]"
+    let chunked_body = extract_cdp_http_body("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")?
+    assert chunked_body == "hello"
+
+    // RFC 6455 official Sec-WebSocket-Accept test vector
+    provide { aa_ffi.Native } {
+        let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+        let accept = compute_cdp_ws_accept_key(ws_key)?
+        assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        let upg_req = build_cdp_ws_upgrade_request("/devtools/page/1", "localhost", ws_key)
+        assert upg_req.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+        let good_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+        assert validate_cdp_ws_upgrade_response(good_resp, ws_key)?
+        let bad_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong==\r\n\r\n"
+        assert !validate_cdp_ws_upgrade_response(bad_resp, ws_key)?
+    }
+
+    // RFC 6455 masked client frame roundtrip
+    let mask = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire = encode_cdp_ws_client_frame(CDP_WS_OP_TEXT, "{\"id\":1,\"method\":\"DOM.getDocument\"}", mask)?
+    let (frame, consumed) = decode_cdp_ws_frame(wire.view_of())?
+    assert consumed == wire.len()
+    assert frame.fin && frame.opcode == CDP_WS_OP_TEXT && frame.masked
+    assert std.text.from_utf8_lossy(frame.payload.view_of()) == "{\"id\":1,\"method\":\"DOM.getDocument\"}"
+
+    // CDP targets, AX, and DOM JSON snapshot parsers
+    let targets = parse_cdp_targets_json("[{\"id\":\"page1\",\"type\":\"page\",\"title\":\"Shop\",\"url\":\"https://example.com\",\"webSocketDebuggerUrl\":\"ws://localhost/devtools/page/page1\"}]")?
+    assert targets.len() == 1 && targets[0].id == "page1" && targets[0].title == "Shop"
+
+    let ax_nodes = parse_cdp_ax_snapshot_json("{\"result\":{\"nodes\":[{\"nodeId\":\"n1\",\"role\":{\"value\":\"button\"},\"name\":{\"value\":\"Checkout\"},\"ignored\":false,\"backendDOMNodeId\":42,\"childIds\":[\"n2\"]}]}}")?
+    assert ax_nodes.len() == 1 && ax_nodes[0].role == "button" && ax_nodes[0].name == "Checkout"
+    assert ax_nodes[0].backend_dom_node_id == .Some(42) && ax_nodes[0].child_ids.len() == 1
+
+    let dom_nodes = parse_cdp_dom_snapshot_json("{\"result\":{\"root\":{\"nodeId\":1,\"nodeType\":9,\"nodeName\":\"#document\",\"childNodeCount\":1,\"children\":[{\"nodeId\":2,\"nodeType\":1,\"nodeName\":\"BUTTON\",\"localName\":\"button\",\"childNodeCount\":0}]}}}")?
+    assert dom_nodes.len() == 2
+    assert dom_nodes[0].node_name == "#document" && dom_nodes[0].depth == 0
+    assert dom_nodes[1].local_name == "button" && dom_nodes[1].depth == 1
+}
+
+test "v0.11.0 wan relay url validation, rfc 4231 hmac-sha256, signed headers, envelope, and awr1 replay" {
+    // URL fail-closed TLS validation
+    let ep_tls = validate_wan_relay_url("https://relay.example.com:8443/v1", false)?
+    assert ep_tls.is_tls && !ep_tls.is_loopback && ep_tls.port == .Some(8443u16) && ep_tls.e2ee_required
+    let ep_loop = validate_wan_relay_url("http://127.0.0.1:8080/relay", false)?
+    assert !ep_loop.is_tls && ep_loop.is_loopback && !ep_loop.e2ee_required
+    let wan_http_blocked = try { let _ = validate_wan_relay_url("http://relay.example.com/v1", false)?; false } catch { _ => true }
+    assert wan_http_blocked
+    let tailnet_blocked = try { let _ = validate_wan_relay_url("http://node.example.ts.net:8080", false)?; false } catch { _ => true }
+    assert tailnet_blocked
+    let ep_tailnet = validate_wan_relay_url("http://node.example.ts.net:8080", true)?
+    assert ep_tailnet.is_tailnet && !ep_tailnet.is_tls
+    let userinfo_blocked = try { let _ = validate_wan_relay_url("https://alice@relay.example.com", false)?; false } catch { _ => true }
+    assert userinfo_blocked
+
+    let cfg_ok = WanRelayConfig { relay_url: "wss://relay.example.com/ws", peer_name: "pixel-lab" }
+    let validated = cfg_ok.validate()?
+    assert validated.scheme == "wss" && validated.is_tls
+
+    assert constant_time_eq_str("abcdef", "abcdef")
+    assert !constant_time_eq_str("abcdef", "abcdeg")
+    assert !constant_time_eq_bytes([1u8, 2u8], [1u8, 2u8, 3u8])
+
+    provide { aa_ffi.Native } {
+        // RFC 4231 Test Case 1: 20 x 0x0b + "Hi There"
+        let key1 = Vec.filled(20u64, 0x0Bu8)
+        let mac1 = hmac_sha256_hex(key1.view_of(), "Hi There")?
+        assert mac1 == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+        // RFC 4231 Test Case 2: "Jefe" + "what do ya want for nothing?"
+        let mac2 = hmac_sha256_hex("Jefe", "what do ya want for nothing?")?
+        assert mac2 == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+        // RFC 4231 Test Case 6: 131 x 0xaa (> 64-byte block size)
+        let key6 = Vec.filled(131u64, 0xAAu8)
+        let mac6 = hmac_sha256_hex(key6.view_of(), "Test Using Larger Than Block-Size Key - Hash Key First")?
+        assert mac6 == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+
+        // Canonical X-AA-* signed headers
+        let sample_key = "example-test-placeholder-key"
+        let hdrs = sign_wan_request_headers(sample_key, "post", "/v1/relay", "1735000000000", "nonce-0001", "{\"op\":\"ping\"}")?
+        assert hdrs.signature.len() == 64
+        assert verify_wan_request_headers(sample_key, "POST", "/v1/relay", hdrs.clone(), "{\"op\":\"ping\"}")?
+        assert !verify_wan_request_headers(sample_key, "POST", "/v1/relay", hdrs.clone(), "{\"op\":\"tampered\"}")?
+        let pairs = format_wan_signed_headers(hdrs)
+        assert pairs.len() == 3 && pairs[0].0 == HEADER_AA_TIMESTAMP && pairs[2].0 == HEADER_AA_SIGNATURE
+
+        // WanRelayEnvelope JSON encode/decode & sign/verify
+        let env = WanRelayEnvelope {
+            version: 1u32,
+            session_id: "sess-01",
+            channel_id: 7u32,
+            seq: 42u64,
+            timestamp_ms: 1735000000000u64,
+            nonce: "nonce-0002",
+            payload_b64: base64_encode_std("hello"),
+            signature: "",
+        }
+        let signed_env = sign_wan_relay_envelope(sample_key, env)?
+        let encoded = encode_wan_relay_envelope(signed_env)
+        let decoded = decode_wan_relay_envelope(encoded)?
+        assert decoded.session_id == "sess-01" && decoded.seq == 42u64
+        assert verify_wan_relay_envelope(sample_key, decoded.clone())?
+        let tampered = WanRelayEnvelope {
+            version: decoded.version,
+            session_id: decoded.session_id,
+            channel_id: decoded.channel_id,
+            seq: 99u64,
+            timestamp_ms: decoded.timestamp_ms,
+            nonce: decoded.nonce,
+            payload_b64: decoded.payload_b64,
+            signature: decoded.signature,
+        }
+        assert !verify_wan_relay_envelope(sample_key, tampered)?
+    }
+
+    // Binary AWR1 RelayFrame encode/decode + ReplayWindow
+    let frame = RelayFrame {
+        version: WAN_RELAY_PROTOCOL_VERSION,
+        flags: 0x01u8,
+        channel_id: 9u32,
+        seq: 12345u64,
+        ciphertext: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8],
+    }
+    let raw_frame = frame.encode()?
+    assert raw_frame.len() == WAN_RELAY_FRAME_HEADER_LEN + 4
+    let dec_frame = RelayFrame.decode(raw_frame.view_of())?
+    assert dec_frame == frame
+
+    let rw = ReplayWindow {}
+    assert !rw.check_seq(0u64)
+    assert rw.check_seq(1u64)
+    rw.record_seq(1u64)
+    assert !rw.check_seq(1u64)
+    assert rw.check_seq(10u64)
+    rw.record_seq(10u64)
+    assert rw.check_seq(5u64)
+    rw.record_seq(5u64)
+    assert !rw.check_seq(5u64)
+    rw.record_seq(80u64)
+    assert !rw.check_seq(10u64)
+}
+
+test "v0.11.0 work profile users, isolation, hotplug supervisor, mdns transport, and enhanced dumpsys" {
+    assert classify_transport("adb-R3CW1234-adb-tls-connect") == "mdns_wifi"
+
+    // Work profile / Private space `pm list users`
+    let users_raw = "Users:\n\tUserInfo{0:Owner:c13} running\n\tUserInfo{10:Work profile:1030} running\n\tUserInfo{11:Private space:1010}\n"
+    let users = parse_pm_list_users(users_raw)
+    assert users.len() == 3
+    assert users[0].id == 0u32 && users[0].is_primary && users[0].running && !users[0].is_managed_profile
+    assert users[1].id == 10u32 && users[1].is_managed_profile && users[1].running && !users[1].is_primary
+    assert users[2].id == 11u32 && !users[2].running
+
+    let u10 = AndroidUserId.parse("u10")?
+    assert u10.id == 10u32 && u10.window_prefix() == "u10"
+    let bad_user_all = try { let _ = AndroidUserId.parse("all")?; false } catch { _ => true }
+    assert bad_user_all
+    let scoped_args = build_user_scoped_args(["am", "start"], .Some(u10))
+    assert scoped_args.len() == 4 && scoped_args[2] == "--user" && scoped_args[3] == "10"
+    assert build_shell_as_user_cmd("pm list packages", u10)? == "pm list packages --user 10"
+
+    let iso_ok = validate_window_user_isolation("  mCurrentFocus=Window{a1b2 u10 com.corp.mail/.Inbox}\n", u10)?
+    assert iso_ok.isolated && iso_ok.observed_users.len() == 1 && iso_ok.observed_users[0] == 10u32
+    let iso_leak = try {
+        let _ = validate_window_user_isolation("  mCurrentFocus=Window{a1b2 u0 com.personal/.Home}\n", u10)?
+        false
+    } catch { _ => true }
+    assert iso_leak
+    let iso_missing = try {
+        let _ = validate_window_user_isolation("  mCurrentFocus=null\n", u10)?
+        false
+    } catch { _ => true }
+    assert iso_missing
+
+    // HotplugSupervisor USB <-> Wi-Fi failover & exponential backoff
+    let sup = HotplugSupervisor.new(HotplugBackoffPolicy { initial_backoff_ms: 250u64, max_backoff_ms: 2000u64, multiplier: 2u32 })
+    let d1 = sup.handle_event(HotplugEvent.UsbAttached { serial: "USB1", physical_serial: .Some("PHYS1") })
+    assert d1.active_serial == .Some("USB1") && d1.active_kind == .Some(.Usb) && d1.switched
+    let d2 = sup.handle_event(HotplugEvent.WifiAvailable { endpoint: "192.168.1.50:5555", physical_serial: .Some("PHYS1") })
+    assert d2.active_serial == .Some("USB1") && !d2.switched
+    let d3 = sup.handle_event(HotplugEvent.UsbDetached { serial: "USB1" })
+    assert d3.active_serial == .Some("192.168.1.50:5555") && d3.active_kind == .Some(.Wifi) && d3.switched
+    let d4 = sup.handle_event(HotplugEvent.WifiLost { endpoint: "192.168.1.50:5555" })
+    assert d4.active_serial == .None && d4.next_retry_backoff_ms == 250u64
+    let d5 = sup.handle_event(HotplugEvent.HealthCheckFailed { serial: "USB1", reason: "timeout" })
+    assert d5.next_retry_backoff_ms == 500u64
+    let d6 = sup.handle_event(HotplugEvent.UsbAttached { serial: "USB1", physical_serial: .Some("PHYS1") })
+    assert d6.active_serial == .Some("USB1") && d6.next_retry_backoff_ms == 0u64
+
+    // Android 15+ multi-display foreground scoping
+    let multi_disp = "Display #0 (displayId=0):\n  mCurrentFocus=Window{11 u0 com.primary/.Main}\nDisplay #2 (displayId=2):\n  mCurrentFocus=Window{22 u0 com.virtual/.Overlay}\n"
+    let fg0 = parse_foreground_state(multi_disp)
+    assert fg0.package_name == "com.primary" && fg0.activity == ".Main"
+    let fg2 = parse_foreground_state_for_display(multi_disp, .Some(2u32))
+    assert fg2.package_name == "com.virtual" && fg2.activity == ".Overlay"
+
+    // ActivityRecord -> ProcessRecord PID join
+    let act_dump = "  topResumedActivity=ActivityRecord{abc123 u0 com.example.app/.Main t10}\n  * Hist #0: ActivityRecord{abc123 u0 com.example.app/.Main t10}\n      app=ProcessRecord{def456 9876:com.example.app/u0a200}\n"
+    let .Some(res_pid) = resolve_resumed_activity_pid(act_dump) else { assert false; return }
+    assert res_pid.pid == 9876u32 && res_pid.process == "com.example.app" && res_pid.user_id == .Some(0u32)
+
+    // Enhanced IME state
+    let ime = parse_ime_state("mCurMethodId=com.google.android.inputmethod.latin/.LatinIME\nmInputShown=true\nmIsInputViewShown=true\nmImeHeight=780\n")
+    assert ime.shown && ime.input_view_shown && ime.window_visible && ime.height_px == 780u32
+    assert ime.current_method_id == "com.google.android.inputmethod.latin/.LatinIME"
+
+    // Structured notifications (active + snoozed)
+    let notif_dump = "  NotificationRecord(0x1 pkg=com.chat.app user=UserHandle{0} id=1 tag=null key=0|com.chat.app|1|null|10200: Notification(channel=messages flags=0x2))\n    uid=10200\n    postTime=1735000000123\n    importance=4\n    android.title=String (Alice)\n    android.text=String (Hello)\n    android.subText=String (Work)\n    actions=[\n      Action(title=\"Reply\")\n    ]\n  Snoozed notifications:\n    NotificationRecord(0x2 pkg=com.chat.app key=0|com.chat.app|2|null|10200:)\n      android.title=String (Later)\n      android.text=String (Reminder)\n"
+    let snotifs = parse_structured_notifications(notif_dump)
+    assert snotifs.len() == 2
+    assert snotifs[0].channel_id == "messages" && snotifs[0].ongoing && !snotifs[0].snoozed
+    assert snotifs[0].sub_text == "Work" && snotifs[0].importance == .Some(4i32) && snotifs[0].uid == .Some(10200u32)
+    assert snotifs[0].actions.len() == 1 && snotifs[0].actions[0] == "Reply"
+    assert snotifs[1].snoozed && snotifs[1].title == "Later"
+
+    // Battery & Thermal telemetry
+    let batt_raw = "Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  health: 2\n  present: true\n  level: 85\n  scale: 100\n  voltage: 4210\n  temperature: 345\n"
+    let therm_raw = "Current Thermal Status: 2\nCached temperatures:\n  Temperature{mValue=38.5, mType=3, mName=skin_sensor, mStatus=2}\n  Temperature{mValue=46.0, mType=0, mName=cpu0, mStatus=3}\n"
+    let telem = parse_power_thermal_telemetry(batt_raw, therm_raw)
+    assert telem.battery.level == .Some(85u32) && telem.battery.usb_powered && telem.battery.status == .Some("charging")
+    assert telem.thermal.severity == ThermalSeverity.Moderate && telem.thermal.sensors.len() == 2
+    assert telem.thermal.skin_temperature_c == .Some(38.5)
+    assert telem.thermal.max_temperature_c == .Some(46.0)
+
+    // AppExitInfo & Dropbox crashes
+    let exit_raw = "PackageName: com.example.crash\n  ApplicationExitInfo #0:\n    timestamp=2025-01-01 12:00:00.000\n    pid=4321\n    realUid=10234\n    process=com.example.crash\n    reason=4 (APP CRASH)\n    subreason=0 (UNKNOWN)\n    status=0\n    importance=FOREGROUND\n    pss=128MB\n    rss=256MB\n    description=NullPointerException\n"
+    let exits = parse_app_exit_info(exit_raw)
+    assert exits.len() == 1 && exits[0].package == "com.example.crash" && exits[0].pid == .Some(4321u32)
+    assert exits[0].pss_kb == .Some(131072u64) && exits[0].rss_kb == .Some(262144u64)
+
+    let dropbox_raw = "2025-01-01 12:01:02 data_app_crash (text, 200 bytes)\nProcess: com.example.crash\nPID: 4321\nPackage: com.example.crash v1\nSubject: Fatal Exception\n\njava.lang.NullPointerException: boom\n"
+    let crashes = parse_dropbox_crashes(dropbox_raw)
+    assert crashes.len() == 1 && crashes[0].kind == "crash" && crashes[0].pid == .Some(4321u32)
+    assert crashes[0].summary_lines.len() == 1 && crashes[0].summary_lines[0].contains("NullPointerException")
 }

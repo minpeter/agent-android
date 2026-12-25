@@ -151,8 +151,27 @@ priv fn extract_window_title_from_focus(line: str) -> Option<str> {
     .Some(title)
 }
 
-/// Parse foreground package, activity, focused window, and keyguard state from `dumpsys activity` / `dumpsys window`.
-pub fn parse_foreground_state(text: str) -> ForegroundState {
+priv fn dmp_parse_display_section_header(line: str) -> Option<u32> {
+    let t = line.trim()
+    if t.starts_with("Display:") || t.starts_with("Display :") {
+        if find_u32_after(t, "mDisplayId=") is .Some(d) { return .Some(d) }
+    }
+    if t.starts_with("Display #") {
+        let bs: [u8] = t
+        if parse_leading_u64(bs, 9u64) is .Some((d, _)) {
+            return .Some(d.to_u32())
+        }
+    }
+    if t.starts_with("DisplayContent") {
+        if find_u32_after(t, "displayId=") is .Some(d) { return .Some(d) }
+    }
+    if t.starts_with("mDisplayId=") {
+        if find_u32_after(t, "mDisplayId=") is .Some(d) { return .Some(d) }
+    }
+    .None
+}
+
+priv fn dmp_parse_foreground_slice(text: str) -> ForegroundState {
     let package_name = ""
     let activity = ""
     let window = ""
@@ -200,6 +219,66 @@ pub fn parse_foreground_state(text: str) -> ForegroundState {
         window,
         is_keyguard,
     }
+}
+
+priv fn dmp_collect_display_slice(text: str, target_display: Option<u32>) -> (str, bool) {
+    let saw_header = false
+    let cur_display: Option<u32> = .None
+    let buf = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if dmp_parse_display_section_header(line) is .Some(did) {
+            cur_display = .Some(did)
+            saw_header = true
+        }
+        if cur_display == target_display {
+            buf.push_str(line)
+            buf.push_byte('\n')
+        }
+    }
+    (buf.into_str_lossy(), saw_header)
+}
+
+/// Parse foreground package, activity, focused window, and keyguard state scoped to an explicit
+/// logical `target_display` (Android 15+ multi-display safe: `None` prefers display 0).
+pub fn parse_foreground_state_for_display(
+    text: str,
+    target_display: Option<u32>,
+) -> ForegroundState {
+    let (d0_slice, saw_header) = dmp_collect_display_slice(text, .Some(0u32))
+    if !saw_header {
+        if target_display.is_none() || target_display == .Some(0u32) {
+            return dmp_parse_foreground_slice(text)
+        }
+        return ForegroundState {}
+    }
+
+    if target_display is .Some(did) {
+        let (target_slice, _) = dmp_collect_display_slice(text, .Some(did))
+        if target_slice.is_empty() { return ForegroundState {} }
+        return dmp_parse_foreground_slice(target_slice)
+    }
+
+    // Default (`None`): prefer display 0, then unscoped preamble, then full dump fallback.
+    if !d0_slice.is_empty() {
+        let fg0 = dmp_parse_foreground_slice(d0_slice)
+        if !fg0.package_name.is_empty() || !fg0.window.is_empty() || fg0.is_keyguard {
+            return fg0
+        }
+    }
+    let (pre_slice, _) = dmp_collect_display_slice(text, .None)
+    if !pre_slice.is_empty() {
+        let fgp = dmp_parse_foreground_slice(pre_slice)
+        if !fgp.package_name.is_empty() || !fgp.window.is_empty() || fgp.is_keyguard {
+            return fgp
+        }
+    }
+    dmp_parse_foreground_slice(text)
+}
+
+/// Parse foreground package, activity, focused window, and keyguard state from `dumpsys activity` / `dumpsys window`.
+/// On Android 15+ multi-display dumps, scopes default focus to display `0`.
+pub fn parse_foreground_state(text: str) -> ForegroundState {
+    parse_foreground_state_for_display(text, .None)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +532,56 @@ pub fn parse_ime_shown(text: str) -> bool {
     text.contains("mInputShown=true") || text.contains("isInputShown=true")
 }
 
+/// Parse enhanced IME / soft-keyboard state (visibility, active IME ID, height) from `dumpsys input_method`.
+pub fn parse_ime_state(text: str) -> ImeState {
+    let shown = parse_ime_shown(text)
+    let input_view_shown = text.contains("mIsInputViewShown=true") || text.contains("isInputViewShown=true")
+    let window_visible = shown || input_view_shown
+    let current_method_id = ""
+    let height_px: u32 = 0u32
+
+    for line in text.lines() {
+        let t = line.trim()
+        if current_method_id.is_empty() && t.contains("mCurMethodId=") {
+            current_method_id = extract_kv_token(t, "mCurMethodId=")
+        }
+        if t.contains("mImeWindowVis=0x") {
+            if hex_flags_has_bit(t, "mImeWindowVis=", 0x1u64) {
+                window_visible = true
+            }
+            if hex_flags_has_bit(t, "mImeWindowVis=", 0x2u64) {
+                shown = true
+                window_visible = true
+            }
+        } else if find_u32_after(t, "mImeWindowVis=") is .Some(vis) {
+            if (vis & 0x1u32) != 0u32 { window_visible = true }
+            if (vis & 0x2u32) != 0u32 { shown = true; window_visible = true }
+        }
+        if height_px == 0u32 {
+            if find_u32_after(t, "mImeHeight=") is .Some(h) {
+                height_px = h
+            } else if t.contains("type=ime") && t.contains("frame=[") {
+                let fpos: Option<u64> = try { .Some(t.find("frame=[")?) } catch { NotFound { .. } => .None }
+                if fpos is .Some(pos) {
+                    let bs: [u8] = t
+                    let rest = slice_str(bs, pos + 6u64, bs.len)
+                    if parse_bounds(rest) is .Some(b) {
+                        if b.height > 0 { height_px = b.height.to_u32() }
+                    }
+                }
+            }
+        }
+    }
+
+    ImeState {
+        shown,
+        input_view_shown,
+        window_visible,
+        current_method_id,
+        height_px,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Call state
 // ---------------------------------------------------------------------------
@@ -659,4 +788,753 @@ pub fn parse_surfaceflinger_display_ids(text: str) -> Vec<str> {
         }
     }
     ids
+}
+
+// ---------------------------------------------------------------------------
+// v0.11.0 Enhanced Dumpsys Parsers: ActivityRecord PIDs, Structured
+// Notifications, Battery/Thermal Telemetry, AppExitInfo, and Dropbox Crashes
+// ---------------------------------------------------------------------------
+
+priv fn dmp_extract_activity_record_triple(line: str) -> Option<(str, u32, str)> {
+    let start = try { line.find("ActivityRecord{")? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = line
+    let rest = slice_str(bs, start + 15u64, bs.len)
+    let close = try { rest.find("}")? } catch { NotFound { .. } => rest.len() }
+    let rbs: [u8] = rest
+    let inner = slice_str(rbs, 0u64, close)
+    let toks = split_ws(inner)
+    if toks.len() < 3u64 { return .None }
+    let rec_id = toks[0].clone()
+    let u_tok = toks[1]
+    let ubs: [u8] = u_tok
+    if ubs.len < 2u64 || ubs[0] != 'u' { return .None }
+    let .Some(uid) = parse_u32_opt(slice_str(ubs, 1u64, ubs.len)) else { return .None }
+    let comp = toks[2].clone()
+    if !comp.contains("/") { return .None }
+    .Some((rec_id, uid, comp))
+}
+
+priv fn dmp_extract_process_record(line: str) -> Option<(u32, str)> {
+    let start = try { line.find("ProcessRecord{")? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = line
+    let rest = slice_str(bs, start + 14u64, bs.len)
+    let close = try { rest.find("}")? } catch { NotFound { .. } => rest.len() }
+    let rbs: [u8] = rest
+    let inner = slice_str(rbs, 0u64, close)
+    let toks = split_ws(inner)
+    if toks.len() < 2u64 { return .None }
+    let .Some((pid_str, proc_tail)) = split_once_byte(toks[1], ':') else { return .None }
+    let .Some(pid) = parse_u32_opt(pid_str) else { return .None }
+    let proc_name = match split_once_byte(proc_tail, '/') {
+        .Some((p, _)) => p,
+        .None => proc_tail,
+    }
+    if proc_name.is_empty() { return .None }
+    .Some((pid, proc_name))
+}
+
+/// Extract `ActivityRecord` -> hosting `ProcessRecord` PID mappings from `Hist #` entries.
+pub fn parse_activity_record_pids(activities_out: str) -> Vec<ActivityRecordPid> {
+    let out: Vec<ActivityRecordPid> = []
+    let has_pending = false
+    let pend_rec_id = ""
+    let pend_uid: u32 = 0u32
+    let pend_act = ""
+    let pend_indent: u64 = 0u64
+
+    for line in activities_out.lines() {
+        let trimmed = line.trim()
+        let indent = leading_indent(line)
+
+        if trimmed.contains("Hist") && trimmed.contains("#") && trimmed.contains("ActivityRecord{") {
+            if dmp_extract_activity_record_triple(trimmed) is .Some((rec_id, uid, comp)) {
+                if dmp_extract_process_record(trimmed) is .Some((pid, proc_name)) {
+                    let dup = false
+                    for e in out { if e.record_id == rec_id { dup = true; break } }
+                    if !dup {
+                        out.push(ActivityRecordPid {
+                            activity: comp,
+                            record_id: rec_id,
+                            pid,
+                            process: proc_name,
+                            user_id: .Some(uid),
+                        })
+                    }
+                    has_pending = false
+                    continue
+                }
+                pend_rec_id = rec_id
+                pend_uid = uid
+                pend_act = comp
+                pend_indent = indent
+                has_pending = true
+                continue
+            }
+        }
+
+        if has_pending {
+            if !trimmed.is_empty() && indent <= pend_indent && !trimmed.starts_with("app=") {
+                has_pending = false
+                continue
+            }
+            if dmp_extract_process_record(trimmed) is .Some((pid, proc_name)) {
+                let dup = false
+                for e in out { if e.record_id == pend_rec_id { dup = true; break } }
+                if !dup {
+                    out.push(ActivityRecordPid {
+                        activity: pend_act.clone(),
+                        record_id: pend_rec_id.clone(),
+                        pid,
+                        process: proc_name,
+                        user_id: .Some(pend_uid),
+                    })
+                }
+                has_pending = false
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the hosting PID of the top resumed `ActivityRecord` by joining `topResumedActivity`
+/// with `Hist #` `ProcessRecord` entries.
+pub fn resolve_resumed_activity_pid(activities_out: str) -> Option<ActivityRecordPid> {
+    let pids = parse_activity_record_pids(activities_out)
+    if pids.is_empty() { return .None }
+    for line in activities_out.lines() {
+        let t = line.trim()
+        if t.contains("topResumedActivity") || t.contains("mResumedActivity") || t.contains("ResumedActivity") {
+            if dmp_extract_activity_record_triple(t) is .Some((rec_id, _, comp)) {
+                let rec_low = ascii_lower(rec_id)
+                for p in pids {
+                    if ascii_lower(p.record_id) == rec_low { return .Some(p.clone()) }
+                }
+                for p in pids {
+                    if p.activity == comp { return .Some(p.clone()) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn dmp_extract_signed_i32_after(text: str, marker: str) -> Option<i32> {
+    let pos = try { text.find(marker)? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = text
+    let i = pos + marker.len()
+    let start = i
+    if i < bs.len && (bs[i] == '-' || bs[i] == '+') { i += 1 }
+    let dstart = i
+    while i < bs.len && is_ascii_digit(bs[i]) { i += 1 }
+    if i == dstart { return .None }
+    let .Some(v) = parse_i64_opt(slice_str(bs, start, i)) else { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn dmp_extract_i64_ge10_after(text: str, marker: str) -> Option<i64> {
+    let pos = try { text.find(marker)? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = text
+    let start = pos + marker.len()
+    let i = start
+    while i < bs.len && is_ascii_digit(bs[i]) { i += 1 }
+    if i - start < 10u64 { return .None }
+    let .Some(v) = parse_i64_opt(slice_str(bs, start, i)) else { return .None }
+    if v > 0 { .Some(v) } else { .None }
+}
+
+priv fn dmp_extract_action_title(line: str) -> Option<str> {
+    let pos = try { line.find("title=")? } catch { NotFound { .. } => return .None }
+    let bs: [u8] = line
+    let i = pos + 6u64
+    if i >= bs.len { return .None }
+    if bs[i] == '"' || bs[i] == '\'' {
+        let quote = bs[i]
+        let start = i + 1u64
+        let j = start
+        while j < bs.len && bs[j] != quote { j += 1 }
+        if j > start {
+            let val = slice_str(bs, start, j).trim()
+            if !val.is_empty() && val != "null" { return .Some(val) }
+        }
+        return .None
+    }
+    let start = i
+    while i < bs.len && bs[i] != ',' && bs[i] != ')' && bs[i] != '}' && bs[i] != '\n' { i += 1 }
+    let val = slice_str(bs, start, i).trim()
+    if val.is_empty() || val == "null" { .None } else { .Some(val) }
+}
+
+/// Parse rich structured notifications from `dumpsys notification --noredact`, including
+/// `channel_id`, `sub_text`, `snoozed`, `importance`, `uid`, `posted_at_ms`, `ongoing`, and `actions`.
+pub fn parse_structured_notifications(text: str) -> Vec<StructuredNotification> {
+    let lines = text.lines()
+    let entries: Vec<StructuredNotification> = []
+    let n = lines.len()
+    let in_snoozed = false
+    let snoozed_indent: u64 = 0u64
+    let idx: u64 = 0u64
+
+    while idx < n {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let indent = leading_indent(line)
+
+        if ascii_lower(trimmed).starts_with("snoozed notifications") {
+            in_snoozed = true
+            snoozed_indent = indent
+            idx += 1
+            continue
+        }
+        if in_snoozed && !trimmed.is_empty() && indent <= snoozed_indent {
+            in_snoozed = false
+        }
+        if !line.contains("NotificationRecord(") {
+            idx += 1
+            continue
+        }
+
+        let header = line
+        let header_indent = indent
+        let end = idx + 1
+        while end < n {
+            let next_line = lines[end]
+            if next_line.contains("NotificationRecord(") { break }
+            if !next_line.trim().is_empty() && leading_indent(next_line) <= header_indent { break }
+            end += 1
+        }
+        let block = lines.view_of()[idx..end]
+        idx = end
+
+        let package = extract_kv_token(header, "pkg=")
+        let key = ""
+        for bi in 1u64..block.len {
+            let bt = block[bi].trim()
+            if bt.starts_with("key=") {
+                let bbs: [u8] = bt
+                key = slice_str(bbs, 4u64, bbs.len).trim()
+                break
+            }
+        }
+        if key.is_empty() {
+            key = extract_kv_token(header, "key=")
+            if key.ends_with(":") {
+                let kbs: [u8] = key
+                key = slice_str(kbs, 0u64, kbs.len - 1u64)
+            }
+        }
+
+        let title = extract_notif_extra(block, "android.title")
+        let body = extract_notif_extra(block, "android.text")
+        if body.is_empty() {
+            body = extract_notif_extra(block, "android.bigText")
+        }
+        let sub_text = extract_notif_extra(block, "android.subText")
+
+        let joined_buf = std.bytes.Bytes.new()
+        for bi in 0u64..block.len {
+            joined_buf.push_str(block[bi])
+            joined_buf.push_byte('\n')
+        }
+        let joined = joined_buf.into_str_lossy()
+
+        let channel_id = extract_kv_token(joined, "channel=")
+        if channel_id.is_empty() { channel_id = extract_kv_token(joined, "channelId=") }
+        if channel_id.is_empty() && joined.contains("mId='") {
+            let mpos: Option<u64> = try { .Some(joined.find("mId='")?) } catch { NotFound { .. } => .None }
+            if mpos is .Some(pos) {
+                let jbs: [u8] = joined
+                let s = pos + 5u64
+                let e = s
+                while e < jbs.len && jbs[e] != '\'' { e += 1 }
+                if e > s { channel_id = slice_str(jbs, s, e) }
+            }
+        }
+        if channel_id == "null" { channel_id = "" }
+
+        let posted_at_ms = dmp_extract_i64_ge10_after(joined, "postTime=")
+        if posted_at_ms.is_none() { posted_at_ms = dmp_extract_i64_ge10_after(joined, "when=") }
+        if posted_at_ms.is_none() { posted_at_ms = dmp_extract_i64_ge10_after(joined, "mCreationTimeMs=") }
+        if posted_at_ms.is_none() { posted_at_ms = dmp_extract_i64_ge10_after(joined, "mRankingTimeMs=") }
+
+        let ongoing = hex_flags_has_bit(joined, "flags=", 0x2u64) || joined.contains("ONGOING_EVENT")
+        let category = extract_kv_token(joined, "category=")
+        if category == "null" { category = "" }
+        let importance = dmp_extract_signed_i32_after(joined, "importance=")
+        let uid = find_u32_after(joined, "uid=")
+
+        let actions: Vec<str> = []
+        let in_actions = false
+        let actions_indent: u64 = 0u64
+        for bi in 1u64..block.len {
+            let bl = block[bi]
+            let bt = bl.trim()
+            let bind = leading_indent(bl)
+            if bt.starts_with("actions=") || bt.starts_with("mActions=") {
+                in_actions = true
+                actions_indent = bind
+            } else if in_actions && !bt.is_empty() && bind <= actions_indent && !bt.starts_with("]") {
+                in_actions = false
+            }
+            if in_actions || bt.contains("Action(") || bt.starts_with("action[") {
+                if dmp_extract_action_title(bt) is .Some(act_title) {
+                    push_unique_str(mut actions, act_title)
+                }
+            }
+        }
+
+        let merged = false
+        for ei in 0u64..entries.len() {
+            let same = if !key.is_empty() {
+                entries[ei].key == key
+            } else {
+                entries[ei].package == package && entries[ei].title == title && entries[ei].text == body
+            }
+            if same {
+                if in_snoozed { entries[ei].snoozed = true }
+                if entries[ei].channel_id.is_empty() && !channel_id.is_empty() {
+                    entries[ei].channel_id = channel_id.clone()
+                }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            entries.push(StructuredNotification {
+                package,
+                key,
+                channel_id,
+                title,
+                text: body,
+                sub_text,
+                posted_at_ms,
+                ongoing,
+                snoozed: in_snoozed,
+                category,
+                importance,
+                uid,
+                actions,
+            })
+        }
+    }
+    entries
+}
+
+priv fn dmp_map_battery_status(raw: str) -> str {
+    let up = ascii_upper(raw.trim())
+    if up == "1" || up == "UNKNOWN" { return "unknown" }
+    if up == "2" || up == "CHARGING" { return "charging" }
+    if up == "3" || up == "DISCHARGING" { return "discharging" }
+    if up == "4" || up == "NOT_CHARGING" { return "not_charging" }
+    if up == "5" || up == "FULL" { return "full" }
+    ascii_lower(raw.trim())
+}
+
+priv fn dmp_map_battery_health(raw: str) -> str {
+    let up = ascii_upper(raw.trim())
+    if up == "1" || up == "UNKNOWN" { return "unknown" }
+    if up == "2" || up == "GOOD" { return "good" }
+    if up == "3" || up == "OVERHEAT" { return "overheat" }
+    if up == "4" || up == "DEAD" { return "dead" }
+    if up == "5" || up == "OVER_VOLTAGE" { return "over_voltage" }
+    if up == "6" || up == "UNSPECIFIED_FAILURE" { return "unspecified_failure" }
+    if up == "7" || up == "COLD" { return "cold" }
+    ascii_lower(raw.trim())
+}
+
+/// Parse battery telemetry from `dumpsys battery`.
+pub fn parse_battery_state(dumpsys_battery: str) -> BatteryState {
+    let state = BatteryState {}
+    let raw_level: Option<u32> = .None
+
+    for line in dumpsys_battery.lines() {
+        let .Some((k, v)) = split_once_byte(line, ':') else { continue }
+        let key = ascii_lower(k.trim())
+        let val = v.trim()
+        if val.is_empty() { continue }
+        let vlow = ascii_lower(val)
+        if key == "ac powered" {
+            state.ac_powered = vlow == "true"
+        } else if key == "usb powered" {
+            state.usb_powered = vlow == "true"
+        } else if key == "wireless powered" {
+            state.wireless_powered = vlow == "true"
+        } else if key == "present" {
+            state.present = vlow == "true"
+        } else if key == "level" {
+            raw_level = parse_u32_opt(val)
+        } else if key == "scale" {
+            state.scale = parse_u32_opt(val)
+        } else if key == "voltage" {
+            state.voltage_mv = parse_u32_opt(val)
+        } else if key == "status" {
+            state.status = .Some(dmp_map_battery_status(val))
+        } else if key == "health" {
+            state.health = .Some(dmp_map_battery_health(val))
+        } else if key == "temperature" {
+            if parse_i64_opt(val) is .Some(tenths) {
+                state.temperature_c = .Some(tenths.to_f64() / 10.0)
+            } else {
+                let parsed_f: Option<f64> = try { .Some(std.num.parse_f64(val)?) } catch { _ => .None }
+                if parsed_f is .Some(c) {
+                    if c.is_finite() { state.temperature_c = .Some(c) }
+                }
+            }
+        }
+    }
+
+    if raw_level is .Some(lvl) {
+        if state.scale is .Some(scale) {
+            if scale > 0u32 && scale != 100u32 {
+                let norm = (lvl.to_u64() * 100u64) / scale.to_u64()
+                state.level = .Some(if norm > 100u64 { 100u32 } else { norm.to_u32() })
+            } else {
+                state.level = .Some(lvl)
+            }
+        } else {
+            state.level = .Some(lvl)
+        }
+    }
+    state
+}
+
+priv fn dmp_map_thermal_sensor_type(raw: str) -> str {
+    let up = ascii_upper(raw.trim())
+    if up == "0" || up == "CPU" { return "cpu" }
+    if up == "1" || up == "GPU" { return "gpu" }
+    if up == "2" || up == "BATTERY" { return "battery" }
+    if up == "3" || up == "SKIN" { return "skin" }
+    if up == "4" || up == "USB_PORT" { return "usb_port" }
+    if up == "5" || up == "POWER_AMPLIFIER" { return "power_amplifier" }
+    if up == "9" || up == "NPU" { return "npu" }
+    if up == "10" || up == "TPU" { return "tpu" }
+    if up == "11" || up == "DISPLAY" { return "display" }
+    if up == "12" || up == "MODEM" { return "modem" }
+    if up == "13" || up == "SOC" { return "soc" }
+    if up == "14" || up == "WIFI" { return "wifi" }
+    if up == "15" || up == "CAMERA" { return "camera" }
+    ascii_lower(raw.trim())
+}
+
+priv fn dmp_parse_thermal_severity_token(raw: str) -> (ThermalSeverity, Option<i32>) {
+    let t = raw.trim()
+    if parse_i64_opt(t) is .Some(v) {
+        let c = v.to_i32()
+        return (ThermalSeverity.from_status_code(c), .Some(c))
+    }
+    let up = ascii_upper(t)
+    if up == "NONE" || up == "THERMAL_STATUS_NONE" { return (.None, .Some(0i32)) }
+    if up == "LIGHT" || up == "THERMAL_STATUS_LIGHT" { return (.Light, .Some(1i32)) }
+    if up == "MODERATE" || up == "THERMAL_STATUS_MODERATE" { return (.Moderate, .Some(2i32)) }
+    if up == "SEVERE" || up == "THERMAL_STATUS_SEVERE" { return (.Severe, .Some(3i32)) }
+    if up == "CRITICAL" || up == "THERMAL_STATUS_CRITICAL" { return (.Critical, .Some(4i32)) }
+    if up == "EMERGENCY" || up == "THERMAL_STATUS_EMERGENCY" { return (.Emergency, .Some(5i32)) }
+    if up == "SHUTDOWN" || up == "THERMAL_STATUS_SHUTDOWN" { return (.Shutdown, .Some(6i32)) }
+    (.Unknown, .None)
+}
+
+/// Parse device thermal status and sensor readings from `dumpsys thermalservice`.
+pub fn parse_thermal_state(dumpsys_thermalservice: str) -> ThermalState {
+    let state = ThermalState {}
+    for line in dumpsys_thermalservice.lines() {
+        let t = line.trim()
+        let low = ascii_lower(t)
+        if low.starts_with("thermal status:") || low.starts_with("current thermal status:") {
+            if split_once_byte(t, ':') is .Some((_, rhs)) {
+                let (sev, code) = dmp_parse_thermal_severity_token(rhs)
+                state.severity = sev
+                state.status_code = code
+            }
+            continue
+        }
+        if t.contains("Temperature{") {
+            let val_s = extract_kv_token(t, "mValue=")
+            let type_s = extract_kv_token(t, "mType=")
+            let name_s = ""
+            let npos_opt: Option<u64> = try { .Some(t.find("mName=")?) } catch { NotFound { .. } => .None }
+            if npos_opt is .Some(npos) {
+                let tbs: [u8] = t
+                let ns = npos + 6u64
+                let ne = ns
+                while ne < tbs.len && tbs[ne] != ',' && tbs[ne] != '}' { ne += 1 }
+                name_s = slice_str(tbs, ns, ne).trim()
+            }
+            let status_s = extract_kv_token(t, "mStatus=")
+            let parsed_v: Option<f64> = try { .Some(std.num.parse_f64(val_s)?) } catch { _ => .None }
+            let .Some(val) = parsed_v else { continue }
+            if !val.is_finite() || val < -50.0 || val > 180.0 { continue }
+
+            let sensor_type = dmp_map_thermal_sensor_type(type_s)
+            let (st_sev, _) = dmp_parse_thermal_severity_token(status_s)
+            let reading = ThermalSensorReading {
+                name: name_s.clone(),
+                sensor_type: sensor_type.clone(),
+                temperature_c: val,
+                status: st_sev,
+            }
+            let updated = false
+            for si in 0u64..state.sensors.len() {
+                if state.sensors[si].name == name_s && state.sensors[si].sensor_type == sensor_type {
+                    state.sensors[si] = reading.clone()
+                    updated = true
+                    break
+                }
+            }
+            if !updated { state.sensors.push(reading) }
+        }
+    }
+
+    let max_temp: Option<f64> = .None
+    let skin_temp: Option<f64> = .None
+    let worst_sev = ThermalSeverity.Unknown
+
+    for s in state.sensors {
+        max_temp = match max_temp {
+            .Some(cur) if cur >= s.temperature_c => .Some(cur),
+            _ => .Some(s.temperature_c),
+        }
+        if s.sensor_type == "skin" || ascii_lower(s.name).contains("skin") {
+            skin_temp = match skin_temp {
+                .Some(cur) if cur >= s.temperature_c => .Some(cur),
+                _ => .Some(s.temperature_c),
+            }
+        }
+        if s.status.severity_rank() > worst_sev.severity_rank()
+            || (worst_sev == ThermalSeverity.Unknown && s.status == ThermalSeverity.None)
+        {
+            worst_sev = s.status
+        }
+    }
+
+    state.max_temperature_c = max_temp
+    state.skin_temperature_c = skin_temp
+    if state.severity == ThermalSeverity.Unknown && worst_sev != ThermalSeverity.Unknown {
+        state.severity = worst_sev
+    }
+    state
+}
+
+/// Combine `dumpsys battery` and `dumpsys thermalservice` into a single power/thermal snapshot.
+pub fn parse_power_thermal_telemetry(
+    dumpsys_battery: str,
+    dumpsys_thermalservice: str,
+) -> DevicePowerThermalTelemetry {
+    DevicePowerThermalTelemetry {
+        battery: parse_battery_state(dumpsys_battery),
+        thermal: parse_thermal_state(dumpsys_thermalservice),
+    }
+}
+
+priv fn dmp_parse_size_kb(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let up = ascii_upper(t)
+    let bs: [u8] = up
+    if up.ends_with("GB") && bs.len > 2u64 {
+        let num = slice_str(bs, 0u64, bs.len - 2u64).trim()
+        let v: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { _ => .None }
+        if v is .Some(f) { return .Some((f * 1024.0 * 1024.0).round().to_u64()) }
+        return .None
+    }
+    if up.ends_with("MB") && bs.len > 2u64 {
+        let num = slice_str(bs, 0u64, bs.len - 2u64).trim()
+        let v: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { _ => .None }
+        if v is .Some(f) { return .Some((f * 1024.0).round().to_u64()) }
+        return .None
+    }
+    if up.ends_with("KB") && bs.len > 2u64 {
+        let num = slice_str(bs, 0u64, bs.len - 2u64).trim()
+        let v: Option<f64> = try { .Some(std.num.parse_f64(num)?) } catch { _ => .None }
+        if v is .Some(f) { return .Some(f.round().to_u64()) }
+        return .None
+    }
+    if up.ends_with("B") && bs.len > 1u64 {
+        let num = slice_str(bs, 0u64, bs.len - 1u64).trim()
+        if parse_u64_opt(num) is .Some(v) { return .Some(v / 1024u64) }
+        return .None
+    }
+    parse_u64_opt(t)
+}
+
+priv fn dmp_push_exit_info(item: AppExitInfoEntry, mut out: Vec<AppExitInfoEntry>) {
+    let eff_pkg = if item.package.is_empty() && !item.process.is_empty() {
+        match split_once_byte(item.process, ':') {
+            .Some((p, _)) => p,
+            .None => item.process.clone(),
+        }
+    } else {
+        item.package.clone()
+    }
+    if !item.process.is_empty() || item.pid.is_some() || !item.reason.is_empty() {
+        out.push(AppExitInfoEntry {
+            timestamp: item.timestamp.clone(),
+            pid: item.pid,
+            uid: item.uid,
+            process: item.process.clone(),
+            package: eff_pkg,
+            reason: item.reason.clone(),
+            subreason: item.subreason.clone(),
+            status: item.status,
+            importance: item.importance.clone(),
+            pss_kb: item.pss_kb,
+            rss_kb: item.rss_kb,
+            description: item.description.clone(),
+        })
+    }
+}
+
+/// Parse Android 11+ `ApplicationExitInfo` records from `dumpsys activity exit-info`.
+pub fn parse_app_exit_info(exit_info_out: str) -> Vec<AppExitInfoEntry> {
+    let entries: Vec<AppExitInfoEntry> = []
+    let cur_pkg = ""
+    let has_cur = false
+    let cur = AppExitInfoEntry {}
+
+    for line in exit_info_out.lines() {
+        let t = line.trim()
+        if t.starts_with("PackageName:") {
+            if has_cur {
+                dmp_push_exit_info(cur.clone(), mut entries)
+                has_cur = false
+            }
+            let bs: [u8] = t
+            cur_pkg = slice_str(bs, 12u64, bs.len).trim()
+            continue
+        }
+        if t.starts_with("ApplicationExitInfo #") {
+            if has_cur {
+                dmp_push_exit_info(cur.clone(), mut entries)
+            }
+            cur = AppExitInfoEntry { package: cur_pkg.clone() }
+            has_cur = true
+            continue
+        }
+        if has_cur {
+            if split_once_byte(t, '=') is .Some((k, v)) {
+                let key = k.trim()
+                let val = v.trim()
+                if key == "timestamp" { cur.timestamp = val }
+                else if key == "pid" { cur.pid = parse_u32_opt(val) }
+                else if key == "realUid" { cur.uid = parse_u32_opt(val) }
+                else if key == "packageUid" && cur.uid.is_none() { cur.uid = parse_u32_opt(val) }
+                else if key == "process" { cur.process = val }
+                else if key == "reason" { cur.reason = val }
+                else if key == "subreason" { cur.subreason = val }
+                else if key == "status" {
+                    if parse_i64_opt(val) is .Some(s) { cur.status = .Some(s.to_i32()) }
+                }
+                else if key == "importance" { cur.importance = val }
+                else if key == "pss" { cur.pss_kb = dmp_parse_size_kb(val) }
+                else if key == "rss" { cur.rss_kb = dmp_parse_size_kb(val) }
+                else if key == "description" { cur.description = val }
+            }
+        }
+    }
+    if has_cur {
+        dmp_push_exit_info(cur, mut entries)
+    }
+    entries
+}
+
+priv fn dmp_classify_dropbox_kind(tag: str) -> str {
+    let low = ascii_lower(tag)
+    if low.contains("anr") { return "anr" }
+    if low.contains("native_crash") || low.contains("tombstone") { return "native_crash" }
+    if low.contains("crash") { return "crash" }
+    low
+}
+
+priv fn dmp_is_dropbox_header(t: str) -> Option<(str, str)> {
+    // Format: `YYYY-MM-DD HH:MM:SS[.ms] <tag> (`
+    let bs: [u8] = t
+    if bs.len < 24u64 { return .None }
+    if !is_ascii_digit(bs[0]) || !is_ascii_digit(bs[1]) || !is_ascii_digit(bs[2]) || !is_ascii_digit(bs[3]) {
+        return .None
+    }
+    if bs[4] != '-' || bs[7] != '-' || bs[10] != ' ' { return .None }
+    let toks = split_ws(t)
+    if toks.len() < 4u64 { return .None }
+    if !toks[3].starts_with("(") { return .None }
+    let ts = "${toks[0]} ${toks[1]}"
+    .Some((ts, toks[2].clone()))
+}
+
+priv fn dmp_push_dropbox(item: DropboxCrashEntry, mut out: Vec<DropboxCrashEntry>) {
+    let eff_pkg = if item.package.is_empty() && !item.process.is_empty() {
+        match split_once_byte(item.process, ':') {
+            .Some((p, _)) => p,
+            .None => item.process.clone(),
+        }
+    } else {
+        item.package.clone()
+    }
+    out.push(DropboxCrashEntry {
+        timestamp: item.timestamp.clone(),
+        tag: item.tag.clone(),
+        kind: item.kind.clone(),
+        process: item.process.clone(),
+        package: eff_pkg,
+        pid: item.pid,
+        subject: item.subject.clone(),
+        summary_lines: item.summary_lines.clone(),
+    })
+}
+
+/// Parse crash & ANR entries from `dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash`.
+pub fn parse_dropbox_crashes(dropbox_out: str) -> Vec<DropboxCrashEntry> {
+    let entries: Vec<DropboxCrashEntry> = []
+    let has_cur = false
+    let cur = DropboxCrashEntry {}
+    let in_body = false
+
+    for line in dropbox_out.lines() {
+        let t = line.trim()
+        if t.starts_with("========") {
+            if has_cur {
+                dmp_push_dropbox(cur.clone(), mut entries)
+                has_cur = false
+            }
+            in_body = false
+            continue
+        }
+        if dmp_is_dropbox_header(t) is .Some((ts, tag)) {
+            if has_cur {
+                dmp_push_dropbox(cur.clone(), mut entries)
+            }
+            cur = DropboxCrashEntry {
+                timestamp: ts,
+                kind: dmp_classify_dropbox_kind(tag),
+                tag,
+            }
+            has_cur = true
+            in_body = false
+            continue
+        }
+        if !has_cur { continue }
+        if !in_body {
+            if t.is_empty() {
+                in_body = true
+                continue
+            }
+            if split_once_byte(t, ':') is .Some((k, v)) {
+                let key = k.trim()
+                let val = v.trim()
+                if key == "Process" { cur.process = val }
+                else if key == "PID" { cur.pid = parse_u32_opt(val) }
+                else if key == "Package" {
+                    let ptoks = split_ws(val)
+                    if !ptoks.is_empty() { cur.package = ptoks[0].clone() }
+                }
+                else if key == "Subject" { cur.subject = val }
+                continue
+            }
+            in_body = true
+        }
+        if in_body && !t.is_empty() && cur.summary_lines.len() < 8u64 {
+            cur.summary_lines.push(t.clone())
+        }
+    }
+    if has_cur {
+        dmp_push_dropbox(cur, mut entries)
+    }
+    entries
 }

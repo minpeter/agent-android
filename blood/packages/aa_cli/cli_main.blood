@@ -7,7 +7,7 @@
 /// - Zero `std.Unsafe`, zero unaudited Blood crypto/TLS (all crypto via `aa_ffi.Native`).
 namespace aa_cli;
 
-pub const VERSION: str = "0.10.12"
+pub const VERSION: str = "0.11.0"
 
 priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     let out = std.bytes.Bytes.with_capacity(s.len() + 1)
@@ -401,7 +401,7 @@ pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix
     }
     if opts.global.show_help {
         write_stdout_line("agent-android-mcp ${VERSION} (blood) — Zero-Python MCP stdio & loopback HTTP server")
-        write_stdout_line("Usage: agent-android-mcp [--mock] [--no-daemon] [--allow-control] [--profile full|compact] [--schema-profile gemini] [--print-tools] [--http --host 127.0.0.1 --port 8765]")
+        write_stdout_line("Usage: agent-android-mcp [--mock] [--no-daemon] [--allow-control] [--profile full|compact|code|repl] [--schema-profile gemini] [--print-tools] [--http --host 127.0.0.1 --port 8765]")
         return 0u8
     }
 
@@ -410,11 +410,12 @@ pub fn execute_mcp_opts(opts: McpOpts) -> u8 needs { std.sys.Stdio, std.sys.Unix
         return exit_code_u8(aa_core.EXIT_POLICY)
     }
     let .Some(tool_prof) = aa_mcp.ToolProfile.parse(opts.profile) else {
-        write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --profile '${opts.profile}' (expected full or compact)").to_json_str())
+        write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "Invalid --profile '${opts.profile}' (expected full, compact, code, or repl)").to_json_str())
         return exit_code_u8(aa_core.EXIT_POLICY)
     }
 
-    // Hard safety invariant matching Rust: compact profile hides control_lock tool, so strict lock policy cannot be combined with compact.
+    // Hard safety invariant matching Rust `crates/agent-android-cli/src/main.rs`:
+    // `--profile compact` omits `android_control_lock` and cannot be combined with `--lock-policy strict`.
     if tool_prof == .Compact && opts.global.lock_policy == .Strict {
         write_stderr_line(aa_core.CoreError.policy("INVALID_PARAMS", "--profile compact cannot be combined with --lock-policy strict because android_control_lock is excluded from compact.").to_json_str())
         return exit_code_u8(aa_core.EXIT_POLICY)
@@ -699,7 +700,7 @@ priv fn run_cli_inner(args: [str]) -> str needs { std.sys.Stdio, std.sys.Unix, s
         return "agent-android ${VERSION} (blood)"
     }
     if g.show_help || subcmd.is_empty() {
-        return "agent-android ${VERSION} (blood) — Pure-Blood + audited C-FFI CLI & MCP server for physical Android automation (read-only by default, lock_policy=strict).\nAll 75 subcommands supported (run `agent-android schema` for full catalog)."
+        return "agent-android ${VERSION} (blood) — Pure-Blood + audited C-FFI CLI & MCP server for physical Android automation (read-only by default, lock_policy=strict).\nAll 78 subcommands supported (run `agent-android schema` for full catalog)."
     }
 
     if subcmd == "mcp" {

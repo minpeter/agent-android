@@ -31,6 +31,9 @@ pub struct AndroidClient {
     pub mock_rotation: u32 = 0u32
     pub mock_screen_on: bool = true
     pub trajectory: TrajectoryRecorder = TrajectoryRecorder.new(TrajectoryConfig {})
+    pub ref_stabilizer: RefStabilizer = RefStabilizer.new()
+    pub fides: FidesContext = FidesContext.new()
+    pub fides_policy: FidesPolicy = FidesPolicy.default_strict()
     pub journal: Vec<str> = []
 }
 
@@ -71,6 +74,9 @@ pub fn AndroidClient.mock(
         mock_rotation: 0u32,
         mock_screen_on: true,
         trajectory: TrajectoryRecorder.new(TrajectoryConfig {}),
+        ref_stabilizer: RefStabilizer.new(),
+        fides: FidesContext.new(),
+        fides_policy: FidesPolicy.default_strict(),
         journal: [],
     }
 }
@@ -113,6 +119,9 @@ pub fn AndroidClient.adb(
         mock_rotation: 0u32,
         mock_screen_on: true,
         trajectory: TrajectoryRecorder.new(TrajectoryConfig {}),
+        ref_stabilizer: RefStabilizer.new(),
+        fides: FidesContext.new(),
+        fides_policy: FidesPolicy.default_strict(),
         journal: [],
     }
 }
@@ -698,6 +707,12 @@ pub fn AndroidClient.observe_with_mode_json(
         ""
     }
 
+    // v0.11.0 RefStabilizer + structural AX diff against previous observe
+    let prev_elements = c.last_elements.clone()
+    elements = c.ref_stabilizer.stabilize(elements.view_of())
+    let ax_diff = diff_ax_trees(prev_elements.view_of(), elements.view_of())
+    let ax_dsl = format_ax_dsl(elements.view_of(), AxDslOptions.compact())
+
     // Fresh observe clears session taint and advances ref generation
     c.tainted = false
     c.refs_generation += 1
@@ -724,6 +739,8 @@ pub fn AndroidClient.observe_with_mode_json(
     json_push_kv_u64(mut out, true, "png_bytes_len", png_bytes.len())
     json_push_kv_str(mut out, true, "frame_sha256", frame_hash)
     json_push_kv_str(mut out, true, "ax_quality", quality.quality.as_str())
+    json_push_kv_bool(mut out, true, "screen_changed", ax_diff.screen_changed)
+    json_push_kv_str(mut out, true, "ax_dsl", ax_dsl)
     json_push_kv_u64(mut out, true, "element_count", elements.len())
     json_push_kv_raw(mut out, true, "elements", encode_elements_array(elements.view_of()))
     out.push_byte('}')
@@ -1924,7 +1941,59 @@ pub fn AndroidClient.dispatch_rpc(
     if m == "fleet" || m == "android_fleet" {
         let act = param_str(root, "action", "status")
         let cmd = param_str(root, "command", param_str(root, "shell", ""))
+        let uid_i = param_i64(root, "user_id", -1i64)
+        let opt_uid: Option<u32> = if uid_i >= 0i64 { .Some(uid_i.to_u32()) } else { .None }
+        let relay = param_str(root, "relay_url", "")
+        let pid = param_str(root, "peer_id", "")
+        let lbl = param_str(root, "label", "")
+        if opt_uid.is_some() || !relay.is_empty() || !pid.is_empty() || act == "profiles" || act == "register" || act == "remove" || act == "wan_list" {
+            return c.fleet_v2_json(act, cmd, opt_uid, relay, pid, lbl)?
+        }
         return c.fleet_json(act, cmd)?
+    }
+    if m == "ax_dsl" {
+        let filt = param_str(root, "filter", "")
+        let els = if c.last_elements.is_empty() { c.refresh_elements_only()? } else { c.last_elements.clone() }
+        let chosen = if filt.trim().is_empty() { els } else { filter_elements_by_dsl(els.view_of(), filt)? }
+        let dsl = format_ax_dsl(chosen.view_of(), AxDslOptions.compact())
+        let out = std.bytes.Bytes.with_capacity(dsl.len() + 96)
+        out.push_byte('{')
+        json_push_kv_bool(mut out, false, "ok", true)
+        json_push_kv_u64(mut out, true, "count", chosen.len())
+        json_push_kv_str(mut out, true, "dsl", dsl)
+        out.push_byte('}')
+        return out.into_str_lossy()
+    }
+    if m == "ax_diff" {
+        let prev = c.last_elements.clone()
+        let cur = c.refresh_elements_only()?
+        let diff = diff_ax_trees(prev.view_of(), cur.view_of())
+        return diff.to_json_str()
+    }
+    if m == "app_guides" {
+        let pkg = param_str(root, "package", "")
+        let opt_pkg: Option<str> = if pkg.trim().is_empty() { .None } else { .Some(pkg.trim()) }
+        return app_guides_json(c.policy.runtime_dir, opt_pkg)?
+    }
+    if m == "app_graph" {
+        let pkg = param_str(root, "package", c.mock_package)
+        let g = AppGraph.load(c.policy.runtime_dir, pkg)?
+        return g.to_json_str()
+    }
+    if m == "push_approval" {
+        let act = param_str(root, "action", "status")
+        let rid = param_str(root, "request_id", param_str(root, "id", ""))
+        let sec = param_str(root, "secret_key", "")
+        let tok = param_str(root, "token", "")
+        let sum = param_str(root, "summary", "")
+        let from_mcp = param_bool(root, "_from_mcp", false)
+        return push_approval_dispatch_json(c.policy.runtime_dir, act, rid, sec, tok, sum, from_mcp)?
+    }
+    if m == "fides_status" {
+        return c.fides.to_json_str()
+    }
+    if m == "repl_list" {
+        return sticky_repl_list_json(c.policy.runtime_dir)
     }
     if m == "trajectory_status" {
         return c.trajectory.status_json()
@@ -1947,6 +2016,12 @@ pub fn AndroidClient.dispatch_rpc(
             let op = param_str(root, "output_path", "")
             let opt_op: Option<str> = if op.is_empty() { .None } else { .Some(op) }
             return trajectory_export_jsonl(dir, opt_ep, opt_op)?
+        }
+        if act == "flywheel" || act == "curate" {
+            let op = param_str(root, "output_path", "")
+            let opt_op: Option<str> = if op.is_empty() { .None } else { .Some(op) }
+            let min_steps = param_u64(root, "min_steps", 1u64)
+            return trajectory_flywheel_curate_json(dir, opt_op, min_steps)?
         }
         if act == "prune" {
             let keep = param_u64(root, "keep", 10u64)

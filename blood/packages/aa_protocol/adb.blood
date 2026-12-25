@@ -696,3 +696,396 @@ pub fn AdbClient.host_pair(c: AdbClient, endpoint: str, pairing_code: str) -> st
     }
     c.host_query("host:pair:${clean_code}:${clean_ep}")?
 }
+
+// ---------------------------------------------------------------------------
+// Work Profile / Private Space (`pm list users`, `--user <id>` isolation)
+// ---------------------------------------------------------------------------
+
+/// Android `UserInfo.FLAG_PRIMARY` (`0x00000001`).
+pub const USER_FLAG_PRIMARY: u32 = 0x0000_0001u32
+/// Android `UserInfo.FLAG_MANAGED_PROFILE` (`0x00000020` — Work Profile).
+pub const USER_FLAG_MANAGED_PROFILE: u32 = 0x0000_0020u32
+
+/// Parse `pm list users` output (`UserInfo{id:name:hex_flags} [running]`) into `Vec<AndroidUserInfo>`.
+pub fn parse_pm_list_users(output: str) -> Vec<AndroidUserInfo> {
+    let out: Vec<AndroidUserInfo> = []
+    for line in output.lines() {
+        let t = line.trim()
+        let start = try { t.find("UserInfo{")? } catch { NotFound { .. } => continue }
+        let bs: [u8] = t
+        let after_open = slice_str(bs, start + 9u64, bs.len)
+        let close = try { after_open.find("}")? } catch { NotFound { .. } => continue }
+        let abs: [u8] = after_open
+        let inner = slice_str(abs, 0u64, close)
+        let tail = slice_str(abs, close + 1u64, abs.len)
+
+        // Format is `<id>:<name>:<flags_hex>`; use first `:` for id and last `:` for flags
+        // so user display names containing `:` parse cleanly.
+        let .Some((id_str, rest)) = split_once_byte(inner, ':') else { continue }
+        let .Some(uid) = parse_u32_opt(id_str) else { continue }
+        let (name, flags_hex) = match rsplit_once_byte(rest, ':') {
+            .Some((n, f)) => (n.trim(), f.trim()),
+            .None => (rest.trim(), ""),
+        }
+        let fbs: [u8] = flags_hex
+        let flags: u32 = match parse_hex_u64_slice(fbs) {
+            .Some(v) => (v & 0xFFFF_FFFFu64).to_u32(),
+            .None => 0u32,
+        }
+        let tail_low = ascii_lower(tail)
+        let running = tail_low.contains("running")
+        let is_managed_profile = (flags & USER_FLAG_MANAGED_PROFILE) != 0u32
+        let is_primary = uid == 0u32 || (flags & USER_FLAG_PRIMARY) != 0u32
+
+        out.push(AndroidUserInfo {
+            id: uid,
+            name,
+            flags_hex,
+            flags,
+            running,
+            is_managed_profile,
+            is_primary,
+        })
+    }
+    out
+}
+
+/// Build an ADB command argument vector with optional `--user <id>` isolation flag appended.
+pub fn build_user_scoped_args(base_args: [str], user_id: Option<AndroidUserId>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in base_args {
+        out.push(a.clone())
+    }
+    if user_id is .Some(uid) {
+        out.push("--user")
+        out.push("${uid.id}")
+    }
+    out
+}
+
+/// Build a user-scoped Android shell command string by appending `--user <id>` when not already present.
+pub fn build_shell_as_user_cmd(cmd: str, user_id: AndroidUserId) -> str fails { ProtocolError } {
+    if user_id.id > MAX_ANDROID_USER_ID {
+        fail ProtocolError.Parse { msg: "INVALID_USER_ID: Android user ID ${user_id.id} exceeds max ${MAX_ANDROID_USER_ID}" }
+    }
+    let clean = cmd.trim()
+    if clean.is_empty() {
+        fail ProtocolError.Parse { msg: "shell_as_user command must not be empty" }
+    }
+    if clean.contains("--user ") || clean.contains("--user=") {
+        return clean
+    }
+    "${clean} --user ${user_id.id}"
+}
+
+priv fn adb_u_is_delim(b: u8) -> bool {
+    is_ascii_ws(b) || b == '{' || b == '}' || b == '(' || b == ')' || b == ','
+}
+
+priv fn adb_u_extract_window_user_id(line: str) -> Option<u32> {
+    let bs: [u8] = line
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        while i < n && adb_u_is_delim(bs[i]) { i += 1 }
+        let start = i
+        while i < n && !adb_u_is_delim(bs[i]) { i += 1 }
+        if i > start + 1 && bs[start] == 'u' {
+            let all_digits = true
+            for k in (start + 1)..i {
+                if !is_ascii_digit(bs[k]) { all_digits = false; break }
+            }
+            if all_digits {
+                if parse_u32_opt(slice_str(bs, start + 1, i)) is .Some(uid) {
+                    if uid <= MAX_ANDROID_USER_ID {
+                        return .Some(uid)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Fail-closed validation checking `dumpsys window` focused/active window lines against
+/// `expected_user`'s `u<id>` prefix. Fails with `USER_ISOLATION_VIOLATION` on mismatch or absence.
+pub fn validate_window_user_isolation(
+    dumpsys_window_output: str,
+    expected_user: AndroidUserId,
+) -> WindowUserIsolationReport fails { ProtocolError } {
+    let observed_users: Vec<u32> = []
+    let violating_windows: Vec<str> = []
+
+    for raw_line in dumpsys_window_output.lines() {
+        let line = raw_line.trim()
+        let is_focus = line.contains("mCurrentFocus=")
+            || line.contains("mFocusedApp=")
+            || line.contains("mFocusedWindow=")
+        if !is_focus { continue }
+        if adb_u_extract_window_user_id(line) is .Some(uid) {
+            let exists = false
+            for u in observed_users {
+                if u == uid { exists = true; break }
+            }
+            if !exists { observed_users.push(uid) }
+            if uid != expected_user.id {
+                violating_windows.push(line.clone())
+            }
+        }
+    }
+
+    if observed_users.is_empty() {
+        fail ProtocolError.AdbFail {
+            msg: "USER_ISOLATION_VIOLATION: Cannot prove Android user isolation for u${expected_user.id}",
+        }
+    }
+    if !violating_windows.is_empty() {
+        fail ProtocolError.AdbFail {
+            msg: "USER_ISOLATION_VIOLATION: Foreground window user mismatch (expected u${expected_user.id})",
+        }
+    }
+
+    WindowUserIsolationReport {
+        expected_user,
+        observed_users,
+        isolated: true,
+        violating_windows,
+    }
+}
+
+/// Query `pm list users` on the target device and parse all Android users / Work Profiles.
+pub fn AdbClient.list_users(c: AdbClient) -> Vec<AndroidUserInfo> needs { std.sys.Net } fails { ProtocolError } {
+    let raw = c.shell("pm list users")?
+    parse_pm_list_users(raw)
+}
+
+/// Execute an ADB shell command scoped to `user_id` (`--user <id>`).
+pub fn AdbClient.shell_as_user(
+    c: AdbClient,
+    user_id: AndroidUserId,
+    cmd: str,
+) -> str needs { std.sys.Net } fails { ProtocolError } {
+    let scoped = build_shell_as_user_cmd(cmd, user_id)?
+    c.shell(scoped)?
+}
+
+// ---------------------------------------------------------------------------
+// Event-driven USB <-> Wi-Fi hotplug supervisor (v0.11.0)
+// ---------------------------------------------------------------------------
+
+/// Transport class tracked by `HotplugSupervisor`.
+@derive(Copy, Eq, Show)
+pub enum TransportKind {
+    Usb
+    Wifi
+    Emulator
+}
+
+pub fn TransportKind.as_str(k: TransportKind) -> str {
+    match k {
+        .Usb => "usb",
+        .Wifi => "wifi",
+        .Emulator => "emulator",
+    }
+}
+
+/// Candidate ADB transport endpoint managed by `HotplugSupervisor`.
+@derive(Eq, Show)
+pub struct TransportEndpoint {
+    pub serial: str
+    pub kind: TransportKind
+    pub physical_serial: Option<str> = .None
+    pub healthy: bool = true
+    pub consecutive_failures: u32 = 0u32
+}
+
+/// Event delivered to `HotplugSupervisor.handle_event`.
+@derive(Eq, Show)
+pub enum HotplugEvent {
+    UsbAttached { serial: str, physical_serial: Option<str> }
+    UsbDetached { serial: str }
+    WifiAvailable { endpoint: str, physical_serial: Option<str> }
+    WifiLost { endpoint: str }
+    HealthCheckFailed { serial: str, reason: str }
+    HealthCheckRecovered { serial: str }
+}
+
+/// Exponential backoff configuration for `HotplugSupervisor`.
+@derive(Copy, Eq, Show)
+pub struct HotplugBackoffPolicy {
+    pub initial_backoff_ms: u64 = 250u64
+    pub max_backoff_ms: u64 = 30000u64
+    pub multiplier: u32 = 2u32
+}
+
+/// Compute deterministic exponential backoff (`0` => `0ms`, `1` => `initial`, capped at `max_backoff_ms`).
+pub fn HotplugBackoffPolicy.backoff_ms(p: HotplugBackoffPolicy, attempt: u32) -> u64 {
+    if attempt == 0u32 { return 0u64 }
+    let mult: u64 = if p.multiplier < 1u32 { 1u64 } else { p.multiplier.to_u64() }
+    let delay: u64 = if p.initial_backoff_ms < 1u64 { 1u64 } else { p.initial_backoff_ms }
+    let cap: u64 = p.max_backoff_ms
+    let steps: u32 = if attempt > 31u32 { 31u32 } else { attempt }
+    for _ in 1u32..steps {
+        if delay >= cap { return cap }
+        if mult > 0u64 && delay > cap / mult {
+            return cap
+        }
+        delay = delay * mult
+        if delay >= cap { return cap }
+    }
+    if delay > cap { cap } else { delay }
+}
+
+/// Resulting transport selection decision after processing a `HotplugEvent`.
+@derive(Eq, Show)
+pub struct HotplugDecision {
+    pub active_serial: Option<str> = .None
+    pub active_kind: Option<TransportKind> = .None
+    pub switched: bool = false
+    pub reason: str = ""
+    pub next_retry_backoff_ms: u64 = 0u64
+}
+
+/// Event-driven USB <-> Wi-Fi hotplug supervisor with exponential backoff and USB-preferred failover.
+@derive(Eq, Show)
+pub struct HotplugSupervisor {
+    pub backoff: HotplugBackoffPolicy = HotplugBackoffPolicy {}
+    pub endpoints: Vec<TransportEndpoint> = []
+    pub active_serial: Option<str> = .None
+    pub outage_failures: u32 = 0u32
+}
+
+pub fn HotplugSupervisor.new(backoff: HotplugBackoffPolicy) -> HotplugSupervisor {
+    HotplugSupervisor {
+        backoff,
+        endpoints: [],
+        active_serial: .None,
+        outage_failures: 0u32,
+    }
+}
+
+pub fn HotplugSupervisor.current_backoff_ms(s: HotplugSupervisor) -> u64 {
+    if s.active_serial is .Some(act) {
+        for ep in s.endpoints {
+            if ep.serial == act && ep.healthy { return 0u64 }
+        }
+    }
+    s.backoff.backoff_ms(s.outage_failures)
+}
+
+priv fn adb_u_upsert_endpoint(mut eps: Vec<TransportEndpoint>, ep: TransportEndpoint) {
+    for i in 0u64..eps.len() {
+        if eps[i].serial == ep.serial {
+            eps[i].kind = ep.kind
+            if ep.physical_serial.is_some() {
+                eps[i].physical_serial = ep.physical_serial.clone()
+            }
+            eps[i].healthy = ep.healthy
+            if ep.healthy { eps[i].consecutive_failures = 0u32 }
+            return
+        }
+    }
+    eps.push(ep.clone())
+}
+
+priv fn adb_u_remove_endpoint(eps: [TransportEndpoint], serial: str) -> Vec<TransportEndpoint> {
+    let kept: Vec<TransportEndpoint> = []
+    for e in eps {
+        if e.serial != serial { kept.push(e.clone()) }
+    }
+    kept
+}
+
+priv fn adb_u_pick_best(eps: [TransportEndpoint]) -> Option<(str, TransportKind)> {
+    for e in eps {
+        if e.healthy && (e.kind is .Usb) { return .Some((e.serial.clone(), e.kind)) }
+    }
+    for e in eps {
+        if e.healthy && (e.kind is .Wifi) { return .Some((e.serial.clone(), e.kind)) }
+    }
+    for e in eps {
+        if e.healthy { return .Some((e.serial.clone(), e.kind)) }
+    }
+    .None
+}
+
+/// Process a `HotplugEvent` and return the updated active transport and backoff decision.
+pub fn HotplugSupervisor.handle_event(mut s: HotplugSupervisor, event: HotplugEvent) -> HotplugDecision {
+    let prev_active = s.active_serial.clone()
+    let reason = match event {
+        .UsbAttached { serial, physical_serial } => {
+            adb_u_upsert_endpoint(
+                mut s.endpoints,
+                TransportEndpoint { serial: serial.clone(), kind: .Usb, physical_serial: physical_serial.clone(), healthy: true, consecutive_failures: 0u32 },
+            )
+            "usb_attached:${serial}"
+        },
+        .UsbDetached { serial } => {
+            s.endpoints = adb_u_remove_endpoint(s.endpoints.view_of(), serial)
+            "usb_detached:${serial}"
+        },
+        .WifiAvailable { endpoint, physical_serial } => {
+            adb_u_upsert_endpoint(
+                mut s.endpoints,
+                TransportEndpoint { serial: endpoint.clone(), kind: .Wifi, physical_serial: physical_serial.clone(), healthy: true, consecutive_failures: 0u32 },
+            )
+            "wifi_available:${endpoint}"
+        },
+        .WifiLost { endpoint } => {
+            s.endpoints = adb_u_remove_endpoint(s.endpoints.view_of(), endpoint)
+            "wifi_lost:${endpoint}"
+        },
+        .HealthCheckFailed { serial, reason: fail_reason } => {
+            for i in 0u64..s.endpoints.len() {
+                if s.endpoints[i].serial == serial {
+                    s.endpoints[i].healthy = false
+                    if s.endpoints[i].consecutive_failures < 0xFFFF_FFFFu32 {
+                        s.endpoints[i].consecutive_failures += 1u32
+                    }
+                }
+            }
+            "health_failed:${serial}:${fail_reason}"
+        },
+        .HealthCheckRecovered { serial } => {
+            for i in 0u64..s.endpoints.len() {
+                if s.endpoints[i].serial == serial {
+                    s.endpoints[i].healthy = true
+                    s.endpoints[i].consecutive_failures = 0u32
+                }
+            }
+            "health_recovered:${serial}"
+        },
+    }
+
+    match adb_u_pick_best(s.endpoints.view_of()) {
+        .Some((next_serial, next_kind)) => {
+            s.outage_failures = 0u32
+            let switched = match prev_active {
+                .Some(prev) => prev != next_serial,
+                .None => true,
+            }
+            s.active_serial = .Some(next_serial.clone())
+            HotplugDecision {
+                active_serial: .Some(next_serial),
+                active_kind: .Some(next_kind),
+                switched,
+                reason,
+                next_retry_backoff_ms: 0u64,
+            }
+        },
+        .None => {
+            s.active_serial = .None
+            if s.outage_failures < 0xFFFF_FFFFu32 {
+                s.outage_failures += 1u32
+            }
+            let backoff_ms = s.backoff.backoff_ms(s.outage_failures)
+            HotplugDecision {
+                active_serial: .None,
+                active_kind: .None,
+                switched: prev_active.is_some(),
+                reason,
+                next_retry_backoff_ms: backoff_ms,
+            }
+        },
+    }
+}

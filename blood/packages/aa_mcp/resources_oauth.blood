@@ -1,53 +1,828 @@
-/// MCP Apps `ui://agent-android/live-mirror` resource catalog/renderer and OAuth 2.1 + PKCE S256
-/// helpers backed by audited OpenSSL FFI (`aa_ffi.sha256`).
+/// SEP-1865 MCP Apps `ui://agent-android/live-mirror` resource catalog, 5-second
+/// `FrameLeaseManager`, `PrivacyCurtainGate`, click-to-context parser/builder, self-contained
+/// HTML renderer, and OAuth 2.1 + PKCE S256 helpers backed by audited OpenSSL FFI (`aa_ffi.sha256`).
 ///
 /// Hard invariants:
 /// - Zero unaudited Blood `std.crypto` / `pkg/tls` usage.
-/// - Zero external URLs/CDNs and strict CSP on the live-mirror HTML resource.
-/// - Privacy Curtain fail-closed default (zero image pixels emitted without a valid leased frame)
-///   and zero `resume` controls (`OPERATOR_ONLY`).
+/// - Zero external URLs/CDNs (`http://`/`https://`), zero `<script>`, strict CSP, and strict
+///   HTML escaping (`aa_core.escape_html`) on the live-mirror HTML resource.
+/// - Fail-closed Privacy Curtain: zero image pixels emitted without a valid leased frame,
+///   preserving `PRIVACY CURTAIN ACTIVE` and `Content-Security-Policy`, and zero `resume` controls.
 namespace aa_mcp;
 
 pub const LIVE_MIRROR_RESOURCE_URI: str = "ui://agent-android/live-mirror"
 pub const MCP_APP_MIME_TYPE: str = "text/html;profile=mcp-app"
+pub const SEP_1865_EXTENSION_KEY: str = "io.modelcontextprotocol/ui"
+pub const SEP_1865_PROTOCOL_VERSION: str = "2026-01-26"
+pub const DEFAULT_FRAME_LEASE_SECS: u64 = 5u64
+pub const DEFAULT_FRAME_LEASE_MS: u64 = 5_000u64
+
+/// MCP `resources/templates/list` entry describing a URI template exposed by the server.
+@derive(Eq, Show)
+pub struct McpResourceTemplateDefinition {
+    pub uri_template: str
+    pub name: str
+    pub description: str
+    pub mime_type: str
+}
+
+/// Return the static catalog of MCP resource templates exposed by `agent-android-mcp`.
+pub fn list_mcp_resource_templates() -> Vec<McpResourceTemplateDefinition> {
+    [
+        McpResourceTemplateDefinition {
+            uri_template: LIVE_MIRROR_RESOURCE_URI,
+            name: "Android Live Mirror",
+            description: "Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease.",
+            mime_type: MCP_APP_MIME_TYPE,
+        },
+    ]
+}
+
+/// Build the SEP-1865 `_meta` compact JSON object describing the live-mirror MCP App contract.
+pub fn live_mirror_resource_meta_json(
+    curtain_active: Option<bool>,
+    curtain_reason: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(420)
+    out.push_str("{\"ui\":{\"resourceUri\":")
+    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
+    out.push_str(",\"protocol\":\"sep-1865\",\"protocolVersion\":")
+    std.json.push_str(mut out, SEP_1865_PROTOCOL_VERSION)
+    out.push_str(",\"availableDisplayModes\":[\"inline\",\"fullscreen\"],\"prefersBorder\":true,\"clickToContext\":true,\"privacyCurtain\":\"fail-closed\",\"operatorOnlyResumeBlocked\":true,\"csp\":{\"defaultSrc\":[\"'none'\"],\"imgSrc\":[\"data:\"],\"styleSrc\":[\"'unsafe-inline'\"],\"connectDomains\":[],\"resourceDomains\":[]}")
+    if curtain_active is .Some(active) {
+        out.push_str(",\"curtainActive\":")
+        out.push_str(if active { "true" } else { "false" })
+    }
+    if curtain_reason is .Some(reason) {
+        let rt = reason.trim()
+        if !rt.is_empty() {
+            out.push_str(",\"curtainReason\":")
+            std.json.push_str(mut out, rt)
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
 
 /// Return compact single-line JSON for MCP `resources/list`.
 pub fn list_mcp_resources_json() -> str {
-    let out = std.bytes.Bytes.with_capacity(320)
+    let meta = live_mirror_resource_meta_json(.None, .None)
+    let out = std.bytes.Bytes.with_capacity(meta.len() + 320)
     out.push_str("{\"resources\":[{\"uri\":")
     std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
     out.push_str(",\"name\":\"Android Live Mirror\",\"description\":\"Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease.\",\"mimeType\":")
     std.json.push_str(mut out, MCP_APP_MIME_TYPE)
+    out.push_str(",\"_meta\":")
+    out.push_str(meta)
     out.push_str("}]}")
     out.into_str_lossy()
 }
 
 /// Return compact single-line JSON for MCP `resources/templates/list`.
 pub fn list_mcp_resource_templates_json() -> str {
-    let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"resourceTemplates\":[{\"uriTemplate\":")
-    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
-    out.push_str(",\"name\":\"Android Live Mirror\",\"description\":\"Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease.\",\"mimeType\":")
-    std.json.push_str(mut out, MCP_APP_MIME_TYPE)
-    out.push_str("}]}")
+    let templates = list_mcp_resource_templates()
+    let out = std.bytes.Bytes.with_capacity(templates.len() * 320 + 32)
+    out.push_str("{\"resourceTemplates\":[")
+    for i in 0u64..templates.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"uriTemplate\":")
+        std.json.push_str(mut out, templates[i].uri_template)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, templates[i].name)
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, templates[i].description)
+        out.push_str(",\"mimeType\":")
+        std.json.push_str(mut out, templates[i].mime_type)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
     out.into_str_lossy()
 }
 
-/// Return compact single-line JSON for MCP `resources/read` of `ui://agent-android/live-mirror`.
-/// Uses a self-contained dark-mode HTML view with strict CSP, zero external origins, fail-closed
-/// Privacy Curtain active by default, and no `resume` action.
-pub fn read_live_mirror_resource_json() -> str {
-    let html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\"><title>Android Live Mirror</title><style>body{margin:0;background:#0b1020;color:#e5e7eb;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh}.card{border:1px solid #1f2937;border-radius:12px;padding:24px;max-width:420px;background:#111827;text-align:center}.badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#3a5cff;color:#fff;font-size:12px;font-weight:600;margin-bottom:12px}h1{font-size:16px;margin:0 0 8px}p{font-size:13px;color:#9ca3af;margin:0}</style></head><body><main class=\"card\"><div class=\"badge\">PRIVACY CURTAIN ACTIVE</div><h1>Android Live Mirror (Read-Only)</h1><p>No active 5-second frame lease. Sensitive, locked, paused, or FLAG_SECURE screens remain hidden.</p></main></body></html>"
-    let out = std.bytes.Bytes.with_capacity(html.len() + 192)
+// ---------------------------------------------------------------------------
+// LeasedFrame, PrivacyCurtainGate & FrameLeaseManager (5-second TTL ceiling)
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a leased live-mirror frame (or active Privacy Curtain state).
+@derive(Eq, Show)
+pub struct LeasedFrame {
+    pub data_url: Option<str> = .None
+    pub curtain_active: bool = true
+    pub curtain_reason: Option<str> = .None
+    pub foreground_package: Option<str> = .None
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub captured_at_epoch_ms: u64 = 0u64
+    pub expires_at_epoch_ms: u64 = 0u64
+}
+
+priv fn clone_leased_frame(f: LeasedFrame) -> LeasedFrame {
+    LeasedFrame {
+        data_url: f.data_url.clone(),
+        curtain_active: f.curtain_active,
+        curtain_reason: f.curtain_reason.clone(),
+        foreground_package: f.foreground_package.clone(),
+        width: f.width,
+        height: f.height,
+        captured_at_epoch_ms: f.captured_at_epoch_ms,
+        expires_at_epoch_ms: f.expires_at_epoch_ms,
+    }
+}
+
+/// Validate that `url` is strictly a base64-encoded JPEG or PNG data URL with no control/quote
+/// characters or non-base64 payload bytes.
+pub fn is_valid_image_data_url(url: str) -> bool {
+    let bs: [u8] = url
+    let start: u64 = if url.starts_with("data:image/jpeg;base64,") {
+        23u64
+    } else if url.starts_with("data:image/png;base64,") {
+        22u64
+    } else {
+        return false
+    }
+    if start >= bs.len { return false }
+    for i in start..bs.len {
+        let b = bs[i]
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '+'
+            || b == '/'
+            || b == '='
+        if !ok { return false }
+    }
+    true
+}
+
+/// Fail-closed privacy gate enforced before leasing or rendering live-mirror frames.
+/// Starts with no hardcoded app blocklist by default; users opt in via `PrivacyCurtainGate.new`.
+@derive(Eq, Show)
+pub struct PrivacyCurtainGate {
+    pub blocked_prefixes: Vec<str> = []
+}
+
+pub fn PrivacyCurtainGate.default_new() -> PrivacyCurtainGate {
+    PrivacyCurtainGate { blocked_prefixes: [] }
+}
+
+pub fn PrivacyCurtainGate.new(prefixes: [str]) -> PrivacyCurtainGate {
+    let clean: Vec<str> = Vec.with_capacity(prefixes.len)
+    for p in prefixes {
+        let low = mcp_ascii_lower(p.trim())
+        if !low.is_empty() {
+            clean.push(low)
+        }
+    }
+    PrivacyCurtainGate { blocked_prefixes: move clean }
+}
+
+pub fn PrivacyCurtainGate.is_blocked_package(g: PrivacyCurtainGate, pkg: str) -> bool {
+    let norm = mcp_ascii_lower(pkg.trim())
+    if norm.is_empty() { return false }
+    for i in 0u64..g.blocked_prefixes.len() {
+        if norm.starts_with(g.blocked_prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluate whether device state requires engaging the Privacy Curtain.
+pub fn PrivacyCurtainGate.evaluate(
+    g: PrivacyCurtainGate,
+    flag_secure: bool,
+    keyguard_locked: bool,
+    paused: bool,
+    estop_active: bool,
+    foreground_package: Option<str>,
+) -> (bool, Option<str>) {
+    if estop_active {
+        return (true, .Some("estop_active"))
+    }
+    if paused {
+        return (true, .Some("paused_by_human"))
+    }
+    if flag_secure {
+        return (true, .Some("flag_secure"))
+    }
+    if keyguard_locked {
+        return (true, .Some("keyguard_locked"))
+    }
+    if foreground_package is .Some(pkg) {
+        if g.is_blocked_package(pkg) {
+            return (true, .Some("sensitive_app"))
+        }
+    }
+    (false, .None)
+}
+
+/// Enforce Privacy Curtain and data-URL validation in-place on `frame`.
+/// Any active curtain, opt-in blocked foreground package, or invalid/non-image data URL
+/// engages the curtain and strips raw pixel data.
+pub fn PrivacyCurtainGate.enforce_on_frame(g: PrivacyCurtainGate, mut frame: LeasedFrame) {
+    if frame.curtain_active {
+        frame.data_url = .None
+        if frame.curtain_reason.is_none() {
+            frame.curtain_reason = .Some("privacy_curtain")
+        }
+        return
+    }
+    let is_blocked = match frame.foreground_package {
+        .Some(pkg) => g.is_blocked_package(pkg),
+        .None => false,
+    }
+    if is_blocked {
+        frame.curtain_active = true
+        if frame.curtain_reason.is_none() {
+            frame.curtain_reason = .Some("sensitive_app")
+        }
+        frame.data_url = .None
+        return
+    }
+    let url_state: u8 = match frame.data_url {
+        .Some(url) => if is_valid_image_data_url(url) { 2u8 } else { 1u8 },
+        .None => 0u8,
+    }
+    if url_state == 1u8 {
+        frame.curtain_active = true
+        if frame.curtain_reason.is_none() {
+            frame.curtain_reason = .Some("invalid_frame_url")
+        }
+        frame.data_url = .None
+    } else if url_state == 0u8 {
+        frame.curtain_active = true
+        if frame.curtain_reason.is_none() {
+            frame.curtain_reason = .Some("no_frame_pixels")
+        }
+    }
+}
+
+/// Manager holding at most one short-lived (default 5-second) leased frame.
+@derive(Show)
+pub struct FrameLeaseManager {
+    pub ttl_ms: u64 = 5_000u64
+    pub current: Option<LeasedFrame> = .None
+    pub gate: PrivacyCurtainGate = PrivacyCurtainGate {}
+}
+
+pub fn FrameLeaseManager.new() -> FrameLeaseManager {
+    FrameLeaseManager.with_ttl_ms(DEFAULT_FRAME_LEASE_MS)
+}
+
+pub fn FrameLeaseManager.with_ttl_ms(ttl_ms: u64) -> FrameLeaseManager {
+    let g = PrivacyCurtainGate.default_new()
+    FrameLeaseManager.with_ttl_and_gate(ttl_ms, move g)
+}
+
+pub fn FrameLeaseManager.with_ttl_and_gate(ttl_ms: u64, move gate: PrivacyCurtainGate) -> FrameLeaseManager {
+    FrameLeaseManager {
+        ttl_ms,
+        current: .None,
+        gate: move gate,
+    }
+}
+
+pub fn FrameLeaseManager.ttl_ms(m: FrameLeaseManager) -> u64 {
+    m.ttl_ms
+}
+
+/// Store a newly leased frame, enforcing the Privacy Curtain and TTL ceiling.
+pub fn FrameLeaseManager.lease_frame(mut m: FrameLeaseManager, move frame: LeasedFrame, now_ms: u64) {
+    let f = frame
+    m.gate.enforce_on_frame(mut f)
+    if f.captured_at_epoch_ms == 0u64 {
+        f.captured_at_epoch_ms = now_ms
+    }
+    let max_expires = now_ms + m.ttl_ms
+    if f.expires_at_epoch_ms == 0u64 || f.expires_at_epoch_ms > max_expires {
+        f.expires_at_epoch_ms = max_expires
+    }
+    if f.expires_at_epoch_ms <= now_ms {
+        m.revoke_all()
+        return
+    }
+    m.current = .Some(move f)
+}
+
+/// Return the currently leased frame if within TTL; otherwise expire and purge it immediately.
+pub fn FrameLeaseManager.current_frame(mut m: FrameLeaseManager, now_ms: u64) -> Option<LeasedFrame> {
+    let checked_opt: Option<LeasedFrame> = match m.current {
+        .None => .None,
+        .Some(existing) => .Some(clone_leased_frame(existing)),
+    }
+    let .Some(checked) = checked_opt else { return .None }
+    if checked.expires_at_epoch_ms <= now_ms {
+        m.current = .None
+        return .None
+    }
+    m.gate.enforce_on_frame(mut checked)
+    m.current = .Some(clone_leased_frame(checked))
+    .Some(move checked)
+}
+
+/// Immediately purge any cached frame (e.g., on pause, estop, or sensitive-app detection).
+pub fn FrameLeaseManager.revoke_all(mut m: FrameLeaseManager) {
+    m.current = .None
+}
+
+// ---------------------------------------------------------------------------
+// SEP-1865 `ui/initialize` & `ui/update-model-context` (click-to-context)
+// ---------------------------------------------------------------------------
+
+/// Element pick payload sent from a SEP-1865 MCP App view (`ui/update-model-context`).
+@derive(Eq, Show)
+pub struct UiElementPick {
+    pub element_ref: Option<str> = .None
+    pub selector: Option<str> = .None
+    pub label: Option<str> = .None
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    pub bounds: Option<Vec<f64>> = .None
+    pub serial: Option<str> = .None
+}
+
+priv fn is_ascii_digits_all(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    for b in bs {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn json_node_opt_f64(node: std.json.DocNode) -> Option<f64> {
+    if node.as_f64() is .Some(f) { return .Some(f) }
+    if node.as_i64() is .Some(i) { return .Some(i.to_f64()) }
+    if node.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    .None
+}
+
+priv fn format_f64_json_num(v: f64) -> str {
+    if !v.is_finite() { return "0" }
+    let rounded = v.round()
+    let diff = if v >= rounded { v - rounded } else { rounded - v }
+    if diff < 0.000001 {
+        return "${rounded.to_i64()}"
+    }
+    let scaled = (v * 100.0).round().to_i64()
+    let neg = scaled < 0i64
+    let abs_v: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 100u64
+    let frac = abs_v % 100u64
+    let sign = if neg { "-" } else { "" }
+    if frac == 0u64 {
+        "${sign}${whole}"
+    } else if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else if frac % 10u64 == 0u64 {
+        "${sign}${whole}.${frac / 10u64}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Parse and validate a click-to-context element pick from `ui/update-model-context` JSON params.
+pub fn parse_ui_element_pick(params_json: str) -> UiElementPick fails { aa_core.CoreError } {
+    let doc = try {
+        std.json.Doc.parse(params_json)?
+    } catch {
+        std.json.Bad { .. } => fail aa_core.CoreError.coded("INVALID_PARAMS", "ui/update-model-context requires valid JSON object payload."),
+    }
+    let top = doc.root()
+    let source = if top.get("element") is .Some(el) {
+        el
+    } else if top.get("pick") is .Some(pk) {
+        pk
+    } else {
+        top
+    }
+    if !source.is_object() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "ui/update-model-context requires an object payload.")
+    }
+
+    let raw_ref_opt: Option<str> = if source.get("ref") is .Some(rn) {
+        rn.as_str()
+    } else if source.get("element_ref") is .Some(rn2) {
+        rn2.as_str()
+    } else {
+        .None
+    }
+    let element_ref: Option<str> = match raw_ref_opt {
+        .None => .None,
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() {
+                .None
+            } else if t.starts_with("@") {
+                .Some(t)
+            } else {
+                let tbs: [u8] = t
+                if tbs.len > 1u64 && tbs[0] == 'e' && is_ascii_digits_all(mcp_slice_str(tbs, 1u64, tbs.len)) {
+                    .Some("@${t}")
+                } else {
+                    .Some(t)
+                }
+            }
+        }
+    }
+
+    let selector: Option<str> = if source.get("selector") is .Some(sn) {
+        match sn.as_str() {
+            .Some(s) => {
+                let st = s.trim()
+                if st.is_empty() { .None } else { .Some(st) }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let label: Option<str> = if source.get("label") is .Some(ln) {
+        match ln.as_str() {
+            .Some(s) => {
+                let st = s.trim()
+                if st.is_empty() { .None } else { .Some(st) }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let serial: Option<str> = if source.get("serial") is .Some(srn) {
+        match srn.as_str() {
+            .Some(s) => {
+                let st = s.trim()
+                if st.is_empty() { .None } else { .Some(st) }
+            }
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let x: Option<f64> = if source.get("x") is .Some(xn) { json_node_opt_f64(xn) } else { .None }
+    let y: Option<f64> = if source.get("y") is .Some(yn) { json_node_opt_f64(yn) } else { .None }
+    if x.is_some() != y.is_some() {
+        fail aa_core.CoreError.coded("INVALID_PARAMS", "Both x and y coordinates must be provided together.")
+    }
+    if x is .Some(xv) {
+        if y is .Some(yv) {
+            if !xv.is_finite() || !yv.is_finite() || xv < 0.0 || yv < 0.0 {
+                fail aa_core.CoreError.coded("INVALID_PARAMS", "Coordinates x and y must be finite non-negative numbers.")
+            }
+        }
+    }
+
+    let bounds: Option<Vec<f64>> = if source.get("bounds") is .Some(bn) {
+        if !bn.is_array() || bn.len() != 4u64 {
+            fail aa_core.CoreError.coded("INVALID_PARAMS", "bounds must be a 4-element [x, y, width, height] array.")
+        }
+        let parsed_b: Vec<f64> = Vec.with_capacity(4)
+        for i in 0u64..4u64 {
+            let .Some(item) = bn.at(i) else {
+                fail aa_core.CoreError.coded("INVALID_PARAMS", "bounds entries must be finite non-negative numbers.")
+            }
+            let .Some(num) = json_node_opt_f64(item) else {
+                fail aa_core.CoreError.coded("INVALID_PARAMS", "bounds entries must be finite non-negative numbers.")
+            }
+            if !num.is_finite() || num < 0.0 {
+                fail aa_core.CoreError.coded("INVALID_PARAMS", "bounds entries must be finite non-negative numbers.")
+            }
+            parsed_b.push(num)
+        }
+        .Some(move parsed_b)
+    } else {
+        .None
+    }
+
+    if element_ref.is_none() && selector.is_none() && (x.is_none() || y.is_none()) {
+        fail aa_core.CoreError.coded(
+            "INVALID_PARAMS",
+            "ui/update-model-context requires at least one of ref, selector, or (x, y).",
+        )
+    }
+
+    UiElementPick {
+        element_ref,
+        selector,
+        label,
+        x,
+        y,
+        bounds: move bounds,
+        serial,
+    }
+}
+
+/// Build the SEP-1865 `ui/initialize` compact single-line JSON response with fail-closed Privacy Curtain status.
+pub fn build_ui_initialize_result(
+    requested_protocol_version: Option<str>,
+    device_label: str,
+    curtain_active: bool,
+    curtain_reason: Option<str>,
+    foreground_package: Option<str>,
+) -> str {
+    let proto_ver = match requested_protocol_version {
+        .Some(v) => {
+            let vt = v.trim()
+            if vt.is_empty() { SEP_1865_PROTOCOL_VERSION } else { vt }
+        }
+        .None => SEP_1865_PROTOCOL_VERSION,
+    }
+    let clean_label = if device_label.trim().is_empty() { "Android device" } else { device_label.trim() }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut out, proto_ver)
+    out.push_str(",\"protocol\":\"sep-1865\",\"resourceUri\":")
+    std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
+    out.push_str(",\"mimeType\":")
+    std.json.push_str(mut out, MCP_APP_MIME_TYPE)
+    out.push_str(",\"appInfo\":{\"name\":\"agent-android-live-mirror\",\"version\":")
+    std.json.push_str(mut out, MCP_SERVER_VERSION)
+    out.push_str("},\"hostCapabilities\":{\"updateModelContext\":true,\"displayModes\":[\"inline\",\"fullscreen\"],\"clickToContext\":true,\"privacyCurtain\":\"fail-closed\",\"operatorOnlyResumeBlocked\":true},\"context\":{\"device\":")
+    std.json.push_str(mut out, clean_label)
+    out.push_str(",\"foregroundPackage\":")
+    if curtain_active {
+        out.push_str("null")
+    } else if foreground_package is .Some(pkg) {
+        std.json.push_str(mut out, pkg)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"curtainActive\":")
+    out.push_str(if curtain_active { "true" } else { "false" })
+    out.push_str(",\"curtainReason\":")
+    if curtain_reason is .Some(cr) {
+        std.json.push_str(mut out, cr)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"frameLeaseSecs\":")
+    out.push_u64(DEFAULT_FRAME_LEASE_SECS)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Build a SEP-1865 click-to-context `ui/update-model-context` compact single-line JSON payload.
+/// Fail-closed: whenever `curtain_active` is `true`, zero element metadata is emitted.
+pub fn build_click_to_context_payload(
+    pick: Option<UiElementPick>,
+    curtain_active: bool,
+    curtain_reason: Option<str>,
+) -> str {
+    if curtain_active {
+        let reason = match curtain_reason {
+            .Some(r) => {
+                let rt = r.trim()
+                if rt.is_empty() { "privacy_curtain" } else { rt }
+            }
+            .None => "privacy_curtain",
+        }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"accepted\":false,\"method\":\"ui/update-model-context\",\"curtainActive\":true,\"curtainReason\":")
+        std.json.push_str(mut out, reason)
+        out.push_str(",\"error\":\"PRIVACY_CURTAIN_ACTIVE\",\"content\":[],\"structuredContent\":{\"curtainActive\":true,\"curtainReason\":")
+        std.json.push_str(mut out, reason)
+        out.push_str("}}")
+        return out.into_str_lossy()
+    }
+
+    let .Some(p) = pick else {
+        return "{\"accepted\":false,\"method\":\"ui/update-model-context\",\"curtainActive\":false,\"error\":\"INVALID_PARAMS\",\"content\":[]}"
+    }
+
+    let parts = std.bytes.Bytes.with_capacity(192)
+    let first = true
+    if p.element_ref is .Some(r) {
+        parts.push_str("ref=${r}")
+        first = false
+    }
+    if p.selector is .Some(sel) {
+        if !first { parts.push_byte(' ') }
+        parts.push_str("selector=${sel}")
+        first = false
+    }
+    if p.x is .Some(xv) {
+        if p.y is .Some(yv) {
+            if !first { parts.push_byte(' ') }
+            parts.push_str("coords=(${xv.round().to_i64()},${yv.round().to_i64()})")
+            first = false
+        }
+    }
+    let fenced_label: Option<str> = match p.label {
+        .Some(l) => .Some("<untrusted>${l}</untrusted>"),
+        .None => .None,
+    }
+    if fenced_label is .Some(fl) {
+        if !first { parts.push_byte(' ') }
+        parts.push_str("label=${fl}")
+    }
+
+    let cli_snippet = if p.element_ref is .Some(r) {
+        "agent-android tap --ref ${r}"
+    } else if p.selector is .Some(sel) {
+        let qbuf = std.bytes.Bytes.with_capacity(sel.len() + 32)
+        qbuf.push_str("agent-android tap --selector ")
+        std.json.push_str(mut qbuf, sel)
+        qbuf.into_str_lossy()
+    } else if p.x is .Some(xv) {
+        if p.y is .Some(yv) {
+            "agent-android tap ${xv.round().to_i64()} ${yv.round().to_i64()}"
+        } else {
+            "agent-android observe"
+        }
+    } else {
+        "agent-android observe"
+    }
+
+    let summary = "Selected Android UI element: ${parts.into_str_lossy()}"
+    let out = std.bytes.Bytes.with_capacity(summary.len() + cli_snippet.len() + 320)
+    out.push_str("{\"accepted\":true,\"method\":\"ui/update-model-context\",\"curtainActive\":false,\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, summary)
+    out.push_str("}],\"structuredContent\":{\"ref\":")
+    if p.element_ref is .Some(r) { std.json.push_str(mut out, r) } else { out.push_str("null") }
+    out.push_str(",\"selector\":")
+    if p.selector is .Some(sel) { std.json.push_str(mut out, sel) } else { out.push_str("null") }
+    out.push_str(",\"label\":")
+    if fenced_label is .Some(fl) { std.json.push_str(mut out, fl) } else { out.push_str("null") }
+    out.push_str(",\"x\":")
+    if p.x is .Some(xv) { out.push_str(format_f64_json_num(xv)) } else { out.push_str("null") }
+    out.push_str(",\"y\":")
+    if p.y is .Some(yv) { out.push_str(format_f64_json_num(yv)) } else { out.push_str("null") }
+    out.push_str(",\"bounds\":")
+    if p.bounds is .Some(bvec) {
+        out.push_byte('[')
+        for i in 0u64..bvec.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_str(format_f64_json_num(bvec[i]))
+        }
+        out.push_byte(']')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"serial\":")
+    if p.serial is .Some(ser) { std.json.push_str(mut out, ser) } else { out.push_str("null") }
+    out.push_str(",\"cliSnippet\":")
+    std.json.push_str(mut out, cli_snippet)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Render a self-contained, privacy-curtain-gated dark-mode HTML view for `ui://agent-android/live-mirror`.
+///
+/// Security guarantees:
+/// - Zero external URLs (`http://`/`https://`), zero `<script>`, strict `Content-Security-Policy`.
+/// - Strict HTML entity escaping (`aa_core.escape_html`) on `device_label`, `curtain_reason`, and `foreground_package`.
+/// - Preserves `PRIVACY CURTAIN ACTIVE` and suppresses all pixels whenever `frame` is `.None`,
+///   `curtain_active` is `true`, or `data_url` is missing/invalid.
+/// - Never includes any `resume` action or clickable resume button (`OPERATOR_ONLY`).
+pub fn render_live_mirror_resource_html(frame: Option<LeasedFrame>, device_label: str) -> str {
+    let clean_label = if device_label.trim().is_empty() { "Android device" } else { device_label.trim() }
+    let escaped_label = aa_core.escape_html(clean_label)
+
+    let show_image = false
+    let safe_data_url = ""
+    let curtain_reason = "No active frame lease"
+    let foreground_pkg = "unknown"
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let lease_meta = "Lease inactive (0s)"
+
+    if frame is .Some(f) {
+        width = f.width
+        height = f.height
+        if f.foreground_package is .Some(p) {
+            let pt = p.trim()
+            if !pt.is_empty() { foreground_pkg = pt }
+        }
+        if f.expires_at_epoch_ms > 0u64 {
+            let window_ms = if f.expires_at_epoch_ms >= f.captured_at_epoch_ms {
+                f.expires_at_epoch_ms - f.captured_at_epoch_ms
+            } else {
+                0u64
+            }
+            lease_meta = "Lease ${window_ms}ms (expires @ ${f.expires_at_epoch_ms}ms)"
+        } else {
+            lease_meta = "Lease TTL ${DEFAULT_FRAME_LEASE_SECS}s"
+        }
+
+        let valid_url: Option<str> = match f.data_url {
+            .Some(u) => if is_valid_image_data_url(u) { .Some(u.clone()) } else { .None },
+            .None => .None,
+        }
+        if !f.curtain_active {
+            if valid_url is .Some(u) {
+                show_image = true
+                safe_data_url = u
+                curtain_reason = ""
+            } else {
+                curtain_reason = if f.data_url.is_some() { "invalid_frame_url" } else { "no_frame_pixels" }
+            }
+        } else {
+            curtain_reason = match f.curtain_reason {
+                .Some(r) => {
+                    let rt = r.trim()
+                    if rt.is_empty() { "privacy_curtain" } else { rt }
+                }
+                .None => "privacy_curtain",
+            }
+        }
+    }
+
+    let escaped_pkg = aa_core.escape_html(foreground_pkg)
+    let escaped_lease = aa_core.escape_html(lease_meta)
+    let resolution_text = if width > 0u32 && height > 0u32 { "${width}x${height}" } else { "-" }
+    let curtain_attr = if show_image { "false" } else { "true" }
+    let pill_class = if show_image { "pill live" } else { "pill curtain" }
+    let pill_text = if show_image { "Live" } else { "PRIVACY CURTAIN ACTIVE" }
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\"><title>agent-android live mirror - ")
+    out.push_str(escaped_label)
+    out.push_str("</title><style>:root{color-scheme:dark;}*{box-sizing:border-box;}body{margin:0;padding:12px;background:#0b0d10;color:#e2e8f0;font:13px/1.45 ui-sans-serif,system-ui,-apple-system,sans-serif;}.card{max-width:540px;margin:0 auto;background:#12161b;border:1px solid #222a33;border-radius:12px;overflow:hidden;}.header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;border-bottom:1px solid #222a33;background:#161b22;}.title{font-size:13px;font-weight:600;color:#f8fafc;}.device{font-size:11px;color:#94a3b8;display:block;}.pill{padding:3px 10px;border-radius:999px;font-size:11px;font-weight:600;}.pill.live{background:#12351f;color:#7ee2a0;border:1px solid #1f5c35;}.pill.curtain{background:#3a2a12;color:#ffc46b;border:1px solid #6b4c1b;}.viewport{display:flex;align-items:center;justify-content:center;padding:12px;min-height:220px;background:#090b0e;}.mirror-frame{display:block;max-width:100%;max-height:70vh;object-fit:contain;border-radius:8px;border:1px solid #1e293b;background:#000;}.curtain{text-align:center;padding:24px 16px;}.curtain-title{font-size:15px;font-weight:700;color:#fde68a;margin-bottom:6px;}.curtain-reason{font-size:12px;color:#cbd5e1;margin-bottom:6px;}.curtain-note{font-size:12px;color:#94a3b8;}.meta{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding:10px 14px;border-top:1px solid #222a33;font-size:11px;color:#94a3b8;}.footer{padding:8px 14px;border-top:1px solid #1c222a;font-size:11px;color:#64748b;}</style></head><body><section class=\"card\" data-resource-uri=\"")
+    out.push_str(LIVE_MIRROR_RESOURCE_URI)
+    out.push_str("\" data-mcp-app-protocol=\"sep-1865\" data-curtain-active=\"")
+    out.push_str(curtain_attr)
+    out.push_str("\" data-click-to-context=\"supported\"><header class=\"header\"><div><span class=\"title\">agent-android live mirror</span><span class=\"device\">")
+    out.push_str(escaped_label)
+    out.push_str("</span></div><span class=\"")
+    out.push_str(pill_class)
+    out.push_str("\">")
+    out.push_str(pill_text)
+    out.push_str("</span></header><main class=\"viewport\">")
+    if show_image {
+        out.push_str("<img class=\"mirror-frame\" src=\"")
+        out.push_str(aa_core.escape_html(safe_data_url))
+        out.push_str("\" alt=\"Live mirror for ")
+        out.push_str(escaped_label)
+        out.push_str("\" />")
+    } else {
+        out.push_str("<div class=\"curtain\" role=\"status\" aria-label=\"PRIVACY CURTAIN ACTIVE\"><div class=\"curtain-title\">PRIVACY CURTAIN ACTIVE</div><div class=\"curtain-reason\">Reason: <code>")
+        out.push_str(aa_core.escape_html(curtain_reason))
+        out.push_str("</code></div><div class=\"curtain-note\">Screen pixels are suppressed to protect sensitive content.</div></div>")
+    }
+    out.push_str("</main><div class=\"meta\"><div>Package: ")
+    out.push_str(escaped_pkg)
+    out.push_str("</div><div>Viewport: ")
+    out.push_str(resolution_text)
+    out.push_str("</div><div>Lease: ")
+    out.push_str(escaped_lease)
+    out.push_str("</div></div><footer class=\"footer\">Read-only MCP Apps live mirror (")
+    out.push_u64(DEFAULT_FRAME_LEASE_SECS)
+    out.push_str("s frame lease). Local operator terminal required to unlock paused control.</footer></section></body></html>")
+    out.into_str_lossy()
+}
+
+/// Return compact single-line JSON for MCP `resources/read` of `ui://agent-android/live-mirror`
+/// using an optional `LeasedFrame` and device label.
+pub fn read_live_mirror_resource_with_frame_json(
+    frame: Option<LeasedFrame>,
+    device_label: str,
+) -> str {
+    let curtain_active = true
+    let curtain_reason: Option<str> = .Some("no_active_frame_lease")
+    if frame is .Some(f) {
+        let valid_url = match f.data_url {
+            .Some(u) => is_valid_image_data_url(u),
+            .None => false,
+        }
+        if !f.curtain_active && valid_url {
+            curtain_active = false
+            curtain_reason = .None
+        } else {
+            curtain_active = true
+            curtain_reason = match f.curtain_reason {
+                .Some(r) => .Some(r.clone()),
+                .None => if !valid_url { .Some("no_frame_pixels") } else { .Some("privacy_curtain") },
+            }
+        }
+    }
+    let html = render_live_mirror_resource_html(frame, device_label)
+    let meta = live_mirror_resource_meta_json(.Some(curtain_active), curtain_reason)
+    let out = std.bytes.Bytes.with_capacity(html.len() + meta.len() + 192)
     out.push_str("{\"contents\":[{\"uri\":")
     std.json.push_str(mut out, LIVE_MIRROR_RESOURCE_URI)
     out.push_str(",\"mimeType\":")
     std.json.push_str(mut out, MCP_APP_MIME_TYPE)
     out.push_str(",\"text\":")
     std.json.push_str(mut out, html)
+    out.push_str(",\"_meta\":")
+    out.push_str(meta)
     out.push_str("}]}")
     out.into_str_lossy()
 }
+
+/// Return compact single-line JSON for MCP `resources/read` of `ui://agent-android/live-mirror`
+/// with fail-closed Privacy Curtain active by default.
+pub fn read_live_mirror_resource_json() -> str {
+    read_live_mirror_resource_with_frame_json(.None, "Android device")
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 + PKCE S256 & Loopback Redirect URI Validation (OpenSSL FFI)
+// ---------------------------------------------------------------------------
 
 /// Validate RFC 7636 `code_verifier`: length `43..=128` using only unreserved ASCII `[A-Za-z0-9\-._~]`.
 pub fn is_valid_pkce_verifier(v: str) -> bool {
