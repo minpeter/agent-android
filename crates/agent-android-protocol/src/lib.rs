@@ -26,18 +26,22 @@ pub mod svg_path;
 pub mod types;
 pub mod uhid;
 pub mod video_decode;
+pub mod wan_relay;
 pub mod webview_cdp;
 
 pub use adb::{
     ADB_MAX_FRAME_LEN, ADB_PATH_ENV, ADB_SERVER_HOST_ENV, ADB_SERVER_PORT_ENV, AdbClient,
-    AdbServerRpc, MAX_PUSH_BYTES, PushOptions, PushReport, SERIAL_ENV, SHELL_V2_ID_CLOSE_STDIN,
-    SHELL_V2_ID_EXIT, SHELL_V2_ID_STDERR, SHELL_V2_ID_STDIN, SHELL_V2_ID_STDOUT, SYNC_S_IFDIR,
-    SYNC_S_IFMT, ShellV2Output, adb_pair_succeeded, classify_adb_connect_output,
-    classify_adb_error_text, decode_raw_screencap_to_png, decode_shell_v2_stream,
-    diagnose_no_online_device, encode_shell_v2_packet, find_in_path, hex_lower, join_shell_args,
-    parse_adb_devices, parse_mdns_services, parse_ps_pids, rpc_error_allows_cli_fallback,
-    sha256_hex, shell_quote_arg, sync_mode_is_dir, trim_png_prefix, try_decode_shell_v2_stream,
-    validate_remote_pull_path, validate_remote_push_path,
+    AdbServerRpc, AndroidUserId, HotplugBackoffPolicy, HotplugDecision, HotplugEvent,
+    HotplugSupervisor, MAX_ANDROID_USER_ID, MAX_PUSH_BYTES, PushOptions, PushReport, SERIAL_ENV,
+    SHELL_V2_ID_CLOSE_STDIN, SHELL_V2_ID_EXIT, SHELL_V2_ID_STDERR, SHELL_V2_ID_STDIN,
+    SHELL_V2_ID_STDOUT, SYNC_S_IFDIR, SYNC_S_IFMT, ShellV2Output, TransportEndpoint, TransportKind,
+    WindowUserIsolationReport, adb_pair_succeeded, build_user_scoped_args,
+    classify_adb_connect_output, classify_adb_error_text, decode_raw_screencap_to_png,
+    decode_shell_v2_stream, diagnose_no_online_device, encode_shell_v2_packet, find_in_path,
+    hex_lower, join_shell_args, parse_adb_devices, parse_mdns_services, parse_ps_pids,
+    rpc_error_allows_cli_fallback, sha256_hex, shell_quote_arg, sync_mode_is_dir, trim_png_prefix,
+    try_decode_shell_v2_stream, validate_remote_pull_path, validate_remote_push_path,
+    validate_window_user_isolation,
 };
 pub use adb_sync::{SyncStat, sync_recv, sync_send, sync_stat};
 pub use aoa_otg::{
@@ -206,6 +210,11 @@ pub use video_decode::{
     VIDEO_DECODE_QUEUE_DEPTH, VideoDecodeStats, VideoDecodeWorker, Y4mHeader, Y4mWriter,
     i420_frame_len, inspect_annex_b, parse_y4m_header, rgb24_to_i420, rgb24_to_png,
     split_annex_b_nals, yuv420p_to_png, yuv420p_to_rgb24,
+};
+pub use wan_relay::{
+    MAX_RELAY_FRAME_BYTES, RELAY_FRAME_HEADER_LEN, RELAY_FRAME_MAGIC, RELAY_PROTOCOL_VERSION,
+    RELAY_REPLAY_WINDOW_SIZE, RelayCipher, RelayFrame, RelayKeypair, RelayRole, RelaySessionKeys,
+    RemoteHostEndpoint, TailnetPeerConfig, derive_session_keys, is_loopback_host, is_tailnet_host,
 };
 pub use webview_cdp::{
     ANDROID_PER_USER_RANGE, CdpSocketProbeResult, DEFAULT_CDP_SOCKET_PROBE_TIMEOUT,

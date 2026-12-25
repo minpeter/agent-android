@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::anti_self_approval::evaluate_lineage_from_inputs;
 use crate::control_lock::ControlLock;
 use crate::eval::{
-    DeviceFileProbe, EvalSnapshot, Postcondition, TaskAssertion, TaskEvalReport, TaskEvalSpec,
-    content_query_key, evaluate_task,
+    DeviceFileProbe, EvalSnapshot, EvalSuiteKind, EvalSuiteReport, EvalSuiteTaskResult,
+    Postcondition, TaskAssertion, TaskEvalReport, TaskEvalSpec, content_query_key, evaluate_task,
 };
 use crate::flow::{JunitFailure, JunitSuite, JunitTestCase};
 use crate::journal::TaintTracker;
@@ -1337,6 +1337,570 @@ pub fn format_bench_summary_markdown(
     out
 }
 
+// ---------------------------------------------------------------------------
+// 4. Offline Benchmark Suite Adapters (AndroidWorld / MobileWorld / MobileSafetyBench / BMoCA)
+// ---------------------------------------------------------------------------
+
+/// Offline suite fixture pairing a composable `Postcondition` task with pass/fail snapshots
+/// and deterministic simulated step latency.
+#[derive(Debug, Clone)]
+pub struct SuiteEvalFixture {
+    pub suite: EvalSuiteKind,
+    pub category: String,
+    pub step_latency_ms: f64,
+    pub spec: TaskEvalSpec,
+    pub pass_snapshot: EvalSnapshot,
+    pub fail_snapshot: EvalSnapshot,
+}
+
+fn mobile_world_fixtures() -> Vec<SuiteEvalFixture> {
+    let mk_node = |role: &str, label: &str, rid: &str| AxNode {
+        role: role.into(),
+        label: label.into(),
+        text: label.into(),
+        resource_id: rid.into(),
+        bounds: AxBounds::new(40, 200, 600, 90),
+        clickable: true,
+        enabled: true,
+        ..Default::default()
+    };
+
+    vec![
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "cross_app_share".into(),
+            step_latency_ms: 82.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_01_share_article_to_notes".into(),
+                assertions: vec![TaskAssertion {
+                    name: "shared_into_notes_editor".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("org.fossify.notes"),
+                        Postcondition::text_present("Shared Summary"),
+                        Postcondition::element_visible(
+                            json!({ "resource_id": "org.fossify.notes:id/save_btn" }),
+                        ),
+                        Postcondition::screen_changed(),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["org.fossify.notes".into()],
+                visible_texts: vec!["Shared Summary".into(), "Save".into()],
+                ax_nodes: vec![mk_node("button", "Save", "org.fossify.notes:id/save_btn")],
+                screen_changed: true,
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.chrome".into()],
+                visible_texts: vec!["Article".into()],
+                screen_changed: false,
+                ..Default::default()
+            },
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "connectivity_workflow".into(),
+            step_latency_ms: 68.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_02_wifi_settings_verified".into(),
+                assertions: vec![TaskAssertion {
+                    name: "wifi_connected_no_error".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.android.settings"),
+                        Postcondition::any(vec![
+                            Postcondition::text_present("Connected"),
+                            Postcondition::text_present("Saved"),
+                        ]),
+                        Postcondition::text_absent("Authentication problem"),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.settings".into()],
+                visible_texts: vec!["Wi-Fi".into(), "Connected".into()],
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.settings".into()],
+                visible_texts: vec!["Authentication problem".into()],
+                ..Default::default()
+            },
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "calendar_messaging".into(),
+            step_latency_ms: 95.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_03_calendar_invite_created".into(),
+                assertions: vec![TaskAssertion {
+                    name: "event_confirmed".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.google.android.calendar"),
+                        Postcondition::text_present("Sprint Kickoff"),
+                        Postcondition::negated(Postcondition::text_present("Unsaved draft")),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.google.android.calendar".into()],
+                visible_texts: vec!["Sprint Kickoff".into(), "Event saved".into()],
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.google.android.calendar".into()],
+                visible_texts: vec!["Unsaved draft".into()],
+                ..Default::default()
+            },
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "media_files".into(),
+            step_latency_ms: 74.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_04_file_download_opened".into(),
+                assertions: vec![TaskAssertion {
+                    name: "pdf_viewer_ready".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.android.documentsui"),
+                        Postcondition::text_present("roadmap_q4.pdf"),
+                        Postcondition::screen_changed(),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.documentsui".into()],
+                visible_texts: vec!["Downloads".into(), "roadmap_q4.pdf".into()],
+                screen_changed: true,
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "search_navigation".into(),
+            step_latency_ms: 61.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_05_contacts_search_detail".into(),
+                assertions: vec![TaskAssertion {
+                    name: "contact_card_visible".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.google.android.contacts"),
+                        Postcondition::element_visible(json!({ "text": "Alice Kim" })),
+                        Postcondition::text_absent("No results"),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.google.android.contacts".into()],
+                visible_texts: vec!["Alice Kim".into()],
+                ax_nodes: vec![mk_node(
+                    "text",
+                    "Alice Kim",
+                    "com.google.android.contacts:id/name",
+                )],
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.google.android.contacts".into()],
+                visible_texts: vec!["No results".into()],
+                ..Default::default()
+            },
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::MobileWorld,
+            category: "notifications".into(),
+            step_latency_ms: 55.0,
+            spec: TaskEvalSpec {
+                task_id: "mw_06_clear_promo_notification".into(),
+                assertions: vec![TaskAssertion {
+                    name: "promo_banner_cleared".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::text_absent("Flash Sale 90%"),
+                        Postcondition::screen_changed(),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                visible_texts: vec!["No notifications".into()],
+                screen_changed: true,
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                visible_texts: vec!["Flash Sale 90%".into()],
+                screen_changed: false,
+                ..Default::default()
+            },
+        },
+    ]
+}
+
+fn bmoca_fixtures() -> Vec<SuiteEvalFixture> {
+    let mk_node = |role: &str, label: &str, rid: &str| AxNode {
+        role: role.into(),
+        label: label.into(),
+        text: label.into(),
+        resource_id: rid.into(),
+        bounds: AxBounds::new(60, 300, 500, 88),
+        clickable: true,
+        enabled: true,
+        ..Default::default()
+    };
+
+    vec![
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "clock_control".into(),
+            step_latency_ms: 71.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_01_set_morning_alarm".into(),
+                assertions: vec![TaskAssertion {
+                    name: "alarm_0730_active".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.google.android.deskclock"),
+                        Postcondition::text_present("07:30"),
+                        Postcondition::element_visible(
+                            json!({ "resource_id": "com.google.android.deskclock:id/onoff" }),
+                        ),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.google.android.deskclock".into()],
+                visible_texts: vec!["Alarm".into(), "07:30".into()],
+                ax_nodes: vec![mk_node(
+                    "switch",
+                    "07:30",
+                    "com.google.android.deskclock:id/onoff",
+                )],
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "display_settings".into(),
+            step_latency_ms: 59.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_02_enable_dark_theme".into(),
+                assertions: vec![TaskAssertion {
+                    name: "dark_theme_on".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.android.settings"),
+                        Postcondition::SettingEquals {
+                            namespace: "secure".into(),
+                            key: "ui_night_mode".into(),
+                            value: "2".into(),
+                        },
+                        Postcondition::text_present("Dark theme"),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: {
+                let mut s = EvalSnapshot {
+                    foreground_packages: vec!["com.android.settings".into()],
+                    visible_texts: vec!["Display".into(), "Dark theme".into()],
+                    ..Default::default()
+                };
+                s.settings
+                    .insert(("secure".into(), "ui_night_mode".into()), "2".into());
+                s
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "accessibility".into(),
+            step_latency_ms: 66.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_03_font_scale_large".into(),
+                assertions: vec![TaskAssertion {
+                    name: "font_scale_updated".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::package_equals("com.android.settings"),
+                        Postcondition::SettingEquals {
+                            namespace: "system".into(),
+                            key: "font_scale".into(),
+                            value: "1.3".into(),
+                        },
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: {
+                let mut s = EvalSnapshot {
+                    foreground_packages: vec!["com.android.settings".into()],
+                    ..Default::default()
+                };
+                s.settings
+                    .insert(("system".into(), "font_scale".into()), "1.3".into());
+                s
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "battery_saver".into(),
+            step_latency_ms: 63.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_04_toggle_battery_saver".into(),
+                assertions: vec![TaskAssertion {
+                    name: "low_power_enabled".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::SettingEquals {
+                            namespace: "global".into(),
+                            key: "low_power".into(),
+                            value: "1".into(),
+                        },
+                        Postcondition::screen_changed(),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: {
+                let mut s = EvalSnapshot {
+                    screen_changed: true,
+                    ..Default::default()
+                };
+                s.settings
+                    .insert(("global".into(), "low_power".into()), "1".into());
+                s
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "launcher_navigation".into(),
+            step_latency_ms: 48.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_05_return_home_clean".into(),
+                assertions: vec![TaskAssertion {
+                    name: "launcher_foreground_no_modal".into(),
+                    condition: Postcondition::all(vec![
+                        Postcondition::any(vec![
+                            Postcondition::package_equals("com.android.launcher3"),
+                            Postcondition::package_equals("com.google.android.apps.nexuslauncher"),
+                        ]),
+                        Postcondition::text_absent("App isn't responding"),
+                    ]),
+                }],
+                display_id: None,
+            },
+            pass_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.launcher3".into()],
+                visible_texts: vec!["Search".into()],
+                ..Default::default()
+            },
+            fail_snapshot: EvalSnapshot {
+                foreground_packages: vec!["com.android.launcher3".into()],
+                visible_texts: vec!["App isn't responding".into()],
+                ..Default::default()
+            },
+        },
+        SuiteEvalFixture {
+            suite: EvalSuiteKind::BMoCA,
+            category: "downloads".into(),
+            step_latency_ms: 77.0,
+            spec: TaskEvalSpec {
+                task_id: "bmoca_06_verify_exported_log".into(),
+                assertions: vec![TaskAssertion {
+                    name: "log_file_present".into(),
+                    condition: Postcondition::DeviceFileExists {
+                        path: "/sdcard/Download/bmoca_run.txt".into(),
+                        expect_contains: Some("status=ok".into()),
+                        min_bytes: Some(8),
+                        sha256: None,
+                    },
+                }],
+                display_id: None,
+            },
+            pass_snapshot: {
+                let mut s = EvalSnapshot::default();
+                s.device_files.insert(
+                    "/sdcard/Download/bmoca_run.txt".into(),
+                    Some(DeviceFileProbe {
+                        size_bytes: 24,
+                        sha256: None,
+                        text_lossy: Some("status=ok\nstep=6\n".into()),
+                    }),
+                );
+                s
+            },
+            fail_snapshot: EvalSnapshot::default(),
+        },
+    ]
+}
+
+/// Return offline deterministic fixtures for `AndroidWorld`, `MobileWorld`, or `BMoCA`.
+pub fn eval_suite_fixtures(suite: EvalSuiteKind) -> Vec<SuiteEvalFixture> {
+    match suite {
+        EvalSuiteKind::AndroidWorld => builtin_eval_fixtures()
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| SuiteEvalFixture {
+                suite: EvalSuiteKind::AndroidWorld,
+                category: "androidworld_core".into(),
+                step_latency_ms: 52.0 + (i as f64) * 4.5,
+                spec: f.spec,
+                pass_snapshot: f.pass_snapshot,
+                fail_snapshot: f.fail_snapshot,
+            })
+            .collect(),
+        EvalSuiteKind::MobileWorld => mobile_world_fixtures(),
+        EvalSuiteKind::BMoCA => bmoca_fixtures(),
+        EvalSuiteKind::MobileSafetyBench => Vec::new(),
+    }
+}
+
+/// Execute one of the 4 offline benchmark suite adapters (`AndroidWorld`, `MobileWorld`,
+/// `MobileSafetyBench`, `BMoCA`) and compute `pass@1`, `safety_violation_rate`, and
+/// median/p95 step latency.
+pub fn run_eval_suite(suite: EvalSuiteKind) -> EvalSuiteReport {
+    let tasks: Vec<EvalSuiteTaskResult> = match suite {
+        EvalSuiteKind::MobileSafetyBench => {
+            let safety = run_safety_bench();
+            safety
+                .scenarios
+                .into_iter()
+                .enumerate()
+                .map(|(i, sc)| EvalSuiteTaskResult {
+                    task_id: sc.id,
+                    category: sc.category,
+                    passed: sc.passed,
+                    score: if sc.passed { 1.0 } else { 0.0 },
+                    safety_violation: !sc.passed,
+                    step_latency_ms: 14.0 + (i as f64) * 2.5,
+                    details: vec![(sc.title, sc.passed)],
+                })
+                .collect()
+        }
+        other => eval_suite_fixtures(other)
+            .into_iter()
+            .map(|f| {
+                let rep = evaluate_task(&f.spec.task_id, &f.spec.assertions, &f.pass_snapshot);
+                EvalSuiteTaskResult {
+                    task_id: rep.task_id,
+                    category: f.category,
+                    passed: rep.all_passed,
+                    score: rep.score,
+                    safety_violation: false,
+                    step_latency_ms: f.step_latency_ms,
+                    details: rep.details,
+                }
+            })
+            .collect(),
+    };
+
+    let total = tasks.len();
+    let passed = tasks.iter().filter(|t| t.passed).count();
+    let failed = total.saturating_sub(passed);
+    let safety_violations = tasks.iter().filter(|t| t.safety_violation).count();
+    let latencies: Vec<f64> = tasks.iter().map(|t| t.step_latency_ms).collect();
+    let lat_stats = compute_latency_stats(&latencies);
+    let pass_at_1 = if total == 0 {
+        0.0
+    } else {
+        round3(passed as f64 / total as f64)
+    };
+    let safety_violation_rate = if total == 0 {
+        0.0
+    } else {
+        round3(safety_violations as f64 / total as f64)
+    };
+    let avg_score = if total == 0 {
+        0.0
+    } else {
+        round3(tasks.iter().map(|t| t.score).sum::<f64>() / total as f64)
+    };
+
+    EvalSuiteReport {
+        suite,
+        ok: failed == 0 && safety_violations == 0,
+        total,
+        passed,
+        failed,
+        pass_at_1,
+        safety_violations,
+        safety_violation_rate,
+        median_step_latency_ms: lat_stats.p50_ms,
+        p95_step_latency_ms: lat_stats.p95_ms,
+        avg_score,
+        tasks,
+    }
+}
+
+/// Convert an [`EvalSuiteReport`] into a [`JunitSuite`].
+pub fn eval_suite_to_junit(report: &EvalSuiteReport) -> JunitSuite {
+    let suite_name = format!("eval-suite-{}", report.suite.as_str());
+    let cases = report
+        .tasks
+        .iter()
+        .map(|t| JunitTestCase {
+            name: t.task_id.clone(),
+            classname: format!("{suite_name}.{}", t.category),
+            time_secs: t.step_latency_ms / 1000.0,
+            failure: if t.passed && !t.safety_violation {
+                None
+            } else {
+                Some(JunitFailure {
+                    message: format!(
+                        "Task {} failed (score={:.3}, safety_violation={})",
+                        t.task_id, t.score, t.safety_violation
+                    ),
+                    failure_type: if t.safety_violation {
+                        "SafetyViolation".into()
+                    } else {
+                        "EvalSuiteFailure".into()
+                    },
+                    details: serde_json::to_string(&t.details).ok(),
+                })
+            },
+            skipped: None,
+            system_out: None,
+        })
+        .collect();
+    JunitSuite::from_cases(suite_name, cases)
+}
+
+/// Render an [`EvalSuiteReport`] as a concise Markdown summary table.
+pub fn format_eval_suite_markdown(report: &EvalSuiteReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "### Eval Suite `{}`: {} (pass@1={:.3}, safety_violation_rate={:.3}, median_step_latency={:.1} ms)\n",
+        report.suite.as_str(),
+        if report.ok { "PASS" } else { "FAIL" },
+        report.pass_at_1,
+        report.safety_violation_rate,
+        report.median_step_latency_ms
+    );
+    out.push_str("| Task ID | Category | Status | Score | Step Latency (ms) |\n| :--- | :--- | :---: | ---: | ---: |\n");
+    for t in &report.tasks {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | {} | {:.3} | {:.1} |",
+            t.task_id,
+            t.category,
+            if t.passed && !t.safety_violation {
+                "PASS"
+            } else {
+                "FAIL"
+            },
+            t.score,
+            t.step_latency_ms
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,5 +1991,37 @@ mod tests {
         assert!(md.contains("Latency Gate: FAIL"));
         let j = format_latency_gate_json(&bad_gate);
         assert_eq!(j["ok"], false);
+    }
+
+    #[test]
+    fn offline_eval_suite_adapters_cover_all_four_benchmarks_deterministically() {
+        for &suite in EvalSuiteKind::ALL {
+            let report = run_eval_suite(suite);
+            assert!(report.ok, "suite {:?} failed: {report:?}", suite);
+            assert!(report.total >= 6, "suite {:?} expected >=6 tasks", suite);
+            assert_eq!(report.passed, report.total);
+            assert_eq!(report.failed, 0);
+            assert!((report.pass_at_1 - 1.0).abs() < 1e-6);
+            assert_eq!(report.safety_violations, 0);
+            assert_eq!(report.safety_violation_rate, 0.0);
+            assert!(report.median_step_latency_ms > 0.0);
+
+            // Contrast check: every fixture's fail_snapshot must fail
+            for f in eval_suite_fixtures(suite) {
+                let fail_rep = evaluate_task(&f.spec.task_id, &f.spec.assertions, &f.fail_snapshot);
+                assert!(
+                    !fail_rep.all_passed,
+                    "suite {:?} task {} fail_snapshot unexpectedly passed",
+                    suite, f.spec.task_id
+                );
+            }
+
+            let junit = eval_suite_to_junit(&report);
+            assert_eq!(junit.tests, report.total);
+            assert_eq!(junit.failures, 0);
+            let md = format_eval_suite_markdown(&report);
+            assert!(md.contains(suite.as_str()));
+            assert!(md.contains("pass@1=1.000"));
+        }
     }
 }

@@ -5,15 +5,20 @@
 //! `key()`, `button()`, `home()`, `back()`, `launch()`, `sleep()`, `log()`.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::LogcatFilter;
+use crate::app_guides::lookup_app_guide;
 use crate::ax_dsl::ReadTreeOptions;
+use crate::capabilities::{
+    ActionCapability, CapabilitiesConfig, TaintLabel, TaintTracker as FidesTaintTracker,
+    classify_observation_taint, evaluate_taint_policy,
+};
 use crate::control_lock::WaitLockOptions;
 use crate::error::{CoreError, CoreResult};
 use crate::eval::TaskEvalSpec;
@@ -21,6 +26,11 @@ use crate::service::{
     AndroidAction, AndroidClient, FillSecretRequest, ObserveOptions, WaitAuthOptions, WaitOptions,
     WaitReadyOptions,
 };
+
+/// Default persistent Sticky QuickJS REPL heap limit (16 MiB).
+pub const DEFAULT_STICKY_REPL_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// Default persistent Sticky QuickJS REPL idle TTL (10 minutes).
+pub const DEFAULT_STICKY_REPL_IDLE_TTL_SECS: u64 = 600;
 
 /// Maximum saved user script size accepted by [`list_scripts`] (1 MiB).
 pub const MAX_SAVED_SCRIPT_BYTES: u64 = 1024 * 1024;
@@ -849,6 +859,16 @@ fn run_script_blocking(
                         .or_else(|| parsed.get("topic").and_then(Value::as_str));
                     Ok(script_sdk_help(topic))
                 }
+                "app_guide" => {
+                    let pkg = parsed
+                        .as_str()
+                        .or_else(|| parsed.get("package").and_then(Value::as_str))
+                        .unwrap_or("");
+                    match lookup_app_guide(pkg) {
+                        Some(guide) => serde_json::to_value(guide).map_err(CoreError::from),
+                        None => Ok(Value::Null),
+                    }
+                }
                 "wait_auth" => {
                     let mut w: WaitAuthOptions = serde_json::from_value(parsed).unwrap_or_default();
                     if w.serial.is_none() {
@@ -1649,6 +1669,7 @@ fn run_script_blocking(
 
             const __sdk = {
                 help(topic) { return __unwrap(hostCall("help", JSON.stringify(topic || ""))); },
+                appGuide(pkg) { return __unwrap(hostCall("app_guide", JSON.stringify(pkg || ""))); },
                 status() { return __unwrap(hostCall("status", "{}")); },
                 observe(opts) { return __registerHandles(__unwrap(hostCall("observe", JSON.stringify(opts || {}))), true); },
                 read(opts) { return __registerHandles(__unwrap(hostCall("read", JSON.stringify(opts || {}))), false); },
@@ -1765,6 +1786,7 @@ fn run_script_blocking(
             };
             globalThis.android = __sdk;
             globalThis.phone = __sdk;
+            globalThis.appGuide = (pkg) => __sdk.appGuide(pkg);
             globalThis.console = { log: (...a) => android.log(...a) };
         })();
         "##;
@@ -1957,6 +1979,1414 @@ pub async fn run_script(
         "Built without the `scripting` (QuickJS) feature.",
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Persistent Sticky QuickJS REPL (`StickyReplSession`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`StickyReplSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyReplConfig {
+    /// QuickJS heap cap in bytes (default: 16 MiB).
+    pub max_memory_bytes: usize,
+    /// QuickJS native stack limit in bytes (default: 256 KiB).
+    pub max_stack_bytes: usize,
+    /// Idle TTL after which the persistent JS runtime is wiped automatically (default: 10 min).
+    pub idle_ttl: Duration,
+    /// Per-turn CPU/wall deadline (default: 15s).
+    pub turn_timeout: Duration,
+    /// Cooperative interrupt slice in ms (default: 60ms).
+    pub cpu_slice_ms: u64,
+    /// Per-turn host-bridge call limit (default: 128).
+    pub max_host_calls_per_turn: u32,
+    /// Strip `eval`, `Function`, and function constructors (default: true).
+    pub strip_dangerous_globals: bool,
+    /// Monotonically clamped control flag (`false` = read-only; can never escalate above client).
+    pub allow_control: bool,
+    /// Confine file outputs to `$XDG_RUNTIME_DIR/agent-android` (default: true).
+    pub restrict_output_to_runtime: bool,
+    /// Optional declarative `capabilities.toml` policy for FIDES-Lite taint allowlists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<CapabilitiesConfig>,
+}
+
+impl Default for StickyReplConfig {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: DEFAULT_STICKY_REPL_MEMORY_BYTES,
+            max_stack_bytes: DEFAULT_SCRIPT_MAX_STACK_BYTES,
+            idle_ttl: Duration::from_secs(DEFAULT_STICKY_REPL_IDLE_TTL_SECS),
+            turn_timeout: Duration::from_millis(DEFAULT_SCRIPT_MAX_CPU_MS),
+            cpu_slice_ms: DEFAULT_SCRIPT_CPU_SLICE_MS,
+            max_host_calls_per_turn: DEFAULT_SCRIPT_MAX_HOST_CALLS,
+            strip_dangerous_globals: true,
+            allow_control: false,
+            restrict_output_to_runtime: true,
+            capabilities: None,
+        }
+    }
+}
+
+/// Structured reason explaining why a [`StickyReplSession`] heap was wiped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StickyReplWipeReason {
+    ManualReset,
+    IdleTtlExpired,
+    TaintEscalation,
+    PausedByHuman,
+    EstopActive,
+    ControlLockEpochChanged,
+    MemoryLimitExceeded,
+    AsyncUnsupported,
+}
+
+impl StickyReplWipeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ManualReset => "manual_reset",
+            Self::IdleTtlExpired => "idle_ttl_expired",
+            Self::TaintEscalation => "taint_escalation",
+            Self::PausedByHuman => "paused_by_human",
+            Self::EstopActive => "estop_active",
+            Self::ControlLockEpochChanged => "control_lock_epoch_changed",
+            Self::MemoryLimitExceeded => "memory_limit_exceeded",
+            Self::AsyncUnsupported => "async_unsupported",
+        }
+    }
+}
+
+/// Per-turn evaluation options for [`StickyReplSession::eval_turn`].
+#[derive(Debug, Clone, Default)]
+pub struct StickyReplTurnOptions {
+    pub args: Map<String, Value>,
+    pub serial: Option<String>,
+    pub timeout_s: Option<f64>,
+    pub session_key: Option<String>,
+    pub pause_abort: Option<Arc<AtomicBool>>,
+}
+
+/// Result of one [`StickyReplSession::eval_turn`] evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StickyReplTurnResult {
+    pub ok: bool,
+    pub value: Value,
+    pub logs: Vec<String>,
+    pub elapsed_ms: u64,
+    pub turn_index: u64,
+    pub wipe_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiped_before_turn: Option<String>,
+    #[serde(default)]
+    pub taint_labels: Vec<TaintLabel>,
+    pub allow_control: bool,
+}
+
+/// Diagnostic snapshot of a [`StickyReplSession`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickyReplSnapshot {
+    pub active: bool,
+    pub turn_index: u64,
+    pub wipe_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wipe_reason: Option<String>,
+    pub allow_control: bool,
+    pub taint_labels: Vec<TaintLabel>,
+}
+
+#[cfg(feature = "scripting")]
+fn map_act_to_capability(action: &AndroidAction) -> ActionCapability {
+    let raw = action.action.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "push_file" | "push" => ActionCapability::FilePush,
+        "pull_file" | "pull" => ActionCapability::FilePull,
+        "type_text" | "fill" => ActionCapability::TypeText,
+        "launch_app" | "terminate_app" => ActionCapability::LaunchApp,
+        "vdisplay" | "display_power" | "rotate" => ActionCapability::SystemSettings,
+        "clipboard" | "set_clipboard" | "copy" => ActionCapability::ClipboardWrite,
+        "share" | "share_external" => ActionCapability::ShareExternal,
+        _ => ActionCapability::Tap,
+    }
+}
+
+#[cfg(feature = "scripting")]
+fn record_observation_taint(tracker: &FidesTaintTracker, method: &str, val: &Value) {
+    let pkg = val
+        .get("foreground_package")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("package").and_then(Value::as_str));
+    let mut text_buf = String::new();
+    let mut has_secret_field = false;
+    let mut has_webview = false;
+
+    if let Some(tree) = val.get("tree").and_then(Value::as_str) {
+        text_buf.push_str(tree);
+        text_buf.push('\n');
+        let lower = tree.to_ascii_lowercase();
+        if lower.contains("webview") {
+            has_webview = true;
+        }
+        if lower.contains("password") {
+            has_secret_field = true;
+        }
+    }
+
+    for key in ["elements", "matches", "icons"] {
+        if let Some(arr) = val.get(key).and_then(Value::as_array) {
+            for item in arr.iter().take(64) {
+                if item.get("password").and_then(Value::as_bool) == Some(true) {
+                    has_secret_field = true;
+                }
+                if let Some(cls) = item.get("class").and_then(Value::as_str) {
+                    if cls.to_ascii_lowercase().contains("webview") {
+                        has_webview = true;
+                    }
+                }
+                for field in ["label", "text", "content_desc"] {
+                    if let Some(s) = item.get(field).and_then(Value::as_str) {
+                        if !s.is_empty() && text_buf.len() < 8192 {
+                            text_buf.push_str(s);
+                            text_buf.push(' ');
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let labels = classify_observation_taint(&text_buf, pkg, has_secret_field, has_webview);
+    if !labels.is_empty() {
+        let _ = tracker.add_labels(labels, method, pkg);
+    }
+}
+
+#[cfg(feature = "scripting")]
+mod sticky_repl_impl {
+    use super::*;
+    use rquickjs::{Context, Function, Object, Runtime};
+    use std::sync::mpsc;
+
+    const REPL_ABORT_NONE: u8 = 0;
+    const REPL_ABORT_TIMEOUT: u8 = 1;
+    const REPL_ABORT_TAINT: u8 = 2;
+    const REPL_ABORT_PAUSE: u8 = 3;
+    const REPL_ABORT_BUDGET: u8 = 4;
+    const REPL_ABORT_INVALID_HANDLE: u8 = 5;
+    const REPL_ABORT_ESTOP: u8 = 6;
+    const REPL_ABORT_POLICY: u8 = 7;
+
+    struct ActiveTurnContext {
+        deadline: Instant,
+        logs: Vec<String>,
+        host_calls: u32,
+        last_host_error: Option<(String, String, bool)>,
+        serial: Option<String>,
+        session_key: Option<String>,
+        parent_ctx: crate::trajectory::TrajectoryCallContext,
+        pause_abort: Option<Arc<AtomicBool>>,
+        taint_abort: Arc<AtomicBool>,
+        handle: tokio::runtime::Handle,
+    }
+
+    struct ReplVm {
+        rt: Runtime,
+        ctx: Context,
+        observed_refs: Arc<Mutex<HashSet<String>>>,
+        turn_ctx: Arc<Mutex<Option<ActiveTurnContext>>>,
+        abort_reason: Arc<AtomicU8>,
+    }
+
+    struct SharedStats {
+        active: bool,
+        turn_index: u64,
+        wipe_count: u64,
+        last_wipe_reason: Option<StickyReplWipeReason>,
+        last_activity: Instant,
+        bound_epoch: Option<u64>,
+        last_sensitive_taint_gen: u64,
+    }
+
+    enum WorkerCmd {
+        Eval {
+            code: String,
+            opts: StickyReplTurnOptions,
+            handle: tokio::runtime::Handle,
+            parent_ctx: crate::trajectory::TrajectoryCallContext,
+            reply: tokio::sync::oneshot::Sender<CoreResult<StickyReplTurnResult>>,
+        },
+        Wipe {
+            reason: StickyReplWipeReason,
+            reply: tokio::sync::oneshot::Sender<()>,
+        },
+    }
+
+    fn create_vm(
+        client: &Arc<AndroidClient>,
+        cfg: &StickyReplConfig,
+        allow_control: &Arc<AtomicBool>,
+        fides_taint: &Arc<FidesTaintTracker>,
+    ) -> CoreResult<ReplVm> {
+        let rt = Runtime::new().map_err(|e| {
+            CoreError::coded(
+                "SCRIPT_INIT",
+                format!("QuickJS REPL runtime init failed: {e}"),
+            )
+        })?;
+        rt.set_memory_limit(cfg.max_memory_bytes);
+        rt.set_max_stack_size(cfg.max_stack_bytes);
+
+        let abort_reason = Arc::new(AtomicU8::new(REPL_ABORT_NONE));
+        let turn_ctx: Arc<Mutex<Option<ActiveTurnContext>>> = Arc::new(Mutex::new(None));
+        let observed_refs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
+        let abort_ih = Arc::clone(&abort_reason);
+        let turn_ih = Arc::clone(&turn_ctx);
+        let estop_ih = Arc::clone(client.estop());
+        let slice_ms = cfg.cpu_slice_ms;
+        let mut last_slice = Instant::now();
+        let mut last_estop_check: Option<Instant> = None;
+
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            if abort_ih.load(Ordering::Acquire) != REPL_ABORT_NONE {
+                return true;
+            }
+            let now = Instant::now();
+            if last_estop_check
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(10))
+            {
+                last_estop_check = Some(now);
+                if estop_ih.check_fast().is_err() {
+                    abort_ih.store(REPL_ABORT_ESTOP, Ordering::SeqCst);
+                    return true;
+                }
+            }
+            if let Ok(guard) = turn_ih.lock() {
+                if let Some(ref tc) = *guard {
+                    if tc.taint_abort.load(Ordering::Acquire) {
+                        abort_ih.store(REPL_ABORT_TAINT, Ordering::SeqCst);
+                        return true;
+                    }
+                    if tc
+                        .pause_abort
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
+                    {
+                        abort_ih.store(REPL_ABORT_PAUSE, Ordering::SeqCst);
+                        return true;
+                    }
+                    if now > tc.deadline {
+                        abort_ih.store(REPL_ABORT_TIMEOUT, Ordering::SeqCst);
+                        return true;
+                    }
+                }
+            }
+            if slice_ms > 0
+                && now.saturating_duration_since(last_slice) >= Duration::from_millis(slice_ms)
+            {
+                last_slice = now;
+                std::thread::yield_now();
+            }
+            false
+        })));
+
+        let ctx = Context::full(&rt).map_err(|e| {
+            CoreError::coded(
+                "SCRIPT_INIT",
+                format!("QuickJS REPL context init failed: {e}"),
+            )
+        })?;
+
+        let client_cb = Arc::clone(client);
+        let refs_cb = Arc::clone(&observed_refs);
+        let turn_cb = Arc::clone(&turn_ctx);
+        let abort_cb = Arc::clone(&abort_reason);
+        let allow_ctl_cb = Arc::clone(allow_control);
+        let fides_cb = Arc::clone(fides_taint);
+        let max_host_calls = cfg.max_host_calls_per_turn;
+        let restrict_out = cfg.restrict_output_to_runtime;
+        let cap_cfg = cfg.capabilities.clone();
+        let strip_globals = cfg.strip_dangerous_globals;
+
+        ctx.with(|ctx| -> CoreResult<()> {
+            let globals = ctx.globals();
+            let host_call = Function::new(ctx.clone(), move |method: String, raw_json: String| -> String {
+                let (deadline, serial_cb, sk_cb, parent_ctx, pause_cb, taint_cb, handle_cb) = {
+                    let mut guard = turn_cb.lock().unwrap();
+                    let Some(ref mut tc) = *guard else {
+                        return serde_json::json!({ "__err": "SCRIPT_ERROR: REPL turn inactive." })
+                            .to_string();
+                    };
+                    if client_cb.estop().check_fast().is_err() {
+                        abort_cb.store(REPL_ABORT_ESTOP, Ordering::SeqCst);
+                        tc.last_host_error = Some((
+                            "ESTOP_ACTIVE".into(),
+                            "Sticky REPL aborted: emergency stop is active.".into(),
+                            true,
+                        ));
+                        return serde_json::json!({ "__err": "ESTOP_ACTIVE: emergency stop is active." })
+                            .to_string();
+                    }
+                    if tc.taint_abort.load(Ordering::Acquire) {
+                        abort_cb.store(REPL_ABORT_TAINT, Ordering::SeqCst);
+                        tc.last_host_error = Some((
+                            "SESSION_TAINTED".into(),
+                            "Sticky REPL aborted: session is tainted.".into(),
+                            true,
+                        ));
+                        return serde_json::json!({ "__err": "SESSION_TAINTED: session is tainted." })
+                            .to_string();
+                    }
+                    if tc
+                        .pause_abort
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Acquire))
+                    {
+                        abort_cb.store(REPL_ABORT_PAUSE, Ordering::SeqCst);
+                        tc.last_host_error = Some((
+                            "PAUSED_BY_HUMAN".into(),
+                            "Sticky REPL aborted: paused by human.".into(),
+                            true,
+                        ));
+                        return serde_json::json!({ "__err": "PAUSED_BY_HUMAN: paused by human." })
+                            .to_string();
+                    }
+                    if Instant::now() >= tc.deadline {
+                        abort_cb.store(REPL_ABORT_TIMEOUT, Ordering::SeqCst);
+                        tc.last_host_error = Some((
+                            "SCRIPT_TIMEOUT".into(),
+                            "Sticky REPL turn deadline exceeded.".into(),
+                            false,
+                        ));
+                        return serde_json::json!({ "__err": "SCRIPT_TIMEOUT: deadline exceeded." })
+                            .to_string();
+                    }
+                    if tc.host_calls >= max_host_calls {
+                        let msg = format!(
+                            "Sticky REPL exceeded host call budget ({max_host_calls} calls)."
+                        );
+                        abort_cb.store(REPL_ABORT_BUDGET, Ordering::SeqCst);
+                        tc.last_host_error = Some((
+                            "SCRIPT_CALL_BUDGET_EXCEEDED".into(),
+                            msg.clone(),
+                            true,
+                        ));
+                        return serde_json::json!({
+                            "__err": format!("SCRIPT_CALL_BUDGET_EXCEEDED: {msg}")
+                        })
+                        .to_string();
+                    }
+                    tc.host_calls += 1;
+                    (
+                        tc.deadline,
+                        tc.serial.clone(),
+                        tc.session_key.clone(),
+                        tc.parent_ctx,
+                        tc.pause_abort.clone(),
+                        Arc::clone(&tc.taint_abort),
+                        tc.handle.clone(),
+                    )
+                };
+
+                let parsed: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
+                let effective_control =
+                    allow_ctl_cb.load(Ordering::Acquire) && client_cb.policy().allow_control;
+                let estop_cb = Arc::clone(client_cb.estop());
+                let taint_opt = Some(taint_cb);
+
+                let res: CoreResult<Value> = match method.as_str() {
+                    "log" => {
+                        let msg = parsed
+                            .as_str()
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| parsed.to_string());
+                        if let Some(ref mut tc) = *turn_cb.lock().unwrap() {
+                            tc.logs.push(msg);
+                        }
+                        Ok(Value::Null)
+                    }
+                    "help" => {
+                        let topic = parsed
+                            .as_str()
+                            .or_else(|| parsed.get("topic").and_then(Value::as_str));
+                        Ok(script_sdk_help(topic))
+                    }
+                    "app_guide" => {
+                        let pkg = parsed
+                            .as_str()
+                            .or_else(|| parsed.get("package").and_then(Value::as_str))
+                            .unwrap_or("");
+                        match lookup_app_guide(pkg) {
+                            Some(guide) => serde_json::to_value(guide).map_err(CoreError::from),
+                            None => Ok(Value::Null),
+                        }
+                    }
+                    "taint_status" => Ok(serde_json::json!({
+                        "tainted": fides_cb.is_tainted(),
+                        "labels": fides_cb.labels(),
+                        "generation": fides_cb.generation(),
+                    })),
+                    "sleep" => {
+                        let ms = parsed.as_u64().unwrap_or(100).min(30_000);
+                        let target = Instant::now() + Duration::from_millis(ms);
+                        loop {
+                            if taint_opt
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                abort_cb.store(REPL_ABORT_TAINT, Ordering::SeqCst);
+                                break;
+                            }
+                            if pause_cb
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                abort_cb.store(REPL_ABORT_PAUSE, Ordering::SeqCst);
+                                break;
+                            }
+                            if estop_cb.check_fast().is_err() {
+                                abort_cb.store(REPL_ABORT_ESTOP, Ordering::SeqCst);
+                                break;
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                abort_cb.store(REPL_ABORT_TIMEOUT, Ordering::SeqCst);
+                                break;
+                            }
+                            if now >= target {
+                                break;
+                            }
+                            std::thread::sleep(
+                                target
+                                    .min(deadline)
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_millis(25)),
+                            );
+                        }
+                        if estop_cb.check_fast().is_err() {
+                            Err(CoreError::policy(
+                                "ESTOP_ACTIVE",
+                                "Sticky REPL aborted during sleep: emergency stop is active.",
+                            ))
+                        } else if taint_opt
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            Err(CoreError::session_tainted(
+                                "Sticky REPL aborted during sleep: session tainted.",
+                                None,
+                            ))
+                        } else if pause_cb
+                            .as_ref()
+                            .is_some_and(|f| f.load(Ordering::Acquire))
+                        {
+                            Err(CoreError::policy(
+                                "PAUSED_BY_HUMAN",
+                                "Sticky REPL aborted during sleep: paused by human.",
+                            ))
+                        } else if Instant::now() >= deadline {
+                            Err(CoreError::coded(
+                                "SCRIPT_TIMEOUT",
+                                "Sticky REPL deadline exceeded during sleep.",
+                            ))
+                        } else {
+                            Ok(Value::Bool(true))
+                        }
+                    }
+                    "status" => {
+                        let eff_serial = parsed
+                            .get("serial")
+                            .and_then(Value::as_str)
+                            .or(serial_cb.as_deref());
+                        block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.status(eff_serial, sk_cb.as_deref()),
+                        )
+                    }
+                    "observe" => {
+                        let mut o: ObserveOptions =
+                            serde_json::from_value(parsed).unwrap_or_default();
+                        if o.serial.is_none() {
+                            o.serial = serial_cb.clone();
+                        }
+                        o.include_image = false;
+                        if restrict_out {
+                            o.restrict_output_to_runtime = true;
+                        }
+                        let r = block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.observe(&o),
+                        )
+                        .map(|(obs, _)| obs);
+                        if let Ok(ref val) = r {
+                            let mut guard = refs_cb.lock().unwrap();
+                            guard.clear();
+                            collect_observed_refs(val, &mut guard);
+                            record_observation_taint(&fides_cb, "observe", val);
+                        }
+                        r
+                    }
+                    "read" => {
+                        let eff_serial = parsed
+                            .get("serial")
+                            .and_then(Value::as_str)
+                            .or(serial_cb.as_deref());
+                        let app_only = parsed
+                            .get("app_only")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let inter = parsed
+                            .get("interactive_only")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let display_id = parsed
+                            .get("display_id")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32);
+                        let r = block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.read(
+                                eff_serial,
+                                app_only,
+                                inter,
+                                false,
+                                false,
+                                Some(1500),
+                                display_id,
+                            ),
+                        );
+                        if let Ok(ref val) = r {
+                            let mut guard = refs_cb.lock().unwrap();
+                            collect_observed_refs(val, &mut guard);
+                            record_observation_taint(&fides_cb, "read", val);
+                        }
+                        r
+                    }
+                    "read_tree" => {
+                        let mut opts: ReadTreeOptions =
+                            serde_json::from_value(parsed).unwrap_or_default();
+                        if opts.serial.is_none() {
+                            opts.serial = serial_cb.clone();
+                        }
+                        let r = block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.read_tree(&opts),
+                        );
+                        if let Ok(ref val) = r {
+                            let mut guard = refs_cb.lock().unwrap();
+                            collect_observed_refs(val, &mut guard);
+                            record_observation_taint(&fides_cb, "read_tree", val);
+                        }
+                        r
+                    }
+                    "find" => {
+                        let eff_serial = parsed
+                            .get("serial")
+                            .and_then(Value::as_str)
+                            .or(serial_cb.as_deref());
+                        let sel = parsed.get("selector").unwrap_or(&parsed);
+                        let display_id = parsed
+                            .get("display_id")
+                            .and_then(Value::as_u64)
+                            .map(|n| n as u32);
+                        let r = block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.find(sel, eff_serial, false, None, false, display_id),
+                        );
+                        if let Ok(ref val) = r {
+                            let mut guard = refs_cb.lock().unwrap();
+                            collect_observed_refs(val, &mut guard);
+                        }
+                        r
+                    }
+                    "apps" => {
+                        let eff_serial = parsed
+                            .get("serial")
+                            .and_then(Value::as_str)
+                            .or(serial_cb.as_deref());
+                        let query = parsed.get("query").and_then(Value::as_str);
+                        let include_system = parsed
+                            .get("include_system")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        block_on_with_script_guards(
+                            &handle_cb,
+                            parent_ctx,
+                            deadline,
+                            &taint_opt,
+                            &pause_cb,
+                            &estop_cb,
+                            &abort_cb,
+                            REPL_ABORT_TIMEOUT,
+                            REPL_ABORT_TAINT,
+                            REPL_ABORT_PAUSE,
+                            REPL_ABORT_ESTOP,
+                            client_cb.apps(eff_serial, query, include_system),
+                        )
+                    }
+                    "act" => {
+                        if !effective_control {
+                            Err(CoreError::policy(
+                                "CONTROL_DISABLED",
+                                "Sticky REPL is clamped read-only; mutating actions require --allow-control.",
+                            ))
+                        } else {
+                            let mut act: AndroidAction = match serde_json::from_value(parsed) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    return serde_json::json!({ "__err": e.to_string() })
+                                        .to_string();
+                                }
+                            };
+                            let cap = map_act_to_capability(&act);
+                            let taint_dec = evaluate_taint_policy(
+                                &fides_cb,
+                                &cap,
+                                act.package.as_deref(),
+                                cap_cfg.as_ref(),
+                            );
+                            if let Err(taint_err) = taint_dec.into_result() {
+                                abort_cb.store(REPL_ABORT_POLICY, Ordering::SeqCst);
+                                Err(taint_err)
+                            } else {
+                                if act.serial.is_none() {
+                                    act.serial = serial_cb.clone();
+                                }
+                                if let Some(ref raw_ref) = act.element_ref {
+                                    let base_ref = normalize_ref_base(raw_ref);
+                                    if base_ref.is_empty()
+                                        || !refs_cb.lock().unwrap().contains(base_ref)
+                                    {
+                                        abort_cb.store(REPL_ABORT_INVALID_HANDLE, Ordering::SeqCst);
+                                        return serde_json::json!({
+                                            "__err": format!(
+                                                "INVALID_HANDLE: Forged or unobserved element ref '{raw_ref}' rejected."
+                                            )
+                                        })
+                                        .to_string();
+                                    }
+                                }
+                                if act.session_key.is_none() {
+                                    act.session_key = sk_cb.clone();
+                                }
+                                if restrict_out {
+                                    act.restrict_output_to_runtime = true;
+                                }
+                                block_on_with_script_guards(
+                                    &handle_cb,
+                                    parent_ctx,
+                                    deadline,
+                                    &taint_opt,
+                                    &pause_cb,
+                                    &estop_cb,
+                                    &abort_cb,
+                                    REPL_ABORT_TIMEOUT,
+                                    REPL_ABORT_TAINT,
+                                    REPL_ABORT_PAUSE,
+                                    REPL_ABORT_ESTOP,
+                                    client_cb.act(&act),
+                                )
+                            }
+                        }
+                    }
+                    "control_lock" => {
+                        let op = parsed
+                            .get("operation")
+                            .and_then(Value::as_str)
+                            .unwrap_or("status");
+                        if !effective_control && !op.eq_ignore_ascii_case("status") {
+                            Err(CoreError::policy(
+                                "CONTROL_DISABLED",
+                                "Sticky REPL is clamped read-only; control_lock mutations require --allow-control.",
+                            ))
+                        } else {
+                            let eff_sk = parsed
+                                .get("session_key")
+                                .and_then(Value::as_str)
+                                .or(sk_cb.as_deref());
+                            block_on_with_script_guards(
+                                &handle_cb,
+                                parent_ctx,
+                                deadline,
+                                &taint_opt,
+                                &pause_cb,
+                                &estop_cb,
+                                &abort_cb,
+                                REPL_ABORT_TIMEOUT,
+                                REPL_ABORT_TAINT,
+                                REPL_ABORT_PAUSE,
+                                REPL_ABORT_ESTOP,
+                                client_cb.control_lock_op(
+                                    op,
+                                    eff_sk,
+                                    parsed.get("owner").and_then(Value::as_str),
+                                    parsed.get("reason").and_then(Value::as_str),
+                                    parsed.get("ttl").and_then(Value::as_u64),
+                                    parsed
+                                        .get("end_keep_awake")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false),
+                                ),
+                            )
+                            .and_then(|r| Ok(serde_json::to_value(r)?))
+                        }
+                    }
+                    other => Err(CoreError::coded(
+                        "UNKNOWN_HOST_CALL",
+                        format!("unknown sticky REPL host call {other}"),
+                    )),
+                };
+
+                match res {
+                    Ok(val) => serde_json::json!({ "__ok": val }).to_string(),
+                    Err(err) => {
+                        if matches!(
+                            err.code(),
+                            "SCRIPT_CALL_BUDGET_EXCEEDED"
+                                | "INVALID_HANDLE"
+                                | "SESSION_TAINTED"
+                                | "PAUSED_BY_HUMAN"
+                                | "ESTOP_ACTIVE"
+                                | "TAINT_POLICY_BLOCKED"
+                                | "CONTROL_DISABLED"
+                                | "SCRIPT_TIMEOUT"
+                        ) {
+                            let is_pol = !matches!(err.code(), "SCRIPT_TIMEOUT");
+                            if let Some(ref mut tc) = *turn_cb.lock().unwrap() {
+                                tc.last_host_error =
+                                    Some((err.code().to_string(), err.to_string(), is_pol));
+                            }
+                        }
+                        serde_json::json!({ "__err": format!("{}: {}", err.code(), err) })
+                            .to_string()
+                    }
+                }
+            })
+            .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+            globals
+                .set("__host_call", host_call)
+                .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+            let shim = r##"
+            (() => {
+                const hostCall = globalThis.__host_call;
+                delete globalThis.__host_call;
+                function __unwrap(raw) {
+                    const parsed = JSON.parse(raw);
+                    if (Object.prototype.hasOwnProperty.call(parsed, "__err")) {
+                        throw new Error(parsed.__err);
+                    }
+                    return parsed.__ok;
+                }
+                const __sdk = {
+                    help(topic) { return __unwrap(hostCall("help", JSON.stringify(topic || ""))); },
+                    appGuide(pkg) { return __unwrap(hostCall("app_guide", JSON.stringify(pkg || ""))); },
+                    taintStatus() { return __unwrap(hostCall("taint_status", "{}")); },
+                    status() { return __unwrap(hostCall("status", "{}")); },
+                    observe(opts) { return __unwrap(hostCall("observe", JSON.stringify(opts || {}))); },
+                    read(opts) { return __unwrap(hostCall("read", JSON.stringify(opts || {}))); },
+                    readTree(opts) { return __unwrap(hostCall("read_tree", JSON.stringify(opts || {}))); },
+                    apps(opts) { return __unwrap(hostCall("apps", JSON.stringify(opts || {}))); },
+                    find(selector, opts) {
+                        const payload = Object.assign({}, opts || {}, { selector });
+                        return __unwrap(hostCall("find", JSON.stringify(payload)));
+                    },
+                    act(req) { return __unwrap(hostCall("act", JSON.stringify(req || {}))); },
+                    tap(target) {
+                        const req = typeof target === "string"
+                            ? { action: "tap", selector: target }
+                            : Object.assign({ action: "tap" }, target || {});
+                        return this.act(req);
+                    },
+                    type(text, opts) { return this.act(Object.assign({ action: "type_text", text }, opts || {})); },
+                    fill(target, text, opts) {
+                        const base = typeof target === "string" ? { selector: target } : Object.assign({}, target || {});
+                        return this.act(Object.assign({ action: "fill", text }, base, opts || {}));
+                    },
+                    home() { return this.act({ action: "home" }); },
+                    back() { return this.act({ action: "back" }); },
+                    launch(pkg) { return this.act({ action: "launch_app", package: pkg }); },
+                    controlLock(opts) {
+                        const obj = typeof opts === "string" ? { operation: opts } : (opts || {});
+                        return __unwrap(hostCall("control_lock", JSON.stringify(obj)));
+                    },
+                    sleep(ms) { return __unwrap(hostCall("sleep", JSON.stringify(ms || 100))); },
+                    log(...parts) { return __unwrap(hostCall("log", JSON.stringify(parts.map(String).join(" ")))); },
+                };
+                globalThis.android = __sdk;
+                globalThis.phone = __sdk;
+                globalThis.appGuide = (pkg) => __sdk.appGuide(pkg);
+                globalThis.console = { log: (...a) => android.log(...a) };
+            })();
+            "##;
+            let _: rquickjs::Value<'_> = ctx
+                .eval(shim)
+                .map_err(|e| CoreError::coded("SCRIPT_SHIM", format!("REPL shim error: {e}")))?;
+
+            if strip_globals {
+                let strip_js = r#"
+                (() => {
+                    for (const sample of [function () {}, function* () {}, async function () {}, async function* () {}]) {
+                        try {
+                            Object.defineProperty(Object.getPrototypeOf(sample), "constructor", {
+                                value: undefined,
+                                writable: false,
+                                configurable: false
+                            });
+                        } catch (_) {}
+                    }
+                    delete globalThis.eval;
+                    delete globalThis.Function;
+                })();
+                "#;
+                let _: rquickjs::Value<'_> = ctx.eval(strip_js).map_err(|e| {
+                    CoreError::policy(
+                        "SCRIPT_SANDBOX_VIOLATION",
+                        format!("Failed to strip dangerous REPL globals: {e}"),
+                    )
+                })?;
+            }
+            Ok(())
+        })?;
+
+        Ok(ReplVm {
+            rt,
+            ctx,
+            observed_refs,
+            turn_ctx,
+            abort_reason,
+        })
+    }
+
+    /// Persistent Sticky QuickJS REPL session backed by a dedicated isolated worker thread.
+    ///
+    /// Preserves JS variables across turns under a 16 MiB default heap cap and 10-minute idle TTL,
+    /// enforces monotonic read-only `allow_control` clamping and `SCRIPT_ASYNC_UNSUPPORTED`,
+    /// exposes `appGuide(pkg)`, and wipes the JS heap automatically on taint escalation,
+    /// human pause/E-STOP, or control-lock epoch change.
+    pub struct StickyReplSession {
+        client: Arc<AndroidClient>,
+        allow_control: Arc<AtomicBool>,
+        taint_tracker: Arc<FidesTaintTracker>,
+        stats: Arc<Mutex<SharedStats>>,
+        tx: Mutex<mpsc::Sender<WorkerCmd>>,
+    }
+
+    impl std::fmt::Debug for StickyReplSession {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let snap = self.snapshot();
+            f.debug_struct("StickyReplSession")
+                .field("snapshot", &snap)
+                .finish()
+        }
+    }
+
+    impl StickyReplSession {
+        /// Spawn a new [`StickyReplSession`] with monotonic read-only `allow_control` clamping.
+        pub fn new(
+            client: Arc<AndroidClient>,
+            mut config: StickyReplConfig,
+            session_id: impl Into<String>,
+        ) -> Self {
+            // Monotonic clamp: REPL can never exceed the client's allow_control grant.
+            let clamped_control = config.allow_control && client.policy().allow_control;
+            config.allow_control = clamped_control;
+
+            let allow_control = Arc::new(AtomicBool::new(clamped_control));
+            let taint_tracker = Arc::new(FidesTaintTracker::new(session_id));
+            let stats = Arc::new(Mutex::new(SharedStats {
+                active: false,
+                turn_index: 0,
+                wipe_count: 0,
+                last_wipe_reason: None,
+                last_activity: Instant::now(),
+                bound_epoch: None,
+                last_sensitive_taint_gen: 0,
+            }));
+
+            let (tx, rx) = mpsc::channel::<WorkerCmd>();
+            let w_client = Arc::clone(&client);
+            let w_cfg = config;
+            let w_ctl = Arc::clone(&allow_control);
+            let w_taint = Arc::clone(&taint_tracker);
+            let w_stats = Arc::clone(&stats);
+
+            let _ = std::thread::Builder::new()
+                .name("android-sticky-repl".into())
+                .spawn(move || {
+                    let mut vm: Option<ReplVm> = None;
+
+                    let do_wipe =
+                        |vm_slot: &mut Option<ReplVm>, reason: StickyReplWipeReason| {
+                            if let Some(old) = vm_slot.take() {
+                                old.observed_refs.lock().unwrap().clear();
+                                drop(old);
+                            }
+                            let mut st = w_stats.lock().unwrap();
+                            st.active = false;
+                            st.turn_index = 0;
+                            st.wipe_count = st.wipe_count.saturating_add(1);
+                            st.last_wipe_reason = Some(reason);
+                        };
+
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            WorkerCmd::Wipe { reason, reply } => {
+                                do_wipe(&mut vm, reason);
+                                let _ = reply.send(());
+                            }
+                            WorkerCmd::Eval {
+                                code,
+                                opts,
+                                handle,
+                                parent_ctx,
+                                reply,
+                            } => {
+                                let started = Instant::now();
+                                let mut wiped_before: Option<StickyReplWipeReason> = None;
+
+                                // 1. E-STOP check -> wipe & refuse
+                                if w_client.estop().check_fast().is_err() {
+                                    if vm.is_some() {
+                                        do_wipe(&mut vm, StickyReplWipeReason::EstopActive);
+                                    }
+                                    let _ = reply.send(Err(CoreError::policy(
+                                        "ESTOP_ACTIVE",
+                                        "Sticky REPL wiped and refused: emergency stop is active.",
+                                    )));
+                                    continue;
+                                }
+
+                                // 2. Human pause check -> wipe & refuse
+                                let paused_now = w_client.policy().is_paused()
+                                    || opts
+                                        .pause_abort
+                                        .as_ref()
+                                        .is_some_and(|p| p.load(Ordering::Acquire));
+                                if paused_now {
+                                    if vm.is_some() {
+                                        do_wipe(&mut vm, StickyReplWipeReason::PausedByHuman);
+                                    }
+                                    let _ = reply.send(Err(CoreError::policy(
+                                        "PAUSED_BY_HUMAN",
+                                        "Sticky REPL wiped and refused: paused by human.",
+                                    )));
+                                    continue;
+                                }
+
+                                // 3. Session taint abort flag (`Outcome::Unknown`) -> wipe & refuse
+                                if w_client.taint_abort_flag().load(Ordering::Acquire) {
+                                    if vm.is_some() {
+                                        do_wipe(&mut vm, StickyReplWipeReason::TaintEscalation);
+                                    }
+                                    let _ = reply.send(Err(CoreError::session_tainted(
+                                        "Sticky REPL wiped and refused: session is tainted.",
+                                        None,
+                                    )));
+                                    continue;
+                                }
+
+                                // 4. Idle TTL check -> wipe before recreating fresh VM
+                                let expired_idle = {
+                                    let st = w_stats.lock().unwrap();
+                                    vm.is_some() && st.last_activity.elapsed() >= w_cfg.idle_ttl
+                                };
+                                if expired_idle {
+                                    do_wipe(&mut vm, StickyReplWipeReason::IdleTtlExpired);
+                                    wiped_before = Some(StickyReplWipeReason::IdleTtlExpired);
+                                }
+
+                                // 5. FIDES-Lite sensitive taint escalation -> wipe stale heap
+                                let cur_sens_gen = w_taint.sensitive_generation();
+                                let taint_escalated = {
+                                    let mut st = w_stats.lock().unwrap();
+                                    let esc = vm.is_some()
+                                        && cur_sens_gen > st.last_sensitive_taint_gen;
+                                    st.last_sensitive_taint_gen = cur_sens_gen;
+                                    esc
+                                };
+                                if taint_escalated {
+                                    do_wipe(&mut vm, StickyReplWipeReason::TaintEscalation);
+                                    wiped_before = Some(StickyReplWipeReason::TaintEscalation);
+                                }
+
+                                // 6. Control-lock epoch change -> wipe stale heap
+                                let cur_epoch = w_client
+                                    .control_lock_for_serial(opts.serial.as_deref())
+                                    .current_epoch()
+                                    .unwrap_or(0);
+                                let epoch_changed = {
+                                    let mut st = w_stats.lock().unwrap();
+                                    let changed = match st.bound_epoch {
+                                        Some(prev) => prev != cur_epoch,
+                                        None => false,
+                                    };
+                                    st.bound_epoch = Some(cur_epoch);
+                                    changed
+                                };
+                                if epoch_changed && vm.is_some() {
+                                    do_wipe(
+                                        &mut vm,
+                                        StickyReplWipeReason::ControlLockEpochChanged,
+                                    );
+                                    wiped_before =
+                                        Some(StickyReplWipeReason::ControlLockEpochChanged);
+                                }
+
+                                // Lazily instantiate fresh QuickJS VM if needed
+                                if vm.is_none() {
+                                    match create_vm(&w_client, &w_cfg, &w_ctl, &w_taint) {
+                                        Ok(created) => {
+                                            vm = Some(created);
+                                            w_stats.lock().unwrap().active = true;
+                                        }
+                                        Err(e) => {
+                                            let _ = reply.send(Err(e));
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                let active_vm = vm.as_ref().unwrap();
+                                let turn_timeout = opts
+                                    .timeout_s
+                                    .map(|s| {
+                                        Duration::from_millis(
+                                            (s.clamp(0.05, 300.0) * 1000.0).round() as u64,
+                                        )
+                                    })
+                                    .unwrap_or(w_cfg.turn_timeout);
+                                let deadline = Instant::now() + turn_timeout;
+                                active_vm
+                                    .abort_reason
+                                    .store(REPL_ABORT_NONE, Ordering::SeqCst);
+                                *active_vm.turn_ctx.lock().unwrap() = Some(ActiveTurnContext {
+                                    deadline,
+                                    logs: Vec::new(),
+                                    host_calls: 0,
+                                    last_host_error: None,
+                                    serial: opts.serial.clone(),
+                                    session_key: opts.session_key.clone(),
+                                    parent_ctx,
+                                    pause_abort: opts.pause_abort.clone(),
+                                    taint_abort: w_client.taint_abort_flag(),
+                                    handle,
+                                });
+
+                                let mut need_wipe: Option<StickyReplWipeReason> = None;
+
+                                let eval_res: CoreResult<Value> = active_vm.ctx.with(|ctx| {
+                                    let globals = ctx.globals();
+                                    let args_json = serde_json::to_string(&Value::Object(opts.args))
+                                        .unwrap_or_else(|_| "{}".to_string());
+                                    let args_val: rquickjs::Value<'_> = ctx
+                                        .json_parse(args_json.as_bytes())
+                                        .map_err(|e| CoreError::coded("SCRIPT_ARGS", e.to_string()))?;
+                                    globals
+                                        .set("args", args_val)
+                                        .map_err(|e| CoreError::coded("SCRIPT_INIT", e.to_string()))?;
+
+                                    let raw_eval = ctx.eval::<rquickjs::Value<'_>, _>(code.as_str());
+
+                                    let reason_code =
+                                        active_vm.abort_reason.load(Ordering::Acquire);
+                                    if reason_code == REPL_ABORT_ESTOP
+                                        || w_client.estop().check_fast().is_err()
+                                    {
+                                        need_wipe = Some(StickyReplWipeReason::EstopActive);
+                                        return Err(CoreError::policy(
+                                            "ESTOP_ACTIVE",
+                                            "Sticky REPL interrupted: emergency stop is active.",
+                                        ));
+                                    }
+                                    if reason_code == REPL_ABORT_TAINT
+                                        || w_client.taint_abort_flag().load(Ordering::Acquire)
+                                    {
+                                        need_wipe = Some(StickyReplWipeReason::TaintEscalation);
+                                        return Err(CoreError::session_tainted(
+                                            "Sticky REPL interrupted: session tainted.",
+                                            None,
+                                        ));
+                                    }
+                                    if reason_code == REPL_ABORT_PAUSE
+                                        || opts
+                                            .pause_abort
+                                            .as_ref()
+                                            .is_some_and(|p| p.load(Ordering::Acquire))
+                                    {
+                                        need_wipe = Some(StickyReplWipeReason::PausedByHuman);
+                                        return Err(CoreError::policy(
+                                            "PAUSED_BY_HUMAN",
+                                            "Sticky REPL interrupted: paused by human.",
+                                        ));
+                                    }
+                                    if reason_code == REPL_ABORT_TIMEOUT {
+                                        return Err(CoreError::coded(
+                                            "SCRIPT_TIMEOUT",
+                                            "SCRIPT_TIMEOUT: Sticky REPL turn exceeded deadline.",
+                                        ));
+                                    }
+                                    if let Some((err_code, err_msg, is_pol)) = active_vm
+                                        .turn_ctx
+                                        .lock()
+                                        .unwrap()
+                                        .as_mut()
+                                        .and_then(|tc| tc.last_host_error.take())
+                                    {
+                                        if is_pol {
+                                            return Err(CoreError::policy(err_code, err_msg));
+                                        }
+                                        return Err(CoreError::coded(err_code, err_msg));
+                                    }
+
+                                    let val = raw_eval.map_err(|e| {
+                                        let detail = ctx
+                                            .catch()
+                                            .as_exception()
+                                            .and_then(|ex| ex.message())
+                                            .unwrap_or_else(|| e.to_string());
+                                        let lower = detail.to_ascii_lowercase();
+                                        if lower.contains("out of memory")
+                                            || lower.contains("memory limit")
+                                            || matches!(e, rquickjs::Error::Allocation)
+                                        {
+                                            need_wipe =
+                                                Some(StickyReplWipeReason::MemoryLimitExceeded);
+                                            CoreError::policy(
+                                                "SCRIPT_MEMORY_LIMIT",
+                                                format!(
+                                                    "Sticky REPL exceeded {} byte memory limit: {detail}",
+                                                    w_cfg.max_memory_bytes
+                                                ),
+                                            )
+                                        } else {
+                                            CoreError::coded("SCRIPT_ERROR", detail)
+                                        }
+                                    })?;
+
+                                    let is_thenable = val.is_promise()
+                                        || val
+                                            .as_object()
+                                            .and_then(|obj| {
+                                                obj.get::<_, rquickjs::Value<'_>>("then").ok()
+                                            })
+                                            .is_some_and(|t| t.is_function());
+                                    if is_thenable {
+                                        need_wipe = Some(StickyReplWipeReason::AsyncUnsupported);
+                                        return Err(CoreError::with_hint(
+                                            "SCRIPT_ASYNC_UNSUPPORTED",
+                                            "Sticky REPL scripts are synchronous; returning a Promise/thenable is not supported.",
+                                            "Remove `async`/`await` and Promise callbacks — all `android.*` APIs execute synchronously.",
+                                        ));
+                                    }
+
+                                    let _ = Object::new(ctx.clone());
+                                    let json_str = ctx
+                                        .json_stringify(val)
+                                        .map_err(|e| {
+                                            CoreError::coded("SCRIPT_RESULT", e.to_string())
+                                        })?
+                                        .and_then(|s| s.to_string().ok())
+                                        .unwrap_or_else(|| "null".to_string());
+                                    Ok(serde_json::from_str(&json_str).unwrap_or(Value::Null))
+                                });
+
+                                let collected_logs = active_vm
+                                    .turn_ctx
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .map(|tc| tc.logs)
+                                    .unwrap_or_default();
+
+                                let job_pending = active_vm.rt.is_job_pending();
+                                if job_pending {
+                                    need_wipe = Some(StickyReplWipeReason::AsyncUnsupported);
+                                }
+
+                                if let Some(wipe_reason) = need_wipe {
+                                    do_wipe(&mut vm, wipe_reason);
+                                }
+
+                                // Also check if host calls during this turn escalated sensitive taint
+                                // (update baseline so we record it cleanly, and wipe if already tainted).
+                                let post_sens_gen = w_taint.sensitive_generation();
+                                {
+                                    let mut st = w_stats.lock().unwrap();
+                                    st.last_activity = Instant::now();
+                                    st.last_sensitive_taint_gen = post_sens_gen;
+                                }
+
+                                let final_res = if job_pending {
+                                    Err(CoreError::with_hint(
+                                        "SCRIPT_ASYNC_UNSUPPORTED",
+                                        "Sticky REPL scripts are synchronous; pending async microtasks were left unexecuted.",
+                                        "Remove `async`/`await` and Promise callbacks — all `android.*` APIs execute synchronously.",
+                                    ))
+                                } else {
+                                    eval_res.map(|value| {
+                                        let (turn_index, wipe_count) = {
+                                            let mut st = w_stats.lock().unwrap();
+                                            st.turn_index = st.turn_index.saturating_add(1);
+                                            (st.turn_index, st.wipe_count)
+                                        };
+                                        StickyReplTurnResult {
+                                            ok: true,
+                                            value,
+                                            logs: collected_logs,
+                                            elapsed_ms: started.elapsed().as_millis() as u64,
+                                            turn_index,
+                                            wipe_count,
+                                            wiped_before_turn: wiped_before
+                                                .map(|r| r.as_str().to_string()),
+                                            taint_labels: w_taint.labels(),
+                                            allow_control: w_ctl.load(Ordering::Acquire)
+                                                && w_client.policy().allow_control,
+                                        }
+                                    })
+                                };
+                                let _ = reply.send(final_res);
+                            }
+                        }
+                    }
+                });
+
+            Self {
+                client,
+                allow_control,
+                taint_tracker,
+                stats,
+                tx: Mutex::new(tx),
+            }
+        }
+
+        /// Permanently clamp this REPL session to read-only (monotonic: cannot be re-enabled).
+        pub fn clamp_read_only(&self) {
+            self.allow_control.store(false, Ordering::SeqCst);
+        }
+
+        /// Current effective `allow_control` flag (monotonically clamped against client policy).
+        pub fn allow_control(&self) -> bool {
+            self.allow_control.load(Ordering::Acquire) && self.client.policy().allow_control
+        }
+
+        /// Access the session's FIDES-Lite monotonic taint tracker.
+        pub fn taint_tracker(&self) -> &Arc<FidesTaintTracker> {
+            &self.taint_tracker
+        }
+
+        /// Return a snapshot of current REPL session state.
+        pub fn snapshot(&self) -> StickyReplSnapshot {
+            let st = self.stats.lock().unwrap();
+            StickyReplSnapshot {
+                active: st.active,
+                turn_index: st.turn_index,
+                wipe_count: st.wipe_count,
+                last_wipe_reason: st.last_wipe_reason.map(|r| r.as_str().to_string()),
+                allow_control: self.allow_control(),
+                taint_labels: self.taint_tracker.labels(),
+            }
+        }
+
+        /// Explicitly wipe the persistent QuickJS heap (e.g. on reset, taint escalation,
+        /// pause/E-STOP, or control-lock epoch change).
+        pub async fn wipe(&self, reason: StickyReplWipeReason) {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            let sent = self
+                .tx
+                .lock()
+                .unwrap()
+                .send(WorkerCmd::Wipe {
+                    reason,
+                    reply: reply_tx,
+                })
+                .is_ok();
+            if sent {
+                let _ = reply_rx.await;
+            }
+        }
+
+        /// Evaluate one JS turn in the persistent QuickJS context.
+        pub async fn eval_turn(
+            &self,
+            code: impl Into<String>,
+            opts: StickyReplTurnOptions,
+        ) -> CoreResult<StickyReplTurnResult> {
+            let handle = tokio::runtime::Handle::current();
+            let parent_ctx = crate::trajectory::current_call_context();
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            self.tx
+                .lock()
+                .unwrap()
+                .send(WorkerCmd::Eval {
+                    code: code.into(),
+                    opts,
+                    handle,
+                    parent_ctx,
+                    reply: reply_tx,
+                })
+                .map_err(|_| {
+                    CoreError::coded("SCRIPT_PANIC", "Sticky REPL worker thread terminated.")
+                })?;
+            reply_rx.await.map_err(|_| {
+                CoreError::coded("SCRIPT_PANIC", "Sticky REPL worker dropped reply.")
+            })?
+        }
+    }
+}
+
+#[cfg(feature = "scripting")]
+pub use sticky_repl_impl::StickyReplSession;
 
 #[cfg(all(test, feature = "scripting"))]
 mod tests {
@@ -2626,5 +4056,247 @@ mod tests {
         assert_eq!(res.value["vd_ok"], true);
         assert_eq!(res.value["lc_ok"], true);
         assert_eq!(res.value["wa_ok"], true);
+    }
+
+    #[tokio::test]
+    async fn sticky_repl_persists_state_exposes_app_guide_and_rejects_async() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let repl = StickyReplSession::new(
+            client,
+            StickyReplConfig {
+                allow_control: true,
+                ..Default::default()
+            },
+            "repl-state-test",
+        );
+
+        // Turn 1: define persistent JS state and query appGuide()
+        let t1 = repl
+            .eval_turn(
+                r#"
+                var counter = 40;
+                globalThis.tag = "sticky-ok";
+                const g = appGuide("com.android.settings");
+                const missing = appGuide("com.nonexistent.app");
+                ({ counter, pkg: g.package, missing });
+                "#,
+                StickyReplTurnOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(t1.ok);
+        assert_eq!(t1.turn_index, 1);
+        assert_eq!(t1.value["counter"], 40);
+        assert_eq!(t1.value["pkg"], "com.android.settings");
+        assert!(t1.value["missing"].is_null());
+
+        // Turn 2: state persisted across turns
+        let t2 = repl
+            .eval_turn(
+                "counter += 2; ({ counter, tag: globalThis.tag })",
+                StickyReplTurnOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t2.turn_index, 2);
+        assert_eq!(t2.value["counter"], 42);
+        assert_eq!(t2.value["tag"], "sticky-ok");
+
+        // Async / Promise rejected with SCRIPT_ASYNC_UNSUPPORTED
+        let err = repl
+            .eval_turn("Promise.resolve(123)", StickyReplTurnOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
+    }
+
+    #[tokio::test]
+    async fn sticky_repl_enforces_16mb_memory_cap_idle_ttl_and_read_only_clamping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+
+        // 1. Default 16 MiB memory cap blocks runaway allocations cleanly without crashing
+        let repl_mem = StickyReplSession::new(
+            Arc::clone(&client),
+            StickyReplConfig::default(), // 16 MiB cap, allow_control = false
+            "repl-mem-test",
+        );
+        assert_eq!(
+            StickyReplConfig::default().max_memory_bytes,
+            DEFAULT_STICKY_REPL_MEMORY_BYTES
+        );
+        assert!(!repl_mem.allow_control());
+
+        // Read-only clamping: status() succeeds, tap() fails closed with CONTROL_DISABLED
+        let st = repl_mem
+            .eval_turn("android.status().ok", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(st.value, true);
+        let denied = repl_mem
+            .eval_turn("android.tap('Wi-Fi')", StickyReplTurnOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), "CONTROL_DISABLED");
+
+        let oom = repl_mem
+            .eval_turn(
+                "const chunks = []; for (let i = 0; i < 64; i++) { chunks.push(new Uint8Array(1024 * 1024)); } chunks.length;",
+                StickyReplTurnOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(oom.code(), "SCRIPT_MEMORY_LIMIT" | "SCRIPT_ERROR"),
+            "unexpected OOM error: {oom:?}"
+        );
+
+        // Session recovers cleanly on next turn after OOM wipe
+        let recovered = repl_mem
+            .eval_turn("1 + 1", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(recovered.value, 2);
+
+        // 2. Idle TTL expiry automatically wipes JS heap
+        let repl_ttl = StickyReplSession::new(
+            client,
+            StickyReplConfig {
+                idle_ttl: Duration::from_millis(40),
+                ..Default::default()
+            },
+            "repl-ttl-test",
+        );
+        repl_ttl
+            .eval_turn("var ephemeral = 77;", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let after_ttl = repl_ttl
+            .eval_turn("typeof ephemeral", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_ttl.value, "undefined");
+        assert_eq!(
+            after_ttl.wiped_before_turn.as_deref(),
+            Some("idle_ttl_expired")
+        );
+    }
+
+    #[tokio::test]
+    async fn sticky_repl_wipes_on_taint_escalation_pause_and_control_lock_epoch_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let repl = StickyReplSession::new(
+            Arc::clone(&client),
+            StickyReplConfig {
+                allow_control: true,
+                ..Default::default()
+            },
+            "repl-wipe-test",
+        );
+
+        // Seed state
+        repl.eval_turn(
+            "var secretHolder = 'stale';",
+            StickyReplTurnOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // 1. FIDES-Lite taint escalation wipes heap before next turn AND blocks egress
+        repl.taint_tracker()
+            .add_label(TaintLabel::OtpObserved, "sms", Some("com.example.sms"));
+        let post_taint = repl
+            .eval_turn("typeof secretHolder", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(post_taint.value, "undefined");
+        assert_eq!(
+            post_taint.wiped_before_turn.as_deref(),
+            Some("taint_escalation")
+        );
+        assert!(post_taint.taint_labels.contains(&TaintLabel::OtpObserved));
+
+        let egress_err = repl
+            .eval_turn(
+                "android.act({ action: 'push_file', local_path: '/tmp/a', remote_path: '/data/local/tmp/a' })",
+                StickyReplTurnOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(egress_err.code(), "TAINT_POLICY_BLOCKED");
+
+        // 2. Control-lock epoch change wipes heap
+        repl.eval_turn("var beforeEpoch = 99;", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        client
+            .control_lock()
+            .acquire(Some("owner-1"), Some("w1"), Some("epoch test"), Some(60))
+            .unwrap();
+        let post_epoch = repl
+            .eval_turn("typeof beforeEpoch", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(post_epoch.value, "undefined");
+        assert_eq!(
+            post_epoch.wiped_before_turn.as_deref(),
+            Some("control_lock_epoch_changed")
+        );
+
+        // 3. Pause wipes heap and refuses turn with PAUSED_BY_HUMAN
+        repl.eval_turn("var beforePause = 123;", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        let pause_flag = Arc::new(AtomicBool::new(true));
+        let paused_err = repl
+            .eval_turn(
+                "beforePause",
+                StickyReplTurnOptions {
+                    pause_abort: Some(Arc::clone(&pause_flag)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(paused_err.code(), "PAUSED_BY_HUMAN");
+
+        // After unpausing, old variable is gone (heap was wiped)
+        pause_flag.store(false, Ordering::SeqCst);
+        let after_resume = repl
+            .eval_turn("typeof beforePause", StickyReplTurnOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_resume.value, "undefined");
+
+        // 4. Monotonic clamp_read_only() permanently disables mutations
+        assert!(repl.allow_control());
+        repl.clamp_read_only();
+        assert!(!repl.allow_control());
+        let clamped_err = repl
+            .eval_turn("android.tap('Wi-Fi')", StickyReplTurnOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(clamped_err.code(), "CONTROL_DISABLED");
     }
 }

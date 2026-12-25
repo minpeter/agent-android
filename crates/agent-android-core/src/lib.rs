@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 pub mod anti_self_approval;
+pub mod app_graph;
+pub mod app_guides;
 pub mod approval;
 pub mod ax_diff;
 pub mod ax_dsl;
@@ -10,6 +12,7 @@ pub mod backend;
 pub mod bench;
 pub mod bench_corpus;
 pub mod canvas;
+pub mod capabilities;
 pub mod control_lock;
 pub mod doctor;
 pub mod driver;
@@ -65,6 +68,12 @@ pub use anti_self_approval::{
     verify_current_process_not_agent_descendant_in_dir, verify_pid_not_in_active_agent_pids,
     walk_ancestor_table,
 };
+pub use app_graph::{
+    AppGraph, AppGraphEdge, AppGraphLoadReport, AppGraphNode, AppGraphRecord, AppGraphStore,
+    MemoryEntry, MemoryLoadReport, MemoryStore, ProceduralMemory, RecalledMemory,
+    ScreenFingerprint,
+};
+pub use app_guides::{AppGuide, list_app_guides, lookup_app_guide};
 pub use approval::{
     APPROVAL_DISABLE_KEYCHAIN_SEAL_ENV, APPROVAL_HMAC_KEY_FILENAME, APPROVALS_FILENAME,
     ApprovalBinding, ApprovalBroker, ApprovalCard, ApprovalCardStatus, ApprovalDecisionKind,
@@ -89,10 +98,11 @@ pub use backend::{
 };
 pub use bench::{
     BenchEvalFixture, BenchEvalSummary, LatencyGateResult, LatencyStats, SafetyBenchReport,
-    SafetyScenarioResult, builtin_eval_corpus, builtin_eval_fixtures, check_latency_regression,
-    compute_latency_stats, eval_summary_to_junit, evaluate_corpus_against_snapshot,
-    format_bench_summary_markdown, format_latency_gate_json, format_latency_gate_markdown,
-    run_builtin_eval_corpus, run_safety_bench, safety_bench_to_junit,
+    SafetyScenarioResult, SuiteEvalFixture, builtin_eval_corpus, builtin_eval_fixtures,
+    check_latency_regression, compute_latency_stats, eval_suite_fixtures, eval_suite_to_junit,
+    eval_summary_to_junit, evaluate_corpus_against_snapshot, format_bench_summary_markdown,
+    format_eval_suite_markdown, format_latency_gate_json, format_latency_gate_markdown,
+    run_builtin_eval_corpus, run_eval_suite, run_safety_bench, safety_bench_to_junit,
 };
 pub use bench_corpus::{
     AospTaskSetupSpec, BenchCategory, BenchRunMode, CategoryBreakdown, CorpusReport, CorpusTask,
@@ -110,16 +120,23 @@ pub use canvas::{
     project_bounds_to_canvas, render_canvas_composite_image, render_canvas_composite_png,
     resolve_device_target, scale_tile_dimensions, validate_canvas_alias, validate_canvas_device_id,
 };
+pub use capabilities::{
+    ActionCapability, CapabilitiesConfig, CapabilityDecision, PackageCapabilityRule, TaintEvent,
+    TaintLabel, TaintPolicyDecision, TaintTracker as FidesTaintTracker, classify_observation_taint,
+    evaluate_taint_policy, parse_capabilities_toml,
+};
 pub use control_lock::{
     AUTO_LOCK_TTL_ENV, AdmitOutcome, AutoAdmitRequest, CliSessionIdentity, ControlLock,
     ControlLockResponse, ControlLockWaitResponse, DEFAULT_AUTO_CONTROL_TTL, DEFAULT_AUTO_READ_TTL,
-    DEFAULT_TTL, DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, KeepAwakeManager, LOCK_POLICY_ENV,
-    LeaseMode, LockOpClass, LockPolicy, MAX_AUTO_LEASE_LIFETIME, MAX_AUTO_LOCK_TTL, MAX_TTL,
-    MAX_WAIT_TIMEOUT, MIN_AUTO_LOCK_TTL, ProcessIdentity, PublicLease, SESSION_ENV,
-    WaitLockOptions, current_process_identity, is_process_dead, process_start_ticks,
-    resolve_anchor_process_for_pid, resolve_cli_session_identity,
-    resolve_cli_session_identity_with_inputs, resolve_session_key, sanitize_serial_for_path,
-    verify_cli_proc_owner_for_peer,
+    DEFAULT_TTL, DEFAULT_WAIT_INTERVAL, DEFAULT_WAIT_TIMEOUT, HumanAutoYieldOutcome,
+    HumanAutoYieldPolicy, HumanInputEvent, HumanInputEventKind, HumanYieldState, KeepAwakeManager,
+    LOCK_POLICY_ENV, LeaseKind, LeaseMode, LockConflictDiagnostic, LockOpClass, LockPolicy,
+    MAX_AUTO_LEASE_LIFETIME, MAX_AUTO_LOCK_TTL, MAX_TTL, MAX_WAIT_TIMEOUT, MIN_AUTO_LOCK_TTL,
+    ProcessIdentity, PublicLease, PublicReadLease, ReadLeaseResponse, SESSION_ENV, WaitLockOptions,
+    current_process_identity, diagnose_display0_modal_escaped, diagnose_human_app_conflict,
+    is_process_dead, process_start_ticks, resolve_anchor_process_for_pid,
+    resolve_cli_session_identity, resolve_cli_session_identity_with_inputs, resolve_session_key,
+    sanitize_serial_for_path, verify_cli_proc_owner_for_peer,
 };
 pub use doctor::{
     AdbPathAudit, OemDiagnostics, OemFamily, OemFinding, OemProbeSnapshot, UsbAccessReport,
@@ -136,25 +153,32 @@ pub use error::{
 };
 pub use estop::{ESTOP_KILL_SWITCH_ENV, EstopController, EstopRecord};
 pub use eval::{
-    DeviceFileProbe, EvalSnapshot, Postcondition, RequiredEvalProbes, TaskAssertion,
-    TaskEvalReport, TaskEvalSpec, collect_required_probes, collect_required_settings,
-    content_query_key, evaluate_postcondition, evaluate_task, validate_content_provider_uri,
-    validate_device_eval_path, validate_postcondition_safety,
+    DeviceFileProbe, EvalSnapshot, EvalSuiteKind, EvalSuiteReport, EvalSuiteTaskResult,
+    Postcondition, RequiredEvalProbes, TaskAssertion, TaskEvalReport, TaskEvalSpec,
+    collect_required_probes, collect_required_settings, content_query_key, evaluate_postcondition,
+    evaluate_task, validate_content_provider_uri, validate_device_eval_path,
+    validate_postcondition_safety,
 };
 pub use fleet::{
-    FleetConfig, FleetDeviceOutcome, FleetReport, fleet_report_to_junit, fleet_report_to_junit_xml,
-    run_fleet_parallel, run_fleet_with_registry,
+    DeviceFailoverState, FederatedDeviceTarget, FederatedHost, FleetConfig, FleetDeviceOutcome,
+    FleetFailoverTracker, FleetFederationConfig, FleetReport, WanRelayTransportDescriptor,
+    fleet_report_to_junit, fleet_report_to_junit_xml, parse_fleet_toml, run_fleet_parallel,
+    run_fleet_with_registry,
 };
 pub use flow::{
-    FlowCommand, FlowParseOptions, FlowRunOptions, FlowRunReport, FlowSpec, FlowStepOutcome,
-    FlowTarget, JunitFailure, JunitSuite, JunitTestCase, MAX_FLOW_REPEAT_TIMES, MAX_FLOW_RETRIES,
-    MAX_FLOW_RUN_DEPTH, MacroDivergence, MacroRecorder, MacroRecording, MacroReplayReport,
-    MacroReplayer, MacroStep, escape_xml, execute_flow, execute_flow_with_config,
-    flow_report_to_junit, parse_coord_axis, parse_flow_file, parse_flow_str,
-    parse_flow_str_with_env, render_junit_xml, resolve_point_coords,
+    FlowCommand, FlowEngineConfig, FlowParseOptions, FlowRunOptions, FlowRunReport, FlowSpec,
+    FlowStepOutcome, FlowTarget, HealTier, JunitFailure, JunitSuite, JunitTestCase,
+    MAX_FLOW_REPEAT_TIMES, MAX_FLOW_RETRIES, MAX_FLOW_RUN_DEPTH, MacroDivergence, MacroRecorder,
+    MacroRecording, MacroReplayReport, MacroReplayer, MacroStep, RelativeBbox, SemanticLocator,
+    SemanticLocatorCache, StepDivergence, TrajectoryCompileFormat, TrajectoryCompileOptions,
+    TrajectoryCompileReport, compile_trajectory_to_maestro_yaml, compile_trajectory_to_quickjs,
+    escape_xml, execute_flow, execute_flow_with_config, flow_report_to_junit, is_healable_error,
+    load_trajectory_steps, parse_coord_axis, parse_flow_file, parse_flow_str,
+    parse_flow_str_with_env, render_junit_xml, resolve_healed_element, resolve_point_coords,
 };
 pub use html_report::{
-    build_otel_trace_json, escape_html, render_diagnose_html, render_timeline_html,
+    SessionReplayOptions, SessionTokenSummary, build_otel_trace_json, escape_html,
+    render_diagnose_html, render_session_replay_html, render_timeline_html,
 };
 pub use ipc::{
     DEFAULT_IPC_TIMEOUT_SECS, OPERATOR_UID_ENV, PeerCredentials, RpcDispatcher, RpcRequest,
@@ -195,7 +219,9 @@ pub use push_approval::{
     RustlsPushHttpTransport, compute_webhook_hmac_sha256, sanitize_push_text,
     verify_webhook_hmac_sha256,
 };
-pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
+pub use qa_harness::{
+    QaCheckResult, QaCheckStatus, QaSummary, run_qa_postconditions, run_qa_read_only,
+};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
 pub use ref_stabilizer::{
     RowAnchorRef, SpatialRefStabilizer, StabilizeSummary, compute_ax_sibling_context_hash,
@@ -208,10 +234,15 @@ pub use runtime_paths::{
     register_runtime_dir, resolve_runtime_dir, runtime_artifact_limits, validate_mcp_output_path,
     write_private_bytes, write_private_bytes_with_runtime,
 };
+#[cfg(feature = "scripting")]
+pub use scripting::StickyReplSession;
 pub use scripting::{
     DEFAULT_SCRIPT_CPU_SLICE_MS, DEFAULT_SCRIPT_MAX_CPU_MS, DEFAULT_SCRIPT_MAX_HOST_CALLS,
-    DEFAULT_SCRIPT_MAX_MEMORY_BYTES, DEFAULT_SCRIPT_MAX_STACK_BYTES, SavedScript, ScriptRunOptions,
-    ScriptRunResult, ScriptSandboxConfig, builtin_scripts, find_script, list_scripts, run_script,
+    DEFAULT_SCRIPT_MAX_MEMORY_BYTES, DEFAULT_SCRIPT_MAX_STACK_BYTES,
+    DEFAULT_STICKY_REPL_IDLE_TTL_SECS, DEFAULT_STICKY_REPL_MEMORY_BYTES, SavedScript,
+    ScriptRunOptions, ScriptRunResult, ScriptSandboxConfig, StickyReplConfig, StickyReplSnapshot,
+    StickyReplTurnOptions, StickyReplTurnResult, StickyReplWipeReason, builtin_scripts,
+    find_script, list_scripts, run_script,
 };
 pub use secrets::{
     CliVaultSecretProvider, CompositeSecretProvider, EnvSecretProvider, FdSecretProvider,
