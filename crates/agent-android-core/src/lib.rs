@@ -4,6 +4,8 @@
 
 pub mod anti_self_approval;
 pub mod approval;
+pub mod ax_diff;
+pub mod ax_dsl;
 pub mod backend;
 pub mod bench;
 pub mod bench_corpus;
@@ -24,6 +26,7 @@ pub mod policy;
 pub mod privacy;
 pub mod qa_harness;
 pub mod quarantine;
+pub mod ref_stabilizer;
 pub mod runtime_paths;
 pub mod scripting;
 pub mod secrets;
@@ -62,6 +65,11 @@ pub use approval::{
     P256Es256Verifier, PasskeyAssertion, PasskeyChallenge, PasskeyCredential,
     PasskeyVerificationReceipt, canonical_json_bytes, sha256_canonical_args,
     verify_webauthn_es256_assertion,
+};
+pub use ax_diff::{AxTreeDiff, DiffMode, diff_ax_dsl_snapshots};
+pub use ax_dsl::{
+    AxDslHeader, AxDslLine, AxDslOptions, AxDslSnapshot, ReadTreeOptions, render_ax_dsl,
+    render_ui_elements_dsl, truncate_lines_80_20,
 };
 pub use backend::{
     AdbBackend, AndroidBackend, AxSemanticElement, HelperCircuitBreaker, MOCK_DEVICE_SERIAL,
@@ -174,6 +182,10 @@ pub use privacy::{
 };
 pub use qa_harness::{QaCheckResult, QaCheckStatus, QaSummary, run_qa_read_only};
 pub use quarantine::{HIDInputQuarantine, QuarantineRecord};
+pub use ref_stabilizer::{
+    RowAnchorRef, SpatialRefStabilizer, StabilizeSummary, compute_ax_sibling_context_hash,
+    compute_ui_sibling_context_hash, resolve_row_anchor, stabilize_element_refs_4pass,
+};
 pub use runtime_paths::{
     DEFAULT_RUNTIME_ARTIFACT_MAX_BYTES, DEFAULT_RUNTIME_ARTIFACT_MAX_FILES, EvictionReport,
     MANAGED_ARTIFACT_SUBDIRS, RUNTIME_ARTIFACT_MAX_BYTES_ENV, RUNTIME_ARTIFACT_MAX_FILES_ENV,

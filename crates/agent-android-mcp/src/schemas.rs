@@ -49,12 +49,12 @@ pub enum ToolProfile {
     /// All 41 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
     Full,
-    /// 5 high-leverage tools (`observe`, `act`, `wait`, `script`, `status`) for small tool budgets.
+    /// 5 multiplexed high-leverage tools (`describe`, `observe`, `act`, `eval`, `control`) for small tool budgets.
     Compact,
 }
 
 /// Tool suffixes (without prefix) exposed by [`ToolProfile::Compact`].
-pub const COMPACT_TOOL_SUFFIXES: &[&str] = &["observe", "act", "wait", "script", "status"];
+pub const COMPACT_TOOL_SUFFIXES: &[&str] = &["describe", "observe", "act", "eval", "control"];
 
 impl ToolProfile {
     /// Parse `"full"` / `"compact"` (case-insensitive).
@@ -123,6 +123,8 @@ impl McpToolAnnotations {
 pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
     use McpToolAnnotations as A;
     match suffix {
+        "describe" => ("Describe device state", A::read_only(true)),
+        "control" => ("Device control & sync", A::mutating(false, false, true)),
         "devices" => ("List Android devices", A::read_only(false)),
         "capabilities" => ("Bridge capabilities", A::read_only(false)),
         "status" => ("Device status", A::read_only(true)),
@@ -295,7 +297,7 @@ pub struct ObserveParams {
     pub camera_facing: Option<String>,
     /// Optional scrcpy camera ID (`0`, `1`, ...).
     pub camera_id: Option<String>,
-    /// Compact JSON payload (default false): strip default boolean flags and repeated package/source strings on `elements` to save 30-50% tokens.
+    /// Compact JSON payload (default true): strip default boolean flags and repeated package/source strings on `elements` to save 30-50% tokens. Set `false` for full raw element metadata.
     pub compact: Option<bool>,
     pub session_key: Option<String>,
 }
@@ -311,8 +313,84 @@ pub struct ReadParams {
     /// Compact output (default: true): omit empty structural containers and default/boilerplate AX fields, adding `center: [x, y]` for quick tapping. Set `false` for full raw AX node metadata.
     pub compact: Option<bool>,
     pub max_elements: Option<usize>,
+    /// Output format: `"json"` (default) or `"tree"` (compact Aside-style indented AX DSL with structural auto-diff).
+    pub format: Option<String>,
+    /// Tree filter (substring, `/regex/`, or `role:<name>`); implies `format="tree"`.
+    pub query: Option<String>,
+    /// Optional `@eN` subtree scope; implies `format="tree"`.
+    pub scope: Option<String>,
+    /// Collapse tree subtrees deeper than `max_depth` (`[+M children]`); implies `format="tree"`.
+    pub max_depth: Option<usize>,
+    /// Budget cap in rendered tree lines (80/20 head-tail truncation); implies `format="tree"`.
+    pub max_lines: Option<usize>,
+    /// Structural diff mode when `format="tree"`: `"auto"` (default), `"full"`, or `"diff_only"`.
+    pub diff_mode: Option<String>,
     /// Optional target display ID (e.g. headless VirtualDisplay).
     pub display_id: Option<u32>,
+    pub session_key: Option<String>,
+}
+
+/// Compact 5-tool profile multiplexed read-only descriptor parameters (`android_describe`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CompactDescribeParams {
+    /// Read-only operation: status|devices|capabilities|apps|icons|read|read_tree|read_fast|ax|find|logcat|doctor|diagnose|qa|eval_task|audio_listen|visual_assert|cameras|bench|steering|canvas.
+    pub op: String,
+    /// Optional target device serial.
+    pub serial: Option<String>,
+    /// Operation-specific parameters object (e.g. `{query:"Wi-Fi"}`, `{format:"tree"}`, `{since_seq:42}`).
+    pub params: Option<Map<String, Value>>,
+    pub session_key: Option<String>,
+}
+
+/// Compact 5-tool profile multiplexed action parameters (`android_act`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CompactActParams {
+    /// Action: tap|double_tap|long_press|fill|type_text|swipe|drag|pinch|scroll|set_slider|press_key|press_button|home|back|rotate|display_power|launch_app|terminate_app|batch|fill_secret|push|pull|dnd|otg|vdisplay|visual_query|vision_dag|canvas.
+    pub action: String,
+    pub serial: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub x2: Option<f64>,
+    pub y2: Option<f64>,
+    /// pixels|points|normalized|vlm1000.
+    pub coord_space: Option<String>,
+    /// Observe element ref (`@e5`).
+    #[serde(rename = "ref")]
+    pub element_ref: Option<String>,
+    /// AX selector DSL or label.
+    pub selector: Option<String>,
+    /// Expected label check.
+    pub label: Option<String>,
+    /// Text for type_text/fill.
+    pub text: Option<String>,
+    /// Swipe/scroll/rotate direction.
+    pub direction: Option<String>,
+    pub duration: Option<f64>,
+    pub hold: Option<f64>,
+    pub key: Option<String>,
+    pub button: Option<String>,
+    pub package: Option<String>,
+    pub uri: Option<String>,
+    pub display_id: Option<u32>,
+    pub observe_after: Option<bool>,
+    pub observe_delay: Option<f64>,
+    pub som: Option<bool>,
+    pub confirm_risky: Option<bool>,
+    pub control_epoch: Option<u64>,
+    /// Extra action-specific parameters (e.g. `steps` for `batch`, `secret_name` for `fill_secret`, `local_path`/`remote_path` for `push`/`pull`).
+    pub params: Option<Map<String, Value>>,
+    pub session_key: Option<String>,
+}
+
+/// Compact 5-tool profile multiplexed control/sync parameters (`android_control`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CompactControlParams {
+    /// Control operation: lock|pause|wait|wait_auth|wait_ready|connect|record|estop|flow|vdisplay|dnd|otg|manage_workflows.
+    pub op: String,
+    /// Optional target device serial.
+    pub serial: Option<String>,
+    /// Operation-specific parameters object (e.g. `{operation:"acquire"}`, `{text:"Done",timeout:10}`).
+    pub params: Option<Map<String, Value>>,
     pub session_key: Option<String>,
 }
 
@@ -1461,6 +1539,67 @@ fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
         "steering" => {
             attach_enum(&mut schema, "action", &["peek"]);
         }
+        "read" => {
+            attach_enum(&mut schema, "format", &["json", "tree"]);
+            attach_enum(&mut schema, "diff_mode", &["auto", "full", "diff_only"]);
+        }
+        "describe" => {
+            attach_enum(
+                &mut schema,
+                "op",
+                &[
+                    "status",
+                    "devices",
+                    "capabilities",
+                    "apps",
+                    "icons",
+                    "read",
+                    "read_tree",
+                    "read_fast",
+                    "ax",
+                    "find",
+                    "logcat",
+                    "doctor",
+                    "diagnose",
+                    "qa",
+                    "eval_task",
+                    "audio_listen",
+                    "visual_assert",
+                    "cameras",
+                    "bench",
+                    "steering",
+                    "canvas",
+                ],
+            );
+        }
+        "compact_act" => {
+            attach_enum(
+                &mut schema,
+                "coord_space",
+                &["pixels", "points", "normalized", "vlm1000"],
+            );
+        }
+        "control" => {
+            attach_enum(
+                &mut schema,
+                "op",
+                &[
+                    "lock",
+                    "pause",
+                    "wait",
+                    "wait_auth",
+                    "wait_ready",
+                    "connect",
+                    "record",
+                    "estop",
+                    "flow",
+                    "vdisplay",
+                    "dnd",
+                    "otg",
+                    "manage_workflows",
+                ],
+            );
+        }
         "canvas" => {
             attach_enum(&mut schema, "op", &["observe", "act", "status"]);
             attach_enum(
@@ -1811,6 +1950,87 @@ pub fn build_compiled_tool_catalog(
     );
 
     catalog
+}
+
+/// Build the compact 5-tool multiplexed MCP catalog (`describe`, `observe`, `act`, `eval`, `control`)
+/// with `prefix` (`"android_"` default or `"phone_"`), achieving parity with `agent-iphone --profile compact`.
+pub fn build_compiled_compact_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    let ctrl_note = if control_enabled {
+        "Control is enabled for this session."
+    } else {
+        "Read-only session: mutating calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut catalog = CompiledToolCatalog {
+        tools: Vec::with_capacity(5),
+        source_schemas: BTreeMap::new(),
+        decoders: BTreeMap::new(),
+        blocked_tools: BTreeMap::new(),
+    };
+
+    let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
+        let name = format!("{prefix}{suffix}");
+        let (title, annotations) = tool_metadata(suffix);
+        let _ = push_compiled_tool(
+            &mut catalog,
+            name,
+            Some(title.to_string()),
+            desc,
+            source_schema,
+            Some(annotations),
+            (suffix == "control").then(|| McpToolExecution {
+                task_support: "optional".to_string(),
+            }),
+            profile,
+        );
+    };
+
+    push_tool(
+        "describe",
+        "Inspect read-only Android state multiplexed by `op`: status, devices, capabilities, apps, icons, read, read_tree, read_fast, ax, find, logcat, doctor, diagnose, qa, eval_task, audio_listen, visual_assert, cameras, bench, steering, or canvas. Use for any read-only query that does not need a screenshot. Do not use for screenshots/@eN refs (use android_observe) or mutations (use android_act). Read-only.".into(),
+        semantic_source_schema::<CompactDescribeParams>("describe"),
+    );
+    push_tool(
+        "observe",
+        "Capture the Android screen and extract clickable @e1..@eN elements (compact=true by default) via Helper DEX AX, Vision, or OCR fallback. Use before acting to obtain fresh @eN refs and inline SoM image. Do not use for zero-screenshot state/tree/log queries (use android_describe) or mutations (use android_act). Read-only; refuses raw pixels on FLAG_SECURE.".into(),
+        semantic_source_schema::<ObserveParams>("observe"),
+    );
+    push_tool(
+        "act",
+        format!(
+            "Perform Android UI, app, file, DND, OTG, VirtualDisplay, secret-fill (`action=\"fill_secret\"`), or batched (`action=\"batch\"`) actions. Use for taps, typing, swipes, scrolls, launches, and multi-step batches with pinned @eN refs or selectors. Do not use for read-only inspection (use android_describe/android_observe), QuickJS scripts (use android_eval), or locks/waits/recording (use android_control). Never auto-retry outcome=unknown. {ctrl_note}"
+        ),
+        semantic_source_schema::<CompactActParams>("compact_act"),
+    );
+    push_tool(
+        "eval",
+        format!(
+            "Run an embedded QuickJS Code Mode automation script (`code`) or saved script (`name`/`list_only`/`show`) using the synchronous android.*/phone.* SDK in one call. Use for loops, branching, or multi-step automation in a single turn. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED). {ctrl_note}"
+        ),
+        semantic_source_schema::<ScriptParams>("script"),
+    );
+    push_tool(
+        "control",
+        format!(
+            "Coordinate device lifecycle and synchronization multiplexed by `op`: lock, pause, wait, wait_auth, wait_ready, connect, record, estop (status only), flow, vdisplay, dnd, otg, or manage_workflows. Operator-only halts remain local CLI only. {ctrl_note}"
+        ),
+        semantic_source_schema::<CompactControlParams>("control"),
+    );
+
+    catalog
+}
+
+/// Build the 5 compact multiplexed MCP tool definitions with `prefix`.
+pub fn build_compact_tool_definitions_for_profile(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> Vec<McpToolDefinition> {
+    build_compiled_compact_tool_catalog(prefix, control_enabled, profile).tools
 }
 
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).
