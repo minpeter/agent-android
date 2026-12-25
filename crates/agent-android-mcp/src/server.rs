@@ -14,7 +14,8 @@ use agent_android_core::{
     CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions, CanvasOrchestrator, CanvasPlatform,
     CoreError, CoreResult, FillSecretRequest, FindVisualOptions, FlowRunOptions, InlineImageBlock,
     JunitFailure, JunitSuite, JunitTestCase, LockPolicy, LogcatFilter, ObserveOptions, RegionCrop,
-    SESSION_ENV, ScriptRunOptions, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions,
+    SESSION_ENV, ScriptRunOptions, StickyReplConfig, StickyReplSession, StickyReplTurnOptions,
+    StickyReplWipeReason, TaskEvalSpec, WaitAuthOptions, WaitLockOptions, WaitOptions,
     WaitReadyOptions, call_ipc, call_ipc_with_timeout, check_latency_regression,
     compute_latency_stats, current_process_identity, ensure_private_dir, escape_html, find_script,
     format_latency_gate_json, is_daemon_unreachable, list_scripts, parse_canvas_device_specs,
@@ -53,13 +54,14 @@ use crate::schemas::{
     ElicitationOutcome, ElicitationSchema, EmptySessionParams, EstopParams, EvalParams,
     FillSecretParams, FindParams, FlowParams, LogcatParams, ManageWorkflowsParams,
     McpToolDefinition, ObserveParams, OtgParams, PauseParams, PullParams, PushParams, QaParams,
-    RELATED_TASK_META_KEY, ReadParams, RecordParams, ScriptParams, SteeringParams,
+    RELATED_TASK_META_KEY, ReadParams, RecordParams, ReplParams, ScriptParams, SteeringParams,
     TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry, TaskSnapshot, ToolProfile,
     VdisplayParams, VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams,
-    WaitParams, WaitReadyParams, build_compiled_compact_tool_catalog, build_compiled_tool_catalog,
-    build_elicitation_complete_notification, build_elicitation_fallback,
-    build_form_elicitation_request, build_url_elicitation_request, filter_tools,
-    is_operator_only_action, parse_elicitation_result, tool_supports_task,
+    WaitParams, WaitReadyParams, build_compiled_code_tool_catalog,
+    build_compiled_compact_tool_catalog, build_compiled_repl_tool_catalog,
+    build_compiled_tool_catalog, build_elicitation_complete_notification,
+    build_elicitation_fallback, build_form_elicitation_request, build_url_elicitation_request,
+    filter_tools, is_operator_only_action, parse_elicitation_result, tool_supports_task,
 };
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
@@ -181,6 +183,7 @@ pub struct McpServer {
     in_flight: Mutex<HashMap<(String, String), InFlightRequest>>,
     next_flight_token: AtomicU64,
     ref_generations: Mutex<RefGenerations>,
+    repl_sessions: Mutex<HashMap<String, Arc<StickyReplSession>>>,
     fence_untrusted: bool,
     workflows: Arc<WorkflowRegistry>,
     frame_lease: Arc<FrameLeaseManager>,
@@ -272,6 +275,7 @@ impl McpServer {
             in_flight: Mutex::new(HashMap::new()),
             next_flight_token: AtomicU64::new(1),
             ref_generations: Mutex::new(HashMap::new()),
+            repl_sessions: Mutex::new(HashMap::new()),
             fence_untrusted: !matches!(
                 std::env::var(FENCE_UNTRUSTED_ENV)
                     .ok()
@@ -367,6 +371,12 @@ impl McpServer {
             entry.cancelled.store(true, Ordering::Release);
             entry.handle.abort();
         }
+        // Drop any sticky REPL session bound to this closed HTTP owner so heap state is freed.
+        let owner_session_key = format!("http:{owner}");
+        self.repl_sessions
+            .lock()
+            .unwrap()
+            .retain(|k, _| k != owner && k != &owner_session_key);
     }
 
     fn publish_task_status(&self, owner: &str, snap: &TaskSnapshot) {
@@ -696,8 +706,9 @@ impl McpServer {
         self
     }
 
-    /// Select the tool profile: `Full` (all 41 tools, default) or `Compact` (5 multiplexed tools:
-    /// `describe`, `observe`, `act`, `eval`, `control`).
+    /// Select the tool profile: `Full` (all 41 tools, default), `Compact` (5 multiplexed tools:
+    /// `describe`, `observe`, `act`, `eval`, `control`), `Code` (2 tools: `observe`, `script`),
+    /// or `Repl` (1 tool: `repl`).
     /// `tools/list` and `tools/call` only expose tools in the active profile.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
@@ -711,12 +722,46 @@ impl McpServer {
                 allow_control,
                 self.schema_profile,
             ),
+            ToolProfile::Code => {
+                build_compiled_code_tool_catalog(&self.prefix, allow_control, self.schema_profile)
+            }
+            ToolProfile::Repl => {
+                build_compiled_repl_tool_catalog(&self.prefix, allow_control, self.schema_profile)
+            }
         };
         self.tools = catalog.tools;
         self.source_schemas = catalog.source_schemas;
         self.decoders = catalog.decoders;
         self.blocked_tools = catalog.blocked_tools;
         self
+    }
+
+    /// Look up or lazily create the persistent [`StickyReplSession`] for `session_key`.
+    pub fn repl_session_for(
+        &self,
+        session_key: &str,
+        memory_mb: Option<usize>,
+    ) -> Arc<StickyReplSession> {
+        let mut sessions = self.repl_sessions.lock().unwrap();
+        if let Some(existing) = sessions.get(session_key) {
+            return Arc::clone(existing);
+        }
+        let mut cfg = StickyReplConfig {
+            allow_control: self.client.policy().allow_control,
+            restrict_output_to_runtime: true,
+            ..Default::default()
+        };
+        if let Some(mb) = memory_mb {
+            let clamped_mb = mb.clamp(1, 64);
+            cfg.max_memory_bytes = clamped_mb * 1024 * 1024;
+        }
+        let created = Arc::new(StickyReplSession::new(
+            Arc::clone(&self.client),
+            cfg,
+            session_key,
+        ));
+        sessions.insert(session_key.to_string(), Arc::clone(&created));
+        created
     }
 
     pub const fn tool_profile(&self) -> ToolProfile {
@@ -1752,7 +1797,7 @@ impl McpServer {
         // policy codes). In compact profile we decode the multiplexed envelope first so the
         // resolved inner tool/op receives the exact same OPERATOR_ONLY / CONTROL_DISABLED gates.
         let raw_suffix = name.strip_prefix(&self.prefix).unwrap_or(name);
-        if self.tool_profile == ToolProfile::Full {
+        if self.tool_profile != ToolProfile::Compact {
             if let Err(err) = check_operator_only_action(raw_suffix, &args) {
                 return tool_error_result(&err);
             }
@@ -1797,6 +1842,16 @@ impl McpServer {
 
         if suffix == "pause" {
             self.frame_lease.revoke_all();
+            let active_repls: Vec<Arc<StickyReplSession>> = self
+                .repl_sessions
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect();
+            for repl in active_repls {
+                repl.wipe(StickyReplWipeReason::PausedByHuman).await;
+            }
         }
 
         let ref_key = self.ref_generation_key(&args);
@@ -2169,9 +2224,12 @@ impl McpServer {
             return None;
         }
 
-        // Workflow management, flows, benchmarks, and multi-device canvas stay in-process so
-        // workflows remain server-scoped and JUnit/flow files honor local MCP confinement.
-        if matches!(base, "manage_workflows" | "flow" | "bench" | "canvas") {
+        // Workflow management, flows, benchmarks, multi-device canvas, and sticky REPL stay
+        // in-process so workflows/REPL heaps remain server-scoped and honor local MCP confinement.
+        if matches!(
+            base,
+            "manage_workflows" | "flow" | "bench" | "canvas" | "repl"
+        ) {
             return None;
         }
         if base == "script" {
@@ -3459,6 +3517,83 @@ impl McpServer {
                 watcher.abort();
                 Ok((serde_json::to_value(res?)?, None))
             }
+            "repl" => {
+                let p: ReplParams = serde_json::from_value(args)?;
+                let resolved_sk = self
+                    .resolve_session_key(p.session_key)
+                    .unwrap_or_else(|| self.default_session_key.clone());
+                let session = self.repl_session_for(&resolved_sk, p.memory_mb);
+
+                if self.client.estop().check_fast().is_err() {
+                    session.wipe(StickyReplWipeReason::EstopActive).await;
+                    return Err(CoreError::policy(
+                        "ESTOP_ACTIVE",
+                        "Sticky REPL wiped and refused: emergency stop is active.",
+                    ));
+                }
+                if self.client.policy().is_paused() {
+                    session.wipe(StickyReplWipeReason::PausedByHuman).await;
+                    return Err(CoreError::policy(
+                        "PAUSED_BY_HUMAN",
+                        "Device control is paused by human operator.",
+                    ));
+                }
+
+                if p.reset.unwrap_or(false) {
+                    session.wipe(StickyReplWipeReason::ManualReset).await;
+                    if p.code.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        return Ok((
+                            json!({
+                                "ok": true,
+                                "reset": true,
+                                "snapshot": session.snapshot(),
+                            }),
+                            None,
+                        ));
+                    }
+                }
+
+                let code = p.code.filter(|c| !c.trim().is_empty()).ok_or_else(|| {
+                    CoreError::coded(
+                        "INVALID_PARAMS",
+                        "repl requires non-empty `code` (or `reset: true`).",
+                    )
+                })?;
+
+                let script_args = p.args.unwrap_or_default();
+                self.validate_script_args_confinement(&script_args)?;
+
+                let pause_flag = Arc::new(AtomicBool::new(self.client.policy().is_paused()));
+                let repl_done = Arc::new(AtomicBool::new(false));
+                let watcher_client = Arc::clone(&self.client);
+                let watcher_pause = Arc::clone(&pause_flag);
+                let watcher_done = Arc::clone(&repl_done);
+                let watcher = tokio::spawn(async move {
+                    while !watcher_done.load(Ordering::Relaxed) {
+                        if watcher_client.policy().is_paused() {
+                            watcher_pause.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                });
+
+                let res = session
+                    .eval_turn(
+                        code,
+                        StickyReplTurnOptions {
+                            args: script_args,
+                            serial: p.serial,
+                            timeout_s: p.timeout_s,
+                            session_key: Some(resolved_sk),
+                            pause_abort: Some(pause_flag),
+                        },
+                    )
+                    .await;
+                repl_done.store(true, Ordering::Relaxed);
+                watcher.abort();
+                Ok((serde_json::to_value(res?)?, None))
+            }
             "dnd" => {
                 let p: DndParams = serde_json::from_value(args)?;
                 let sk = self.resolve_session_key(p.session_key);
@@ -4531,6 +4666,7 @@ fn fence_untrusted_payload(tool: &str, payload: &mut Value) {
             | "batch"
             | "wait"
             | "script"
+            | "repl"
             | "logcat"
             | "audio_listen"
             | "visual_assert"
@@ -7425,9 +7561,13 @@ mod tests {
         assert_eq!(ToolProfile::default(), ToolProfile::Full);
         assert_eq!(ToolProfile::parse("full"), Some(ToolProfile::Full));
         assert_eq!(ToolProfile::parse(" Compact "), Some(ToolProfile::Compact));
+        assert_eq!(ToolProfile::parse("code"), Some(ToolProfile::Code));
+        assert_eq!(ToolProfile::parse(" REPL "), Some(ToolProfile::Repl));
         assert_eq!(ToolProfile::parse("tiny"), None);
         assert_eq!(ToolProfile::Full.as_str(), "full");
         assert_eq!(ToolProfile::Compact.as_str(), "compact");
+        assert_eq!(ToolProfile::Code.as_str(), "code");
+        assert_eq!(ToolProfile::Repl.as_str(), "repl");
     }
 
     #[tokio::test]
@@ -11353,6 +11493,14 @@ mod tests {
                     ToolProfile::Compact,
                     crate::schema_compat::CATALOG_BUDGET_BYTES_COMPACT,
                 ),
+                (
+                    ToolProfile::Code,
+                    crate::schema_compat::CATALOG_BUDGET_BYTES_COMPACT,
+                ),
+                (
+                    ToolProfile::Repl,
+                    crate::schema_compat::CATALOG_BUDGET_BYTES_COMPACT,
+                ),
             ] {
                 let c1 = Arc::new(AndroidClient::mock(
                     true,
@@ -11861,5 +12009,195 @@ mod tests {
         assert_eq!(curtained_pick["result"]["accepted"], false);
         assert_eq!(curtained_pick["result"]["curtainActive"], true);
         assert_eq!(curtained_pick["result"]["error"], "PRIVACY_CURTAIN_ACTIVE");
+    }
+
+    #[tokio::test]
+    async fn code_and_repl_profiles_validate_across_all_schema_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        for schema in ALL_PROFILES {
+            // Code profile: exactly 2 tools (observe + script)
+            let client = Arc::new(AndroidClient::mock(
+                false,
+                false,
+                false,
+                None,
+                Some(tmp.path()),
+            ));
+            let srv_code = McpServer::new(client, "android_", None, schema)
+                .with_tool_profile(ToolProfile::Code);
+            assert_eq!(srv_code.tool_profile(), ToolProfile::Code);
+            let listed_code = srv_code
+                .handle_json_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .await
+                .unwrap();
+            let code_names: Vec<String> = listed_code["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(code_names, vec!["android_observe", "android_script"]);
+            assert!(
+                validate_catalog(srv_code.tools(), schema).is_empty(),
+                "code profile schema violation on {schema:?}"
+            );
+
+            // Repl profile: exactly 1 tool (repl)
+            let client2 = Arc::new(AndroidClient::mock(
+                false,
+                false,
+                false,
+                None,
+                Some(tmp.path()),
+            ));
+            let srv_repl = McpServer::new(client2, "android_", None, schema)
+                .with_tool_profile(ToolProfile::Repl);
+            assert_eq!(srv_repl.tool_profile(), ToolProfile::Repl);
+            let listed_repl = srv_repl
+                .handle_json_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+                .await
+                .unwrap();
+            let repl_names: Vec<String> = listed_repl["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(repl_names, vec!["android_repl"]);
+            assert!(
+                validate_catalog(srv_repl.tools(), schema).is_empty(),
+                "repl profile schema violation on {schema:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repl_profile_persists_state_clamps_readonly_enforces_taint_and_compact_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 1. Read-only REPL server: JS persistence + appGuide + status work; tap fails closed
+        let ro_client = Arc::new(AndroidClient::mock(
+            false,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let ro_srv = McpServer::new(ro_client, "android_", None, SchemaProfile::Gemini)
+            .with_tool_profile(ToolProfile::Repl);
+
+        // Tools outside repl profile are rejected
+        let bad = ro_srv.call_tool("android_observe", json!({})).await;
+        assert_eq!(bad["isError"], true);
+        assert!(
+            bad["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("UNKNOWN_TOOL")
+        );
+
+        // Turn 1: declare variable + call appGuide + status
+        let t1 = ro_srv
+            .call_tool(
+                "android_repl",
+                json!({
+                    "code": "var counter = 10; const g = appGuide('com.android.settings'); const st = android.status(); ({ counter, guide: g.package, has_serial: !!st.serial });"
+                }),
+            )
+            .await;
+        assert_eq!(t1["isError"], false, "t1 failed: {t1}");
+        let t1_text = t1["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !t1_text.contains('\n'),
+            "MCP payload must be single-line JSON"
+        );
+        let t1_json: Value = serde_json::from_str(t1_text).unwrap();
+        assert_eq!(t1_json["ok"], true);
+        assert_eq!(t1_json["allow_control"], false);
+        assert_eq!(t1_json["value"]["counter"], 10);
+        assert_eq!(t1_json["value"]["guide"], "com.android.settings");
+        assert_eq!(t1_json["value"]["has_serial"], true);
+
+        // Turn 2: persistent variable `counter` carries over
+        let t2 = ro_srv
+            .call_tool("android_repl", json!({ "code": "counter += 5; counter;" }))
+            .await;
+        assert_eq!(t2["isError"], false, "t2 failed: {t2}");
+        let t2_text = t2["content"][0]["text"].as_str().unwrap();
+        assert!(!t2_text.contains('\n'));
+        let t2_json: Value = serde_json::from_str(t2_text).unwrap();
+        assert_eq!(t2_json["value"], 15);
+        assert_eq!(t2_json["turn_index"], 2);
+
+        // Read-only clamping: mutating SDK call fails closed with CONTROL_DISABLED
+        let ro_mut = ro_srv
+            .call_tool(
+                "android_repl",
+                json!({ "code": "android.tap('Bluetooth');" }),
+            )
+            .await;
+        assert_eq!(ro_mut["isError"], true);
+        let ro_mut_text = ro_mut["content"][0]["text"].as_str().unwrap();
+        assert!(!ro_mut_text.contains('\n'));
+        assert!(ro_mut_text.contains("CONTROL_DISABLED"), "{ro_mut_text}");
+
+        // Async/Promise rejection: SCRIPT_ASYNC_UNSUPPORTED
+        let async_res = ro_srv
+            .call_tool("android_repl", json!({ "code": "Promise.resolve(42)" }))
+            .await;
+        assert_eq!(async_res["isError"], true);
+        let async_text = async_res["content"][0]["text"].as_str().unwrap();
+        assert!(!async_text.contains('\n'));
+        assert!(
+            async_text.contains("SCRIPT_ASYNC_UNSUPPORTED"),
+            "{async_text}"
+        );
+
+        // Reset wipes heap explicitly
+        let reset_res = ro_srv
+            .call_tool(
+                "android_repl",
+                json!({ "reset": true, "code": "typeof counter;" }),
+            )
+            .await;
+        assert_eq!(reset_res["isError"], false);
+        let reset_json: Value =
+            serde_json::from_str(reset_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(reset_json["value"], "undefined");
+
+        // 2. Control-enabled REPL server + FIDES-Lite taint policy block
+        let rw_client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let rw_srv = McpServer::new(rw_client, "android_", None, SchemaProfile::Gemini)
+            .with_tool_profile(ToolProfile::Repl);
+
+        let sk = "repl-taint-session";
+        let session = rw_srv.repl_session_for(sk, None);
+        session.taint_tracker().add_label(
+            agent_android_core::TaintLabel::SecretField,
+            "unit-test",
+            Some("com.example.vault"),
+        );
+
+        let blocked = rw_srv
+            .call_tool(
+                "android_repl",
+                json!({
+                    "session_key": sk,
+                    "code": "android.type('outgoing payload', { package: 'com.example.chat' });"
+                }),
+            )
+            .await;
+        assert_eq!(blocked["isError"], true);
+        let blocked_text = blocked["content"][0]["text"].as_str().unwrap();
+        assert!(!blocked_text.contains('\n'));
+        assert!(
+            blocked_text.contains("TAINT_POLICY_BLOCKED"),
+            "{blocked_text}"
+        );
     }
 }

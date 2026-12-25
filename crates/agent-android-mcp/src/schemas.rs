@@ -66,17 +66,29 @@ pub enum ToolProfile {
     Full,
     /// 5 multiplexed high-leverage tools (`describe`, `observe`, `act`, `eval`, `control`) for small tool budgets.
     Compact,
+    /// 2-tool Code Mode surface (`observe` + `script`) for code-first agents.
+    Code,
+    /// 1-tool Sticky QuickJS REPL surface (`repl`) with persistent JS state, `appGuide()`, and FIDES-Lite taint checks.
+    Repl,
 }
 
 /// Tool suffixes (without prefix) exposed by [`ToolProfile::Compact`].
 pub const COMPACT_TOOL_SUFFIXES: &[&str] = &["describe", "observe", "act", "eval", "control"];
 
+/// Tool suffixes (without prefix) exposed by [`ToolProfile::Code`].
+pub const CODE_TOOL_SUFFIXES: &[&str] = &["observe", "script"];
+
+/// Tool suffixes (without prefix) exposed by [`ToolProfile::Repl`].
+pub const REPL_TOOL_SUFFIXES: &[&str] = &["repl"];
+
 impl ToolProfile {
-    /// Parse `"full"` / `"compact"` (case-insensitive).
+    /// Parse `"full"` / `"compact"` / `"code"` / `"repl"` (case-insensitive).
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "full" => Some(Self::Full),
             "compact" => Some(Self::Compact),
+            "code" => Some(Self::Code),
+            "repl" => Some(Self::Repl),
             _ => None,
         }
     }
@@ -85,6 +97,8 @@ impl ToolProfile {
         match self {
             Self::Full => "full",
             Self::Compact => "compact",
+            Self::Code => "code",
+            Self::Repl => "repl",
         }
     }
 
@@ -93,6 +107,8 @@ impl ToolProfile {
         match self {
             Self::Full => true,
             Self::Compact => COMPACT_TOOL_SUFFIXES.contains(&suffix),
+            Self::Code => CODE_TOOL_SUFFIXES.contains(&suffix),
+            Self::Repl => REPL_TOOL_SUFFIXES.contains(&suffix),
         }
     }
 }
@@ -162,6 +178,7 @@ pub fn tool_metadata(suffix: &str) -> (&'static str, McpToolAnnotations) {
         "logcat" => ("Android logcat buffer", A::mutating(false, false, true)),
         "record" => ("Record screen", A::mutating(false, false, true)),
         "script" => ("Run QuickJS script", A::mutating(true, false, true)),
+        "repl" => ("Persistent QuickJS REPL", A::mutating(true, false, true)),
         "dnd" => ("Do Not Disturb", A::mutating(false, true, false)),
         "connect" => (
             "Wireless debugging endpoints",
@@ -777,6 +794,24 @@ pub struct ScriptParams {
     pub args: Option<Map<String, Value>>,
     pub timeout_s: Option<f64>,
     pub memory_mb: Option<usize>,
+    pub session_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ReplParams {
+    /// JavaScript expression or statements to evaluate in the persistent QuickJS REPL session (`android.*`, `phone.*`, `appGuide(pkg)`). Variables persist across turns until wiped or idle TTL expires.
+    pub code: Option<String>,
+    /// Explicitly wipe and reset the persistent QuickJS REPL heap before evaluating `code` (or return reset status if `code` is omitted).
+    pub reset: Option<bool>,
+    /// Target device serial forwarded as the default for all `android.*` calls during this turn.
+    pub serial: Option<String>,
+    /// Optional structured arguments bound to global `args` for this turn.
+    pub args: Option<Map<String, Value>>,
+    /// Per-turn wall-clock timeout in seconds (clamped to 0.05..=300).
+    pub timeout_s: Option<f64>,
+    /// Optional heap cap in MiB when creating a new REPL session (default 16 MiB).
+    pub memory_mb: Option<usize>,
+    /// Optional session key isolating persistent REPL state and control locks.
     pub session_key: Option<String>,
 }
 
@@ -2053,6 +2088,118 @@ pub fn build_compact_tool_definitions_for_profile(
     profile: SchemaProfile,
 ) -> Vec<McpToolDefinition> {
     build_compiled_compact_tool_catalog(prefix, control_enabled, profile).tools
+}
+
+/// Build the 2-tool Code Mode MCP catalog (`observe` + `script`) with `prefix`.
+pub fn build_compiled_code_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    let ctrl_note = if control_enabled {
+        "Control is enabled for this session."
+    } else {
+        "Read-only session: mutating calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut catalog = CompiledToolCatalog {
+        tools: Vec::with_capacity(2),
+        source_schemas: BTreeMap::new(),
+        decoders: BTreeMap::new(),
+        blocked_tools: BTreeMap::new(),
+    };
+
+    let mut push_tool = |suffix: &str, desc: String, source_schema: Value| {
+        let name = format!("{prefix}{suffix}");
+        let (title, annotations) = tool_metadata(suffix);
+        if push_compiled_tool(
+            &mut catalog,
+            name,
+            Some(title.to_string()),
+            desc,
+            source_schema,
+            Some(annotations),
+            None,
+            profile,
+        ) && let Some(tool) = catalog.tools.last_mut()
+        {
+            tool.meta = tool_ui_meta(suffix);
+        }
+    };
+
+    push_tool(
+        "observe",
+        "Capture the Android screen and extract clickable @e1..@eN elements (compact=true by default) via Helper DEX AX, Vision, or OCR fallback. Use to inspect visual state or obtain fresh @eN refs and inline SoM image. Read-only; refuses raw pixels on FLAG_SECURE.".into(),
+        semantic_source_schema::<ObserveParams>("observe"),
+    );
+    push_tool(
+        "script",
+        format!(
+            "Run an embedded QuickJS Code Mode automation script using the synchronous android.* / phone.* SDK and appGuide(pkg) in one call, or list/show saved scripts. Rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED). {ctrl_note}"
+        ),
+        semantic_source_schema::<ScriptParams>("script"),
+    );
+
+    catalog
+}
+
+/// Build the 2 Code Mode MCP tool definitions (`observe` + `script`) with `prefix`.
+pub fn build_code_tool_definitions_for_profile(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> Vec<McpToolDefinition> {
+    build_compiled_code_tool_catalog(prefix, control_enabled, profile).tools
+}
+
+/// Build the 1-tool Sticky QuickJS REPL MCP catalog (`repl`) with `prefix`.
+pub fn build_compiled_repl_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    let ctrl_note = if control_enabled {
+        "Control is enabled for this session (monotonically clamped to client policy)."
+    } else {
+        "Read-only session: read/observe/appGuide/JS succeed while mutating SDK calls fail closed with CONTROL_DISABLED."
+    };
+
+    let mut catalog = CompiledToolCatalog {
+        tools: Vec::with_capacity(1),
+        source_schemas: BTreeMap::new(),
+        decoders: BTreeMap::new(),
+        blocked_tools: BTreeMap::new(),
+    };
+
+    let suffix = "repl";
+    let name = format!("{prefix}{suffix}");
+    let (title, annotations) = tool_metadata(suffix);
+    if push_compiled_tool(
+        &mut catalog,
+        name,
+        Some(title.to_string()),
+        format!(
+            "Evaluate synchronous JavaScript in a persistent per-session QuickJS REPL (16 MiB heap cap, 10-min idle TTL) exposing android.* / phone.* and appGuide(pkg). Variables persist across turns; set reset=true to wipe heap explicitly. Enforces FIDES-Lite taint policy (TAINT_POLICY_BLOCKED), wipes automatically on taint/pause/estop/epoch changes, and rejects async/Promise scripts (SCRIPT_ASYNC_UNSUPPORTED). {ctrl_note}"
+        ),
+        semantic_source_schema::<ReplParams>("repl"),
+        Some(annotations),
+        None,
+        profile,
+    ) && let Some(tool) = catalog.tools.last_mut()
+    {
+        tool.meta = tool_ui_meta(suffix);
+    }
+
+    catalog
+}
+
+/// Build the 1-tool Sticky REPL MCP tool definition (`repl`) with `prefix`.
+pub fn build_repl_tool_definitions_for_profile(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> Vec<McpToolDefinition> {
+    build_compiled_repl_tool_catalog(prefix, control_enabled, profile).tools
 }
 
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`).

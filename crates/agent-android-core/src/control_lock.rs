@@ -43,6 +43,177 @@ pub enum LeaseMode {
     Auto,
 }
 
+/// Shared vs exclusive lease split: multiple concurrent `Read` leases are allowed simultaneously,
+/// while an exclusive `Control` lease is required for device mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    /// Shared read-only observation lease (multiple concurrent readers allowed).
+    Read,
+    /// Exclusive mutation lease (single writer; required for device control actions).
+    #[default]
+    Control,
+}
+
+/// Policy governing cooperative human auto-yield when physical touch/key input or
+/// foreground app changes are detected while an AI session holds a control lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanAutoYieldPolicy {
+    pub enabled: bool,
+    pub yield_cooldown_secs: u64,
+    pub yield_on_touch: bool,
+    pub yield_on_key: bool,
+    pub yield_on_foreground_switch: bool,
+}
+
+impl Default for HumanAutoYieldPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            yield_cooldown_secs: 15,
+            yield_on_touch: true,
+            yield_on_key: true,
+            yield_on_foreground_switch: true,
+        }
+    }
+}
+
+/// Classification of physical human interaction observed on the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanInputEventKind {
+    Touch,
+    Key,
+    ForegroundAppSwitch,
+    Display0Modal,
+}
+
+/// Observed physical human interaction delivered to [`ControlLock::record_human_input_event`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HumanInputEvent {
+    pub kind: HumanInputEventKind,
+    #[serde(default)]
+    pub timestamp_epoch_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Persisted cooldown marker written when an AI lease yields gracefully to human input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HumanYieldState {
+    pub code: String,
+    pub yielded_at: f64,
+    pub cooldown_until: f64,
+    pub trigger: HumanInputEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Result returned by [`ControlLock::record_human_input_event`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HumanAutoYieldOutcome {
+    pub yielded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<f64>,
+    pub reason: String,
+}
+
+/// Structured diagnostic for multi-actor foreground or display-modal conflicts
+/// (`HUMAN_APP_CONFLICT`, `DISPLAY0_MODAL_ESCAPED`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockConflictDiagnostic {
+    pub code: String,
+    pub message: String,
+    pub hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_display_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_display_id: Option<u32>,
+}
+
+impl LockConflictDiagnostic {
+    /// Convert this structured diagnostic into a policy [`CoreError`].
+    pub fn into_core_error(self) -> CoreError {
+        let details = serde_json::to_value(&self).unwrap_or(serde_json::Value::Null);
+        CoreError::with_details(self.code, self.message, Some(self.hint), details)
+    }
+}
+
+/// Diagnose when a human or background intent switched the foreground app away from the
+/// package an active AI session expected (`HUMAN_APP_CONFLICT`).
+pub fn diagnose_human_app_conflict(
+    expected_package: &str,
+    actual_foreground_package: &str,
+) -> Option<LockConflictDiagnostic> {
+    let exp = expected_package.trim();
+    let act = actual_foreground_package.trim();
+    if exp.is_empty() || act.is_empty() || exp == act {
+        return None;
+    }
+    Some(LockConflictDiagnostic {
+        code: "HUMAN_APP_CONFLICT".into(),
+        message: format!(
+            "Foreground app switched from expected '{exp}' to '{act}' (possible human interaction)."
+        ),
+        hint: "Yield control gracefully or re-observe before continuing; do not fight human foreground navigation."
+            .into(),
+        expected_package: Some(exp.to_string()),
+        actual_package: Some(act.to_string()),
+        expected_display_id: None,
+        actual_display_id: None,
+    })
+}
+
+/// Diagnose when an automation targeting a VirtualDisplay (`target_display_id > 0`) caused a
+/// system/permission/auth modal to escape onto physical display 0 (`DISPLAY0_MODAL_ESCAPED`).
+pub fn diagnose_display0_modal_escaped(
+    target_display_id: u32,
+    modal_display_id: u32,
+    modal_window: &str,
+) -> Option<LockConflictDiagnostic> {
+    if target_display_id == 0 || modal_display_id != 0 {
+        return None;
+    }
+    let win = modal_window.trim();
+    let label = if win.is_empty() { "unknown modal" } else { win };
+    Some(LockConflictDiagnostic {
+        code: "DISPLAY0_MODAL_ESCAPED".into(),
+        message: format!(
+            "Modal '{label}' escaped onto physical display 0 while automation targeted VirtualDisplay {target_display_id}."
+        ),
+        hint: "Hand off to the human operator or inspect display 0 before resuming VirtualDisplay actions."
+            .into(),
+        expected_package: None,
+        actual_package: if win.is_empty() {
+            None
+        } else {
+            Some(win.to_string())
+        },
+        expected_display_id: Some(target_display_id),
+        actual_display_id: Some(0),
+    })
+}
+
 /// Admission policy when a session calls a device operation while no lock is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -557,6 +728,26 @@ pub struct PublicLease {
     pub epoch: u64,
     #[serde(default)]
     pub mode: LeaseMode,
+    #[serde(default)]
+    pub kind: LeaseKind,
+}
+
+/// Public view of one shared read lease (`LeaseKind::Read`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicReadLease {
+    pub owner: String,
+    pub reason: String,
+    pub expires_at: f64,
+    pub mine: bool,
+    pub kind: LeaseKind,
+}
+
+/// Response returned for shared read-lease operations (`acquire_read_lease` / `release_read_lease`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadLeaseResponse {
+    pub ok: bool,
+    pub kind: LeaseKind,
+    pub active_read_leases: Vec<PublicReadLease>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -795,6 +986,8 @@ pub fn sanitize_serial_for_path(serial: &str) -> String {
 pub struct ControlLock {
     directory: PathBuf,
     state_path: PathBuf,
+    read_leases_path: PathBuf,
+    human_yield_path: PathBuf,
     gate_path: PathBuf,
     epoch_path: PathBuf,
     session_epochs_path: PathBuf,
@@ -833,12 +1026,16 @@ impl ControlLock {
 
     pub fn in_dir(directory: PathBuf) -> Self {
         let state_path = directory.join("lease.json");
+        let read_leases_path = directory.join("read_leases.json");
+        let human_yield_path = directory.join("human_yield.json");
         let gate_path = directory.join("gate");
         let epoch_path = directory.join("control_epoch.seq");
         let session_epochs_path = directory.join("session_epochs.json");
         Self {
             directory,
             state_path,
+            read_leases_path,
+            human_yield_path,
             gate_path,
             epoch_path,
             session_epochs_path,
@@ -1017,6 +1214,7 @@ impl ControlLock {
             mine: caller_key.is_some_and(|k| k == l.owner_key),
             epoch: l.epoch,
             mode: l.mode,
+            kind: LeaseKind::Control,
         })
     }
 
@@ -2172,6 +2370,279 @@ impl ControlLock {
         }
         Ok(Self::to_public(Some(&active), caller_hash.as_deref()).unwrap())
     }
+
+    fn read_shared_leases(&self) -> CoreResult<HashMap<String, StoredLease>> {
+        match read_private_bytes(&self.read_leases_path)? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    fn write_shared_leases(&self, map: &HashMap<String, StoredLease>) -> CoreResult<()> {
+        if map.is_empty() {
+            match std::fs::remove_file(&self.read_leases_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        } else {
+            let bytes = serde_json::to_vec(map)?;
+            write_private_bytes(&self.read_leases_path, &bytes)
+        }
+    }
+
+    fn to_public_read_leases(
+        map: &HashMap<String, StoredLease>,
+        caller_hash: Option<&str>,
+    ) -> Vec<PublicReadLease> {
+        let mut out: Vec<PublicReadLease> = map
+            .values()
+            .filter(|l| !Self::is_lease_expired(l))
+            .map(|l| PublicReadLease {
+                owner: l.owner.clone(),
+                reason: l.reason.clone(),
+                expires_at: l.expires_at,
+                mine: caller_hash.is_some_and(|h| h == l.owner_key),
+                kind: LeaseKind::Read,
+            })
+            .collect();
+        out.sort_by(|a, b| a.owner.cmp(&b.owner));
+        out
+    }
+
+    /// Acquire a shared [`LeaseKind::Read`] lease. Multiple concurrent sessions may hold
+    /// read leases simultaneously as long as no other session holds an exclusive `Control` lease.
+    pub fn acquire_read_lease(
+        &self,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ReadLeaseResponse> {
+        let (caller_hash, owner_str, reason_str, ttl_val) =
+            Self::validate_acquire_params(session_key, owner, reason, ttl)?;
+
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+        let result = (|| {
+            if let Some(existing_ctl) = self.read_lease()? {
+                if !Self::is_lease_expired(&existing_ctl) && existing_ctl.owner_key != caller_hash {
+                    return Err(Self::deny(&existing_ctl, Some(&caller_hash)));
+                }
+            }
+            let mut map = self.read_shared_leases()?;
+            map.retain(|_, l| !Self::is_lease_expired(l));
+            map.insert(
+                caller_hash.clone(),
+                StoredLease {
+                    owner_key: caller_hash.clone(),
+                    owner: owner_str,
+                    reason: reason_str,
+                    expires_at: now_epoch_f64() + ttl_val as f64,
+                    epoch: 0,
+                    mode: LeaseMode::Explicit,
+                    owner_pid: owner_process.map(|p| p.pid),
+                    owner_pid_start_ticks: owner_process.and_then(|p| p.start_ticks),
+                    max_expires_at: None,
+                },
+            );
+            self.write_shared_leases(&map)?;
+            Ok(ReadLeaseResponse {
+                ok: true,
+                kind: LeaseKind::Read,
+                active_read_leases: Self::to_public_read_leases(&map, Some(&caller_hash)),
+            })
+        })();
+        let _ = FileExt::unlock(&gate);
+        result
+    }
+
+    /// Release the caller's shared [`LeaseKind::Read`] lease without disturbing peer readers.
+    pub fn release_read_lease(&self, session_key: Option<&str>) -> CoreResult<ReadLeaseResponse> {
+        let raw_key = session_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::coded(
+                    "SESSION_REQUIRED",
+                    format!(
+                        "Provide session_key or set {SESSION_ENV} to a private per-session key."
+                    ),
+                )
+            })?;
+        let caller_hash = hash_session_key(raw_key);
+
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+        let result = (|| {
+            let mut map = self.read_shared_leases()?;
+            map.retain(|_, l| !Self::is_lease_expired(l));
+            map.remove(&caller_hash);
+            self.write_shared_leases(&map)?;
+            Ok(ReadLeaseResponse {
+                ok: true,
+                kind: LeaseKind::Read,
+                active_read_leases: Self::to_public_read_leases(&map, Some(&caller_hash)),
+            })
+        })();
+        let _ = FileExt::unlock(&gate);
+        result
+    }
+
+    /// List currently active unexpired shared [`LeaseKind::Read`] leases.
+    pub fn active_read_leases(
+        &self,
+        session_key: Option<&str>,
+    ) -> CoreResult<Vec<PublicReadLease>> {
+        let caller_hash = Self::normalize_caller_hash(session_key);
+        let map = self.read_shared_leases()?;
+        Ok(Self::to_public_read_leases(&map, caller_hash.as_deref()))
+    }
+
+    /// Unified lease acquisition helper respecting the [`LeaseKind::Read`] vs [`LeaseKind::Control`]
+    /// split: mutations require an exclusive [`LeaseKind::Control`] lease, whereas concurrent
+    /// observers may acquire shared [`LeaseKind::Read`] leases.
+    pub fn acquire_with_kind(
+        &self,
+        kind: LeaseKind,
+        session_key: Option<&str>,
+        owner: Option<&str>,
+        reason: Option<&str>,
+        ttl: Option<u64>,
+        owner_process: Option<ProcessIdentity>,
+    ) -> CoreResult<ControlLockResponse> {
+        match kind {
+            LeaseKind::Control => {
+                self.change_with_process("acquire", session_key, owner, reason, ttl, owner_process)
+            }
+            LeaseKind::Read => {
+                let read_resp =
+                    self.acquire_read_lease(session_key, owner, reason, ttl, owner_process)?;
+                let mine = read_resp.active_read_leases.into_iter().find(|r| r.mine);
+                Ok(ControlLockResponse {
+                    ok: true,
+                    control_lock: mine.map(|r| PublicLease {
+                        owner: r.owner,
+                        reason: r.reason,
+                        expires_at: r.expires_at,
+                        mine: true,
+                        epoch: 0,
+                        mode: LeaseMode::Explicit,
+                        kind: LeaseKind::Read,
+                    }),
+                    keep_awake_active: None,
+                    control_epoch: self.current_epoch().ok(),
+                })
+            }
+        }
+    }
+
+    /// Inspect any active human auto-yield cooldown window (`None` when expired or absent).
+    pub fn human_yield_active(&self) -> CoreResult<Option<HumanYieldState>> {
+        let Some(bytes) = read_private_bytes(&self.human_yield_path)? else {
+            return Ok(None);
+        };
+        let Ok(state) = serde_json::from_slice::<HumanYieldState>(&bytes) else {
+            return Ok(None);
+        };
+        if state.cooldown_until <= now_epoch_f64() {
+            return Ok(None);
+        }
+        Ok(Some(state))
+    }
+
+    /// Record a physical human input event and cooperatively yield any active AI control lease
+    /// with structured `HUMAN_AUTO_YIELD` status + bumped fencing `control_epoch`.
+    pub fn record_human_input_event(
+        &self,
+        policy: &HumanAutoYieldPolicy,
+        event: &HumanInputEvent,
+    ) -> CoreResult<HumanAutoYieldOutcome> {
+        if !policy.enabled {
+            return Ok(HumanAutoYieldOutcome {
+                yielded: false,
+                code: None,
+                previous_owner: None,
+                previous_epoch: None,
+                new_epoch: self.current_epoch().ok(),
+                cooldown_until: None,
+                reason: "Human auto-yield is disabled by policy.".into(),
+            });
+        }
+        let trigger_enabled = match event.kind {
+            HumanInputEventKind::Touch => policy.yield_on_touch,
+            HumanInputEventKind::Key => policy.yield_on_key,
+            HumanInputEventKind::ForegroundAppSwitch => policy.yield_on_foreground_switch,
+            HumanInputEventKind::Display0Modal => true,
+        };
+        if !trigger_enabled {
+            return Ok(HumanAutoYieldOutcome {
+                yielded: false,
+                code: None,
+                previous_owner: None,
+                previous_epoch: None,
+                new_epoch: self.current_epoch().ok(),
+                cooldown_until: None,
+                reason: format!("Human auto-yield ignores {:?} under policy.", event.kind),
+            });
+        }
+
+        let now = event.timestamp_epoch_s.unwrap_or_else(now_epoch_f64);
+        let cooldown_until = now + policy.yield_cooldown_secs as f64;
+
+        let gate = self.open_gate()?;
+        gate.lock_exclusive()?;
+        let mut yielded = false;
+        let result = (|| -> CoreResult<HumanAutoYieldOutcome> {
+            let active = self.read_lease()?.filter(|l| !Self::is_lease_expired(l));
+            let Some(prev) = active else {
+                return Ok(HumanAutoYieldOutcome {
+                    yielded: false,
+                    code: None,
+                    previous_owner: None,
+                    previous_epoch: None,
+                    new_epoch: self.current_epoch().ok(),
+                    cooldown_until: None,
+                    reason: "No active AI control lease to yield.".into(),
+                });
+            };
+            let new_epoch = self.next_monotonic_epoch(prev.epoch)?;
+            match std::fs::remove_file(&self.state_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            self.clear_epoch_uses();
+            let state = HumanYieldState {
+                code: "HUMAN_AUTO_YIELD".into(),
+                yielded_at: now,
+                cooldown_until,
+                trigger: event.kind,
+                previous_owner: Some(prev.owner.clone()),
+                detail: event.detail.clone(),
+            };
+            write_private_bytes(&self.human_yield_path, &serde_json::to_vec(&state)?)?;
+            yielded = true;
+            Ok(HumanAutoYieldOutcome {
+                yielded: true,
+                code: Some("HUMAN_AUTO_YIELD".into()),
+                previous_owner: Some(prev.owner),
+                previous_epoch: Some(prev.epoch),
+                new_epoch: Some(new_epoch),
+                cooldown_until: Some(cooldown_until),
+                reason: format!(
+                    "Gracefully yielded active AI control lease due to human {:?} event.",
+                    event.kind
+                ),
+            })
+        })();
+        let _ = FileExt::unlock(&gate);
+        if yielded {
+            LockCoordinator::global().notify_next(&self.directory);
+        }
+        result
+    }
 }
 
 type SettingSnapshots = Arc<Mutex<HashMap<String, (Option<String>, Option<String>)>>>;
@@ -2870,5 +3341,116 @@ mod tests {
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         );
+    }
+
+    #[test]
+    fn lease_kind_allows_concurrent_reads_and_exclusive_control() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-split"));
+
+        // Multiple concurrent Read leases succeed simultaneously
+        let r1 = lock
+            .acquire_with_kind(
+                LeaseKind::Read,
+                Some("reader-1"),
+                Some("R1"),
+                Some("observe home"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r1.control_lock.as_ref().unwrap().kind, LeaseKind::Read);
+
+        let r2 = lock
+            .acquire_read_lease(
+                Some("reader-2"),
+                Some("R2"),
+                Some("read ax"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2.active_read_leases.len(), 2);
+
+        // Release one reader keeps the other reader active
+        let rel1 = lock.release_read_lease(Some("reader-1")).unwrap();
+        assert_eq!(rel1.active_read_leases.len(), 1);
+        assert_eq!(rel1.active_read_leases[0].owner, "R2");
+
+        // Exclusive Control lease blocks competing Read and Control leases
+        let ctl = lock
+            .acquire_with_kind(
+                LeaseKind::Control,
+                Some("writer-1"),
+                Some("W1"),
+                Some("tap flow"),
+                Some(60),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ctl.control_lock.as_ref().unwrap().kind, LeaseKind::Control);
+        assert_eq!(
+            lock.acquire_read_lease(Some("reader-3"), Some("R3"), Some("peek"), Some(60), None)
+                .unwrap_err()
+                .code(),
+            "CONTROL_LOCKED"
+        );
+    }
+
+    #[test]
+    fn cooperative_human_auto_yield_and_conflict_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = ControlLock::in_dir(tmp.path().join("ctl-yield"));
+
+        let acq = lock
+            .acquire(Some("ai-1"), Some("AI"), Some("settings flow"), Some(120))
+            .unwrap();
+        let ep1 = acq.control_epoch.unwrap();
+
+        let outcome = lock
+            .record_human_input_event(
+                &HumanAutoYieldPolicy::default(),
+                &HumanInputEvent {
+                    kind: HumanInputEventKind::Touch,
+                    timestamp_epoch_s: None,
+                    foreground_package: Some("com.whatsapp".into()),
+                    expected_package: Some("com.android.settings".into()),
+                    display_id: Some(0),
+                    detail: Some("physical touch on display 0".into()),
+                },
+            )
+            .unwrap();
+        assert!(outcome.yielded);
+        assert_eq!(outcome.code.as_deref(), Some("HUMAN_AUTO_YIELD"));
+        assert_eq!(outcome.previous_owner.as_deref(), Some("AI"));
+        assert_eq!(outcome.previous_epoch, Some(ep1));
+        assert!(outcome.new_epoch.unwrap() > ep1);
+        assert!(!lock.has_active_lease().unwrap());
+        assert!(lock.human_yield_active().unwrap().is_some());
+
+        // Prior AI epoch is cleanly fenced with EPOCH_MISMATCH
+        assert_eq!(
+            lock.validate_epoch(ep1, Some("ai-1")).unwrap_err().code(),
+            "EPOCH_MISMATCH"
+        );
+
+        // Structured conflict diagnostics
+        assert!(
+            diagnose_human_app_conflict("com.android.settings", "com.android.settings").is_none()
+        );
+        let app_conflict =
+            diagnose_human_app_conflict("com.android.settings", "com.whatsapp").unwrap();
+        assert_eq!(app_conflict.code, "HUMAN_APP_CONFLICT");
+        assert_eq!(
+            app_conflict.clone().into_core_error().code(),
+            "HUMAN_APP_CONFLICT"
+        );
+
+        assert!(diagnose_display0_modal_escaped(0, 0, "PermissionDialog").is_none());
+        assert!(diagnose_display0_modal_escaped(2, 2, "PermissionDialog").is_none());
+        let modal =
+            diagnose_display0_modal_escaped(2, 0, "com.android.permissioncontroller").unwrap();
+        assert_eq!(modal.code, "DISPLAY0_MODAL_ESCAPED");
+        assert_eq!(modal.into_core_error().code(), "DISPLAY0_MODAL_ESCAPED");
     }
 }

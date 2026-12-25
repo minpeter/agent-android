@@ -3357,6 +3357,463 @@ pub(crate) fn usb_adb_infos_to_devices(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Work Profile / Private Space `--user <id>` isolation
+// ---------------------------------------------------------------------------
+
+/// Maximum numeric Android user ID accepted by `--user <id>` isolation.
+pub const MAX_ANDROID_USER_ID: u32 = 99_999;
+
+/// Strictly validated numeric Android user ID (`0` = primary, `10+` = Work Profile / Private Space).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct AndroidUserId(pub u32);
+
+impl AndroidUserId {
+    /// Primary device owner user (`u0`).
+    pub const PRIMARY: Self = Self(0);
+
+    /// Construct a validated [`AndroidUserId`], rejecting out-of-range IDs.
+    pub fn new(id: u32) -> ProtocolResult<Self> {
+        if id > MAX_ANDROID_USER_ID {
+            return Err(ProtocolError::coded(
+                "INVALID_USER_ID",
+                format!("Android user ID {id} exceeds max allowed {MAX_ANDROID_USER_ID}."),
+            ));
+        }
+        Ok(Self(id))
+    }
+
+    /// Parse a strictly numeric user ID (`"0"`, `"10"`, `"u11"`). Rejects `"all"` / `"current"`
+    /// so Work Profile / Private Space isolation never degrades silently.
+    pub fn parse(raw: &str) -> ProtocolResult<Self> {
+        let trimmed = raw.trim();
+        let digits = trimmed.strip_prefix('u').unwrap_or(trimmed);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ProtocolError::coded(
+                "INVALID_USER_ID",
+                format!(
+                    "Invalid Android user ID '{raw}'; expected a numeric user ID such as 0 or 10."
+                ),
+            ));
+        }
+        let id = digits.parse::<u32>().map_err(|_| {
+            ProtocolError::coded(
+                "INVALID_USER_ID",
+                format!("Android user ID '{raw}' overflows u32."),
+            )
+        })?;
+        Self::new(id)
+    }
+
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+
+    /// Prefix emitted in `dumpsys window` lines (e.g. `"u0"`, `"u10"`).
+    pub fn window_prefix(self) -> String {
+        format!("u{}", self.0)
+    }
+
+    /// Render CLI `--user <id>` argument pair.
+    pub fn to_cli_args(self) -> [String; 2] {
+        ["--user".to_string(), self.0.to_string()]
+    }
+}
+
+/// Build an ADB command argument vector with optional `--user <id>` isolation flag appended.
+pub fn build_user_scoped_args(base_args: &[&str], user_id: Option<AndroidUserId>) -> Vec<String> {
+    let mut out: Vec<String> = base_args.iter().map(|s| (*s).to_string()).collect();
+    if let Some(uid) = user_id {
+        out.extend(uid.to_cli_args());
+    }
+    out
+}
+
+/// Structured result of [`validate_window_user_isolation`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowUserIsolationReport {
+    pub expected_user: AndroidUserId,
+    pub observed_users: Vec<u32>,
+    pub isolated: bool,
+    pub violating_windows: Vec<String>,
+}
+
+fn extract_dumpsys_window_user_id(line: &str) -> Option<u32> {
+    // Matches tokens like `Window{abc123 u10 com.example/.Main}` or `u0 com.android.settings/...`
+    for tok in line.split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '(' | ')' | ',')) {
+        if let Some(rest) = tok.strip_prefix('u') {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(id) = rest.parse::<u32>() {
+                    if id <= MAX_ANDROID_USER_ID {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Fail-closed validation checking `dumpsys window` focused/active window lines against
+/// `expected_user`'s `u<id>` prefix.
+///
+/// Fails closed with `USER_ISOLATION_VIOLATION` when:
+/// - Any focused window (`mCurrentFocus`, `mFocusedApp`, `mFocusedWindow`) belongs to a different
+///   Android user ID (e.g. primary `u0` leaking into Work Profile `u10` or vice-versa), OR
+/// - No `u<id>` marker can be confirmed in any focused window line (cannot prove isolation).
+pub fn validate_window_user_isolation(
+    dumpsys_window_output: &str,
+    expected_user: AndroidUserId,
+) -> ProtocolResult<WindowUserIsolationReport> {
+    let mut observed_users: Vec<u32> = Vec::new();
+    let mut violating_windows: Vec<String> = Vec::new();
+
+    for raw_line in dumpsys_window_output.lines() {
+        let line = raw_line.trim();
+        let is_focus_line = line.contains("mCurrentFocus=")
+            || line.contains("mFocusedApp=")
+            || line.contains("mFocusedWindow=");
+        if !is_focus_line {
+            continue;
+        }
+        if let Some(uid) = extract_dumpsys_window_user_id(line) {
+            if !observed_users.contains(&uid) {
+                observed_users.push(uid);
+            }
+            if uid != expected_user.id() {
+                violating_windows.push(line.to_string());
+            }
+        }
+    }
+
+    if observed_users.is_empty() {
+        return Err(ProtocolError::with_hint(
+            "USER_ISOLATION_VIOLATION",
+            format!(
+                "Cannot prove Android user isolation for {} (no focused `u<id>` window found in dumpsys output).",
+                expected_user.window_prefix()
+            ),
+            "Unlock the target Work Profile / Private Space and verify focused window user prefix.",
+        ));
+    }
+    if !violating_windows.is_empty() {
+        return Err(ProtocolError::with_hint(
+            "USER_ISOLATION_VIOLATION",
+            format!(
+                "Foreground window user mismatch: expected {}, observed {:?}.",
+                expected_user.window_prefix(),
+                observed_users
+            ),
+            "Switch focus back to an app belonging to the bound Android `--user` profile before acting.",
+        ));
+    }
+
+    Ok(WindowUserIsolationReport {
+        expected_user,
+        observed_users,
+        isolated: true,
+        violating_windows,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Event-driven USB <-> Wi-Fi hotplug supervisor
+// ---------------------------------------------------------------------------
+
+/// Transport class tracked by [`HotplugSupervisor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportKind {
+    Usb,
+    Wifi,
+    Emulator,
+}
+
+impl TransportKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usb => "usb",
+            Self::Wifi => "wifi",
+            Self::Emulator => "emulator",
+        }
+    }
+}
+
+/// Candidate ADB transport endpoint managed by [`HotplugSupervisor`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TransportEndpoint {
+    pub serial: String,
+    pub kind: TransportKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_serial: Option<String>,
+    pub healthy: bool,
+    pub consecutive_failures: u32,
+}
+
+impl TransportEndpoint {
+    pub fn usb(serial: impl Into<String>, physical_serial: Option<String>) -> Self {
+        Self {
+            serial: serial.into(),
+            kind: TransportKind::Usb,
+            physical_serial,
+            healthy: true,
+            consecutive_failures: 0,
+        }
+    }
+
+    pub fn wifi(endpoint: impl Into<String>, physical_serial: Option<String>) -> Self {
+        Self {
+            serial: endpoint.into(),
+            kind: TransportKind::Wifi,
+            physical_serial,
+            healthy: true,
+            consecutive_failures: 0,
+        }
+    }
+}
+
+/// Event delivered to [`HotplugSupervisor::handle_event`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum HotplugEvent {
+    UsbAttached {
+        serial: String,
+        #[serde(default)]
+        physical_serial: Option<String>,
+    },
+    UsbDetached {
+        serial: String,
+    },
+    WifiAvailable {
+        endpoint: String,
+        #[serde(default)]
+        physical_serial: Option<String>,
+    },
+    WifiLost {
+        endpoint: String,
+    },
+    HealthCheckFailed {
+        serial: String,
+        reason: String,
+    },
+    HealthCheckRecovered {
+        serial: String,
+    },
+}
+
+/// Exponential backoff configuration for [`HotplugSupervisor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HotplugBackoffPolicy {
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub multiplier: u32,
+}
+
+impl Default for HotplugBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            initial_backoff_ms: 250,
+            max_backoff_ms: 30_000,
+            multiplier: 2,
+        }
+    }
+}
+
+impl HotplugBackoffPolicy {
+    /// Compute deterministic exponential backoff for `attempt` (`0` => `0ms`, `1` => `initial`, ...).
+    pub fn backoff_ms(self, attempt: u32) -> u64 {
+        if attempt == 0 {
+            return 0;
+        }
+        let mult = u64::from(self.multiplier.max(1));
+        let mut delay = self.initial_backoff_ms.max(1);
+        for _ in 1..attempt.min(31) {
+            delay = delay.saturating_mul(mult).min(self.max_backoff_ms);
+            if delay >= self.max_backoff_ms {
+                break;
+            }
+        }
+        delay.min(self.max_backoff_ms)
+    }
+}
+
+/// Resulting transport selection decision after processing a [`HotplugEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HotplugDecision {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_kind: Option<TransportKind>,
+    pub switched: bool,
+    pub reason: String,
+    pub next_retry_backoff_ms: u64,
+}
+
+/// Event-driven USB <-> Wi-Fi hotplug supervisor with exponential backoff and automatic
+/// USB-preferred failover/switchback.
+#[derive(Debug, Clone)]
+pub struct HotplugSupervisor {
+    backoff: HotplugBackoffPolicy,
+    endpoints: Vec<TransportEndpoint>,
+    active_serial: Option<String>,
+    outage_failures: u32,
+}
+
+impl Default for HotplugSupervisor {
+    fn default() -> Self {
+        Self::new(HotplugBackoffPolicy::default())
+    }
+}
+
+impl HotplugSupervisor {
+    pub fn new(backoff: HotplugBackoffPolicy) -> Self {
+        Self {
+            backoff,
+            endpoints: Vec::new(),
+            active_serial: None,
+            outage_failures: 0,
+        }
+    }
+
+    pub fn endpoints(&self) -> &[TransportEndpoint] {
+        &self.endpoints
+    }
+
+    pub fn active_endpoint(&self) -> Option<&TransportEndpoint> {
+        let serial = self.active_serial.as_deref()?;
+        self.endpoints
+            .iter()
+            .find(|ep| ep.serial == serial && ep.healthy)
+    }
+
+    pub fn active_serial(&self) -> Option<&str> {
+        self.active_endpoint().map(|ep| ep.serial.as_str())
+    }
+
+    pub fn current_backoff_ms(&self) -> u64 {
+        if self.active_endpoint().is_some() {
+            0
+        } else {
+            self.backoff.backoff_ms(self.outage_failures)
+        }
+    }
+
+    fn upsert_endpoint(&mut self, ep: TransportEndpoint) {
+        if let Some(existing) = self.endpoints.iter_mut().find(|e| e.serial == ep.serial) {
+            existing.kind = ep.kind;
+            if ep.physical_serial.is_some() {
+                existing.physical_serial = ep.physical_serial;
+            }
+            existing.healthy = ep.healthy;
+            if ep.healthy {
+                existing.consecutive_failures = 0;
+            }
+        } else {
+            self.endpoints.push(ep);
+        }
+    }
+
+    fn pick_best_healthy(&self) -> Option<&TransportEndpoint> {
+        // Strictly prefer healthy USB over Wi-Fi / Emulator.
+        self.endpoints
+            .iter()
+            .find(|e| e.healthy && e.kind == TransportKind::Usb)
+            .or_else(|| {
+                self.endpoints
+                    .iter()
+                    .find(|e| e.healthy && e.kind == TransportKind::Wifi)
+            })
+            .or_else(|| self.endpoints.iter().find(|e| e.healthy))
+    }
+
+    /// Process a [`HotplugEvent`] and return the updated active transport and backoff decision.
+    pub fn handle_event(&mut self, event: HotplugEvent) -> HotplugDecision {
+        let prev_active = self.active_serial.clone();
+
+        let reason = match event {
+            HotplugEvent::UsbAttached {
+                serial,
+                physical_serial,
+            } => {
+                self.upsert_endpoint(TransportEndpoint::usb(serial.clone(), physical_serial));
+                format!("usb_attached:{serial}")
+            }
+            HotplugEvent::UsbDetached { serial } => {
+                self.endpoints.retain(|e| e.serial != serial);
+                format!("usb_detached:{serial}")
+            }
+            HotplugEvent::WifiAvailable {
+                endpoint,
+                physical_serial,
+            } => {
+                self.upsert_endpoint(TransportEndpoint::wifi(endpoint.clone(), physical_serial));
+                format!("wifi_available:{endpoint}")
+            }
+            HotplugEvent::WifiLost { endpoint } => {
+                self.endpoints.retain(|e| e.serial != endpoint);
+                format!("wifi_lost:{endpoint}")
+            }
+            HotplugEvent::HealthCheckFailed {
+                serial,
+                reason: fail_reason,
+            } => {
+                if let Some(ep) = self.endpoints.iter_mut().find(|e| e.serial == serial) {
+                    ep.healthy = false;
+                    ep.consecutive_failures = ep.consecutive_failures.saturating_add(1);
+                }
+                format!("health_failed:{serial}:{fail_reason}")
+            }
+            HotplugEvent::HealthCheckRecovered { serial } => {
+                if let Some(ep) = self.endpoints.iter_mut().find(|e| e.serial == serial) {
+                    ep.healthy = true;
+                    ep.consecutive_failures = 0;
+                }
+                format!("health_recovered:{serial}")
+            }
+        };
+
+        let chosen = self.pick_best_healthy().map(|e| (e.serial.clone(), e.kind));
+        match chosen {
+            Some((next_serial, next_kind)) => {
+                self.outage_failures = 0;
+                let switched = prev_active.as_deref() != Some(next_serial.as_str());
+                self.active_serial = Some(next_serial.clone());
+                HotplugDecision {
+                    active_serial: Some(next_serial),
+                    active_kind: Some(next_kind),
+                    switched,
+                    reason,
+                    next_retry_backoff_ms: 0,
+                }
+            }
+            None => {
+                self.active_serial = None;
+                self.outage_failures = self.outage_failures.saturating_add(1);
+                let backoff_ms = self.backoff.backoff_ms(self.outage_failures);
+                HotplugDecision {
+                    active_serial: None,
+                    active_kind: None,
+                    switched: prev_active.is_some(),
+                    reason,
+                    next_retry_backoff_ms: backoff_ms,
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4637,5 +5094,130 @@ mod tests {
         assert!(conn.is_closed(), "pooled direct conn must be closed");
         assert!(client.direct_conns.lock().await.is_empty());
         srv.abort();
+    }
+
+    #[test]
+    fn android_user_id_and_window_isolation_fail_closed() {
+        assert_eq!(AndroidUserId::parse("0").unwrap(), AndroidUserId(0));
+        assert_eq!(AndroidUserId::parse("10").unwrap(), AndroidUserId(10));
+        assert_eq!(AndroidUserId::parse("u11").unwrap(), AndroidUserId(11));
+        assert_eq!(
+            AndroidUserId::parse("all").unwrap_err().code(),
+            "INVALID_USER_ID"
+        );
+        assert_eq!(
+            AndroidUserId::parse("current").unwrap_err().code(),
+            "INVALID_USER_ID"
+        );
+        assert_eq!(
+            AndroidUserId::new(MAX_ANDROID_USER_ID + 1)
+                .unwrap_err()
+                .code(),
+            "INVALID_USER_ID"
+        );
+
+        let args = build_user_scoped_args(
+            &["am", "start", "-n", "com.corp/.Main"],
+            Some(AndroidUserId(10)),
+        );
+        assert_eq!(
+            args,
+            vec!["am", "start", "-n", "com.corp/.Main", "--user", "10"]
+        );
+
+        // Matching Work Profile u10 passes
+        let work_dumpsys = "\
+          mCurrentFocus=Window{1a2b3c4 u10 com.corp.mail/com.corp.mail.InboxActivity}\n\
+          mFocusedApp=ActivityRecord{5d6e7f8 u10 com.corp.mail/.InboxActivity t42}\n";
+        let ok = validate_window_user_isolation(work_dumpsys, AndroidUserId(10)).unwrap();
+        assert!(ok.isolated);
+        assert_eq!(ok.observed_users, vec![10]);
+
+        // Cross-user leak (u0 foreground while bound to u10) fails closed
+        let personal_dumpsys = "\
+          mCurrentFocus=Window{9a8b7c6 u0 com.android.settings/.Settings}\n";
+        let err = validate_window_user_isolation(personal_dumpsys, AndroidUserId(10)).unwrap_err();
+        assert_eq!(err.code(), "USER_ISOLATION_VIOLATION");
+
+        // Missing u<id> focus info fails closed
+        let empty_dumpsys = "mCurrentFocus=null\n";
+        assert_eq!(
+            validate_window_user_isolation(empty_dumpsys, AndroidUserId(10))
+                .unwrap_err()
+                .code(),
+            "USER_ISOLATION_VIOLATION"
+        );
+    }
+
+    #[test]
+    fn hotplug_supervisor_prefers_usb_fails_over_to_wifi_and_backs_off() {
+        let mut sup = HotplugSupervisor::new(HotplugBackoffPolicy {
+            initial_backoff_ms: 200,
+            max_backoff_ms: 1_000,
+            multiplier: 2,
+        });
+
+        // 1. Wi-Fi comes online first -> active on Wi-Fi
+        let d1 = sup.handle_event(HotplugEvent::WifiAvailable {
+            endpoint: "192.168.1.50:5555".into(),
+            physical_serial: Some("PIXEL9".into()),
+        });
+        assert_eq!(d1.active_serial.as_deref(), Some("192.168.1.50:5555"));
+        assert_eq!(d1.active_kind, Some(TransportKind::Wifi));
+        assert!(d1.switched);
+        assert_eq!(d1.next_retry_backoff_ms, 0);
+
+        // 2. USB attaches -> automatic switchback to USB (preferred)
+        let d2 = sup.handle_event(HotplugEvent::UsbAttached {
+            serial: "PIXEL9".into(),
+            physical_serial: Some("PIXEL9".into()),
+        });
+        assert_eq!(d2.active_serial.as_deref(), Some("PIXEL9"));
+        assert_eq!(d2.active_kind, Some(TransportKind::Usb));
+        assert!(d2.switched);
+
+        // 3. USB health check fails -> instant failover back to healthy Wi-Fi
+        let d3 = sup.handle_event(HotplugEvent::HealthCheckFailed {
+            serial: "PIXEL9".into(),
+            reason: "bulk timeout".into(),
+        });
+        assert_eq!(d3.active_serial.as_deref(), Some("192.168.1.50:5555"));
+        assert_eq!(d3.active_kind, Some(TransportKind::Wifi));
+        assert!(d3.switched);
+        assert_eq!(d3.next_retry_backoff_ms, 0);
+
+        // 4. Wi-Fi lost too -> exponential backoff: 200ms -> 400ms -> 800ms -> 1000ms (capped)
+        let d4 = sup.handle_event(HotplugEvent::WifiLost {
+            endpoint: "192.168.1.50:5555".into(),
+        });
+        assert_eq!(d4.active_serial, None);
+        assert_eq!(d4.next_retry_backoff_ms, 200);
+
+        let d5 = sup.handle_event(HotplugEvent::HealthCheckFailed {
+            serial: "PIXEL9".into(),
+            reason: "still down".into(),
+        });
+        assert_eq!(d5.next_retry_backoff_ms, 400);
+
+        let d6 = sup.handle_event(HotplugEvent::HealthCheckFailed {
+            serial: "PIXEL9".into(),
+            reason: "still down".into(),
+        });
+        assert_eq!(d6.next_retry_backoff_ms, 800);
+
+        let d7 = sup.handle_event(HotplugEvent::HealthCheckFailed {
+            serial: "PIXEL9".into(),
+            reason: "still down".into(),
+        });
+        assert_eq!(d7.next_retry_backoff_ms, 1_000);
+
+        // 5. USB recovers -> backoff resets to 0
+        let d8 = sup.handle_event(HotplugEvent::HealthCheckRecovered {
+            serial: "PIXEL9".into(),
+        });
+        assert_eq!(d8.active_serial.as_deref(), Some("PIXEL9"));
+        assert_eq!(d8.active_kind, Some(TransportKind::Usb));
+        assert_eq!(d8.next_retry_backoff_ms, 0);
+        assert_eq!(sup.current_backoff_ms(), 0);
     }
 }

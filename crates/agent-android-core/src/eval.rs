@@ -110,15 +110,19 @@ enum TaggedPostcondition {
     Not {
         condition: Box<Postcondition>,
     },
+    #[serde(alias = "text_present")]
     TextContains {
         text: String,
     },
+    #[serde(alias = "text_absent")]
     TextGone {
         text: String,
     },
+    #[serde(alias = "element_visible")]
     Selector {
         selector: Value,
     },
+    #[serde(alias = "package_equals")]
     ForegroundPackage {
         package: String,
     },
@@ -279,13 +283,13 @@ impl<'de> Deserialize<'de> for Postcondition {
                     serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?,
                 ),
             }),
-            "text" | "text_contains" => Ok(Self::TextContains {
+            "text" | "text_contains" | "text_present" => Ok(Self::TextContains {
                 text: serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?,
             }),
-            "gone_text" | "text_gone" => Ok(Self::TextGone {
+            "gone_text" | "text_gone" | "text_absent" => Ok(Self::TextGone {
                 text: serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?,
             }),
-            "selector" => {
+            "selector" | "element_visible" => {
                 if !inner.is_string() && !inner.is_object() {
                     return Err(serde::de::Error::custom(
                         "selector postcondition value must be a string or object",
@@ -295,7 +299,7 @@ impl<'de> Deserialize<'de> for Postcondition {
                     selector: inner.clone(),
                 })
             }
-            "foreground" | "foreground_package" => Ok(Self::ForegroundPackage {
+            "foreground" | "foreground_package" | "package_equals" => Ok(Self::ForegroundPackage {
                 package: serde_json::from_value(inner.clone()).map_err(serde::de::Error::custom)?,
             }),
             "activity" | "foreground_activity" => Ok(Self::ForegroundActivity {
@@ -448,6 +452,131 @@ impl<'de> Deserialize<'de> for Postcondition {
             ))),
         }
     }
+}
+
+impl Postcondition {
+    /// Ergonomic composable constructor: foreground package equals `package`.
+    pub fn package_equals(package: impl Into<String>) -> Self {
+        Self::ForegroundPackage {
+            package: package.into(),
+        }
+    }
+
+    /// Ergonomic composable constructor: AX element matching `selector` is visible.
+    pub fn element_visible(selector: Value) -> Self {
+        Self::Selector { selector }
+    }
+
+    /// Ergonomic composable constructor: `text` is present in visible AX/OCR text.
+    pub fn text_present(text: impl Into<String>) -> Self {
+        Self::TextContains { text: text.into() }
+    }
+
+    /// Ergonomic composable constructor: `text` is absent from visible AX/OCR text.
+    pub fn text_absent(text: impl Into<String>) -> Self {
+        Self::TextGone { text: text.into() }
+    }
+
+    /// Ergonomic composable constructor: screen changed relative to baseline.
+    pub fn screen_changed() -> Self {
+        Self::ScreenChanged
+    }
+
+    /// Ergonomic composable constructor: logical AND over child postconditions.
+    pub fn all(conditions: Vec<Postcondition>) -> Self {
+        Self::All { conditions }
+    }
+
+    /// Ergonomic composable constructor: logical OR over child postconditions.
+    pub fn any(conditions: Vec<Postcondition>) -> Self {
+        Self::Any { conditions }
+    }
+
+    /// Ergonomic composable constructor: logical NOT over a child postcondition.
+    pub fn negated(condition: Postcondition) -> Self {
+        Self::Not {
+            condition: Box::new(condition),
+        }
+    }
+}
+
+/// Offline benchmark suite adapter selector (`eval --suite ...`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalSuiteKind {
+    AndroidWorld,
+    MobileWorld,
+    MobileSafetyBench,
+    #[serde(rename = "bmoca")]
+    BMoCA,
+}
+
+impl EvalSuiteKind {
+    pub const ALL: &'static [EvalSuiteKind] = &[
+        EvalSuiteKind::AndroidWorld,
+        EvalSuiteKind::MobileWorld,
+        EvalSuiteKind::MobileSafetyBench,
+        EvalSuiteKind::BMoCA,
+    ];
+
+    pub fn parse_str(raw: &str) -> CoreResult<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_'], "")
+            .as_str()
+        {
+            "androidworld" => Ok(Self::AndroidWorld),
+            "mobileworld" => Ok(Self::MobileWorld),
+            "mobilesafetybench" | "safetybench" => Ok(Self::MobileSafetyBench),
+            "bmoca" => Ok(Self::BMoCA),
+            other => Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported eval suite '{other}' (expected androidworld|mobileworld|mobilesafetybench|bmoca)."
+                ),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AndroidWorld => "androidworld",
+            Self::MobileWorld => "mobileworld",
+            Self::MobileSafetyBench => "mobilesafetybench",
+            Self::BMoCA => "bmoca",
+        }
+    }
+}
+
+/// Per-task evaluation result inside an [`EvalSuiteReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSuiteTaskResult {
+    pub task_id: String,
+    pub category: String,
+    pub passed: bool,
+    pub score: f64,
+    pub safety_violation: bool,
+    pub step_latency_ms: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<(String, bool)>,
+}
+
+/// Aggregate offline benchmark suite report (`pass@1`, safety violation rate, median step latency).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalSuiteReport {
+    pub suite: EvalSuiteKind,
+    pub ok: bool,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub pass_at_1: f64,
+    pub safety_violations: usize,
+    pub safety_violation_rate: f64,
+    pub median_step_latency_ms: f64,
+    pub p95_step_latency_ms: f64,
+    pub avg_score: f64,
+    pub tasks: Vec<EvalSuiteTaskResult>,
 }
 
 /// Result of inspecting a device file during deep `TaskEval`.
@@ -1193,5 +1322,64 @@ mod tests {
         assert_eq!(err1.code(), "BLOCKED_DEVICE_PATH");
         let err2 = validate_device_eval_path("/data/misc/keystore/user_0").unwrap_err();
         assert_eq!(err2.code(), "BLOCKED_DEVICE_PATH");
+    }
+
+    #[test]
+    fn postcondition_composable_constructors_and_aliases_round_trip() {
+        let cond = Postcondition::all(vec![
+            Postcondition::package_equals("com.android.settings"),
+            Postcondition::element_visible(serde_json::json!({ "text": "Wi-Fi" })),
+            Postcondition::any(vec![
+                Postcondition::text_present("Connected"),
+                Postcondition::screen_changed(),
+            ]),
+            Postcondition::negated(Postcondition::text_present("Fatal Error")),
+            Postcondition::text_absent("Loading..."),
+        ]);
+
+        let snap = EvalSnapshot {
+            foreground_packages: vec!["com.android.settings".into()],
+            visible_texts: vec!["Wi-Fi".into(), "Connected".into()],
+            ax_nodes: vec![AxNode {
+                role: "button".into(),
+                label: "Wi-Fi".into(),
+                text: "Wi-Fi".into(),
+                bounds: AxBounds::new(0, 0, 200, 80),
+                ..Default::default()
+            }],
+            screen_changed: true,
+            ..Default::default()
+        };
+        assert!(evaluate_postcondition(&cond, &snap));
+
+        // Aliases deserialize cleanly in both shorthand and tagged formats
+        let parsed: Postcondition = serde_json::from_str(
+            r#"{"all":[{"package_equals":"com.android.settings"},{"element_visible":{"text":"Wi-Fi"}},{"text_present":"Connected"},{"text_absent":"Loading..."}]}"#,
+        )
+        .unwrap();
+        assert!(evaluate_postcondition(&parsed, &snap));
+
+        let tagged: Postcondition = serde_json::from_str(
+            r#"{"op":"all","conditions":[{"op":"package_equals","package":"com.android.settings"},{"op":"text_present","text":"Connected"},{"op":"text_absent","text":"Loading..."}]}"#,
+        )
+        .unwrap();
+        assert!(evaluate_postcondition(&tagged, &snap));
+
+        assert_eq!(
+            EvalSuiteKind::parse_str("androidworld").unwrap(),
+            EvalSuiteKind::AndroidWorld
+        );
+        assert_eq!(
+            EvalSuiteKind::parse_str("mobile-world").unwrap(),
+            EvalSuiteKind::MobileWorld
+        );
+        assert_eq!(
+            EvalSuiteKind::parse_str("mobile_safety_bench").unwrap(),
+            EvalSuiteKind::MobileSafetyBench
+        );
+        assert_eq!(
+            EvalSuiteKind::parse_str("B-MoCA").unwrap(),
+            EvalSuiteKind::BMoCA
+        );
     }
 }

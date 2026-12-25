@@ -5,10 +5,16 @@
 
 use std::time::Instant;
 
+use agent_android_protocol::{AxBounds, AxNode};
+use agent_android_vision::UiElement;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{CoreError, CoreResult, Outcome};
+use crate::eval::{
+    EvalSnapshot, Postcondition, TaskAssertion, TaskEvalReport, evaluate_postcondition,
+    evaluate_task,
+};
 use crate::ipc::RpcDispatcher;
 use crate::policy::ControlPolicy;
 use crate::service::{AndroidClient, ObserveOptions};
@@ -37,6 +43,88 @@ pub struct QaSummary {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+}
+
+/// Build a read-only [`EvalSnapshot`] from live/mock `observe()` output and evaluate composable
+/// [`Postcondition`] assertions without mutating device state.
+pub async fn run_qa_postconditions(
+    client: &AndroidClient,
+    serial: Option<&str>,
+    task_id: &str,
+    assertions: &[TaskAssertion],
+) -> CoreResult<TaskEvalReport> {
+    let eff_ser = serial.or(client.configured_serial());
+    let obs_opts = ObserveOptions {
+        serial: eff_ser.map(ToString::to_string),
+        include_image: false,
+        ..Default::default()
+    };
+    let (obs, _) = client.observe(&obs_opts).await?;
+    let snap = snapshot_from_observe_payload(&obs);
+    Ok(evaluate_task(task_id, assertions, &snap))
+}
+
+fn snapshot_from_observe_payload(obs: &Value) -> EvalSnapshot {
+    let elements: Vec<UiElement> = obs
+        .get("elements")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let mut visible_texts = Vec::new();
+    let mut foreground_packages = Vec::new();
+    let mut ax_nodes = Vec::with_capacity(elements.len());
+
+    if let Some(fg) = obs.get("foreground_package").and_then(Value::as_str)
+        && !fg.trim().is_empty()
+    {
+        foreground_packages.push(fg.trim().to_string());
+    }
+    if let Some(fg_arr) = obs.get("foreground_packages").and_then(Value::as_array) {
+        for v in fg_arr {
+            if let Some(p) = v.as_str().filter(|s| !s.trim().is_empty())
+                && !foreground_packages.iter().any(|x| x == p)
+            {
+                foreground_packages.push(p.to_string());
+            }
+        }
+    }
+
+    for el in &elements {
+        if !el.label.trim().is_empty() {
+            visible_texts.push(el.label.clone());
+        }
+        if let Some(ref pkg) = el.package
+            && !pkg.trim().is_empty()
+            && !foreground_packages.iter().any(|x| x == pkg)
+        {
+            foreground_packages.push(pkg.clone());
+        }
+        ax_nodes.push(AxNode {
+            element_ref: Some(el.element_ref.clone()),
+            package: el.package.clone().unwrap_or_default(),
+            role: el.role.clone(),
+            text: el.label.clone(),
+            label: el.label.clone(),
+            resource_id: el.resource_id.clone().unwrap_or_default(),
+            bounds: AxBounds::new(el.bounds.x, el.bounds.y, el.bounds.width, el.bounds.height),
+            clickable: el.clickable,
+            enabled: el.enabled,
+            focused: el.focused,
+            selected: el.selected,
+            checked: el.checked,
+            ..Default::default()
+        });
+    }
+
+    EvalSnapshot {
+        visible_texts,
+        ax_nodes,
+        foreground_packages,
+        screen_changed: obs
+            .get("screen_changed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..Default::default()
+    }
 }
 
 /// Execute the strictly zero-mutation QA matrix against `client`.
@@ -142,6 +230,7 @@ pub async fn run_qa_read_only(client: &AndroidClient, serial: Option<&str>) -> C
     }
 
     // 4. observe --privacy-redact + ax_tree_quality
+    let mut last_observe_payload: Option<Value> = None;
     {
         let t0 = Instant::now();
         let opts = ObserveOptions {
@@ -173,6 +262,7 @@ pub async fn run_qa_read_only(client: &AndroidClient, serial: Option<&str>) -> C
                     error: (!ok)
                         .then(|| "observe privacy_redacted or ax_tree_quality missing".into()),
                 });
+                last_observe_payload = Some(obs);
             }
             Err(e) => checks.push(QaCheckResult {
                 name: "observe_privacy_redact_and_ax_quality".into(),
@@ -360,6 +450,44 @@ pub async fn run_qa_read_only(client: &AndroidClient, serial: Option<&str>) -> C
         });
     }
 
+    // 9. Composable Postcondition engine self-check over the read-only observation snapshot
+    {
+        let t0 = Instant::now();
+        let snap = last_observe_payload
+            .as_ref()
+            .map(snapshot_from_observe_payload)
+            .unwrap_or_default();
+        let mut clauses = vec![Postcondition::negated(Postcondition::text_present(
+            "__AGENT_ANDROID_IMPOSSIBLE_SENTINEL__",
+        ))];
+        if let Some(pkg) = snap.foreground_packages.first() {
+            clauses.push(Postcondition::package_equals(pkg.clone()));
+        }
+        if let Some(txt) = snap.visible_texts.first() {
+            clauses.push(Postcondition::any(vec![
+                Postcondition::text_present(txt.clone()),
+                Postcondition::screen_changed(),
+            ]));
+        }
+        let composite = Postcondition::all(clauses);
+        let ok = evaluate_postcondition(&composite, &snap);
+        checks.push(QaCheckResult {
+            name: "composable_postcondition_engine".into(),
+            status: if ok {
+                QaCheckStatus::Passed
+            } else {
+                QaCheckStatus::Failed
+            },
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            details: Some(json!({
+                "foreground_packages": snap.foreground_packages,
+                "visible_text_count": snap.visible_texts.len(),
+                "ax_node_count": snap.ax_nodes.len(),
+            })),
+            error: (!ok).then(|| "Composable Postcondition self-check failed.".into()),
+        });
+    }
+
     let passed = checks
         .iter()
         .filter(|c| c.status == QaCheckStatus::Passed)
@@ -394,6 +522,25 @@ mod tests {
         assert_eq!(report["ok"], true);
         assert_eq!(report["read_only"], true);
         assert_eq!(report["summary"]["failed"], 0);
-        assert!(report["summary"]["passed"].as_u64().unwrap() >= 7);
+        assert!(report["summary"]["passed"].as_u64().unwrap() >= 8);
+
+        // Verify composable Postcondition read-only QA helper directly against mock
+        let eval_rep = run_qa_postconditions(
+            &client,
+            None,
+            "qa_mock_settings",
+            &[TaskAssertion {
+                name: "settings_wifi_visible".into(),
+                condition: Postcondition::all(vec![
+                    Postcondition::package_equals("com.android.settings"),
+                    Postcondition::text_present("Wi-Fi"),
+                    Postcondition::text_absent("Crash Dialog"),
+                ]),
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(eval_rep.all_passed);
+        assert_eq!(eval_rep.score, 1.0);
     }
 }

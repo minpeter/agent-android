@@ -20,9 +20,11 @@ use agent_android_vision::UiElement;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::error::{CoreError, CoreResult};
+use crate::error::{CoreError, CoreResult, Outcome};
+use crate::runtime_paths::write_private_bytes;
 use crate::selector::{SelectorQuery, fuzzy_text_similarity};
 use crate::service::{AndroidAction, AndroidClient, ObserveOptions};
+use crate::trajectory::{TrajectoryManifest, TrajectoryStep};
 
 /// Maximum permitted `repeat.times` loop bound in Maestro flows (`INVALID_PARAMS` above this).
 pub const MAX_FLOW_REPEAT_TIMES: u32 = 1_000;
@@ -2079,6 +2081,9 @@ pub struct FlowStepOutcome {
     /// `runFlow` skipped because its `when` condition was false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub skipped: bool,
+    /// Self-healing resolution tier when `--heal` ran on this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heal_tier: Option<HealTier>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -2099,11 +2104,300 @@ pub struct FlowRunReport {
     pub skipped_steps: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub superseded_steps: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub healed_steps: usize,
     pub duration_ms: u64,
     pub steps: Vec<FlowStepOutcome>,
+    /// Structured diagnostics emitted whenever `--heal` fell back past Tier 1 or failed to heal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub divergences: Vec<StepDivergence>,
+    /// Path to persisted `.cache.yaml` sidecar when `--heal` updated locators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator_cache_path: Option<String>,
     /// Final shared `output` object produced by `evalScript` / `${output.x = ...}`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub output: Map<String, Value>,
+}
+
+/// Resolution tier used during 3-tier local self-healing (`flow run --heal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealTier {
+    Tier1Exact,
+    Tier2SemanticCache,
+    Tier3FuzzyAx,
+}
+
+/// Structured divergence diagnostic emitted whenever `flow run --heal` encounters a Tier 1 miss.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepDivergence {
+    pub step_index: usize,
+    pub step_name: String,
+    pub original_target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_tier: Option<HealTier>,
+    pub healed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_element_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_resource_id: Option<String>,
+    pub confidence: f64,
+    pub reason: String,
+}
+
+/// Normalized bounding box relative to screen dimensions (`[0.0, 1.0]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RelativeBbox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl RelativeBbox {
+    pub fn from_element(el: &UiElement, screen_dims: (u32, u32)) -> Option<Self> {
+        let (w, h) = screen_dims;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let wf = f64::from(w);
+        let hf = f64::from(h);
+        Some(Self {
+            x: (f64::from(el.bounds.x) / wf).clamp(0.0, 1.0),
+            y: (f64::from(el.bounds.y) / hf).clamp(0.0, 1.0),
+            width: (f64::from(el.bounds.width) / wf).clamp(0.0, 1.0),
+            height: (f64::from(el.bounds.height) / hf).clamp(0.0, 1.0),
+        })
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.width * 0.5, self.y + self.height * 0.5)
+    }
+
+    pub fn center_distance(&self, other: &Self) -> f64 {
+        let (ax, ay) = self.center();
+        let (bx, by) = other.center();
+        ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt()
+    }
+
+    pub fn iou(&self, other: &Self) -> f64 {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = (self.x + self.width).min(other.x + other.width);
+        let y2 = (self.y + self.height).min(other.y + other.height);
+        let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+        let area_a = (self.width * self.height).max(0.0);
+        let area_b = (other.width * other.height).max(0.0);
+        let union = area_a + area_b - inter;
+        if union <= 1e-9 { 0.0 } else { inter / union }
+    }
+}
+
+/// Verified semantic locator cached per flow step in a `.cache.yaml` sidecar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticLocator {
+    pub step_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relative_bbox: Option<RelativeBbox>,
+    #[serde(default)]
+    pub verified_at_ms: u64,
+    #[serde(default)]
+    pub hit_count: u64,
+}
+
+impl SemanticLocator {
+    pub fn from_ui_element(
+        step_key: impl Into<String>,
+        el: &UiElement,
+        screen_dims: (u32, u32),
+    ) -> Self {
+        let label = el.label.trim();
+        let text_opt = (!label.is_empty()).then(|| label.to_string());
+        Self {
+            step_key: step_key.into(),
+            resource_id: el.resource_id.clone().filter(|s| !s.trim().is_empty()),
+            content_desc: text_opt.clone(),
+            text: text_opt,
+            role: (!el.role.trim().is_empty()).then(|| el.role.clone()),
+            package: el.package.clone().filter(|s| !s.trim().is_empty()),
+            relative_bbox: RelativeBbox::from_element(el, screen_dims),
+            verified_at_ms: now_epoch_ms(),
+            hit_count: 1,
+        }
+    }
+}
+
+/// `.cache.yaml` sidecar storing verified semantic locators per flow step for Tier 2 self-healing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SemanticLocatorCache {
+    #[serde(default = "default_locator_cache_version")]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_name: Option<String>,
+    #[serde(default)]
+    pub entries: BTreeMap<String, SemanticLocator>,
+}
+
+const fn default_locator_cache_version() -> u32 {
+    1
+}
+
+impl Default for SemanticLocatorCache {
+    fn default() -> Self {
+        Self {
+            version: default_locator_cache_version(),
+            flow_name: None,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl SemanticLocatorCache {
+    /// Compute default sidecar path (`foo.yaml` -> `foo.cache.yaml`).
+    pub fn default_sidecar_path(flow_path: &Path) -> PathBuf {
+        let stem = flow_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("flow");
+        flow_path.with_file_name(format!("{stem}.cache.yaml"))
+    }
+
+    pub fn get(&self, step_key: &str) -> Option<&SemanticLocator> {
+        self.entries.get(step_key)
+    }
+
+    pub fn upsert(&mut self, mut locator: SemanticLocator) {
+        if locator.verified_at_ms == 0 {
+            locator.verified_at_ms = now_epoch_ms();
+        }
+        if let Some(existing) = self.entries.get(&locator.step_key) {
+            locator.hit_count = existing.hit_count.saturating_add(locator.hit_count.max(1));
+        } else if locator.hit_count == 0 {
+            locator.hit_count = 1;
+        }
+        self.entries.insert(locator.step_key.clone(), locator);
+    }
+
+    pub fn invalidate(&mut self, step_key: &str) -> bool {
+        self.entries.remove(step_key).is_some()
+    }
+
+    pub fn invalidate_package(&mut self, package: &str) -> usize {
+        let needle = package.trim().to_ascii_lowercase();
+        let before = self.entries.len();
+        self.entries.retain(|_, v| {
+            v.package
+                .as_deref()
+                .is_none_or(|p| !p.eq_ignore_ascii_case(&needle))
+        });
+        before.saturating_sub(self.entries.len())
+    }
+
+    /// Serialize this cache into a human-readable deterministic `.cache.yaml` document.
+    pub fn to_yaml_string(&self) -> String {
+        let mut out = String::from("# agent-android SemanticLocatorCache (.cache.yaml)\n");
+        let _ = writeln!(out, "version: {}", self.version);
+        if let Some(ref name) = self.flow_name {
+            let _ = writeln!(out, "flow_name: {}", yaml_quote(name));
+        }
+        if self.entries.is_empty() {
+            out.push_str("entries: {}\n");
+            return out;
+        }
+        out.push_str("entries:\n");
+        for (k, loc) in &self.entries {
+            let _ = writeln!(out, "  {}:", yaml_quote(k));
+            let _ = writeln!(out, "    step_key: {}", yaml_quote(&loc.step_key));
+            if let Some(ref rid) = loc.resource_id {
+                let _ = writeln!(out, "    resource_id: {}", yaml_quote(rid));
+            }
+            if let Some(ref cd) = loc.content_desc {
+                let _ = writeln!(out, "    content_desc: {}", yaml_quote(cd));
+            }
+            if let Some(ref txt) = loc.text {
+                let _ = writeln!(out, "    text: {}", yaml_quote(txt));
+            }
+            if let Some(ref role) = loc.role {
+                let _ = writeln!(out, "    role: {}", yaml_quote(role));
+            }
+            if let Some(ref pkg) = loc.package {
+                let _ = writeln!(out, "    package: {}", yaml_quote(pkg));
+            }
+            if let Some(ref bb) = loc.relative_bbox {
+                out.push_str("    relative_bbox:\n");
+                let _ = writeln!(out, "      x: {:.6}", bb.x);
+                let _ = writeln!(out, "      y: {:.6}", bb.y);
+                let _ = writeln!(out, "      width: {:.6}", bb.width);
+                let _ = writeln!(out, "      height: {:.6}", bb.height);
+            }
+            let _ = writeln!(out, "    verified_at_ms: {}", loc.verified_at_ms);
+            let _ = writeln!(out, "    hit_count: {}", loc.hit_count);
+        }
+        out
+    }
+
+    /// Parse a `.cache.yaml` (or JSON) document using the built-in zero-dep YAML subset parser.
+    pub fn from_yaml_str(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        if trimmed.starts_with('{') {
+            return serde_json::from_str(trimmed).map_err(|e| {
+                CoreError::coded(
+                    "LOCATOR_CACHE_PARSE_ERROR",
+                    format!("Invalid JSON cache: {e}"),
+                )
+            });
+        }
+        let lines = preprocess_yaml_lines(raw);
+        if lines.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut pos = 0usize;
+        let val = parse_yaml_block(&lines, &mut pos, 0)?;
+        serde_json::from_value(val).map_err(|e| {
+            CoreError::coded(
+                "LOCATOR_CACHE_PARSE_ERROR",
+                format!("Invalid .cache.yaml schema: {e}"),
+            )
+        })
+    }
+
+    pub fn load_yaml(path: &Path) -> CoreResult<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_yaml_str(&raw)
+    }
+
+    pub fn load_or_empty(path: &Path) -> CoreResult<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        Self::load_yaml(path)
+    }
+
+    /// Persist this cache atomically with `0600` permissions.
+    pub fn save_yaml(&self, path: &Path) -> CoreResult<()> {
+        let yaml = self.to_yaml_string();
+        write_private_bytes(path, yaml.as_bytes())
+    }
+}
+
+fn yaml_quote(raw: &str) -> String {
+    serde_json::to_string(raw).unwrap_or_else(|_| format!("\"{}\"", raw.replace('"', "\\\"")))
 }
 
 /// Engine limits for flow execution (QuickJS budgets, global step budget, loop caps).
@@ -2122,6 +2416,15 @@ pub struct FlowEngineConfig {
     /// Seed for the shared `output` object.
     #[serde(default)]
     pub initial_output: Map<String, Value>,
+    /// Enable 3-tier local self-healing (`Tier1Exact` -> `Tier2SemanticCache` -> `Tier3FuzzyAx`).
+    #[serde(default)]
+    pub heal: bool,
+    /// Optional `.cache.yaml` sidecar path loaded before execution and persisted on update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator_cache_path: Option<PathBuf>,
+    /// Optional in-memory seed for the semantic locator cache (overrides disk load when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_locator_cache: Option<SemanticLocatorCache>,
 }
 
 const fn default_script_timeout_ms() -> u64 {
@@ -2149,6 +2452,9 @@ impl Default for FlowEngineConfig {
             max_while_iterations: MAX_FLOW_WHILE_ITERATIONS,
             retry_backoff_ms: 100,
             initial_output: Map::new(),
+            heal: false,
+            locator_cache_path: None,
+            initial_locator_cache: None,
         }
     }
 }
@@ -2167,6 +2473,9 @@ impl FlowEngineConfig {
                 .clamp(1, MAX_FLOW_WHILE_ITERATIONS),
             retry_backoff_ms: self.retry_backoff_ms.min(2_000),
             initial_output: self.initial_output.clone(),
+            heal: self.heal,
+            locator_cache_path: self.locator_cache_path.clone(),
+            initial_locator_cache: self.initial_locator_cache.clone(),
         }
     }
 }
@@ -2828,12 +3137,264 @@ struct FlowEngine<'a> {
     steps: Vec<FlowStepOutcome>,
     output: Map<String, Value>,
     leaf_count: usize,
+    locator_cache: SemanticLocatorCache,
+    divergences: Vec<StepDivergence>,
+    last_heal_tier: Option<HealTier>,
+}
+
+/// Errors eligible for local 3-tier self-healing (`--heal`).
+///
+/// Strictly refuses `Outcome::Unknown`, policy refusals, halts, taint, and transport errors.
+pub fn is_healable_error(e: &CoreError) -> bool {
+    if e.outcome() == Outcome::Unknown || e.exit_code() == crate::error::EXIT_POLICY {
+        return false;
+    }
+    matches!(
+        e.code(),
+        "ELEMENT_NOT_FOUND"
+            | "SELECTOR_NOT_FOUND"
+            | "TARGET_NOT_FOUND"
+            | "ASSERT_VISIBLE_FAILED"
+            | "WAIT_TIMEOUT"
+    )
+}
+
+fn step_locator_key(step_index: usize, command: &str, target: &FlowTarget) -> String {
+    format!("{step_index}:{command}:{}", target.describe())
+}
+
+fn resource_id_tail(rid: &str) -> &str {
+    rid.rsplit('/').next().unwrap_or(rid).trim()
+}
+
+fn token_overlap_similarity(a: &str, b: &str) -> f64 {
+    let tok = |s: &str| -> Vec<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 2)
+            .map(ToString::to_string)
+            .collect()
+    };
+    let ta = tok(a);
+    let tb = tok(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let matches = ta.iter().filter(|t| tb.contains(t)).count();
+    if matches == 0 {
+        return 0.0;
+    }
+    let min_len = ta.len().min(tb.len()) as f64;
+    let max_len = ta.len().max(tb.len()) as f64;
+    // Blend containment (helps "Wi-Fi Settings" -> "Wi-Fi") with Jaccard-like precision.
+    let containment = matches as f64 / min_len;
+    let precision = matches as f64 / max_len;
+    0.55 * containment + 0.45 * precision
+}
+
+/// Pure deterministic Tier 2 (`SemanticLocatorCache`) -> Tier 3 (fuzzy AX text/role/bbox)
+/// resolver used by `flow run --heal`.
+pub fn resolve_healed_element(
+    elements: &[UiElement],
+    screen_dims: (u32, u32),
+    target: &FlowTarget,
+    cached: Option<&SemanticLocator>,
+    prefer_clickable: bool,
+) -> Option<(UiElement, HealTier, f64, String)> {
+    if elements.is_empty() {
+        return None;
+    }
+
+    // Tier 2: SemanticLocatorCache lookup (resource_id, content_desc/text, role, relative_bbox)
+    if let Some(loc) = cached {
+        let mut best_t2: Option<(&UiElement, f64, String)> = None;
+        for el in elements {
+            let mut score = 0.0_f64;
+            let mut why = String::new();
+
+            if let (Some(c_rid), Some(e_rid)) =
+                (loc.resource_id.as_deref(), el.resource_id.as_deref())
+                && !c_rid.trim().is_empty()
+            {
+                if e_rid.eq_ignore_ascii_case(c_rid) {
+                    score = score.max(0.98);
+                    why = format!("cached resource_id exact match '{e_rid}'");
+                } else if !resource_id_tail(c_rid).is_empty()
+                    && resource_id_tail(e_rid).eq_ignore_ascii_case(resource_id_tail(c_rid))
+                {
+                    score = score.max(0.92);
+                    why = format!("cached resource_id tail match '{e_rid}'");
+                }
+            }
+
+            let role_matches = loc
+                .role
+                .as_deref()
+                .is_some_and(|r| !r.is_empty() && el.role.eq_ignore_ascii_case(r));
+
+            for cached_text in [loc.text.as_deref(), loc.content_desc.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if cached_text.trim().is_empty() || el.label.trim().is_empty() {
+                    continue;
+                }
+                if el.label.trim().eq_ignore_ascii_case(cached_text.trim()) {
+                    let s = if role_matches { 0.93 } else { 0.85 };
+                    if s > score {
+                        score = s;
+                        why = format!(
+                            "cached text match '{}' (role_match={role_matches})",
+                            el.label
+                        );
+                    }
+                } else {
+                    let sim = fuzzy_text_similarity(cached_text, &el.label);
+                    if sim >= 0.70 {
+                        let s =
+                            (0.68 + 0.22 * sim + if role_matches { 0.05 } else { 0.0 }).min(0.91);
+                        if s > score {
+                            score = s;
+                            why = format!(
+                                "cached fuzzy text match '{}' (sim={sim:.2}, role_match={role_matches})",
+                                el.label
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let (Some(c_bb), Some(e_bb)) = (
+                loc.relative_bbox,
+                RelativeBbox::from_element(el, screen_dims),
+            ) {
+                let iou = c_bb.iou(&e_bb);
+                let dist = c_bb.center_distance(&e_bb);
+                if (iou >= 0.35 || dist <= 0.10) && (role_matches || loc.role.is_none()) {
+                    let prox = (1.0 - (dist / 0.25).min(1.0)).max(0.0);
+                    let s = (0.70 + 0.15 * iou + 0.10 * prox).min(0.89);
+                    if s > score {
+                        score = s;
+                        why = format!(
+                            "cached relative_bbox match (iou={iou:.2}, dist={dist:.3}, role_match={role_matches})"
+                        );
+                    }
+                }
+            }
+
+            if score >= 0.70 && best_t2.as_ref().is_none_or(|b| score > b.1) {
+                best_t2 = Some((el, score, why));
+            }
+        }
+        if let Some((el, score, why)) = best_t2 {
+            return Some((
+                el.clone(),
+                HealTier::Tier2SemanticCache,
+                (score * 1000.0).round() / 1000.0,
+                why,
+            ));
+        }
+    }
+
+    // Tier 3: Fuzzy AX text / resource_id token / role / bbox proximity match
+    let target_point_rel = target.point.as_deref().and_then(|pt| {
+        let (px, py) = resolve_point_coords(pt, screen_dims.0.max(1), screen_dims.1.max(1)).ok()?;
+        Some((
+            (px / f64::from(screen_dims.0.max(1))).clamp(0.0, 1.0),
+            (py / f64::from(screen_dims.1.max(1))).clamp(0.0, 1.0),
+        ))
+    });
+    let cached_center_rel = cached.and_then(|c| c.relative_bbox.map(|b| b.center()));
+    let anchor_rel = target_point_rel.or(cached_center_rel);
+
+    let id_hint = target
+        .id
+        .as_deref()
+        .map(|raw| resource_id_tail(raw).replace(['_', '-'], " "));
+
+    let mut best_t3: Option<(&UiElement, f64, String)> = None;
+    for el in elements {
+        let mut text_score = 0.0_f64;
+        if let Some(ref t) = target.text
+            && !t.trim().is_empty()
+            && !el.label.trim().is_empty()
+        {
+            text_score = text_score
+                .max(fuzzy_text_similarity(t, &el.label))
+                .max(token_overlap_similarity(t, &el.label));
+        }
+        if let Some(ref hint) = id_hint
+            && !hint.trim().is_empty()
+        {
+            if let Some(ref e_rid) = el.resource_id {
+                let tail = resource_id_tail(e_rid).replace(['_', '-'], " ");
+                text_score = text_score.max(fuzzy_text_similarity(hint, &tail));
+            }
+            if !el.label.trim().is_empty() {
+                text_score = text_score.max(fuzzy_text_similarity(hint, &el.label) * 0.90);
+            }
+        }
+
+        let mut prox_bonus = 0.0_f64;
+        if let (Some((ax, ay)), Some(bb)) =
+            (anchor_rel, RelativeBbox::from_element(el, screen_dims))
+        {
+            let (bx, by) = bb.center();
+            let dist = ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt();
+            if dist <= 0.25 {
+                prox_bonus = (1.0 - dist / 0.25) * 0.18;
+            }
+        }
+
+        let role_bonus = if prefer_clickable && el.clickable {
+            0.08
+        } else if !prefer_clickable {
+            0.04
+        } else {
+            0.0
+        };
+
+        // Require non-trivial textual or positional signal so unrelated elements never match.
+        if text_score < 0.45 && prox_bonus < 0.12 {
+            continue;
+        }
+        let total = (text_score * 0.85 + prox_bonus + role_bonus).min(0.95);
+        if total >= 0.55 && best_t3.as_ref().is_none_or(|b| total > b.1) {
+            best_t3 = Some((
+                el,
+                total,
+                format!(
+                    "fuzzy AX match '{}' (text_sim={text_score:.2}, prox={prox_bonus:.2}, clickable={})",
+                    el.label, el.clickable
+                ),
+            ));
+        }
+    }
+
+    best_t3.map(|(el, score, why)| {
+        (
+            el.clone(),
+            HealTier::Tier3FuzzyAx,
+            (score * 1000.0).round() / 1000.0,
+            why,
+        )
+    })
 }
 
 impl<'a> FlowEngine<'a> {
     fn new(client: &'a AndroidClient, opts: &'a FlowRunOptions, cfg: &FlowEngineConfig) -> Self {
         let cfg = cfg.clamped();
         let output = cfg.initial_output.clone();
+        let locator_cache = if let Some(ref seed) = cfg.initial_locator_cache {
+            seed.clone()
+        } else if cfg.heal {
+            cfg.locator_cache_path
+                .as_deref()
+                .and_then(|p| SemanticLocatorCache::load_or_empty(p).ok())
+                .unwrap_or_default()
+        } else {
+            SemanticLocatorCache::default()
+        };
         Self {
             client,
             opts,
@@ -2841,6 +3402,9 @@ impl<'a> FlowEngine<'a> {
             steps: Vec::new(),
             output,
             leaf_count: 0,
+            locator_cache,
+            divergences: Vec::new(),
+            last_heal_tier: None,
         }
     }
 
@@ -2859,6 +3423,7 @@ impl<'a> FlowEngine<'a> {
         res: &CoreResult<()>,
     ) {
         let index = self.steps.len() + 1;
+        let heal_tier = self.last_heal_tier.take();
         self.steps.push(FlowStepOutcome {
             index,
             name,
@@ -2869,7 +3434,222 @@ impl<'a> FlowEngine<'a> {
             attempt: scope.attempt,
             superseded: false,
             skipped: false,
+            heal_tier,
         });
+    }
+
+    async fn exec_target_action_with_heal(
+        &mut self,
+        action_name: &str,
+        step_label: &str,
+        target: &FlowTarget,
+        hold_secs: Option<f64>,
+        default_display_id: Option<u32>,
+    ) -> CoreResult<()> {
+        let mut act = named_action(action_name);
+        act.hold = hold_secs;
+        let prep =
+            prepare_target_action(self.client, target, &mut act, self.opts, default_display_id)
+                .await;
+        let tier1_res = match prep {
+            Ok(()) => self.client.act(&act).await,
+            Err(e) => Err(e),
+        };
+        match tier1_res {
+            Ok(_) => {
+                if self.cfg.heal {
+                    self.last_heal_tier = Some(HealTier::Tier1Exact);
+                }
+                Ok(())
+            }
+            Err(e) if !self.cfg.heal || !is_healable_error(&e) => Err(e),
+            Err(orig_err) => {
+                let step_index = self.steps.len() + 1;
+                let step_key = step_locator_key(step_index, action_name, target);
+                let obs_opts = ObserveOptions {
+                    serial: self.opts.serial.clone(),
+                    display_id: target.display_id.or(default_display_id),
+                    ..Default::default()
+                };
+                let (obs, _) = match self.client.observe(&obs_opts).await {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.divergences.push(StepDivergence {
+                            step_index,
+                            step_name: step_label.to_string(),
+                            original_target: target.describe(),
+                            resolved_tier: None,
+                            healed: false,
+                            matched_element_ref: None,
+                            matched_label: None,
+                            matched_resource_id: None,
+                            confidence: 0.0,
+                            reason: format!(
+                                "Tier 1 failed ({}: {orig_err}); observe during heal failed.",
+                                orig_err.code()
+                            ),
+                        });
+                        return Err(orig_err);
+                    }
+                };
+                let elements: Vec<UiElement> = obs
+                    .get("elements")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let dims = (
+                    obs.get("width").and_then(Value::as_u64).unwrap_or(1080) as u32,
+                    obs.get("height").and_then(Value::as_u64).unwrap_or(2400) as u32,
+                );
+                let cached = self.locator_cache.get(&step_key).cloned();
+                let Some((matched, tier, confidence, reason)) =
+                    resolve_healed_element(&elements, dims, target, cached.as_ref(), true)
+                else {
+                    self.divergences.push(StepDivergence {
+                        step_index,
+                        step_name: step_label.to_string(),
+                        original_target: target.describe(),
+                        resolved_tier: None,
+                        healed: false,
+                        matched_element_ref: None,
+                        matched_label: None,
+                        matched_resource_id: None,
+                        confidence: 0.0,
+                        reason: format!(
+                            "Tier 1 failed ({}) and neither Tier 2 cache nor Tier 3 fuzzy AX matched any of {} elements.",
+                            orig_err.code(),
+                            elements.len()
+                        ),
+                    });
+                    return Err(orig_err);
+                };
+
+                let mut healed_act = named_action(action_name);
+                healed_act.serial = self.opts.serial.clone();
+                healed_act.session_key = self.opts.session_key.clone();
+                healed_act.control_epoch = self.opts.control_epoch;
+                healed_act.confirm_risky = self.opts.confirm_risky;
+                healed_act.display_id = target.display_id.or(default_display_id);
+                healed_act.hold = hold_secs;
+                healed_act.x = Some(f64::from(matched.center.0));
+                healed_act.y = Some(f64::from(matched.center.1));
+
+                match self.client.act(&healed_act).await {
+                    Ok(_) => {
+                        self.locator_cache
+                            .upsert(SemanticLocator::from_ui_element(step_key, &matched, dims));
+                        self.last_heal_tier = Some(tier);
+                        self.divergences.push(StepDivergence {
+                            step_index,
+                            step_name: step_label.to_string(),
+                            original_target: target.describe(),
+                            resolved_tier: Some(tier),
+                            healed: true,
+                            matched_element_ref: Some(matched.element_ref.clone()),
+                            matched_label: (!matched.label.is_empty())
+                                .then(|| matched.label.clone()),
+                            matched_resource_id: matched.resource_id.clone(),
+                            confidence,
+                            reason,
+                        });
+                        Ok(())
+                    }
+                    Err(dispatch_err) => {
+                        self.divergences.push(StepDivergence {
+                            step_index,
+                            step_name: step_label.to_string(),
+                            original_target: target.describe(),
+                            resolved_tier: Some(tier),
+                            healed: false,
+                            matched_element_ref: Some(matched.element_ref.clone()),
+                            matched_label: (!matched.label.is_empty())
+                                .then(|| matched.label.clone()),
+                            matched_resource_id: matched.resource_id.clone(),
+                            confidence,
+                            reason: format!(
+                                "{reason}; healed dispatch failed ({}: {dispatch_err})",
+                                dispatch_err.code()
+                            ),
+                        });
+                        Err(dispatch_err)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn assert_visible_with_heal(
+        &mut self,
+        step_label: &str,
+        target: &FlowTarget,
+        default_display_id: Option<u32>,
+    ) -> CoreResult<()> {
+        match assert_target_visibility(self.client, target, self.opts, default_display_id, true)
+            .await
+        {
+            Ok(()) => {
+                if self.cfg.heal {
+                    self.last_heal_tier = Some(HealTier::Tier1Exact);
+                }
+                Ok(())
+            }
+            Err(e) if !self.cfg.heal || !is_healable_error(&e) => Err(e),
+            Err(orig_err) => {
+                let step_index = self.steps.len() + 1;
+                let step_key = step_locator_key(step_index, "assertVisible", target);
+                let obs_opts = ObserveOptions {
+                    serial: self.opts.serial.clone(),
+                    display_id: target.display_id.or(default_display_id),
+                    ..Default::default()
+                };
+                let (obs, _) = self.client.observe(&obs_opts).await?;
+                let elements: Vec<UiElement> = obs
+                    .get("elements")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let dims = (
+                    obs.get("width").and_then(Value::as_u64).unwrap_or(1080) as u32,
+                    obs.get("height").and_then(Value::as_u64).unwrap_or(2400) as u32,
+                );
+                let cached = self.locator_cache.get(&step_key).cloned();
+                if let Some((matched, tier, confidence, reason)) =
+                    resolve_healed_element(&elements, dims, target, cached.as_ref(), false)
+                {
+                    self.locator_cache
+                        .upsert(SemanticLocator::from_ui_element(step_key, &matched, dims));
+                    self.last_heal_tier = Some(tier);
+                    self.divergences.push(StepDivergence {
+                        step_index,
+                        step_name: step_label.to_string(),
+                        original_target: target.describe(),
+                        resolved_tier: Some(tier),
+                        healed: true,
+                        matched_element_ref: Some(matched.element_ref.clone()),
+                        matched_label: (!matched.label.is_empty()).then(|| matched.label.clone()),
+                        matched_resource_id: matched.resource_id.clone(),
+                        confidence,
+                        reason,
+                    });
+                    Ok(())
+                } else {
+                    self.divergences.push(StepDivergence {
+                        step_index,
+                        step_name: step_label.to_string(),
+                        original_target: target.describe(),
+                        resolved_tier: None,
+                        healed: false,
+                        matched_element_ref: None,
+                        matched_label: None,
+                        matched_resource_id: None,
+                        confidence: 0.0,
+                        reason: format!(
+                            "Tier 1 assertVisible failed ({}) and local healing found no match.",
+                            orig_err.code()
+                        ),
+                    });
+                    Err(orig_err)
+                }
+            }
+        }
     }
 
     fn fail_step(
@@ -3299,41 +4079,44 @@ impl<'a> FlowEngine<'a> {
                 )
             }
             FlowCommand::TapOn(target) => {
-                let mut act = named_action("tap");
-                let prep =
-                    prepare_target_action(client, target, &mut act, opts, default_display_id).await;
-                let r = match prep {
-                    Ok(()) => client.act(&act).await.map(|_| ()),
-                    Err(e) => Err(e),
-                };
+                let label = format!("tapOn({})", target.describe());
+                let r = self
+                    .exec_target_action_with_heal("tap", &label, target, None, default_display_id)
+                    .await;
                 let final_r = apply_optional(r, target.optional);
-                (format!("tapOn({})", target.describe()), final_r)
+                (label, final_r)
             }
             FlowCommand::DoubleTapOn(target) => {
-                let mut act = named_action("double_tap");
-                let prep =
-                    prepare_target_action(client, target, &mut act, opts, default_display_id).await;
-                let r = match prep {
-                    Ok(()) => client.act(&act).await.map(|_| ()),
-                    Err(e) => Err(e),
-                };
+                let label = format!("doubleTapOn({})", target.describe());
+                let r = self
+                    .exec_target_action_with_heal(
+                        "double_tap",
+                        &label,
+                        target,
+                        None,
+                        default_display_id,
+                    )
+                    .await;
                 let final_r = apply_optional(r, target.optional);
-                (format!("doubleTapOn({})", target.describe()), final_r)
+                (label, final_r)
             }
             FlowCommand::LongPressOn {
                 target,
                 duration_ms,
             } => {
-                let mut act = named_action("long_press");
-                act.hold = duration_ms.map(|ms| ms as f64 / 1000.0);
-                let prep =
-                    prepare_target_action(client, target, &mut act, opts, default_display_id).await;
-                let r = match prep {
-                    Ok(()) => client.act(&act).await.map(|_| ()),
-                    Err(e) => Err(e),
-                };
+                let label = format!("longPressOn({})", target.describe());
+                let hold = duration_ms.map(|ms| ms as f64 / 1000.0);
+                let r = self
+                    .exec_target_action_with_heal(
+                        "long_press",
+                        &label,
+                        target,
+                        hold,
+                        default_display_id,
+                    )
+                    .await;
                 let final_r = apply_optional(r, target.optional);
-                (format!("longPressOn({})", target.describe()), final_r)
+                (label, final_r)
             }
             FlowCommand::InputText { text } => {
                 let mut act = named_action("type_text");
@@ -3449,12 +4232,11 @@ impl<'a> FlowEngine<'a> {
                 )
             }
             FlowCommand::AssertVisible(target) => {
-                let r =
-                    assert_target_visibility(client, target, opts, default_display_id, true).await;
-                (
-                    format!("assertVisible({})", target.describe()),
-                    apply_optional(r, target.optional),
-                )
+                let label = format!("assertVisible({})", target.describe());
+                let r = self
+                    .assert_visible_with_heal(&label, target, default_display_id)
+                    .await;
+                (label, apply_optional(r, target.optional))
             }
             FlowCommand::AssertNotVisible(target) => {
                 let r =
@@ -3811,6 +4593,19 @@ pub async fn execute_flow_with_config(
     let superseded_steps = steps.iter().filter(|s| s.superseded).count();
     let passed_steps = steps.iter().filter(|s| s.ok && !s.skipped).count();
     let failed_steps = steps.iter().filter(|s| !s.ok && !s.superseded).count();
+    let healed_steps = engine.divergences.iter().filter(|d| d.healed).count();
+    let mut persisted_cache_path = None;
+    if cfg.heal
+        && let Some(ref cache_path) = cfg.locator_cache_path
+        && !engine.locator_cache.entries.is_empty()
+    {
+        if engine.locator_cache.flow_name.is_none() {
+            engine.locator_cache.flow_name = spec.name.clone();
+        }
+        if engine.locator_cache.save_yaml(cache_path).is_ok() {
+            persisted_cache_path = Some(cache_path.display().to_string());
+        }
+    }
     FlowRunReport {
         ok: run_res.is_ok() && failed_steps == 0,
         name: spec.name.clone(),
@@ -3820,8 +4615,11 @@ pub async fn execute_flow_with_config(
         failed_steps,
         skipped_steps,
         superseded_steps,
+        healed_steps,
         duration_ms: started.elapsed().as_millis() as u64,
         steps,
+        divergences: engine.divergences,
+        locator_cache_path: persisted_cache_path,
         output: engine.output,
     }
 }
@@ -4348,6 +5146,795 @@ pub fn flow_report_to_junit(report: &FlowRunReport) -> JunitSuite {
         })
         .collect();
     JunitSuite::from_cases(suite_name, cases)
+}
+
+// ---------------------------------------------------------------------------
+// Trajectory Compiler (`trajectory compile` -> Maestro YAML / QuickJS)
+// ---------------------------------------------------------------------------
+
+/// Target format for `trajectory compile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrajectoryCompileFormat {
+    Maestro,
+    QuickJs,
+}
+
+impl TrajectoryCompileFormat {
+    pub fn parse_str(raw: &str) -> CoreResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "maestro" | "yaml" | "yml" => Ok(Self::Maestro),
+            "quickjs" | "js" | "script" => Ok(Self::QuickJs),
+            other => Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Unsupported compile format '{other}' (expected maestro|quickjs)."),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maestro => "maestro",
+            Self::QuickJs => "quickjs",
+        }
+    }
+}
+
+/// Options controlling trajectory-to-flow compilation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrajectoryCompileOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub include_waits: bool,
+}
+
+/// Output produced by [`compile_trajectory_to_maestro_yaml`] or [`compile_trajectory_to_quickjs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrajectoryCompileReport {
+    pub format: TrajectoryCompileFormat,
+    pub content: String,
+    pub step_count: usize,
+    pub skipped_steps: usize,
+    pub redacted_secrets_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+}
+
+/// Load a trajectory session directory (containing `manifest.json` + `steps.jsonl`) or a
+/// standalone `.jsonl` / stitched `.json` file into `(Option<TrajectoryManifest>, Vec<TrajectoryStep>)`.
+pub fn load_trajectory_steps(
+    session_or_file: &Path,
+) -> CoreResult<(Option<TrajectoryManifest>, Vec<TrajectoryStep>)> {
+    if !session_or_file.exists() {
+        return Err(CoreError::coded(
+            "TRAJECTORY_NOT_FOUND",
+            format!(
+                "Trajectory path does not exist: {}",
+                session_or_file.display()
+            ),
+        ));
+    }
+
+    let (manifest_path, steps_path) = if session_or_file.is_dir() {
+        (
+            Some(session_or_file.join("manifest.json")),
+            session_or_file.join("steps.jsonl"),
+        )
+    } else {
+        let parent_manifest = session_or_file
+            .parent()
+            .map(|p| p.join("manifest.json"))
+            .filter(|p| p.is_file());
+        (parent_manifest, session_or_file.to_path_buf())
+    };
+
+    let manifest = manifest_path
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<TrajectoryManifest>(&raw).ok());
+
+    let raw = std::fs::read_to_string(&steps_path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((manifest, Vec::new()));
+    }
+
+    // Support stitched JSON (`{"manifest": ..., "steps": [...]}`) or JSON array of steps.
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(arr) = val.as_array() {
+                let steps: Vec<TrajectoryStep> = arr
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect();
+                if !steps.is_empty() {
+                    return Ok((manifest, steps));
+                }
+            } else if let Some(arr) = val.get("steps").and_then(Value::as_array) {
+                let parsed_manifest = manifest.or_else(|| {
+                    val.get("manifest")
+                        .and_then(|m| serde_json::from_value::<TrajectoryManifest>(m.clone()).ok())
+                });
+                let steps: Vec<TrajectoryStep> = arr
+                    .iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect();
+                return Ok((parsed_manifest, steps));
+            }
+        }
+    }
+
+    let mut steps = Vec::new();
+    for line in raw.lines() {
+        let lt = line.trim();
+        if lt.is_empty() {
+            continue;
+        }
+        if let Ok(step) = serde_json::from_str::<TrajectoryStep>(lt) {
+            steps.push(step);
+        }
+    }
+    Ok((manifest, steps))
+}
+
+fn sanitize_env_param_name(raw: &str, fallback_idx: usize) -> String {
+    let mut out = String::from("SECRET_");
+    let mut prev_us = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_us = false;
+        } else if !prev_us {
+            out.push('_');
+            prev_us = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out == "SECRET" || out.is_empty() {
+        format!("SECRET_INPUT_{fallback_idx}")
+    } else {
+        out
+    }
+}
+
+fn looks_like_secret_text(text: &str, step: &TrajectoryStep) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty()
+        || low.contains("[redacted")
+        || low.contains("<redacted")
+        || low.starts_with("***")
+        || low.chars().all(|c| c == '*' || c == '•')
+    {
+        return true;
+    }
+    if step.request.get("secret").is_some()
+        || step.request.get("alias").is_some()
+        || step.request.get("secret_handle").is_some()
+    {
+        return true;
+    }
+    if let Some(target_label) = step
+        .resolved_target
+        .as_ref()
+        .and_then(|v| v.get("label").or_else(|| v.get("resource_id")))
+        .and_then(Value::as_str)
+    {
+        let tl = target_label.to_ascii_lowercase();
+        if ["pass", "pin", "otp", "token", "secret", "cvv", "ssn"]
+            .iter()
+            .any(|kw| tl.contains(kw))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_action_name(step: &TrajectoryStep) -> String {
+    let method = step.method.trim().to_ascii_lowercase();
+    if method == "act" || method == "android_act" {
+        if let Some(a) = step.request.get("action").and_then(Value::as_str) {
+            return a.trim().to_ascii_lowercase();
+        }
+    }
+    method
+        .strip_prefix("android_")
+        .unwrap_or(&method)
+        .to_string()
+}
+
+fn extract_step_target(step: &TrajectoryStep) -> Option<FlowTarget> {
+    let mut target = FlowTarget::default();
+    if let Some(rt) = step.resolved_target.as_ref().and_then(Value::as_object) {
+        if let Some(rid) = rt
+            .get("resource_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            target.id = Some(rid.to_string());
+        }
+        if let Some(lbl) = rt
+            .get("label")
+            .or_else(|| rt.get("text"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            target.text = Some(lbl.to_string());
+        }
+    }
+    if target.id.is_none() && target.text.is_none() {
+        if let Some(sel) = step.request.get("selector") {
+            if let Some(obj) = sel.as_object() {
+                if let Some(rid) = obj
+                    .get("resource_id")
+                    .or_else(|| obj.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    target.id = Some(rid.to_string());
+                }
+                if let Some(txt) = obj
+                    .get("text")
+                    .or_else(|| obj.get("label"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    target.text = Some(txt.to_string());
+                }
+            } else if let Some(s) = sel.as_str().filter(|s| !s.trim().is_empty()) {
+                target.text = Some(s.to_string());
+            }
+        }
+    }
+    if target.id.is_none()
+        && target.text.is_none()
+        && let Some(txt) = step
+            .request
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    {
+        target.text = Some(txt.to_string());
+    }
+    if target.id.is_none() && target.text.is_none() {
+        let x = step.request.get("x").and_then(Value::as_f64).or_else(|| {
+            step.resolved_target
+                .as_ref()
+                .and_then(|v| v.get("x"))
+                .and_then(Value::as_f64)
+        });
+        let y = step.request.get("y").and_then(Value::as_f64).or_else(|| {
+            step.resolved_target
+                .as_ref()
+                .and_then(|v| v.get("y"))
+                .and_then(Value::as_f64)
+        });
+        if let (Some(xv), Some(yv)) = (x, y) {
+            target.point = Some(format!("{},{}", xv.round() as i64, yv.round() as i64));
+        }
+    }
+    if target.id.is_some() || target.text.is_some() || target.point.is_some() {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn infer_app_id(
+    steps: &[TrajectoryStep],
+    manifest: Option<&TrajectoryManifest>,
+    opts: &TrajectoryCompileOptions,
+) -> Option<String> {
+    if let Some(ref explicit) = opts.app_id
+        && !explicit.trim().is_empty()
+    {
+        return Some(explicit.trim().to_string());
+    }
+    for s in steps {
+        if let Some(pkg) = s
+            .request
+            .get("package")
+            .or_else(|| s.request.get("app_id"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+        {
+            return Some(pkg.trim().to_string());
+        }
+        if let Some(ref fg) = s.foreground_app
+            && !fg.trim().is_empty()
+        {
+            return Some(fg.trim().to_string());
+        }
+    }
+    manifest.and_then(|m| m.annotations.tags.iter().find(|t| t.contains('.')).cloned())
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+/// Compile recorded [`TrajectoryStep`]s into a reproducible Maestro-compatible YAML flow
+/// with secrets stripped and parameterized as `${SECRET_...}` placeholders.
+pub fn compile_trajectory_to_maestro_yaml(
+    steps: &[TrajectoryStep],
+    manifest: Option<&TrajectoryManifest>,
+    opts: &TrajectoryCompileOptions,
+) -> CoreResult<TrajectoryCompileReport> {
+    let app_id = infer_app_id(steps, manifest, opts);
+    let flow_name = opts
+        .name
+        .clone()
+        .or_else(|| manifest.map(|m| format!("compiled-{}", m.session_id)))
+        .unwrap_or_else(|| "compiled-trajectory".to_string());
+
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut parameters: Vec<String> = Vec::new();
+    let mut step_count = 0usize;
+    let mut skipped_steps = 0usize;
+    let mut redacted_secrets_count = 0usize;
+
+    for step in steps {
+        if !step.ok || step.outcome.as_deref() == Some("unknown") {
+            skipped_steps += 1;
+            continue;
+        }
+        let action = extract_action_name(step);
+        match action.as_str() {
+            "launch" | "open_app" | "launch_app" => {
+                let pkg = step
+                    .request
+                    .get("package")
+                    .or_else(|| step.request.get("app_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(p) = pkg {
+                    body_lines.push(format!("- launchApp:\n    appId: {}", yaml_quote(p)));
+                } else {
+                    body_lines.push("- launchApp".into());
+                }
+                step_count += 1;
+            }
+            "terminate_app" | "stop_app" => {
+                if let Some(p) = step
+                    .request
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    body_lines.push(format!("- stopApp: {}", yaml_quote(p)));
+                } else {
+                    body_lines.push("- stopApp".into());
+                }
+                step_count += 1;
+            }
+            "tap" | "click" => {
+                if let Some(t) = extract_step_target(step) {
+                    body_lines.push(format_maestro_target_cmd("tapOn", &t, None));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "double_tap" => {
+                if let Some(t) = extract_step_target(step) {
+                    body_lines.push(format_maestro_target_cmd("doubleTapOn", &t, None));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "long_press" => {
+                if let Some(t) = extract_step_target(step) {
+                    let dur_ms = step
+                        .request
+                        .get("hold")
+                        .and_then(Value::as_f64)
+                        .map(|s| (s * 1000.0).round() as u64);
+                    body_lines.push(format_maestro_target_cmd("longPressOn", &t, dur_ms));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "type_text" | "input_text" | "type" => {
+                let raw_text = step
+                    .request
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if looks_like_secret_text(raw_text, step) {
+                    redacted_secrets_count += 1;
+                    let param = format!("SECRET_INPUT_{redacted_secrets_count}");
+                    push_unique(&mut parameters, param.clone());
+                    body_lines.push(format!("- inputText: \"${{{param}}}\""));
+                } else {
+                    body_lines.push(format!("- inputText: {}", yaml_quote(raw_text)));
+                }
+                step_count += 1;
+            }
+            "fill_secret" => {
+                redacted_secrets_count += 1;
+                let alias = step
+                    .request
+                    .get("alias")
+                    .or_else(|| step.request.get("secret_handle"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let param = sanitize_env_param_name(alias, redacted_secrets_count);
+                push_unique(&mut parameters, param.clone());
+                if let Some(t) = extract_step_target(step) {
+                    body_lines.push(format_maestro_target_cmd("tapOn", &t, None));
+                    step_count += 1;
+                }
+                body_lines.push(format!("- inputText: \"${{{param}}}\""));
+                step_count += 1;
+            }
+            "scroll" => {
+                if let Some(dir) = step
+                    .request
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    body_lines.push(format!("- scroll:\n    direction: {}", yaml_quote(dir)));
+                } else {
+                    body_lines.push("- scroll".into());
+                }
+                step_count += 1;
+            }
+            "swipe" => {
+                let dir = step.request.get("direction").and_then(Value::as_str);
+                let x1 = step.request.get("x").and_then(Value::as_f64);
+                let y1 = step.request.get("y").and_then(Value::as_f64);
+                let x2 = step.request.get("x2").and_then(Value::as_f64);
+                let y2 = step.request.get("y2").and_then(Value::as_f64);
+                if let (Some(a), Some(b), Some(c), Some(d)) = (x1, y1, x2, y2) {
+                    body_lines.push(format!(
+                        "- swipe:\n    start: \"{},{}\"\n    end: \"{},{}\"",
+                        a.round() as i64,
+                        b.round() as i64,
+                        c.round() as i64,
+                        d.round() as i64
+                    ));
+                } else if let Some(d) = dir {
+                    body_lines.push(format!("- swipe:\n    direction: {}", yaml_quote(d)));
+                } else {
+                    body_lines.push("- swipe:\n    direction: \"up\"".into());
+                }
+                step_count += 1;
+            }
+            "back" => {
+                body_lines.push("- back".into());
+                step_count += 1;
+            }
+            "home" => {
+                body_lines.push("- home".into());
+                step_count += 1;
+            }
+            "press_key" => {
+                if let Some(k) = step
+                    .request
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    body_lines.push(format!("- pressKey: {}", yaml_quote(k)));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "wait" | "wait_until_visible" if opts.include_waits => {
+                if let Some(t) = extract_step_target(step) {
+                    body_lines.push(format_maestro_target_cmd("waitUntilVisible", &t, None));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            _ => {
+                skipped_steps += 1;
+            }
+        }
+    }
+
+    let mut yaml = String::new();
+    yaml.push_str("# Compiled from agent-android trajectory (secrets parameterized)\n");
+    if let Some(ref pkg) = app_id {
+        let _ = writeln!(yaml, "appId: {}", yaml_quote(pkg));
+    }
+    let _ = writeln!(yaml, "name: {}", yaml_quote(&flow_name));
+    if !parameters.is_empty() {
+        yaml.push_str("env:\n");
+        for p in &parameters {
+            let _ = writeln!(yaml, "  {p}: \"<SET_{p}>\"");
+        }
+    }
+    yaml.push_str("---\n");
+    if body_lines.is_empty() {
+        yaml.push_str("- waitForAnimationToEnd\n");
+    } else {
+        for line in &body_lines {
+            yaml.push_str(line);
+            yaml.push('\n');
+        }
+    }
+
+    Ok(TrajectoryCompileReport {
+        format: TrajectoryCompileFormat::Maestro,
+        content: yaml,
+        step_count,
+        skipped_steps,
+        redacted_secrets_count,
+        parameters,
+        app_id,
+    })
+}
+
+fn format_maestro_target_cmd(cmd: &str, target: &FlowTarget, duration_ms: Option<u64>) -> String {
+    let mut fields = Vec::new();
+    if let Some(ref id) = target.id {
+        fields.push(format!("    id: {}", yaml_quote(id)));
+    }
+    if let Some(ref text) = target.text {
+        fields.push(format!("    text: {}", yaml_quote(text)));
+    }
+    if let Some(ref pt) = target.point {
+        fields.push(format!("    point: {}", yaml_quote(pt)));
+    }
+    if let Some(dur) = duration_ms {
+        fields.push(format!("    durationMs: {dur}"));
+    }
+    if fields.len() == 1 && target.text.is_some() && target.id.is_none() && duration_ms.is_none() {
+        return format!(
+            "- {cmd}: {}",
+            yaml_quote(target.text.as_deref().unwrap_or(""))
+        );
+    }
+    format!("- {cmd}:\n{}", fields.join("\n"))
+}
+
+/// Compile recorded [`TrajectoryStep`]s into a reproducible synchronous QuickJS script
+/// (`agent-android script`) with secrets stripped and parameterized.
+pub fn compile_trajectory_to_quickjs(
+    steps: &[TrajectoryStep],
+    manifest: Option<&TrajectoryManifest>,
+    opts: &TrajectoryCompileOptions,
+) -> CoreResult<TrajectoryCompileReport> {
+    let app_id = infer_app_id(steps, manifest, opts);
+    let flow_name = opts
+        .name
+        .clone()
+        .or_else(|| manifest.map(|m| format!("compiled-{}", m.session_id)))
+        .unwrap_or_else(|| "compiled-trajectory".to_string());
+
+    let mut js_lines: Vec<String> = Vec::new();
+    let mut parameters: Vec<String> = Vec::new();
+    let mut step_count = 0usize;
+    let mut skipped_steps = 0usize;
+    let mut redacted_secrets_count = 0usize;
+
+    for step in steps {
+        if !step.ok || step.outcome.as_deref() == Some("unknown") {
+            skipped_steps += 1;
+            continue;
+        }
+        let action = extract_action_name(step);
+        match action.as_str() {
+            "launch" | "open_app" | "launch_app" => {
+                if let Some(pkg) = step
+                    .request
+                    .get("package")
+                    .or_else(|| step.request.get("app_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    js_lines.push(format!(
+                        "  android.act({{ action: \"launch\", package: {} }});",
+                        yaml_quote(pkg)
+                    ));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "terminate_app" | "stop_app" => {
+                if let Some(pkg) = step
+                    .request
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    js_lines.push(format!(
+                        "  android.act({{ action: \"terminate_app\", package: {} }});",
+                        yaml_quote(pkg)
+                    ));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "tap" | "click" | "double_tap" | "long_press" => {
+                if let Some(t) = extract_step_target(step) {
+                    let act_name = if action == "click" {
+                        "tap"
+                    } else {
+                        action.as_str()
+                    };
+                    let payload = quickjs_target_payload(act_name, &t, step);
+                    js_lines.push(format!("  android.act({payload});"));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "type_text" | "input_text" | "type" => {
+                let raw_text = step
+                    .request
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if looks_like_secret_text(raw_text, step) {
+                    redacted_secrets_count += 1;
+                    let param = format!("SECRET_INPUT_{redacted_secrets_count}");
+                    push_unique(&mut parameters, param.clone());
+                    js_lines.push(format!(
+                        "  android.act({{ action: \"type_text\", text: PARAMS[{k}] }});",
+                        k = yaml_quote(&param)
+                    ));
+                } else {
+                    js_lines.push(format!(
+                        "  android.act({{ action: \"type_text\", text: {} }});",
+                        yaml_quote(raw_text)
+                    ));
+                }
+                step_count += 1;
+            }
+            "fill_secret" => {
+                redacted_secrets_count += 1;
+                let alias = step
+                    .request
+                    .get("alias")
+                    .or_else(|| step.request.get("secret_handle"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("credential_alias");
+                let param = sanitize_env_param_name(alias, redacted_secrets_count);
+                push_unique(&mut parameters, param.clone());
+                js_lines.push(format!(
+                    "  // Secret value stripped; supply alias via keychain/vault binding ({param})"
+                ));
+                js_lines.push(format!(
+                    "  android.fillSecret({{ alias: {} }});",
+                    yaml_quote(alias)
+                ));
+                step_count += 1;
+            }
+            "scroll" => {
+                let dir = step
+                    .request
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("down");
+                js_lines.push(format!(
+                    "  android.act({{ action: \"scroll\", direction: {} }});",
+                    yaml_quote(dir)
+                ));
+                step_count += 1;
+            }
+            "swipe" => {
+                let dir = step
+                    .request
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .unwrap_or("up");
+                js_lines.push(format!(
+                    "  android.act({{ action: \"swipe\", direction: {} }});",
+                    yaml_quote(dir)
+                ));
+                step_count += 1;
+            }
+            "back" => {
+                js_lines.push("  android.act({ action: \"back\" });".into());
+                step_count += 1;
+            }
+            "home" => {
+                js_lines.push("  android.act({ action: \"home\" });".into());
+                step_count += 1;
+            }
+            "press_key" => {
+                if let Some(k) = step
+                    .request
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    js_lines.push(format!(
+                        "  android.act({{ action: \"press_key\", key: {} }});",
+                        yaml_quote(k)
+                    ));
+                    step_count += 1;
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            "wait" | "wait_until_visible" if opts.include_waits => {
+                if let Some(t) = extract_step_target(step) {
+                    if let Some(sel) = t.to_selector_value() {
+                        js_lines.push(format!("  android.wait({{ selector: {sel} }});"));
+                        step_count += 1;
+                    } else {
+                        skipped_steps += 1;
+                    }
+                } else {
+                    skipped_steps += 1;
+                }
+            }
+            _ => {
+                skipped_steps += 1;
+            }
+        }
+    }
+
+    let mut js = String::new();
+    let _ = writeln!(
+        js,
+        "// Compiled synchronous QuickJS script for `agent-android script` (no async/Promise)"
+    );
+    let _ = writeln!(js, "// Flow: {flow_name}");
+    if let Some(ref pkg) = app_id {
+        let _ = writeln!(js, "// App: {pkg}");
+    }
+    js.push_str("const PARAMS = {\n");
+    for p in &parameters {
+        let _ = writeln!(js, "  {}: \"<SET_{p}>\",", yaml_quote(p));
+    }
+    js.push_str("};\n\n(() => {\n");
+    for line in &js_lines {
+        js.push_str(line);
+        js.push('\n');
+    }
+    let _ = writeln!(js, "  return {{ ok: true, compiled_steps: {step_count} }};");
+    js.push_str("})();\n");
+
+    Ok(TrajectoryCompileReport {
+        format: TrajectoryCompileFormat::QuickJs,
+        content: js,
+        step_count,
+        skipped_steps,
+        redacted_secrets_count,
+        parameters,
+        app_id,
+    })
+}
+
+fn quickjs_target_payload(action: &str, target: &FlowTarget, step: &TrajectoryStep) -> String {
+    let mut obj = Map::new();
+    obj.insert("action".into(), Value::String(action.to_string()));
+    if let Some(sel) = target.to_selector_value() {
+        obj.insert("selector".into(), sel);
+    } else if let Some(ref pt) = target.point
+        && let Some((xs, ys)) = pt.split_once(',')
+        && let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>())
+    {
+        obj.insert("x".into(), json!(x));
+        obj.insert("y".into(), json!(y));
+    }
+    if action == "long_press"
+        && let Some(hold) = step.request.get("hold").and_then(Value::as_f64)
+    {
+        obj.insert("hold".into(), json!(hold));
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".into())
 }
 
 #[cfg(test)]
@@ -5599,6 +7186,263 @@ appId: com.example.notes
             select_matching_element(std::slice::from_ref(&nbsp_el), &t_regex, (1080, 2400))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    fn make_traj_step(seq: u64, method: &str, request: Value, ok: bool) -> TrajectoryStep {
+        TrajectoryStep {
+            seq,
+            ts_ms: 1_750_000_000_000 + seq * 100,
+            ts_utc: "2026-12-25T00:00:00Z".into(),
+            duration_ms: 40,
+            source: "cli".into(),
+            method: method.into(),
+            parent_seq: None,
+            control_epoch: 1,
+            owner: "tester".into(),
+            owner_hash: "abcd1234".into(),
+            peer_pid: None,
+            peer_uid: None,
+            request_id: None,
+            mcp_meta: None,
+            request,
+            ok,
+            outcome: Some(if ok { "done" } else { "not_sent" }.into()),
+            error_code: None,
+            error_message: None,
+            observation_id: None,
+            pre_observation_id: None,
+            foreground_app: Some("com.example.shop".into()),
+            flag_secure: Some(false),
+            resolved_target: None,
+            action_feedback: None,
+            screen_changed: Some(true),
+            screen_dhash_distance: Some(8),
+            timing_ms: BTreeMap::new(),
+            response: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn trajectory_compile_generates_parseable_maestro_yaml_and_quickjs_with_parameterized_secrets()
+    {
+        let mut tap_step = make_traj_step(
+            2,
+            "act",
+            json!({ "action": "tap", "selector": { "text": "Sign in" } }),
+            true,
+        );
+        tap_step.resolved_target = Some(json!({
+            "resource_id": "com.example.shop:id/sign_in_btn",
+            "label": "Sign in"
+        }));
+
+        let steps = vec![
+            make_traj_step(
+                1,
+                "act",
+                json!({ "action": "launch", "package": "com.example.shop" }),
+                true,
+            ),
+            tap_step,
+            make_traj_step(
+                3,
+                "act",
+                json!({ "action": "type_text", "text": "example-user-handle" }),
+                true,
+            ),
+            make_traj_step(4, "fill_secret", json!({ "alias": "shop_login_key" }), true),
+            make_traj_step(
+                5,
+                "act",
+                json!({ "action": "type_text", "text": "[REDACTED:PIN]" }),
+                true,
+            ),
+            make_traj_step(6, "observe", json!({}), true),
+            make_traj_step(7, "act", json!({ "action": "back" }), false),
+        ];
+
+        let opts = TrajectoryCompileOptions {
+            name: Some("Shop Sign-In".into()),
+            ..Default::default()
+        };
+        let maestro = compile_trajectory_to_maestro_yaml(&steps, None, &opts).unwrap();
+        assert_eq!(maestro.format, TrajectoryCompileFormat::Maestro);
+        assert_eq!(maestro.app_id.as_deref(), Some("com.example.shop"));
+        assert_eq!(maestro.redacted_secrets_count, 2);
+        assert!(
+            maestro
+                .parameters
+                .contains(&"SECRET_SHOP_LOGIN_KEY".to_string())
+        );
+        assert!(!maestro.content.contains("[REDACTED:PIN]"));
+        // Compiled Maestro YAML must parse cleanly through our own parser!
+        let parsed = parse_flow_str(&maestro.content).expect("compiled YAML must parse cleanly");
+        assert_eq!(parsed.app_id.as_deref(), Some("com.example.shop"));
+        assert!(parsed.commands.len() >= 5);
+
+        let quickjs = compile_trajectory_to_quickjs(&steps, None, &opts).unwrap();
+        assert_eq!(quickjs.format, TrajectoryCompileFormat::QuickJs);
+        assert_eq!(quickjs.redacted_secrets_count, 2);
+        assert!(quickjs.content.contains("android.fillSecret"));
+        assert!(!quickjs.content.contains("async "));
+        assert!(!quickjs.content.contains("await "));
+    }
+
+    #[test]
+    fn semantic_locator_cache_yaml_round_trip_and_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let flow_path = tmp.path().join("checkout.yaml");
+        let sidecar = SemanticLocatorCache::default_sidecar_path(&flow_path);
+        assert_eq!(sidecar.file_name().unwrap(), "checkout.cache.yaml");
+
+        let el = UiElement {
+            element_ref: "@e3".into(),
+            label: "Pay Now".into(),
+            role: "button".into(),
+            source: "ax".into(),
+            bounds: BBox::new(100, 1800, 880, 120),
+            center: (540, 1860),
+            resource_id: Some("com.example.shop:id/pay_now".into()),
+            package: Some("com.example.shop".into()),
+            clickable: true,
+            enabled: true,
+            confidence: Some(1.0),
+            focused: false,
+            selected: false,
+            checked: false,
+        };
+
+        let mut cache = SemanticLocatorCache {
+            flow_name: Some("Checkout".into()),
+            ..Default::default()
+        };
+        cache.upsert(SemanticLocator::from_ui_element(
+            "1:tap:text=\"Pay\"",
+            &el,
+            (1080, 2400),
+        ));
+        cache.save_yaml(&sidecar).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = SemanticLocatorCache::load_yaml(&sidecar).unwrap();
+        assert_eq!(loaded.flow_name.as_deref(), Some("Checkout"));
+        let loc = loaded.get("1:tap:text=\"Pay\"").expect("entry must load");
+        assert_eq!(
+            loc.resource_id.as_deref(),
+            Some("com.example.shop:id/pay_now")
+        );
+        assert_eq!(loc.text.as_deref(), Some("Pay Now"));
+        assert!(loc.relative_bbox.is_some());
+
+        let mut mutable = loaded;
+        assert_eq!(mutable.invalidate_package("com.example.shop"), 1);
+        assert!(mutable.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn flow_run_heal_recovers_via_tier2_cache_tier3_fuzzy_and_never_heals_unknown_or_policy()
+    {
+        // Pure resolver tests: Tier 2 (cache) vs Tier 3 (fuzzy AX)
+        let live_wifi = UiElement {
+            element_ref: "@e2".into(),
+            label: "Wi-Fi & Internet".into(),
+            role: "button".into(),
+            source: "ax".into(),
+            bounds: BBox::new(40, 400, 1000, 120),
+            center: (540, 460),
+            resource_id: Some("com.android.settings:id/wifi_tile".into()),
+            package: Some("com.android.settings".into()),
+            clickable: true,
+            enabled: true,
+            confidence: Some(1.0),
+            focused: false,
+            selected: false,
+            checked: false,
+        };
+        let stale_target = FlowTarget {
+            text: Some("Legacy Wireless Label".into()),
+            ..Default::default()
+        };
+        let cached = SemanticLocator::from_ui_element(
+            "1:tap:text=\"Legacy Wireless Label\"",
+            &live_wifi,
+            (1080, 2400),
+        );
+        let (m2, tier2, conf2, _) = resolve_healed_element(
+            std::slice::from_ref(&live_wifi),
+            (1080, 2400),
+            &stale_target,
+            Some(&cached),
+            true,
+        )
+        .expect("Tier 2 cache should match");
+        assert_eq!(tier2, HealTier::Tier2SemanticCache);
+        assert_eq!(m2.element_ref, "@e2");
+        assert!(conf2 >= 0.90);
+
+        let fuzzy_target = FlowTarget {
+            text: Some("Wi-Fi Internet".into()),
+            ..Default::default()
+        };
+        let (m3, tier3, conf3, _) = resolve_healed_element(
+            std::slice::from_ref(&live_wifi),
+            (1080, 2400),
+            &fuzzy_target,
+            None,
+            true,
+        )
+        .expect("Tier 3 fuzzy AX should match");
+        assert_eq!(tier3, HealTier::Tier3FuzzyAx);
+        assert_eq!(m3.element_ref, "@e2");
+        assert!(conf3 >= 0.55);
+
+        // Safety invariant: Outcome::Unknown and EXIT_POLICY must NEVER be healable
+        let unknown_err = CoreError::unknown("INPUT_TRANSPORT_ERROR", "adb dropped mid-tap");
+        assert!(!is_healable_error(&unknown_err));
+        let policy_err = CoreError::policy("CONTROL_DISABLED", "read-only");
+        assert!(!is_healable_error(&policy_err));
+
+        // End-to-end mock flow run with --heal: mock screen has "Bluetooth" element;
+        // slightly drifted target "Bluetooth Devices" heals via Tier 3 and persists .cache.yaml!
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("healed.cache.yaml");
+        let client = AndroidClient::mock(true, false, false, None, Some(tmp.path()));
+        let spec =
+            parse_flow_str("name: Heal Test\n---\n- tapOn: \"Bluetooth Devices\"\n").unwrap();
+        let cfg = FlowEngineConfig {
+            heal: true,
+            locator_cache_path: Some(cache_path.clone()),
+            ..Default::default()
+        };
+        let rep = execute_flow_with_config(&client, &spec, &FlowRunOptions::default(), &cfg).await;
+        assert!(rep.ok, "healed flow should succeed: {rep:?}");
+        assert_eq!(rep.healed_steps, 1);
+        assert_eq!(rep.divergences.len(), 1);
+        assert!(rep.divergences[0].healed);
+        assert_eq!(
+            rep.divergences[0].resolved_tier,
+            Some(HealTier::Tier3FuzzyAx)
+        );
+        assert!(
+            cache_path.is_file(),
+            "locator cache sidecar should be persisted"
+        );
+
+        // Second run with the persisted cache resolves via Tier 2!
+        let rep2 = execute_flow_with_config(&client, &spec, &FlowRunOptions::default(), &cfg).await;
+        assert!(rep2.ok, "second healed flow should succeed: {rep2:?}");
+        assert_eq!(rep2.divergences.len(), 1);
+        assert_eq!(
+            rep2.divergences[0].resolved_tier,
+            Some(HealTier::Tier2SemanticCache)
         );
     }
 }

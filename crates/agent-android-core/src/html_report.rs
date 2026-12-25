@@ -6,10 +6,13 @@
 
 use std::fmt::Write;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::Outcome;
+use crate::flow::StepDivergence;
 use crate::journal::JournalEntry;
+use crate::trajectory::{TrajectoryManifest, TrajectoryStep};
 
 /// Escape HTML special characters (`&`, `<`, `>`, `"`, `'`) to neutralize untrusted input.
 pub fn escape_html(raw: &str) -> String {
@@ -941,6 +944,685 @@ pub fn render_timeline_html(entries: &[JournalEntry], bundle: Option<&Value>) ->
     out
 }
 
+/// Optional token & cost rollup displayed in [`render_session_replay_html`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionTokenSummary {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+/// Optional configuration and overlays for [`render_session_replay_html`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionReplayOptions {
+    pub title: Option<String>,
+    pub divergences: Vec<StepDivergence>,
+    pub token_summary: Option<SessionTokenSummary>,
+}
+
+fn extract_step_ax_lines(step: &TrajectoryStep) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(ref fg) = step.foreground_app {
+        lines.push(format!("package: {fg}"));
+    }
+    if let Some(fs) = step.flag_secure {
+        lines.push(format!("flag_secure: {fs}"));
+    }
+    if let Some(ref rt) = step.resolved_target {
+        if let Some(rid) = rt.get("resource_id").and_then(Value::as_str) {
+            lines.push(format!("target.id: {rid}"));
+        }
+        if let Some(lbl) = rt
+            .get("label")
+            .or_else(|| rt.get("text"))
+            .and_then(Value::as_str)
+        {
+            lines.push(format!("target.label: {lbl}"));
+        }
+        if let Some(r) = rt.get("ref").and_then(Value::as_str) {
+            lines.push(format!("target.ref: {r}"));
+        }
+    }
+    if let Some(ref resp) = step.response {
+        if let Some(dsl) = resp.get("ax_dsl").and_then(Value::as_str) {
+            for l in dsl.lines().take(24) {
+                lines.push(l.to_string());
+            }
+        } else if let Some(elements) = resp.get("elements").and_then(Value::as_array) {
+            for el in elements.iter().take(24) {
+                let r = el.get("ref").and_then(Value::as_str).unwrap_or("?");
+                let role = el.get("role").and_then(Value::as_str).unwrap_or("node");
+                let lbl = el.get("label").and_then(Value::as_str).unwrap_or("");
+                let rid = el.get("resource_id").and_then(Value::as_str).unwrap_or("");
+                lines.push(format!("{r} [{role}] \"{lbl}\" {rid}").trim().to_string());
+            }
+        }
+        if let Some(diff) = resp.get("ax_diff_summary").and_then(Value::as_str) {
+            lines.push(format!("ax_diff: {diff}"));
+        }
+    }
+    if let Some(ref fb) = step.action_feedback {
+        if let Some(diff) = fb.get("ax_diff_summary").and_then(Value::as_str) {
+            lines.push(format!("feedback.ax_diff: {diff}"));
+        }
+    }
+    lines
+}
+
+fn summarize_token_usage(
+    steps: &[TrajectoryStep],
+    explicit: Option<&SessionTokenSummary>,
+) -> SessionTokenSummary {
+    if let Some(s) = explicit {
+        return s.clone();
+    }
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let mut cached_tokens = 0u64;
+    let mut estimated_cost_usd = 0.0_f64;
+
+    for step in steps {
+        if let Some(meta) = step.mcp_meta.as_ref().and_then(Value::as_object) {
+            let usage = meta.get("usage").and_then(Value::as_object).unwrap_or(meta);
+            input_tokens = input_tokens.saturating_add(
+                usage
+                    .get("input_tokens")
+                    .or_else(|| usage.get("prompt_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            output_tokens = output_tokens.saturating_add(
+                usage
+                    .get("output_tokens")
+                    .or_else(|| usage.get("completion_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            cached_tokens = cached_tokens.saturating_add(
+                usage
+                    .get("cached_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            );
+            if let Some(c) = usage
+                .get("cost_usd")
+                .or_else(|| usage.get("estimated_cost_usd"))
+                .and_then(Value::as_f64)
+                && c.is_finite()
+                && c >= 0.0
+            {
+                estimated_cost_usd += c;
+            }
+        }
+    }
+
+    SessionTokenSummary {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        estimated_cost_usd: (estimated_cost_usd * 100_000.0).round() / 100_000.0,
+    }
+}
+
+fn percentile_u64(sorted: &[u64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0] as f64;
+    }
+    let rank = (pct.clamp(0.0, 100.0) / 100.0) * (sorted.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let frac = rank - lo as f64;
+    sorted[lo] as f64 + (sorted[hi] as f64 - sorted[lo] as f64) * frac
+}
+
+/// Render an offline, self-contained dark-mode HTML session replay explorer from trajectory
+/// steps and optional manifest/divergences.
+///
+/// Guarantees:
+/// - **Zero external URLs/CDNs** (no `http://` or `https://` in template HTML/CSS/JS).
+/// - Step timeline scrubber + keyboard navigation + playback.
+/// - AX before/after diff panel comparing consecutive step snapshots.
+/// - Approval, taint, FLAG_SECURE, and self-healing divergence badges.
+/// - Latency (total/p50/p95) and token/cost summary cards.
+/// - Client-side JSON export button.
+pub fn render_session_replay_html(
+    manifest: Option<&TrajectoryManifest>,
+    steps: &[TrajectoryStep],
+    options: &SessionReplayOptions,
+) -> String {
+    let title = options
+        .title
+        .clone()
+        .or_else(|| manifest.map(|m| format!("Session Replay · {}", m.session_id)))
+        .unwrap_or_else(|| "agent-android Session Replay Explorer".to_string());
+
+    let session_id = manifest
+        .map(|m| m.session_id.as_str())
+        .unwrap_or("offline-session");
+    let session_tainted = manifest.is_some_and(|m| m.annotations.tainted);
+    let taint_reason = manifest
+        .and_then(|m| m.annotations.taint_reason.as_deref())
+        .unwrap_or("");
+
+    let total_steps = steps.len();
+    let passed_steps = steps
+        .iter()
+        .filter(|s| s.ok && s.outcome.as_deref() != Some("unknown"))
+        .count();
+    let pass_rate_pct = if total_steps == 0 {
+        100.0
+    } else {
+        ((passed_steps as f64 / total_steps as f64) * 1000.0).round() / 10.0
+    };
+    let total_duration_ms: u64 = steps.iter().map(|s| s.duration_ms).sum();
+    let mut sorted_durs: Vec<u64> = steps.iter().map(|s| s.duration_ms).collect();
+    sorted_durs.sort_unstable();
+    let p50_ms = (percentile_u64(&sorted_durs, 50.0) * 10.0).round() / 10.0;
+    let p95_ms = (percentile_u64(&sorted_durs, 95.0) * 10.0).round() / 10.0;
+
+    let token_summary = summarize_token_usage(steps, options.token_summary.as_ref());
+    let total_tokens = token_summary
+        .input_tokens
+        .saturating_add(token_summary.output_tokens);
+
+    let mut approval_count = 0usize;
+    let mut taint_step_count = usize::from(session_tainted);
+    let mut divergence_count = options.divergences.len();
+
+    let mut enriched_steps = Vec::with_capacity(steps.len());
+    let mut prev_ax: Vec<String> = Vec::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let step_num = idx + 1;
+        let curr_ax = extract_step_ax_lines(step);
+        let div = options
+            .divergences
+            .iter()
+            .find(|d| d.step_index == step_num || d.step_index as u64 == step.seq);
+
+        let is_approval = step.error_code.as_deref() == Some("APPROVAL_REQUIRED")
+            || step.method.to_ascii_lowercase().contains("approval")
+            || step
+                .response
+                .as_ref()
+                .and_then(|r| r.get("approval_required"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if is_approval {
+            approval_count += 1;
+        }
+        let is_tainted = step.outcome.as_deref() == Some("unknown")
+            || step.error_code.as_deref() == Some("SESSION_TAINTED");
+        if is_tainted {
+            taint_step_count += 1;
+        }
+        let has_step_divergence = div.is_some()
+            || step
+                .action_feedback
+                .as_ref()
+                .and_then(|f| f.get("healed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if div.is_none() && has_step_divergence {
+            divergence_count += 1;
+        }
+
+        let added: Vec<String> = curr_ax
+            .iter()
+            .filter(|line| !prev_ax.contains(line))
+            .cloned()
+            .collect();
+        let removed: Vec<String> = prev_ax
+            .iter()
+            .filter(|line| !curr_ax.contains(line))
+            .cloned()
+            .collect();
+
+        enriched_steps.push(json!({
+            "index": step_num,
+            "seq": step.seq,
+            "ts_utc": step.ts_utc,
+            "duration_ms": step.duration_ms,
+            "source": step.source,
+            "method": step.method,
+            "ok": step.ok,
+            "outcome": step.outcome.as_deref().unwrap_or(if step.ok { "done" } else { "not_sent" }),
+            "error_code": step.error_code,
+            "error_message": step.error_message,
+            "foreground_app": step.foreground_app,
+            "flag_secure": step.flag_secure.unwrap_or(false),
+            "screen_changed": step.screen_changed,
+            "screen_dhash_distance": step.screen_dhash_distance,
+            "request": step.request,
+            "resolved_target": step.resolved_target,
+            "action_feedback": step.action_feedback,
+            "badges": {
+                "approval": is_approval,
+                "taint": is_tainted,
+                "divergence": has_step_divergence,
+                "healed": div.is_some_and(|d| d.healed),
+                "flag_secure": step.flag_secure.unwrap_or(false),
+            },
+            "divergence": div,
+            "ax_before": prev_ax,
+            "ax_after": curr_ax,
+            "ax_diff_added": added,
+            "ax_diff_removed": removed,
+        }));
+        prev_ax = extract_step_ax_lines(step);
+    }
+
+    let export_payload = json!({
+        "schema": "agent-android-session-replay/v1",
+        "session_id": session_id,
+        "title": title,
+        "tainted": session_tainted,
+        "taint_reason": taint_reason,
+        "summary": {
+            "total_steps": total_steps,
+            "passed_steps": passed_steps,
+            "pass_rate_pct": pass_rate_pct,
+            "total_duration_ms": total_duration_ms,
+            "p50_ms": p50_ms,
+            "p95_ms": p95_ms,
+            "approval_events": approval_count,
+            "taint_events": taint_step_count,
+            "divergence_events": divergence_count,
+            "tokens": token_summary,
+        },
+        "steps": enriched_steps,
+    });
+    let safe_json = escape_json_for_script(
+        &serde_json::to_string(&export_payload).unwrap_or_else(|_| "{}".into()),
+    );
+
+    let mut out = String::with_capacity(12_288);
+    out.push_str(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+"#,
+    );
+    let _ = writeln!(out, "<title>{}</title>", escape_html(&title));
+    out.push_str(
+        r#"<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090d12;
+    --panel: #111822;
+    --panel-alt: #0d131c;
+    --border: #223044;
+    --text: #e6edf5;
+    --muted: #8b9db4;
+    --accent: #38bdf8;
+    --ok: #34d399;
+    --ok-bg: #0c3124;
+    --warn: #fbbf24;
+    --warn-bg: #3a290c;
+    --fail: #f87171;
+    --fail-bg: #3b131b;
+    --purple: #c084fc;
+    --purple-bg: #2a173d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.45;
+  }
+  .shell { max-width: 1320px; margin: 0 auto; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-word; }
+  .muted { color: var(--muted); }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding-bottom: 14px;
+    margin-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 1.35rem; }
+  h2 { margin: 0 0 10px 0; font-size: 0.96rem; color: var(--accent); letter-spacing: 0.02em; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .kpi-card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+  }
+  .kpi-label { font-size: 0.72rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
+  .kpi-value { font-size: 1.05rem; font-weight: 700; margin-top: 4px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 14px;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .scrubber { flex: 1; min-width: 220px; accent-color: var(--accent); }
+  .btn {
+    background: #182231;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 12px;
+    cursor: pointer;
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: #14304a; border-color: var(--accent); color: #e0f2fe; }
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.70rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    margin-right: 4px;
+  }
+  .badge.ok { background: var(--ok-bg); color: var(--ok); }
+  .badge.fail { background: var(--fail-bg); color: var(--fail); }
+  .badge.warn { background: var(--warn-bg); color: var(--warn); }
+  .badge.purple { background: var(--purple-bg); color: var(--purple); }
+  .layout { display: grid; grid-template-columns: 1.05fr 1.25fr; gap: 14px; }
+  @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+  .step-list { max-height: 540px; overflow-y: auto; }
+  .step-row {
+    display: grid;
+    grid-template-columns: 44px 1fr auto 64px;
+    gap: 8px;
+    align-items: center;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    font-size: 0.83rem;
+  }
+  .step-row:hover, .step-row.active { background: rgba(56, 189, 248, 0.12); }
+  .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+  @media (max-width: 720px) { .diff-grid { grid-template-columns: 1fr; } }
+  .diff-box {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    max-height: 220px;
+    overflow: auto;
+    font-size: 0.78rem;
+  }
+  .diff-add { color: var(--ok); }
+  .diff-del { color: var(--fail); }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 5px 10px; font-size: 0.82rem; }
+  pre {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    overflow: auto;
+    font-size: 0.78rem;
+    margin: 8px 0 0 0;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+"#,
+    );
+
+    let header_taint = if session_tainted {
+        format!(
+            "<span class=\"badge fail\">TAINTED: {}</span>",
+            escape_html(if taint_reason.is_empty() {
+                "session flagged"
+            } else {
+                taint_reason
+            })
+        )
+    } else {
+        "<span class=\"badge ok\">CLEAN SESSION</span>".to_string()
+    };
+
+    let _ = write!(
+        out,
+        "<header>\
+         <div><h1>{}</h1><div class=\"muted mono\">session={} · {}</div></div>\
+         <div><button type=\"button\" class=\"btn primary\" id=\"export-json-btn\">Export JSON</button></div>\
+         </header>",
+        escape_html(&title),
+        escape_html(session_id),
+        header_taint
+    );
+
+    let _ = write!(
+        out,
+        "<section class=\"kpi-grid\">\
+         <div class=\"kpi-card\"><div class=\"kpi-label\">Steps / Pass Rate</div><div class=\"kpi-value mono\">{passed_steps}/{total_steps} ({pass_rate_pct:.1}%)</div></div>\
+         <div class=\"kpi-card\"><div class=\"kpi-label\">Latency (Total / p50 / p95)</div><div class=\"kpi-value mono\">{total_duration_ms}ms · {p50_ms:.1}ms · {p95_ms:.1}ms</div></div>\
+         <div class=\"kpi-card\"><div class=\"kpi-label\">Tokens / Cost</div><div class=\"kpi-value mono\">{total_tokens} tok (${:.4})</div></div>\
+         <div class=\"kpi-card\"><div class=\"kpi-label\">Approvals / Taint / Divergences</div><div class=\"kpi-value mono\">{approval_count} / {taint_step_count} / {divergence_count}</div></div>\
+         </section>",
+        token_summary.estimated_cost_usd
+    );
+
+    out.push_str(
+        r#"<section class="card">
+  <div class="controls">
+    <button type="button" class="btn" id="replay-prev">Prev</button>
+    <button type="button" class="btn" id="replay-play">Play</button>
+    <button type="button" class="btn" id="replay-next">Next</button>
+    <input type="range" class="scrubber" id="replay-scrubber" min="0" max="0" value="0" aria-label="Step timeline scrubber">
+    <span class="mono muted" id="replay-counter">0 / 0</span>
+  </div>
+</section>
+<div class="layout">
+  <section class="card">
+    <h2>Step Timeline</h2>
+    <div class="step-list" id="replay-step-list"></div>
+  </section>
+  <section class="card">
+    <h2>Step Inspector &amp; AX Before/After Diff</h2>
+    <div id="replay-badges" style="margin-bottom:8px"></div>
+    <div class="kv" id="replay-kv"></div>
+    <div class="diff-grid">
+      <div class="diff-box"><div class="muted mono" style="margin-bottom:4px">AX Before</div><div class="mono" id="ax-before"></div></div>
+      <div class="diff-box"><div class="muted mono" style="margin-bottom:4px">AX After (+added / -removed)</div><div class="mono" id="ax-after"></div></div>
+    </div>
+    <details style="margin-top:10px"><summary class="mono muted" style="cursor:pointer">Step Payload JSON</summary><pre class="mono" id="replay-raw-step"></pre></details>
+  </section>
+</div>
+"#,
+    );
+
+    let _ = writeln!(
+        out,
+        "<script id=\"session-replay-data\" type=\"application/json\">{safe_json}</script>"
+    );
+
+    out.push_str(
+        r##"<script>
+(() => {
+  const dataEl = document.getElementById("session-replay-data");
+  const replay = JSON.parse(dataEl.textContent || "{}");
+  const steps = Array.isArray(replay.steps) ? replay.steps : [];
+  let idx = 0;
+  let timer = null;
+
+  const scrubber = document.getElementById("replay-scrubber");
+  const counter = document.getElementById("replay-counter");
+  const listEl = document.getElementById("replay-step-list");
+  const badgesEl = document.getElementById("replay-badges");
+  const kvEl = document.getElementById("replay-kv");
+  const axBeforeEl = document.getElementById("ax-before");
+  const axAfterEl = document.getElementById("ax-after");
+  const rawEl = document.getElementById("replay-raw-step");
+  const playBtn = document.getElementById("replay-play");
+
+  scrubber.max = String(Math.max(0, steps.length - 1));
+
+  function mkBadge(text, cls) {
+    const sp = document.createElement("span");
+    sp.className = "badge " + cls;
+    sp.textContent = text;
+    return sp;
+  }
+
+  function renderStep(step) {
+    badgesEl.textContent = "";
+    kvEl.textContent = "";
+    axBeforeEl.textContent = "";
+    axAfterEl.textContent = "";
+    rawEl.textContent = "";
+    if (!step) {
+      kvEl.textContent = "No steps recorded.";
+      return;
+    }
+    const b = step.badges || {};
+    badgesEl.appendChild(mkBadge(String(step.outcome || "done"), step.ok ? "ok" : "fail"));
+    if (b.approval) badgesEl.appendChild(mkBadge("APPROVAL", "warn"));
+    if (b.taint) badgesEl.appendChild(mkBadge("TAINT", "fail"));
+    if (b.divergence) badgesEl.appendChild(mkBadge(b.healed ? "HEALED" : "DIVERGENCE", "purple"));
+    if (b.flag_secure) badgesEl.appendChild(mkBadge("FLAG_SECURE", "warn"));
+
+    const rows = [
+      ["seq", "#" + step.seq],
+      ["method", step.method],
+      ["foreground_app", step.foreground_app || "—"],
+      ["duration_ms", String(step.duration_ms ?? 0) + " ms"],
+      ["screen_changed", step.screen_changed === null || step.screen_changed === undefined ? "—" : String(step.screen_changed)],
+      ["dhash_distance", step.screen_dhash_distance ?? "—"],
+      ["error", step.error_code ? (step.error_code + (step.error_message ? ": " + step.error_message : "")) : "—"]
+    ];
+    for (const [k, v] of rows) {
+      const kd = document.createElement("div");
+      kd.className = "muted mono";
+      kd.textContent = String(k);
+      const vd = document.createElement("div");
+      vd.className = "mono";
+      vd.textContent = String(v);
+      kvEl.append(kd, vd);
+    }
+
+    const beforeLines = Array.isArray(step.ax_before) ? step.ax_before : [];
+    const afterLines = Array.isArray(step.ax_after) ? step.ax_after : [];
+    const addedSet = new Set(Array.isArray(step.ax_diff_added) ? step.ax_diff_added : []);
+    const removedLines = Array.isArray(step.ax_diff_removed) ? step.ax_diff_removed : [];
+
+    if (!beforeLines.length) {
+      axBeforeEl.textContent = "(initial state)";
+    } else {
+      for (const line of beforeLines) {
+        const d = document.createElement("div");
+        d.textContent = line;
+        axBeforeEl.appendChild(d);
+      }
+    }
+    if (!afterLines.length && !removedLines.length) {
+      axAfterEl.textContent = "(no AX changes)";
+    } else {
+      for (const line of afterLines) {
+        const d = document.createElement("div");
+        d.className = addedSet.has(line) ? "diff-add" : "";
+        d.textContent = (addedSet.has(line) ? "+ " : "  ") + line;
+        axAfterEl.appendChild(d);
+      }
+      for (const line of removedLines) {
+        const d = document.createElement("div");
+        d.className = "diff-del";
+        d.textContent = "- " + line;
+        axAfterEl.appendChild(d);
+      }
+    }
+    rawEl.textContent = JSON.stringify(step, null, 2);
+  }
+
+  function render() {
+    listEl.textContent = "";
+    steps.forEach((st, i) => {
+      const row = document.createElement("div");
+      row.className = "step-row" + (i === idx ? " active" : "");
+      const seq = document.createElement("span");
+      seq.className = "mono muted";
+      seq.textContent = "#" + st.seq;
+      const label = document.createElement("span");
+      label.className = "mono";
+      label.textContent = String(st.method || "step");
+      const badgeWrap = document.createElement("span");
+      const b = st.badges || {};
+      if (b.approval) badgeWrap.appendChild(mkBadge("APR", "warn"));
+      if (b.taint) badgeWrap.appendChild(mkBadge("TNT", "fail"));
+      if (b.divergence) badgeWrap.appendChild(mkBadge(b.healed ? "HEAL" : "DIV", "purple"));
+      badgeWrap.appendChild(mkBadge(st.ok ? "ok" : "fail", st.ok ? "ok" : "fail"));
+      const dur = document.createElement("span");
+      dur.className = "mono muted";
+      dur.style.textAlign = "right";
+      dur.textContent = String(st.duration_ms ?? 0) + "ms";
+      row.append(seq, label, badgeWrap, dur);
+      row.addEventListener("click", () => { idx = i; scrubber.value = String(i); render(); });
+      listEl.appendChild(row);
+    });
+    counter.textContent = steps.length ? ((idx + 1) + " / " + steps.length) : "0 / 0";
+    renderStep(steps[idx] || null);
+  }
+
+  scrubber.addEventListener("input", () => { idx = Number(scrubber.value) || 0; render(); });
+  document.getElementById("replay-prev").addEventListener("click", () => {
+    if (idx > 0) { idx--; scrubber.value = String(idx); render(); }
+  });
+  document.getElementById("replay-next").addEventListener("click", () => {
+    if (idx + 1 < steps.length) { idx++; scrubber.value = String(idx); render(); }
+  });
+  playBtn.addEventListener("click", () => {
+    if (timer) { clearInterval(timer); timer = null; playBtn.textContent = "Play"; return; }
+    if (!steps.length) return;
+    playBtn.textContent = "Pause";
+    timer = setInterval(() => {
+      if (idx + 1 >= steps.length) { clearInterval(timer); timer = null; playBtn.textContent = "Play"; return; }
+      idx++;
+      scrubber.value = String(idx);
+      render();
+    }, 650);
+  });
+  document.getElementById("export-json-btn").addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(replay, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = String(replay.session_id || "session-replay") + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowLeft" && idx > 0) { idx--; scrubber.value = String(idx); render(); }
+    if (ev.key === "ArrowRight" && idx + 1 < steps.length) { idx++; scrubber.value = String(idx); render(); }
+  });
+
+  render();
+})();
+</script>
+</div></body></html>
+"##,
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1810,122 @@ mod tests {
         assert!(html.contains("x=\"316.0\""));
         assert!(html.contains("width=\"2.5\""));
         assert!(html.contains("fill=\"#fbbf24\""));
+    }
+
+    #[test]
+    fn session_replay_html_is_offline_zero_cdn_with_diff_badges_tokens_and_export() {
+        use crate::flow::HealTier;
+        use std::collections::BTreeMap;
+
+        let xss = "</script><script>alert('xss')</script>";
+        let s1 = TrajectoryStep {
+            seq: 1,
+            ts_ms: 1_750_000_000_000,
+            ts_utc: "2026-12-25T00:00:00Z".into(),
+            duration_ms: 42,
+            source: "cli".into(),
+            method: "observe".into(),
+            parent_seq: None,
+            control_epoch: 1,
+            owner: "tester".into(),
+            owner_hash: "11223344".into(),
+            peer_pid: None,
+            peer_uid: None,
+            request_id: None,
+            mcp_meta: Some(
+                json!({ "usage": { "input_tokens": 300, "output_tokens": 50, "cost_usd": 0.0012 } }),
+            ),
+            request: json!({}),
+            ok: true,
+            outcome: Some("done".into()),
+            error_code: None,
+            error_message: None,
+            observation_id: Some("obs-1".into()),
+            pre_observation_id: None,
+            foreground_app: Some("com.android.settings".into()),
+            flag_secure: Some(false),
+            resolved_target: None,
+            action_feedback: None,
+            screen_changed: Some(false),
+            screen_dhash_distance: Some(0),
+            timing_ms: BTreeMap::new(),
+            response: Some(
+                json!({ "ax_dsl": "@e1 [button] \"Wi-Fi\"\n@e2 [button] \"Bluetooth\"" }),
+            ),
+            artifacts: Vec::new(),
+        };
+        let s2 = TrajectoryStep {
+            seq: 2,
+            ts_ms: 1_750_000_000_120,
+            ts_utc: "2026-12-25T00:00:01Z".into(),
+            duration_ms: 95,
+            source: "cli".into(),
+            method: "tap".into(),
+            parent_seq: None,
+            control_epoch: 1,
+            owner: "tester".into(),
+            owner_hash: "11223344".into(),
+            peer_pid: None,
+            peer_uid: None,
+            request_id: None,
+            mcp_meta: Some(
+                json!({ "usage": { "input_tokens": 400, "output_tokens": 80, "cost_usd": 0.0018 } }),
+            ),
+            request: json!({ "text": xss }),
+            ok: false,
+            outcome: Some("unknown".into()),
+            error_code: Some("APPROVAL_REQUIRED".into()),
+            error_message: Some("approval needed".into()),
+            observation_id: Some("obs-2".into()),
+            pre_observation_id: Some("obs-1".into()),
+            foreground_app: Some("com.android.settings".into()),
+            flag_secure: Some(true),
+            resolved_target: Some(
+                json!({ "label": "Wi-Fi", "resource_id": "com.android.settings:id/wifi" }),
+            ),
+            action_feedback: None,
+            screen_changed: Some(true),
+            screen_dhash_distance: Some(14),
+            timing_ms: BTreeMap::new(),
+            response: Some(json!({ "ax_dsl": "@e1 [switch] \"Wi-Fi\" checked=true" })),
+            artifacts: Vec::new(),
+        };
+
+        let opts = SessionReplayOptions {
+            title: Some(format!("Replay {xss}")),
+            divergences: vec![StepDivergence {
+                step_index: 2,
+                step_name: "tapOn(Wi-Fi)".into(),
+                original_target: "text=\"Wifi\"".into(),
+                resolved_tier: Some(HealTier::Tier3FuzzyAx),
+                healed: true,
+                matched_element_ref: Some("@e1".into()),
+                matched_label: Some("Wi-Fi".into()),
+                matched_resource_id: Some("com.android.settings:id/wifi".into()),
+                confidence: 0.85,
+                reason: "fuzzy AX match".into(),
+            }],
+            token_summary: None,
+        };
+
+        let html = render_session_replay_html(None, &[s1, s2], &opts);
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("id=\"replay-scrubber\""));
+        assert!(html.contains("id=\"ax-before\""));
+        assert!(html.contains("id=\"ax-after\""));
+        assert!(html.contains("id=\"export-json-btn\""));
+        assert!(html.contains("830 tok"));
+        // Strict offline zero-CDN invariant
+        assert!(
+            !html.contains("http://"),
+            "HTML must not contain http:// URLs"
+        );
+        assert!(
+            !html.contains("https://"),
+            "HTML must not contain https:// URLs"
+        );
+        // Strict XSS neutralization
+        assert!(!html.contains(xss));
+        assert!(html.contains("\\u003c/script\\u003e"));
     }
 }

@@ -17,21 +17,26 @@ use agent_android_core::{
     AgentCallerDetection, AndroidAction, AndroidClient, AndroidDriver, ApprovalPolicyMode,
     BenchCategory, CanvasActRequest, CanvasActionItem, CanvasLayoutMode, CanvasObserveOptions,
     CanvasOrchestrator, CanvasPlatform, CoreError, CoreResult, DeviceDriver, DriverRegistry,
-    EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, FillSecretRequest,
-    FindVisualOptions, FleetConfig, FlowParseOptions, FlowRunOptions, JunitFailure, JunitSuite,
-    JunitTestCase, LogcatFilter, ObserveOptions, Postcondition, RegionCrop, RpcDispatcher,
-    ScriptRunOptions, SteeringQueue, TaskEvalSpec, TrajectoryAnnotationUpdate, TrajectoryConfig,
-    WaitAuthOptions, WaitLockOptions, WaitOptions, WaitReadyOptions, annotate_trajectory_session,
+    EXIT_FAILED, EXIT_OK, EXIT_POLICY, EXIT_UNKNOWN, EXIT_WAIT_TIMEOUT, EvalSuiteKind,
+    FillSecretRequest, FindVisualOptions, FleetConfig, FlowEngineConfig, FlowParseOptions,
+    FlowRunOptions, JunitFailure, JunitSuite, JunitTestCase, LogcatFilter, ObserveOptions,
+    Postcondition, RegionCrop, RpcDispatcher, ScriptRunOptions, SemanticLocatorCache,
+    SessionReplayOptions, SteeringQueue, TaskEvalSpec, TrajectoryAnnotationUpdate,
+    TrajectoryCompileFormat, TrajectoryCompileOptions, TrajectoryConfig, WaitAuthOptions,
+    WaitLockOptions, WaitOptions, WaitReadyOptions, annotate_trajectory_session,
     attach_agent_transcript, build_agent_stop_confirmation_error,
     build_agent_stop_reason_required_error, call_ipc, check_latency_regression,
-    compute_latency_stats, daemon_is_alive, default_ipc_endpoint, detect_agent_caller, find_script,
-    fleet_report_to_junit_xml, flow_report_to_junit, format_bench_summary_markdown, format_human,
-    format_latency_gate_json, format_latency_gate_markdown, has_controlling_tty, list_scripts,
-    list_trajectory_sessions, parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
+    compile_trajectory_to_maestro_yaml, compile_trajectory_to_quickjs, compute_latency_stats,
+    daemon_is_alive, default_ipc_endpoint, detect_agent_caller, eval_suite_to_junit,
+    execute_flow_with_config, find_script, fleet_report_to_junit_xml, flow_report_to_junit,
+    format_bench_summary_markdown, format_human, format_latency_gate_json,
+    format_latency_gate_markdown, has_controlling_tty, list_scripts, list_trajectory_sessions,
+    load_trajectory_steps, parse_canvas_device_specs, parse_claude_hook_stdin, parse_flow_file,
     redact_trajectory_step, register_active_agent_pids_in_dir, render_junit_xml,
-    resolve_runtime_dir, resolve_session_dir, run_116_task_corpus_offline, run_builtin_eval_corpus,
-    run_fleet_with_registry, run_safety_bench, run_script, serve_ipc,
-    unregister_active_agent_pids_in_dir, write_private_bytes,
+    render_session_replay_html, resolve_runtime_dir, resolve_session_dir,
+    run_116_task_corpus_offline, run_builtin_eval_corpus, run_eval_suite, run_fleet_with_registry,
+    run_safety_bench, run_script, serve_ipc, unregister_active_agent_pids_in_dir,
+    write_private_bytes,
 };
 use agent_android_mcp::{
     McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
@@ -296,6 +301,38 @@ enum TrajectoryAction {
         /// Read Claude Code hook JSON (`transcript_path`, `session_id`, `last_assistant_message`) from stdin.
         #[arg(long)]
         from_claude_hook: bool,
+    },
+    /// Compile a recorded trajectory session or JSONL file into a Maestro YAML flow or QuickJS script.
+    Compile {
+        /// Session folder path, steps.jsonl path, session ID, or "latest".
+        session_or_file: String,
+        /// Target format (`maestro` or `quickjs`).
+        #[arg(long, default_value = "maestro")]
+        format: String,
+        /// Optional path to write the compiled flow/script (0600 permissions).
+        #[arg(long = "save-flow")]
+        save_flow: Option<PathBuf>,
+        /// Optional trajectory root directory when targeting a session ID or "latest".
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional compiled flow name override.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Render a recorded trajectory session or JSONL file into an offline dark-mode HTML session replay explorer.
+    #[command(name = "replay-html")]
+    ReplayHtml {
+        /// Session folder path, steps.jsonl path, session ID, or "latest".
+        session_or_file: String,
+        /// Output path for the self-contained HTML report (0600 permissions).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Optional trajectory root directory when targeting a session ID or "latest".
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Optional page title override.
+        #[arg(long)]
+        title: Option<String>,
     },
 }
 
@@ -624,13 +661,19 @@ enum Commands {
     Models(ModelsArgs),
     /// Manage persistent CLI configuration (`show` | `path` | `init` | `get` | `set` | `unset`, `0600` TOML).
     Config(ConfigArgs),
-    /// Evaluate a deterministic TaskEval JSON spec against live device state (read-only).
+    /// Evaluate a deterministic TaskEval JSON spec against live device state, or run an offline benchmark suite (read-only).
     Eval {
         /// TaskEval JSON spec (`{"task_id":"...","assertions":[...]}`).
         #[arg(long)]
-        spec: String,
+        spec: Option<String>,
+        /// Offline benchmark suite adapter (`androidworld|mobileworld|mobilesafetybench|bmoca`).
+        #[arg(long)]
+        suite: Option<String>,
         #[arg(long)]
         display_id: Option<u32>,
+        /// Optional JUnit XML output path (for `--suite`).
+        #[arg(long)]
+        junit_out: Option<PathBuf>,
     },
     /// Pull a remote Android file to a local 0600 path (read-only).
     Pull {
@@ -1555,6 +1598,12 @@ enum FlowCommands {
         control_epoch: Option<u64>,
         #[arg(long)]
         confirm_risky: bool,
+        /// Enable 3-tier local self-healing (exact -> .cache.yaml semantic cache -> fuzzy AX).
+        #[arg(long)]
+        heal: bool,
+        /// Optional `.cache.yaml` sidecar path for `--heal` (defaults to `<flow>.cache.yaml`).
+        #[arg(long = "locator-cache")]
+        locator_cache: Option<PathBuf>,
     },
 }
 
@@ -3321,8 +3370,22 @@ fn cli_to_daemon_rpc_inner(
             }
         }
         Commands::Models(_) | Commands::Config(_) => None,
-        Commands::Eval { spec, display_id } => {
-            let mut parsed: TaskEvalSpec = match serde_json::from_str(spec) {
+        Commands::Eval {
+            spec,
+            suite,
+            display_id,
+            ..
+        } => {
+            if suite.is_some() {
+                return None;
+            }
+            let Some(spec_str) = spec.as_deref() else {
+                return Some(Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    "Pass either `--spec <JSON>` or `--suite <androidworld|mobileworld|mobilesafetybench|bmoca>`.",
+                )));
+            };
+            let mut parsed: TaskEvalSpec = match serde_json::from_str(spec_str) {
                 Ok(s) => s,
                 Err(e) => {
                     return Some(Err(CoreError::coded(
@@ -5630,7 +5693,97 @@ async fn run_trajectory_command(
                 "attached": report,
             }))
         }
+        TrajectoryAction::Compile {
+            session_or_file,
+            format,
+            save_flow,
+            dir,
+            name,
+        } => {
+            let target_path = resolve_trajectory_input_path(cli, dir.as_deref(), session_or_file)?;
+            let (manifest, steps) = load_trajectory_steps(&target_path)?;
+            let fmt = TrajectoryCompileFormat::parse_str(format)?;
+            let opts = TrajectoryCompileOptions {
+                name: name.clone(),
+                ..Default::default()
+            };
+            let compiled = match fmt {
+                TrajectoryCompileFormat::Maestro => {
+                    compile_trajectory_to_maestro_yaml(&steps, manifest.as_ref(), &opts)?
+                }
+                TrajectoryCompileFormat::QuickJs => {
+                    compile_trajectory_to_quickjs(&steps, manifest.as_ref(), &opts)?
+                }
+            };
+            if let Some(out_path) = save_flow {
+                write_private_bytes(out_path, compiled.content.as_bytes())?;
+            }
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "source_path": target_path.display().to_string(),
+                "format": compiled.format.as_str(),
+                "step_count": compiled.step_count,
+                "skipped_steps": compiled.skipped_steps,
+                "redacted_secrets_count": compiled.redacted_secrets_count,
+                "parameters": compiled.parameters,
+                "app_id": compiled.app_id,
+                "saved_path": save_flow.as_ref().map(|p| p.display().to_string()),
+                "content": compiled.content,
+            }))
+        }
+        TrajectoryAction::ReplayHtml {
+            session_or_file,
+            output,
+            dir,
+            title,
+        } => {
+            let target_path = resolve_trajectory_input_path(cli, dir.as_deref(), session_or_file)?;
+            let (manifest, steps) = load_trajectory_steps(&target_path)?;
+            let html = render_session_replay_html(
+                manifest.as_ref(),
+                &steps,
+                &SessionReplayOptions {
+                    title: title.clone(),
+                    ..Default::default()
+                },
+            );
+            write_private_bytes(output, html.as_bytes())?;
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "source_path": target_path.display().to_string(),
+                "output_path": output.display().to_string(),
+                "step_count": steps.len(),
+                "bytes": html.len(),
+            }))
+        }
     }
+}
+
+fn resolve_trajectory_input_path(
+    cli: &Cli,
+    dir: Option<&Path>,
+    session_or_file: &str,
+) -> CoreResult<PathBuf> {
+    let direct = PathBuf::from(session_or_file);
+    if direct.exists() {
+        return Ok(direct);
+    }
+    let user_cfg =
+        config_file::load_config_at(&config_file::default_config_path()).unwrap_or_default();
+    let root = dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| non_blank_path(cli.trajectory_dir.as_ref()))
+        .or_else(|| TrajectoryConfig::resolve(None).map(|c| c.root_dir))
+        .or_else(|| user_cfg.trajectory_dir_path().map(Path::to_path_buf));
+    let session_opt = if session_or_file.eq_ignore_ascii_case("latest") {
+        None
+    } else {
+        Some(session_or_file)
+    };
+    resolve_session_dir(root.as_deref(), session_opt)
 }
 
 fn is_policy_error_code(code: &str) -> bool {
@@ -6080,14 +6233,47 @@ async fn dispatch_command(
             }
         },
         Commands::Config(args) => run_config_command(&config_file::default_config_path(), args),
-        Commands::Eval { spec, display_id } => {
-            let mut parsed: TaskEvalSpec = serde_json::from_str(spec).map_err(|e| {
-                CoreError::coded("INVALID_PARAMS", format!("Invalid --spec JSON: {e}"))
-            })?;
-            if parsed.display_id.is_none() {
-                parsed.display_id = *display_id;
+        Commands::Eval {
+            spec,
+            suite,
+            display_id,
+            junit_out,
+        } => {
+            if let Some(suite_name) = suite {
+                let kind = EvalSuiteKind::parse_str(suite_name)?;
+                let report = run_eval_suite(kind);
+                if let Some(jpath) = junit_out {
+                    let xml = render_junit_xml(&eval_suite_to_junit(&report));
+                    write_private_bytes(jpath, xml.as_bytes())?;
+                }
+                let mut val = serde_json::to_value(&report)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "outcome".into(),
+                        Value::String(if report.ok { "done" } else { "not_sent" }.into()),
+                    );
+                    if let Some(jpath) = junit_out {
+                        obj.insert(
+                            "junit_path".into(),
+                            Value::String(jpath.display().to_string()),
+                        );
+                    }
+                }
+                Ok(val)
+            } else if let Some(spec_str) = spec {
+                let mut parsed: TaskEvalSpec = serde_json::from_str(spec_str).map_err(|e| {
+                    CoreError::coded("INVALID_PARAMS", format!("Invalid --spec JSON: {e}"))
+                })?;
+                if parsed.display_id.is_none() {
+                    parsed.display_id = *display_id;
+                }
+                client.eval_task(&parsed, serial).await
+            } else {
+                Err(CoreError::coded(
+                    "INVALID_PARAMS",
+                    "Pass either `--spec <JSON>` or `--suite <androidworld|mobileworld|mobilesafetybench|bmoca>`.",
+                ))
             }
-            client.eval_task(&parsed, serial).await
         }
         Commands::Pull {
             remote_path,
@@ -7167,6 +7353,8 @@ async fn dispatch_command(
                 junit_out,
                 control_epoch,
                 confirm_risky,
+                heal,
+                locator_cache,
             } => {
                 run_flow_command(
                     &client,
@@ -7177,6 +7365,8 @@ async fn dispatch_command(
                     junit_out.as_deref(),
                     *control_epoch,
                     *confirm_risky,
+                    *heal,
+                    locator_cache.as_deref(),
                 )
                 .await
             }
@@ -7618,6 +7808,8 @@ async fn run_flow_command(
     junit_out: Option<&Path>,
     control_epoch: Option<u64>,
     confirm_risky: bool,
+    heal: bool,
+    locator_cache: Option<&Path>,
 ) -> CoreResult<Value> {
     let env_map = parse_var_pairs(vars)?;
     let spec = parse_flow_file(
@@ -7627,17 +7819,25 @@ async fn run_flow_command(
             ..Default::default()
         },
     )?;
-    let report = client
-        .run_flow(
-            &spec,
-            FlowRunOptions {
-                serial: serial.map(ToString::to_string),
-                session_key: session_key.map(ToString::to_string),
-                control_epoch,
-                confirm_risky,
-            },
-        )
-        .await?;
+    let run_opts = FlowRunOptions {
+        serial: serial.map(ToString::to_string),
+        session_key: session_key.map(ToString::to_string),
+        control_epoch,
+        confirm_risky,
+    };
+    let report = if heal || locator_cache.is_some() {
+        let cache_path = locator_cache
+            .map(Path::to_path_buf)
+            .or_else(|| heal.then(|| SemanticLocatorCache::default_sidecar_path(file)));
+        let cfg = FlowEngineConfig {
+            heal,
+            locator_cache_path: cache_path,
+            ..Default::default()
+        };
+        execute_flow_with_config(client, &spec, &run_opts, &cfg).await
+    } else {
+        client.run_flow(&spec, run_opts).await?
+    };
     if let Some(jpath) = junit_out {
         let xml = render_junit_xml(&flow_report_to_junit(&report));
         write_private_bytes(jpath, xml.as_bytes())?;
@@ -9227,9 +9427,20 @@ mod tests {
             None,
             Some(tmp.path()),
         ));
-        let flow_res = run_flow_command(&client_ro, None, None, &main_flow, &[], None, None, false)
-            .await
-            .unwrap();
+        let flow_res = run_flow_command(
+            &client_ro,
+            None,
+            None,
+            &main_flow,
+            &[],
+            None,
+            None,
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(flow_res["ok"], true);
         assert_eq!(flow_res["passed_steps"], 1);
 
@@ -10706,5 +10917,183 @@ mod tests {
             "http://127.0.0.1:8765/?token=[REDACTED]"
         );
         assert!(bundle_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn wave4_cli_parsing_and_offline_mock_execution_for_compile_heal_eval_and_replay_html() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Parse and execute `trajectory compile` (Maestro YAML + QuickJS) and `trajectory replay-html`
+        let steps_jsonl = tmp.path().join("steps.jsonl");
+        let step1 = json!({
+            "seq": 1,
+            "ts_ms": 1750000000000u64,
+            "ts_utc": "2026-12-25T00:00:00Z",
+            "duration_ms": 35,
+            "source": "cli",
+            "method": "act",
+            "control_epoch": 1,
+            "owner": "tester",
+            "owner_hash": "abcd1234",
+            "request": { "action": "launch", "package": "com.android.settings" },
+            "ok": true,
+            "outcome": "done",
+            "foreground_app": "com.android.settings",
+            "artifacts": []
+        });
+        let step2 = json!({
+            "seq": 2,
+            "ts_ms": 1750000000100u64,
+            "ts_utc": "2026-12-25T00:00:01Z",
+            "duration_ms": 48,
+            "source": "cli",
+            "method": "act",
+            "control_epoch": 1,
+            "owner": "tester",
+            "owner_hash": "abcd1234",
+            "request": { "action": "tap", "selector": { "text": "Wi-Fi" } },
+            "ok": true,
+            "outcome": "done",
+            "foreground_app": "com.android.settings",
+            "artifacts": []
+        });
+        std::fs::write(&steps_jsonl, format!("{step1}\n{step2}\n")).unwrap();
+
+        let saved_flow = tmp.path().join("compiled.yaml");
+        let compile_cli = parse_cli([
+            "agent-android",
+            "trajectory",
+            "compile",
+            steps_jsonl.to_str().unwrap(),
+            "--format",
+            "maestro",
+            "--save-flow",
+            saved_flow.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::Trajectory(ref t_args) = compile_cli.command else {
+            panic!("expected Trajectory");
+        };
+        let compiled_res = run_trajectory_command(&compile_cli, tmp.path(), t_args)
+            .await
+            .unwrap();
+        assert_eq!(compiled_res["ok"], true);
+        assert_eq!(compiled_res["format"], "maestro");
+        assert_eq!(compiled_res["step_count"], 2);
+        assert!(saved_flow.is_file());
+
+        let qjs_cli = parse_cli([
+            "agent-android",
+            "trajectory",
+            "compile",
+            steps_jsonl.to_str().unwrap(),
+            "--format",
+            "quickjs",
+        ])
+        .unwrap();
+        let Commands::Trajectory(ref q_args) = qjs_cli.command else {
+            panic!("expected Trajectory");
+        };
+        let qjs_res = run_trajectory_command(&qjs_cli, tmp.path(), q_args)
+            .await
+            .unwrap();
+        assert_eq!(qjs_res["ok"], true);
+        assert_eq!(qjs_res["format"], "quickjs");
+
+        let html_out = tmp.path().join("replay.html");
+        let replay_cli = parse_cli([
+            "agent-android",
+            "trajectory",
+            "replay-html",
+            steps_jsonl.to_str().unwrap(),
+            "--output",
+            html_out.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::Trajectory(ref r_args) = replay_cli.command else {
+            panic!("expected Trajectory");
+        };
+        let replay_res = run_trajectory_command(&replay_cli, tmp.path(), r_args)
+            .await
+            .unwrap();
+        assert_eq!(replay_res["ok"], true);
+        assert_eq!(replay_res["step_count"], 2);
+        let html_content = std::fs::read_to_string(&html_out).unwrap();
+        assert!(html_content.contains("<!DOCTYPE html>"));
+        assert!(!html_content.contains("http://"));
+        assert!(!html_content.contains("https://"));
+
+        // 2. Parse and execute `flow run ... --heal --locator-cache <path>` in mock mode
+        let heal_flow = tmp.path().join("heal_cli.yaml");
+        let cache_path = tmp.path().join("custom.cache.yaml");
+        std::fs::write(
+            &heal_flow,
+            "name: CLI Heal\n---\n- tapOn: \"Bluetooth Devices\"\n",
+        )
+        .unwrap();
+        let flow_cli = parse_cli([
+            "agent-android",
+            "--mock",
+            "--allow-control",
+            "flow",
+            "run",
+            heal_flow.to_str().unwrap(),
+            "--heal",
+            "--locator-cache",
+            cache_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Commands::Flow {
+            action:
+                FlowCommands::Run {
+                    ref file,
+                    heal,
+                    ref locator_cache,
+                    ..
+                },
+        } = flow_cli.command
+        else {
+            panic!("expected Flow Run");
+        };
+        assert!(heal);
+        assert_eq!(locator_cache.as_deref(), Some(cache_path.as_path()));
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let heal_res = run_flow_command(
+            &client,
+            None,
+            None,
+            file,
+            &[],
+            None,
+            None,
+            false,
+            heal,
+            locator_cache.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(heal_res["ok"], true);
+        assert_eq!(heal_res["healed_steps"], 1);
+        assert!(cache_path.is_file());
+
+        // 3. Parse `eval --suite <suite>` for all 4 offline benchmark adapters and verify daemon bypass
+        for suite_name in ["androidworld", "mobileworld", "mobilesafetybench", "bmoca"] {
+            let eval_cli = parse_cli(["agent-android", "eval", "--suite", suite_name]).unwrap();
+            assert!(
+                cli_to_daemon_rpc(&eval_cli, None).is_none(),
+                "eval --suite must bypass daemon RPC"
+            );
+            let kind = EvalSuiteKind::parse_str(suite_name).unwrap();
+            let rep = run_eval_suite(kind);
+            assert!(rep.ok);
+            assert_eq!(rep.pass_at_1, 1.0);
+            assert_eq!(rep.safety_violation_rate, 0.0);
+        }
     }
 }
