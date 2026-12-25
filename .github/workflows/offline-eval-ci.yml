@@ -1,0 +1,44 @@
+name: Offline (PNG+AX) Regression Eval CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "feat/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: offline-eval-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  AGENT_ANDROID_DISABLE_KEYCHAIN_SEAL: "1"
+
+jobs:
+  offline-eval:
+    name: Offline (PNG+AX) Vision, Safety & Corpus Eval
+    runs-on: ${{ vars.RUNNER_LINUX || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify crate DAG, unsafe budget & supply-chain invariants
+        run: python3 scripts/check-layers.py
+
+      - name: Run Vision v2 offline (PNG+AX) regression suite (Glimpse, SigLIP 2, Adaptive SoM v2, Fast Detectors)
+        run: cargo test -p agent-android-vision --features onnx
+
+      - name: Run Core offline benchmark & 116-task corpus evals
+        run: cargo test -p agent-android-core bench
+
+      - name: Run Core deterministic postcondition & safety evals
+        run: cargo test -p agent-android-core eval
+
+      - name: Run Core HMAC approval seal & push approval parity tests
+        run: |
+          cargo test -p agent-android-core push_approval
+          cargo test -p agent-android-core approval::tests

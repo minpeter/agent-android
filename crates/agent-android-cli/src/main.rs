@@ -39,7 +39,7 @@ use agent_android_mcp::{
 };
 use agent_android_protocol::TouchPlan;
 use agent_android_vision::{MatchOrder, VisionModelTier};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Parser)]
@@ -49,9 +49,18 @@ use serde_json::{Map, Value, json};
     about = "Fast zero-Python Rust CLI & MCP server for physical Android devices over USB/Wireless ADB, zero-APK helper DEX, and scrcpy (read-only by default)."
 )]
 struct Cli {
-    /// Target Android serial or host:port.
+    /// Target Android serial or host:port (`--device` cross-platform alias).
     #[arg(long, global = true, env = "AGENT_ANDROID_SERIAL")]
     serial: Option<String>,
+
+    /// Cross-platform alias for `--serial` (top-level so `doctor --device` and `diagnose --device` remain unambiguous).
+    #[arg(
+        long = "device",
+        value_name = "SERIAL",
+        conflicts_with = "serial",
+        env = "AGENT_ANDROID_DEVICE"
+    )]
+    device_serial: Option<String>,
 
     /// Explicitly authorize mutating device actions (default: read-only).
     #[arg(long, global = true, env = "AGENT_ANDROID_ALLOW_CONTROL")]
@@ -313,7 +322,7 @@ enum ConfigAction {
 struct ObserveArgs {
     #[arg(short, long)]
     output: Option<String>,
-    #[arg(long, default_value = "auto")]
+    #[arg(long, alias = "elements-mode", default_value = "auto")]
     elements: String,
     #[arg(long, default_value = "eng")]
     ocr_lang: String,
@@ -413,7 +422,7 @@ struct CanvasArgs {
     #[arg(short, long)]
     output: Option<String>,
     /// Element extraction mode per tile (`auto`, `ax`, `ocr`, `none`).
-    #[arg(long)]
+    #[arg(long, alias = "elements")]
     elements_mode: Option<String>,
     /// Overlay Set-of-Mark badges on per-tile captures.
     #[arg(long)]
@@ -448,6 +457,12 @@ enum Commands {
     Doctor {
         #[arg(long)]
         device: bool,
+        /// Attempt safe local remediations (e.g., private 0700 runtime directory) and report actionable fix steps.
+        #[arg(long)]
+        fix: bool,
+        /// Write a sanitized, secret-scrubbed diagnostic bundle JSON to `<PATH>` (`0600`).
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<PathBuf>,
     },
     /// Inspect active Rust bridge capabilities, transports, vision, and safety state.
     Capabilities,
@@ -581,9 +596,10 @@ enum Commands {
         #[arg(long)]
         read_only: bool,
     },
-    /// Inspect or populate cached pure-Rust dependencies (scrcpy JAR, vision ONNX models).
+    /// Guided setup & cached dependency manager (scrcpy JAR, vision ONNX models, optional MCP registration).
     Setup {
-        /// Component: scrcpy | vision | all.
+        /// Component: scrcpy | vision | all (defaults to `all`).
+        #[arg(default_value = "all")]
         component: String,
         /// Allow network download of missing components (default: status check only).
         #[arg(long)]
@@ -594,6 +610,15 @@ enum Commands {
         /// Build procedural icon prototype crops (`icon_cls/icon_prototypes.json`, `0600`) for `vision` / `all`.
         #[arg(long)]
         build_prototypes: bool,
+        /// Skip vision model check/download during guided setup.
+        #[arg(long)]
+        skip_models: bool,
+        /// Optional MCP client(s) to register as part of guided setup (e.g. `claude`, `cursor,codex`, `all`).
+        #[arg(long)]
+        add_mcp: Option<String>,
+        /// Run guided setup diagnostics and remediation summary.
+        #[arg(long)]
+        guided: bool,
     },
     /// Manage local ONNX vision models (`status` | `download` | `verify` | `clear`).
     Models(ModelsArgs),
@@ -853,7 +878,7 @@ enum Commands {
     /// IME-safe Korean/Unicode text entry with clipboard save/restore (--allow-control).
     Type {
         text: String,
-        #[arg(long, default_value = "auto")]
+        #[arg(long, alias = "method", default_value = "auto")]
         type_method: String,
         #[arg(long)]
         clear: bool,
@@ -871,7 +896,7 @@ enum Commands {
     Fill {
         target: String,
         text: String,
-        #[arg(long, default_value = "auto")]
+        #[arg(long, alias = "method", default_value = "auto")]
         type_method: String,
         #[arg(long)]
         clear: bool,
@@ -1173,9 +1198,9 @@ enum Commands {
         list: bool,
         #[arg(long)]
         show: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "args-json")]
         args: Option<String>,
-        #[arg(long, default_value_t = 30.0)]
+        #[arg(long, alias = "timeout-s", default_value_t = 30.0)]
         timeout: f64,
     },
     /// Pair Android 11+ Wireless Debugging (`adb pair <ip>:<port> <code>`).
@@ -1402,9 +1427,9 @@ enum Commands {
     Canvas(Box<CanvasArgs>),
     /// Launch an interactive pure-Rust REPL (`status`, `observe`, `act`, `flow`, `qa`, `bench`, ...).
     Repl,
-    /// Register agent-android-mcp in an MCP client config (claude, claude-desktop, cursor, codex, antigravity).
+    /// Register agent-android-mcp in MCP client config(s) (claude, claude-code, claude-desktop, cursor, codex, antigravity, openclaw, or all).
     AddMcp {
-        /// Target client: claude | claude-desktop | cursor | codex | antigravity.
+        /// Target client(s): claude | claude-code | claude-desktop | cursor | codex | antigravity | openclaw | all (comma-separated allowed).
         client: String,
         /// Explicit config file (overrides the client's default location).
         #[arg(long)]
@@ -1413,22 +1438,35 @@ enum Commands {
         #[arg(long)]
         project_dir: Option<PathBuf>,
         /// MCP server executable (default: sibling `agent-android-mcp`, else `PATH`).
-        #[arg(long)]
+        #[arg(long, alias = "binary")]
         binary_path: Option<String>,
         /// MCP tool profile: full (41 tools) or compact (5 tools).
         #[arg(long, default_value = "full")]
         profile: String,
+        /// Shorthand for `--profile compact` (5-tool MCP profile).
+        #[arg(long)]
+        compact: bool,
+        /// Register Streamable HTTP MCP URL (`http://` or `https://`) instead of stdio.
+        #[arg(long = "http")]
+        http_url: Option<String>,
+        /// Optional Bearer token written into Authorization header for `--http` mode.
+        #[arg(long)]
+        bearer_token: Option<String>,
         /// Remove only the agent-android entry.
         #[arg(long)]
         remove: bool,
     },
-    /// Serve the loopback-only live phone mirror viewer with privacy curtain and one-click takeover.
+    /// Serve the loopback-only interactive Studio / live mirror viewer (`studio` alias) with AX/SoM overlay, privacy curtain, and takeover.
+    #[command(alias = "studio")]
     ServeMirror {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         /// TCP port (0 = ephemeral).
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Optional combined loopback bind address (`127.0.0.1:8787` or `[::1]:8787`), overriding `--host`/`--port`.
+        #[arg(long)]
+        bind: Option<String>,
         #[arg(long, default_value_t = 2.0)]
         fps: f64,
         /// Longest edge of streamed JPEG frames.
@@ -1443,6 +1481,39 @@ enum Commands {
         /// Codec for `/ws/video` (`h264` | `h265` | `av1`).
         #[arg(long, default_value = "h264")]
         video_codec: String,
+    },
+    /// Generate shell completion script (`bash` | `zsh` | `fish` | `powershell`).
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
+        #[arg(value_parser = ["bash", "zsh", "fish", "powershell"])]
+        shell: String,
+    },
+    /// Check for or install prebuilt `agent-android` updates from GitHub Releases (SHA256-verified).
+    Upgrade {
+        /// Only check if a newer version is available without modifying binaries.
+        #[arg(long)]
+        check: bool,
+        /// Optional explicit target release tag (e.g. `v0.10.12`).
+        #[arg(long)]
+        version: Option<String>,
+        /// Optional destination directory (defaults to current executable directory).
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+    },
+    /// Build or launch an authenticated remote connector tunnel (`tailscale` | `cloudflare`) to a loopback port.
+    Share {
+        /// Remote connector provider (`tailscale` | `cloudflare`).
+        #[arg(long, default_value = "tailscale", value_parser = ["tailscale", "cloudflare"])]
+        provider: String,
+        /// Local loopback port to expose (e.g. HTTP MCP or Studio port).
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        /// Loopback host to forward (only `127.0.0.1`, `::1`, `localhost` permitted).
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Preview the exact remote connector command and security checklist without starting a tunnel.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Launch the MCP JSON-RPC 2.0 server (stdio or hardened loopback --http).
     Mcp {
@@ -1631,6 +1702,9 @@ fn human_command_name(cmd: &Commands) -> &'static str {
         Commands::Repl => "repl",
         Commands::AddMcp { .. } => "add_mcp",
         Commands::ServeMirror { .. } => "serve_mirror",
+        Commands::Completions { .. } => "completions",
+        Commands::Upgrade { .. } => "upgrade",
+        Commands::Share { .. } => "share",
         Commands::Mcp { .. } => "mcp",
         Commands::Trajectory(_) => "trajectory",
     }
@@ -1649,6 +1723,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
     }
 
     // Apply persistent `config.toml` defaults (explicit CLI flags / env vars always win).
+    if cli.serial.is_none() {
+        cli.serial = cli.device_serial.take();
+    }
     let cfg_path = config_file::default_config_path();
     let user_cfg = config_file::load_config_at(&cfg_path).unwrap_or_default();
     if cli.serial.is_none() {
@@ -1726,6 +1803,40 @@ async fn run_cli(mut cli: Cli) -> i32 {
     let cli_identity = agent_android_core::resolve_cli_session_identity(cli.session.as_deref());
     let sess_key = Some(cli_identity.session_key.clone());
 
+    // `completions`: pure-Rust shell completion generator (zero device/daemon I/O).
+    if let Commands::Completions { ref shell } = cli.command {
+        match generate_shell_completions(shell) {
+            Ok(script) => {
+                print!("{script}");
+                return EXIT_OK;
+            }
+            Err(err) => return finish_result("completions", Err(err), &cli),
+        }
+    }
+
+    // `upgrade`: release update check / installer helper (zero device/daemon I/O).
+    if let Commands::Upgrade {
+        check,
+        ref version,
+        ref install_dir,
+    } = cli.command
+    {
+        let res = run_upgrade_command(check, version.as_deref(), install_dir.as_deref(), cli.mock);
+        return finish_result("upgrade", res, &cli);
+    }
+
+    // `share`: remote connector helper (`tailscale` | `cloudflare`).
+    if let Commands::Share {
+        ref provider,
+        port,
+        ref host,
+        dry_run,
+    } = cli.command
+    {
+        let res = run_share_command(provider, host, port, dry_run || cli.dry_run);
+        return finish_result("share", res, &cli);
+    }
+
     // `add-mcp`: pure config-file edit (no device I/O, no daemon).
     if let Commands::AddMcp {
         ref client,
@@ -1733,26 +1844,33 @@ async fn run_cli(mut cli: Cli) -> i32 {
         ref project_dir,
         ref binary_path,
         ref profile,
+        compact,
+        ref http_url,
+        ref bearer_token,
         remove,
     } = cli.command
     {
-        let res = run_add_mcp(
+        let effective_profile = if compact { "compact" } else { profile.as_str() };
+        let res = run_add_mcp_v2(
             client,
             config_path.clone(),
             project_dir.clone(),
             binary_path.clone(),
             cli.allow_control,
-            profile,
+            effective_profile,
+            http_url.clone(),
+            bearer_token.clone(),
             cli.dry_run,
             remove,
         );
         return finish_result("add-mcp", res, &cli);
     }
 
-    // `serve-mirror`: loopback-only live viewer; read-only unless the human passed --allow-control.
+    // `serve-mirror` / `studio`: loopback-only interactive Studio; read-only unless --allow-control.
     if let Commands::ServeMirror {
         ref host,
         port,
+        ref bind,
         fps,
         max_dim,
         quality,
@@ -1760,13 +1878,23 @@ async fn run_cli(mut cli: Cli) -> i32 {
         ref video_codec,
     } = cli.command
     {
+        let (eff_host, eff_port) = match bind.as_deref() {
+            Some(raw) => match parse_mirror_bind(raw) {
+                Ok(hp) => hp,
+                Err(err) => return finish_result("serve-mirror", Err(err), &cli),
+            },
+            None => (host.clone(), port),
+        };
         let client = build_client(&cli, &rt_dir);
+        let trajectory_dir =
+            TrajectoryConfig::resolve(cli.trajectory_dir.as_deref()).map(|c| c.root_dir);
         let cfg = mirror::MirrorConfig {
-            host: host.clone(),
-            port,
+            host: eff_host,
+            port: eff_port,
             fps,
             max_dim,
             jpeg_quality: quality,
+            trajectory_dir,
             ..Default::default()
         };
         let video_bridge: Option<Arc<dyn mirror::VideoStreamBridge>> = if video_stream {
@@ -2956,10 +3084,20 @@ fn cli_to_daemon_rpc_inner(
 ) -> Option<CoreResult<(&'static str, Value)>> {
     let sk = session_key.map(ToString::to_string);
     match &cli.command {
-        Commands::Doctor { device } => Some(Ok((
-            "doctor",
-            json!({ "device_checks": device, "serial": cli.serial }),
-        ))),
+        Commands::Doctor {
+            device,
+            fix,
+            bundle,
+        } => {
+            if *fix || bundle.is_some() {
+                None
+            } else {
+                Some(Ok((
+                    "doctor",
+                    json!({ "device_checks": device, "serial": cli.serial }),
+                )))
+            }
+        }
         Commands::Capabilities => Some(Ok(("capabilities", json!({})))),
         Commands::Devices { mdns } => Some(Ok(("devices", json!({ "include_mdns": mdns })))),
         Commands::Status => Some(Ok((
@@ -3164,15 +3302,24 @@ fn cli_to_daemon_rpc_inner(
             download,
             tier,
             build_prototypes,
-        } => Some(Ok((
-            "setup",
-            json!({
-                "component": component,
-                "allow_download": download,
-                "tier": tier,
-                "build_prototypes": build_prototypes,
-            }),
-        ))),
+            skip_models,
+            add_mcp,
+            guided,
+        } => {
+            if *skip_models || add_mcp.is_some() || *guided {
+                None
+            } else {
+                Some(Ok((
+                    "setup",
+                    json!({
+                        "component": component,
+                        "allow_download": download,
+                        "tier": tier,
+                        "build_prototypes": build_prototypes,
+                    }),
+                )))
+            }
+        }
         Commands::Models(_) | Commands::Config(_) => None,
         Commands::Eval { spec, display_id } => {
             let mut parsed: TaskEvalSpec = match serde_json::from_str(spec) {
@@ -4203,6 +4350,9 @@ fn cli_to_daemon_rpc_inner(
         | Commands::Mcp { .. }
         | Commands::AddMcp { .. }
         | Commands::ServeMirror { .. }
+        | Commands::Completions { .. }
+        | Commands::Upgrade { .. }
+        | Commands::Share { .. }
         | Commands::Trajectory(_) => None,
     }
 }
@@ -4222,6 +4372,7 @@ fn mirror_ready_envelope(host: String, port: u16, url: String) -> Value {
 }
 
 /// `add-mcp <client>`: add / update / remove the `agent-android` MCP server entry.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_add_mcp(
     client: &str,
@@ -4233,22 +4384,799 @@ fn run_add_mcp(
     dry_run: bool,
     remove: bool,
 ) -> CoreResult<Value> {
+    run_add_mcp_v2(
+        client,
+        config_path,
+        project_dir,
+        binary_path,
+        allow_control,
+        profile,
+        None,
+        None,
+        dry_run,
+        remove,
+    )
+}
+
+/// `add-mcp` v2 supporting single/multi/all targets (`openclaw`, `claude-code`, etc.) and `--http`.
+#[allow(clippy::too_many_arguments)]
+fn run_add_mcp_v2(
+    client: &str,
+    config_path: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    binary_path: Option<String>,
+    allow_control: bool,
+    profile: &str,
+    http_url: Option<String>,
+    bearer_token: Option<String>,
+    dry_run: bool,
+    remove: bool,
+) -> CoreResult<Value> {
     let invalid = |err: anyhow::Error| CoreError::coded("INVALID_PARAMS", format!("{err:#}"));
-    let mut opts = add_mcp::AddMcpOptions::new(add_mcp::McpClient::parse(client).map_err(invalid)?);
-    opts.config_path = config_path;
-    opts.project_dir = project_dir;
-    opts.binary_path = binary_path;
-    opts.allow_control = allow_control;
-    opts.profile = Some(profile.to_string());
-    opts.dry_run = dry_run;
-    opts.remove = remove;
-    let result = add_mcp::add_mcp(&opts)
-        .map_err(|err| CoreError::coded("ADD_MCP_FAILED", format!("{err:#}")))?;
-    let mut value = serde_json::to_value(result)?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("outcome".into(), Value::String("done".into()));
+    let targets = add_mcp::McpClient::parse_list(client).map_err(invalid)?;
+    let mut base = add_mcp::AddMcpOptions::new(targets[0]);
+    base.config_path = config_path;
+    base.project_dir = project_dir;
+    base.binary_path = binary_path;
+    base.allow_control = allow_control;
+    base.profile = Some(profile.to_string());
+    base.http_url = http_url;
+    base.bearer_token = bearer_token;
+    base.dry_run = dry_run;
+    base.remove = remove;
+
+    if targets.len() == 1 {
+        let result = add_mcp::add_mcp(&base)
+            .map_err(|err| CoreError::coded("ADD_MCP_FAILED", format!("{err:#}")))?;
+        let mut value = serde_json::to_value(result)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("outcome".into(), Value::String("done".into()));
+        }
+        return Ok(value);
     }
-    Ok(value)
+
+    let results = add_mcp::add_mcp_many(&targets, &base)
+        .map_err(|err| CoreError::coded("ADD_MCP_FAILED", format!("{err:#}")))?;
+    Ok(json!({
+        "ok": true,
+        "outcome": "done",
+        "dry_run": dry_run,
+        "allow_control": allow_control,
+        "profile": profile,
+        "transport": if base.http_url.is_some() { "http" } else { "stdio" },
+        "registered": results,
+    }))
+}
+
+fn parse_mirror_bind(raw: &str) -> CoreResult<(String, u16)> {
+    let trimmed = raw.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once("]:") else {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Invalid --bind {raw:?}; expected [::1]:PORT or 127.0.0.1:PORT"),
+            ));
+        };
+        (ipv6.to_string(), after)
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        (h.to_string(), p)
+    } else {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Invalid --bind {raw:?}; expected HOST:PORT (e.g. 127.0.0.1:8787)"),
+        ));
+    };
+    let port = port_str.parse::<u16>().map_err(|_| {
+        CoreError::coded("INVALID_PARAMS", format!("Invalid port in --bind {raw:?}"))
+    })?;
+    mirror::validate_loopback_bind(&host)
+        .map_err(|e| CoreError::coded("INVALID_PARAMS", format!("{e:#}")))?;
+    Ok((host, port))
+}
+
+/// Pure-Rust shell completion generator walking Clap's `Cli::command()` metadata.
+fn generate_shell_completions(shell: &str) -> CoreResult<String> {
+    let (bin, subcommands, global_flags) = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let cmd = Cli::command();
+            let bin = cmd.get_name().to_string();
+            let subcommands: Vec<(String, String)> = cmd
+                .get_subcommands()
+                .filter(|sc| !sc.is_hide_set())
+                .flat_map(|sc| {
+                    let about = sc
+                        .get_about()
+                        .map(|a| a.to_string().replace(['\'', '"'], ""))
+                        .unwrap_or_default();
+                    let mut entries = vec![(sc.get_name().to_string(), about.clone())];
+                    for alias in sc.get_all_aliases() {
+                        entries.push((alias.to_string(), about.clone()));
+                    }
+                    entries
+                })
+                .collect();
+            let global_flags: Vec<String> = cmd
+                .get_arguments()
+                .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+                .collect();
+            (bin, subcommands, global_flags)
+        })
+        .map_err(|e| CoreError::coded("INTERNAL", format!("completions thread spawn failed: {e}")))?
+        .join()
+        .map_err(|_| CoreError::coded("INTERNAL", "completions builder panicked"))?;
+
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "bash" => {
+            let sub_words = subcommands
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let flag_words = global_flags.join(" ");
+            Ok(format!(
+                "# bash completion for {bin} (generated by `{bin} completions bash`)\n\
+_{bin_fn}_completions() {{\n\
+    local cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+    local cmds=\"{sub_words}\"\n\
+    local flags=\"{flag_words}\"\n\
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then\n\
+        COMPREPLY=( $(compgen -W \"${{cmds}} ${{flags}}\" -- \"${{cur}}\") )\n\
+        return 0\n\
+    fi\n\
+    COMPREPLY=( $(compgen -W \"${{flags}} ${{cmds}}\" -- \"${{cur}}\") )\n\
+}}\n\
+complete -F _{bin_fn}_completions {bin}\n",
+                bin_fn = bin.replace('-', "_")
+            ))
+        }
+        "zsh" => {
+            let mut out = format!(
+                "#compdef {bin}\n# zsh completion for {bin}\n_{bin_fn}() {{\n    local -a commands\n    commands=(\n",
+                bin_fn = bin.replace('-', "_")
+            );
+            for (name, about) in &subcommands {
+                let desc = about.replace(':', " -");
+                out.push_str(&format!("        '{name}:{desc}'\n"));
+            }
+            out.push_str("    )\n    _describe 'command' commands\n}\ncompdef _");
+            out.push_str(&bin.replace('-', "_"));
+            out.push(' ');
+            out.push_str(&bin);
+            out.push('\n');
+            Ok(out)
+        }
+        "fish" => {
+            let mut out = format!("# fish completion for {bin}\n");
+            for (name, about) in &subcommands {
+                out.push_str(&format!(
+                    "complete -c {bin} -n '__fish_use_subcommand' -a '{name}' -d '{about}'\n"
+                ));
+            }
+            for flag in &global_flags {
+                let bare = flag.trim_start_matches("--");
+                out.push_str(&format!("complete -c {bin} -l '{bare}'\n"));
+            }
+            Ok(out)
+        }
+        "powershell" => {
+            let quoted_cmds = subcommands
+                .iter()
+                .map(|(n, _)| format!("'{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!(
+                "# PowerShell completion for {bin}\n\
+Register-ArgumentCompleter -Native -CommandName '{bin}' -ScriptBlock {{\n\
+    param($wordToComplete, $commandAst, $cursorPosition)\n\
+    $commands = @({quoted_cmds})\n\
+    $commands | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n\
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
+    }}\n\
+}}\n"
+            ))
+        }
+        other => Err(CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Unsupported shell {other:?}; expected bash, zsh, fish, or powershell"),
+        )),
+    }
+}
+
+fn parse_semver_triplet(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn detect_install_method(exe_path: Option<&Path>) -> &'static str {
+    let Some(path) = exe_path else {
+        return "direct";
+    };
+    let s = path.to_string_lossy().to_ascii_lowercase();
+    if s.contains("homebrew") || s.contains("/cellar/") || s.contains("/linuxbrew/") {
+        "homebrew"
+    } else if s.contains("node_modules") || s.contains(".npm") {
+        "npm"
+    } else if s.contains(".cargo") {
+        "cargo"
+    } else {
+        "direct"
+    }
+}
+
+fn parse_sha256sums_entry(sums_text: &str, archive_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        let normalized = file.trim_start_matches('*');
+        if normalized == archive_name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Minimal pure-Rust FIPS 180-4 SHA-256 digest (keeps `agent-android` CLI free of extra deps).
+fn sha256_digest_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> bool {
+    let digest = sha256_digest_bytes(bytes);
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    actual.eq_ignore_ascii_case(expected_hex.trim())
+}
+
+struct TempUpgradeDir(PathBuf);
+
+impl TempUpgradeDir {
+    fn create() -> std::io::Result<Self> {
+        let mut nonce = [0u8; 8];
+        let _ = getrandom::fill(&mut nonce);
+        let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!(
+            "agent-android-upgrade-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempUpgradeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn current_release_platform_archive(tag: &str) -> Option<&'static str> {
+    let _ = tag;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some("darwin-arm64.tar.gz")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some("linux-x86_64.tar.gz")
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        Some("linux-arm64.tar.gz")
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some("windows-x86_64.zip")
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        Some("windows-arm64.zip")
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+    )))]
+    {
+        None
+    }
+}
+
+fn run_upgrade_command(
+    check_only: bool,
+    requested_version: Option<&str>,
+    install_dir: Option<&Path>,
+    mock: bool,
+) -> CoreResult<Value> {
+    let current = env!("CARGO_PKG_VERSION");
+    let exe_path = std::env::current_exe().ok();
+    let install_method = detect_install_method(exe_path.as_deref());
+    let dest_dir = install_dir
+        .map(PathBuf::from)
+        .or_else(|| {
+            exe_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from(".local/bin"));
+
+    let resolved_tag = if let Some(v) = requested_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if v.starts_with('v') {
+            v.to_string()
+        } else {
+            format!("v{v}")
+        }
+    } else if mock {
+        format!("v{current}")
+    } else {
+        let out = std::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "-H",
+                "Accept: application/vnd.github+json",
+                "https://api.github.com/repos/minpeter/agent-android/releases/latest",
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => serde_json::from_slice::<Value>(&o.stdout)
+                .ok()
+                .and_then(|v| {
+                    v.get("tag_name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("v{current}")),
+            _ => format!("v{current}"),
+        }
+    };
+
+    let update_available = match (
+        parse_semver_triplet(current),
+        parse_semver_triplet(&resolved_tag),
+    ) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    };
+
+    let platform_suffix = current_release_platform_archive(&resolved_tag);
+    let archive_name = platform_suffix
+        .map(|s| format!("agent-android-{resolved_tag}-{s}"))
+        .unwrap_or_else(|| format!("agent-android-{resolved_tag}-unsupported"));
+    let base_url =
+        format!("https://github.com/minpeter/agent-android/releases/download/{resolved_tag}");
+    let archive_url = format!("{base_url}/{archive_name}");
+    let checksums_url = format!("{base_url}/SHA256SUMS");
+
+    let recommended_command = match install_method {
+        "homebrew" => "brew upgrade minpeter/tap/agent-android".to_string(),
+        "npm" => "npm install -g agent-android@latest".to_string(),
+        "cargo" => "cargo binstall agent-android".to_string(),
+        _ => format!(
+            "AGENT_ANDROID_VERSION={resolved_tag} AGENT_ANDROID_INSTALL_DIR={} curl -LsSf https://raw.githubusercontent.com/minpeter/agent-android/main/scripts/install.sh | bash",
+            dest_dir.display()
+        ),
+    };
+
+    if check_only || mock || install_method != "direct" {
+        return Ok(json!({
+            "ok": true,
+            "outcome": "done",
+            "check_only": check_only,
+            "current_version": current,
+            "latest_version": resolved_tag.trim_start_matches('v'),
+            "latest_tag": resolved_tag,
+            "update_available": update_available,
+            "install_method": install_method,
+            "install_dir": dest_dir.display().to_string(),
+            "archive_url": archive_url,
+            "checksums_url": checksums_url,
+            "recommended_command": recommended_command,
+            "upgraded": false,
+        }));
+    }
+
+    if !update_available && requested_version.is_none() {
+        return Ok(json!({
+            "ok": true,
+            "outcome": "done",
+            "current_version": current,
+            "latest_version": resolved_tag.trim_start_matches('v'),
+            "update_available": false,
+            "install_method": install_method,
+            "upgraded": false,
+            "message": "Already up to date.",
+        }));
+    }
+
+    if platform_suffix.is_none() || cfg!(windows) {
+        return Ok(json!({
+            "ok": true,
+            "outcome": "done",
+            "current_version": current,
+            "latest_tag": resolved_tag,
+            "update_available": update_available,
+            "upgraded": false,
+            "recommended_command": recommended_command,
+            "message": "Automatic in-place binary replacement is supported on Linux/macOS tar.gz archives; run recommended_command.",
+        }));
+    }
+
+    // Download archive + SHA256SUMS, verify SHA256 fail-closed, and extract via tar.
+    let tmp = TempUpgradeDir::create()
+        .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("tempdir failed: {e}")))?;
+    let archive_path = tmp.path().join(&archive_name);
+    let sums_path = tmp.path().join("SHA256SUMS");
+
+    for (url, out_path) in [(&archive_url, &archive_path), (&checksums_url, &sums_path)] {
+        let status = std::process::Command::new("curl")
+            .args(["-fsSL", "--proto", "=https", "--tlsv1.2", "-o"])
+            .arg(out_path)
+            .arg(url)
+            .status()
+            .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("curl failed: {e}")))?;
+        if !status.success() {
+            return Err(CoreError::coded(
+                "UPGRADE_FAILED",
+                format!("Failed downloading {url}"),
+            ));
+        }
+    }
+
+    let sums_text = std::fs::read_to_string(&sums_path).map_err(|e| {
+        CoreError::coded("UPGRADE_FAILED", format!("Failed reading SHA256SUMS: {e}"))
+    })?;
+    let expected = parse_sha256sums_entry(&sums_text, &archive_name).ok_or_else(|| {
+        CoreError::coded(
+            "CHECKSUM_MISSING",
+            format!("Checksum entry for {archive_name} missing in SHA256SUMS"),
+        )
+    })?;
+    let archive_bytes = std::fs::read(&archive_path)
+        .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("Failed reading archive: {e}")))?;
+    if !verify_sha256_bytes(&archive_bytes, &expected) {
+        return Err(CoreError::coded(
+            "CHECKSUM_MISMATCH",
+            format!("SHA256 verification failed for {archive_name}"),
+        ));
+    }
+
+    let tar_status = std::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(tmp.path())
+        .status()
+        .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("tar extraction failed: {e}")))?;
+    if !tar_status.success() {
+        return Err(CoreError::coded("UPGRADE_FAILED", "tar extraction failed"));
+    }
+
+    let extracted_dir = tmp.path().join(archive_name.trim_end_matches(".tar.gz"));
+    std::fs::create_dir_all(&dest_dir)
+        .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("create_dir_all failed: {e}")))?;
+    for bin_name in ["agent-android", "agent-android-mcp"] {
+        let src = extracted_dir.join(bin_name);
+        if src.is_file() {
+            let staging = dest_dir.join(format!("{bin_name}.new"));
+            let target = dest_dir.join(bin_name);
+            std::fs::copy(&src, &staging)
+                .map_err(|e| CoreError::coded("UPGRADE_FAILED", format!("copy {bin_name}: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755));
+            }
+            std::fs::rename(&staging, &target).map_err(|e| {
+                CoreError::coded("UPGRADE_FAILED", format!("rename {bin_name}: {e}"))
+            })?;
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "outcome": "done",
+        "current_version": current,
+        "installed_tag": resolved_tag,
+        "sha256_verified": true,
+        "install_dir": dest_dir.display().to_string(),
+        "upgraded": true,
+    }))
+}
+
+fn find_on_path(bin: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+fn run_share_command(provider: &str, host: &str, port: u16, dry_run: bool) -> CoreResult<Value> {
+    if port == 0 {
+        return Err(CoreError::coded(
+            "INVALID_PARAMS",
+            "--port must be a non-zero local loopback port (e.g. 8765)",
+        ));
+    }
+    mirror::validate_loopback_bind(host)
+        .map_err(|e| CoreError::coded("INVALID_PARAMS", format!("{e:#}")))?;
+
+    let normalized_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let target_url = format!("http://{normalized_host}:{port}");
+    let (bin, args) = match provider {
+        "tailscale" => (
+            "tailscale",
+            vec!["serve".to_string(), "--bg".to_string(), target_url.clone()],
+        ),
+        "cloudflare" => (
+            "cloudflared",
+            vec![
+                "tunnel".to_string(),
+                "--url".to_string(),
+                target_url.clone(),
+            ],
+        ),
+        other => {
+            return Err(CoreError::coded(
+                "INVALID_PARAMS",
+                format!("Unsupported share --provider {other:?}; expected tailscale or cloudflare"),
+            ));
+        }
+    };
+    let binary_path = find_on_path(bin);
+    let command_preview = format!("{bin} {}", args.join(" "));
+    let security = json!({
+        "loopback_target_only": true,
+        "operator_only_resume_blocked": true,
+        "requires_bearer_or_session_token": true,
+        "privacy_curtain_fail_closed": true,
+    });
+
+    if dry_run {
+        return Ok(json!({
+            "ok": true,
+            "outcome": "done",
+            "dry_run": true,
+            "provider": provider,
+            "target_url": target_url,
+            "binary": bin,
+            "binary_found": binary_path.is_some(),
+            "command": command_preview,
+            "args": args,
+            "security": security,
+        }));
+    }
+
+    let Some(resolved_bin) = binary_path else {
+        return Err(CoreError::coded(
+            "DEPENDENCY_MISSING",
+            format!(
+                "Required connector binary `{bin}` not found on PATH; install `{bin}` or re-run with --dry-run"
+            ),
+        ));
+    };
+    let output = std::process::Command::new(&resolved_bin)
+        .args(&args)
+        .output()
+        .map_err(|e| CoreError::coded("SHARE_FAILED", format!("Failed launching {bin}: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CoreError::coded(
+            "SHARE_FAILED",
+            format!("{bin} exited with {}: {stderr}", output.status),
+        ));
+    }
+    Ok(json!({
+        "ok": true,
+        "outcome": "done",
+        "dry_run": false,
+        "provider": provider,
+        "target_url": target_url,
+        "command": command_preview,
+        "stdout": String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        "security": security,
+    }))
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let norm = key.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "authorization",
+        "apikey",
+        "cookie",
+        "bearer",
+        "credential",
+        "privatekey",
+        "sessionkey",
+    ]
+    .iter()
+    .any(|kw| norm.contains(kw))
+}
+
+fn scrub_diagnostic_string(raw: &str, home_dir: Option<&str>) -> String {
+    let mut s = raw.to_string();
+    if let Some(home) = home_dir.filter(|h| !h.is_empty()) {
+        s = s.replace(home, "<HOME>");
+    }
+    if let Some(idx) = s.to_ascii_lowercase().find("bearer ") {
+        let prefix = &s[..idx + 7];
+        s = format!("{prefix}[REDACTED]");
+    }
+    if let Some(idx) = s.to_ascii_lowercase().find("token=") {
+        let prefix = &s[..idx + 6];
+        s = format!("{prefix}[REDACTED]");
+    }
+    s
+}
+
+fn sanitize_diagnostic_value(val: &Value, home_dir: Option<&str>) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if is_secret_key_name(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".into()));
+                } else {
+                    out.insert(k.clone(), sanitize_diagnostic_value(v, home_dir));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| sanitize_diagnostic_value(v, home_dir))
+                .collect(),
+        ),
+        Value::String(s) => Value::String(scrub_diagnostic_string(s, home_dir)),
+        other => other.clone(),
+    }
+}
+
+fn write_doctor_diagnostic_bundle(
+    bundle_path: &Path,
+    doctor_report: &Value,
+    capabilities_report: &Value,
+    rt_dir: &Path,
+) -> CoreResult<Value> {
+    let home_str = dirs::home_dir().map(|p| p.display().to_string());
+    let configured_env_keys: Vec<String> = std::env::vars()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("AGENT_ANDROID_"))
+        .collect();
+    let raw_bundle = json!({
+        "schema_version": 1,
+        "tool": "agent-android",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "runtime_dir": rt_dir.display().to_string(),
+        "env_keys_set": configured_env_keys,
+        "doctor": doctor_report,
+        "capabilities": capabilities_report,
+    });
+    let sanitized = sanitize_diagnostic_value(&raw_bundle, home_str.as_deref());
+    let mut bytes = serde_json::to_vec_pretty(&sanitized)?;
+    bytes.push(b'\n');
+    write_private_bytes(bundle_path, &bytes)?;
+    Ok(sanitized)
 }
 
 /// HTML report destination for `diagnose --html` / `--html-out <PATH>` (`None` = no HTML report).
@@ -4354,6 +5282,9 @@ fn is_cli_lock_exempt(cmd: &Commands) -> bool {
             | Commands::Fleet { .. }
             | Commands::AddMcp { .. }
             | Commands::ServeMirror { .. }
+            | Commands::Completions { .. }
+            | Commands::Upgrade { .. }
+            | Commands::Share { .. }
             | Commands::Repl
             | Commands::Mcp { .. }
             | Commands::Script { list: true, .. }
@@ -4778,7 +5709,62 @@ async fn dispatch_command(
 ) -> CoreResult<Value> {
     let serial = cli.serial.as_deref();
     match &cli.command {
-        Commands::Doctor { device } => client.doctor_with_diagnostics(*device, serial).await,
+        Commands::Doctor {
+            device,
+            fix,
+            bundle,
+        } => {
+            let rt_dir = client.runtime_dir();
+            let mut report = client.doctor_with_diagnostics(*device, serial).await?;
+            if *fix {
+                let mut actions_taken: Vec<Value> = Vec::new();
+                let mut manual_hints: Vec<String> = Vec::new();
+                let rt_created = std::fs::create_dir_all(rt_dir).is_ok();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(rt_dir, std::fs::Permissions::from_mode(0o700));
+                }
+                actions_taken.push(json!({
+                    "step": "runtime_dir_0700",
+                    "ok": rt_created,
+                    "path": rt_dir.display().to_string(),
+                }));
+                if cfg!(target_os = "linux") {
+                    manual_hints.push(
+                        "If USB ADB returns EACCES on Linux, ensure your user is in `plugdev` and udev rules are installed."
+                            .to_string(),
+                    );
+                }
+                manual_hints.push(
+                    "Run `agent-android setup all --download --tier core` to populate cached scrcpy & core ONNX vision models."
+                        .to_string(),
+                );
+                if let Some(obj) = report.as_object_mut() {
+                    obj.insert(
+                        "fix".into(),
+                        json!({
+                            "attempted": true,
+                            "actions_taken": actions_taken,
+                            "manual_hints": manual_hints,
+                        }),
+                    );
+                }
+            }
+            if let Some(bundle_path) = bundle {
+                let caps = client.capabilities().await;
+                let _ = write_doctor_diagnostic_bundle(bundle_path, &report, &caps, rt_dir)?;
+                if let Some(obj) = report.as_object_mut() {
+                    obj.insert(
+                        "bundle_path".into(),
+                        json!(bundle_path.display().to_string()),
+                    );
+                    obj.insert("bundle_sanitized".into(), json!(true));
+                }
+            }
+            Ok(report)
+        }
         Commands::Capabilities => Ok(client.capabilities().await),
         Commands::Devices { mdns } => client.devices(*mdns).await,
         Commands::Status => client.status(serial, session_key).await,
@@ -4998,13 +5984,70 @@ async fn dispatch_command(
             download,
             tier,
             build_prototypes,
+            skip_models,
+            add_mcp,
+            guided,
         } => {
             let parsed_tier: VisionModelTier = tier
                 .parse()
                 .map_err(|msg| CoreError::coded("INVALID_PARAMS", msg))?;
-            client
-                .setup_component_with_tier(component, *download, *build_prototypes, parsed_tier)
-                .await
+            if !*skip_models && add_mcp.is_none() && !*guided {
+                return client
+                    .setup_component_with_tier(component, *download, *build_prototypes, parsed_tier)
+                    .await;
+            }
+            let doctor_res = client.doctor_with_diagnostics(false, serial).await.ok();
+            let effective_component = if *skip_models {
+                "scrcpy"
+            } else {
+                component.as_str()
+            };
+            let setup_res = client
+                .setup_component_with_tier(
+                    effective_component,
+                    *download,
+                    *build_prototypes,
+                    parsed_tier,
+                )
+                .await?;
+            let mcp_res = if let Some(clients_raw) = add_mcp.as_deref() {
+                Some(run_add_mcp_v2(
+                    clients_raw,
+                    None,
+                    None,
+                    None,
+                    cli.allow_control,
+                    "full",
+                    None,
+                    None,
+                    cli.dry_run,
+                    false,
+                )?)
+            } else {
+                None
+            };
+            let mut next_steps = vec![
+                "Connect an Android device with USB Debugging enabled and run `agent-android doctor --device`."
+                    .to_string(),
+                "Launch local Studio UI with `agent-android studio` (or `serve-mirror`).".to_string(),
+            ];
+            if add_mcp.is_none() {
+                next_steps.push(
+                    "Register MCP clients with `agent-android add-mcp claude,cursor,codex,openclaw`."
+                        .to_string(),
+                );
+            }
+            Ok(json!({
+                "ok": true,
+                "outcome": "done",
+                "guided": true,
+                "component": effective_component,
+                "skip_models": skip_models,
+                "doctor": doctor_res,
+                "setup": setup_res,
+                "add_mcp": mcp_res,
+                "next_steps": next_steps,
+            }))
         }
         Commands::Models(args) => match &args.action {
             ModelsAction::Status { tier, model_dir } => {
@@ -6354,6 +7397,9 @@ async fn dispatch_command(
         | Commands::Mcp { .. }
         | Commands::AddMcp { .. }
         | Commands::ServeMirror { .. }
+        | Commands::Completions { .. }
+        | Commands::Upgrade { .. }
+        | Commands::Share { .. }
         | Commands::Trajectory(_) => unreachable!(),
     }
 }
@@ -6776,7 +7822,13 @@ mod tests {
         let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || Cli::try_parse_from(args))
+            .spawn(move || {
+                let mut cli = Cli::try_parse_from(args)?;
+                if cli.serial.is_none() {
+                    cli.serial = cli.device_serial.take();
+                }
+                Ok(cli)
+            })
             .unwrap()
             .join()
             .unwrap()
@@ -9527,5 +10579,132 @@ mod tests {
             params3["output_path"].as_str().unwrap(),
             "/tmp/already_abs.png"
         );
+    }
+
+    #[test]
+    fn wave3_cli_unification_aliases_and_new_commands_parse_cleanly() {
+        // Global --device alias maps to serial.
+        let dev_cli = parse_cli([
+            "agent-android",
+            "--device",
+            "emulator-5554",
+            "observe",
+            "--elements-mode",
+            "ax",
+        ])
+        .unwrap();
+        assert_eq!(dev_cli.serial.as_deref(), Some("emulator-5554"));
+        match dev_cli.command {
+            Commands::Observe(ref a) => assert_eq!(a.elements, "ax"),
+            ref other => panic!("unexpected {other:?}"),
+        }
+
+        // `studio` alias maps to ServeMirror with --bind.
+        let studio_cli =
+            parse_cli(["agent-android", "studio", "--bind", "127.0.0.1:8787"]).unwrap();
+        match studio_cli.command {
+            Commands::ServeMirror { ref bind, .. } => {
+                assert_eq!(bind.as_deref(), Some("127.0.0.1:8787"));
+            }
+            ref other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            parse_mirror_bind("127.0.0.1:8787").unwrap(),
+            ("127.0.0.1".to_string(), 8787)
+        );
+        assert!(parse_mirror_bind("0.0.0.0:8787").is_err());
+
+        // `setup` defaults component to `all` and supports guided flags.
+        let setup_cli = parse_cli([
+            "agent-android",
+            "setup",
+            "--skip-models",
+            "--add-mcp",
+            "openclaw",
+        ])
+        .unwrap();
+        match setup_cli.command {
+            Commands::Setup {
+                ref component,
+                skip_models,
+                ref add_mcp,
+                ..
+            } => {
+                assert_eq!(component, "all");
+                assert!(skip_models);
+                assert_eq!(add_mcp.as_deref(), Some("openclaw"));
+            }
+            ref other => panic!("unexpected {other:?}"),
+        }
+
+        // `doctor --fix --bundle <path>` parses and bypasses daemon RPC.
+        let doc_cli = parse_cli([
+            "agent-android",
+            "doctor",
+            "--fix",
+            "--bundle",
+            "/tmp/diag.json",
+        ])
+        .unwrap();
+        assert!(cli_to_daemon_rpc(&doc_cli, None).is_none());
+
+        // `completions` generates scripts for all 4 shells.
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(shell).unwrap();
+            assert!(script.contains("agent-android"), "{shell}");
+            assert!(script.contains("studio"), "{shell}");
+        }
+
+        // `upgrade --check` + semver & SHA256SUMS helpers.
+        let up_res = run_upgrade_command(true, Some("v9.9.9"), None, true).unwrap();
+        assert_eq!(up_res["ok"], true);
+        assert_eq!(up_res["check_only"], true);
+        assert_eq!(up_res["update_available"], true);
+        let sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  agent-android-v0.10.12-linux-x86_64.tar.gz\n";
+        let hash =
+            parse_sha256sums_entry(sums, "agent-android-v0.10.12-linux-x86_64.tar.gz").unwrap();
+        assert!(verify_sha256_bytes(b"", &hash));
+        assert!(verify_sha256_bytes(
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        ));
+        assert!(!verify_sha256_bytes(b"tampered", &hash));
+
+        // `share --provider tailscale|cloudflare --dry-run` builds safe loopback commands.
+        let ts = run_share_command("tailscale", "127.0.0.1", 8765, true).unwrap();
+        assert_eq!(ts["dry_run"], true);
+        assert!(ts["command"].as_str().unwrap().contains("tailscale serve"));
+        let cf = run_share_command("cloudflare", "127.0.0.1", 8765, true).unwrap();
+        assert!(
+            cf["command"]
+                .as_str()
+                .unwrap()
+                .contains("cloudflared tunnel")
+        );
+        assert!(run_share_command("tailscale", "0.0.0.0", 8765, true).is_err());
+
+        // `doctor --bundle` scrubs sensitive keys, tokens, and home paths.
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_path = tmp.path().join("bundle.json");
+        let dirty_doc = json!({
+            "ok": true,
+            "session_token": "example-test-placeholder",
+            "header": "Bearer example-test-placeholder",
+            "url": "http://127.0.0.1:8765/?token=example-test-placeholder"
+        });
+        let sanitized = write_doctor_diagnostic_bundle(
+            &bundle_path,
+            &dirty_doc,
+            &json!({"ok": true}),
+            tmp.path(),
+        )
+        .unwrap();
+        assert_eq!(sanitized["doctor"]["session_token"], "[REDACTED]");
+        assert_eq!(sanitized["doctor"]["header"], "Bearer [REDACTED]");
+        assert_eq!(
+            sanitized["doctor"]["url"],
+            "http://127.0.0.1:8765/?token=[REDACTED]"
+        );
+        assert!(bundle_path.is_file());
     }
 }

@@ -36,9 +36,10 @@ use crate::oauth::{
     parse_token_request, parse_urlencoded_pairs,
 };
 use crate::resources::{
-    FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, LeasedFrame, McpResourceContent,
-    PrivacyCurtainGate, build_live_mirror_resource_content, list_mcp_resource_templates,
-    list_mcp_resources,
+    FrameLeaseManager, LIVE_MIRROR_RESOURCE_URI, LeasedFrame, MCP_APP_MIME_TYPE,
+    McpResourceContent, PrivacyCurtainGate, SEP_1865_EXTENSION_KEY, SEP_1865_PROTOCOL_VERSION,
+    build_click_to_context_payload, build_live_mirror_resource_content, build_ui_initialize_result,
+    list_mcp_resource_templates, list_mcp_resources, parse_ui_element_pick,
 };
 use crate::schema_compat::{
     Decoder, SchemaDiagnostic, SchemaProfile, closest_match, decode_arguments_for_schema,
@@ -56,8 +57,9 @@ use crate::schemas::{
     TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry, TaskSnapshot, ToolProfile,
     VdisplayParams, VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams,
     WaitParams, WaitReadyParams, build_compiled_compact_tool_catalog, build_compiled_tool_catalog,
-    build_elicitation_complete_notification, build_form_elicitation_request,
-    build_url_elicitation_request, filter_tools, parse_elicitation_result, tool_supports_task,
+    build_elicitation_complete_notification, build_elicitation_fallback,
+    build_form_elicitation_request, build_url_elicitation_request, filter_tools,
+    is_operator_only_action, parse_elicitation_result, tool_supports_task,
 };
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
@@ -454,6 +456,165 @@ impl McpServer {
             );
         }
         out
+    }
+
+    /// Ask the human a non-sensitive question via form-mode elicitation, or return a
+    /// structured fallback payload when the connected client does not support form elicitation.
+    pub async fn elicit_ask_human_or_fallback(
+        &self,
+        owner: &str,
+        question: &str,
+        choices: Option<Vec<String>>,
+        task_id: Option<&str>,
+        timeout: Duration,
+    ) -> Value {
+        let schema = ElicitationSchema::ask_human(Some(question), choices);
+        let caps = self.client_elicitation_caps(owner);
+        if !caps.form {
+            return build_elicitation_fallback(
+                "ask_human",
+                question,
+                None,
+                Some(&schema),
+                "client does not advertise form elicitation",
+            );
+        }
+        match self
+            .elicit_form(owner, question, &schema, task_id, timeout)
+            .await
+        {
+            Ok(ElicitationOutcome::Accepted(content)) => json!({
+                "ok": true,
+                "elicitation_supported": true,
+                "action": "accept",
+                "content": content,
+            }),
+            Ok(ElicitationOutcome::Declined) => json!({
+                "ok": false,
+                "elicitation_supported": true,
+                "action": "decline",
+            }),
+            Ok(ElicitationOutcome::Cancelled) => json!({
+                "ok": false,
+                "elicitation_supported": true,
+                "action": "cancel",
+            }),
+            Err(err) => build_elicitation_fallback(
+                "ask_human",
+                question,
+                None,
+                Some(&schema),
+                &err.message(),
+            ),
+        }
+    }
+
+    /// Hand off out-of-band authentication via URL-mode elicitation, or return a structured
+    /// `android_wait_auth` fallback payload when the client lacks URL elicitation support.
+    pub async fn elicit_auth_handoff_or_fallback(
+        &self,
+        owner: &str,
+        message: &str,
+        handoff_url: &str,
+        task_id: Option<&str>,
+        timeout: Duration,
+    ) -> Value {
+        let caps = self.client_elicitation_caps(owner);
+        if !caps.url {
+            return build_elicitation_fallback(
+                "auth_handoff",
+                message,
+                Some(handoff_url),
+                None,
+                "client does not advertise url elicitation",
+            );
+        }
+        match self
+            .elicit_url(owner, message, handoff_url, task_id, timeout)
+            .await
+        {
+            Ok(ElicitationOutcome::Accepted(_)) => json!({
+                "ok": true,
+                "elicitation_supported": true,
+                "action": "accept",
+            }),
+            Ok(ElicitationOutcome::Declined) => json!({
+                "ok": false,
+                "elicitation_supported": true,
+                "action": "decline",
+            }),
+            Ok(ElicitationOutcome::Cancelled) => json!({
+                "ok": false,
+                "elicitation_supported": true,
+                "action": "cancel",
+            }),
+            Err(err) => build_elicitation_fallback(
+                "auth_handoff",
+                message,
+                Some(handoff_url),
+                None,
+                &err.message(),
+            ),
+        }
+    }
+
+    /// Request human approval for a high-risk action via form-mode elicitation, failing closed
+    /// on `OPERATOR_ONLY` controls and returning a structured fallback when the client lacks
+    /// elicitation support.
+    pub async fn elicit_high_risk_approval_or_fallback(
+        &self,
+        owner: &str,
+        action_name: &str,
+        summary: &str,
+        task_id: Option<&str>,
+        timeout: Duration,
+    ) -> Value {
+        if is_operator_only_action(action_name) {
+            return json!({
+                "ok": false,
+                "approved": false,
+                "error": "OPERATOR_ONLY",
+                "message": "OPERATOR_ONLY controls cannot be approved or unlocked via MCP elicitation.",
+            });
+        }
+        let schema = ElicitationSchema::high_risk_approval(summary);
+        let caps = self.client_elicitation_caps(owner);
+        if !caps.form {
+            return build_elicitation_fallback(
+                "high_risk_approval",
+                summary,
+                None,
+                Some(&schema),
+                "client does not advertise form elicitation",
+            );
+        }
+        match self
+            .elicit_form(owner, summary, &schema, task_id, timeout)
+            .await
+        {
+            Ok(outcome) => {
+                let approved = outcome.is_confirmed();
+                let (action_str, content) = match outcome {
+                    ElicitationOutcome::Accepted(c) => ("accept", Value::Object(c)),
+                    ElicitationOutcome::Declined => ("decline", Value::Null),
+                    ElicitationOutcome::Cancelled => ("cancel", Value::Null),
+                };
+                json!({
+                    "ok": approved,
+                    "approved": approved,
+                    "elicitation_supported": true,
+                    "action": action_str,
+                    "content": content,
+                })
+            }
+            Err(err) => build_elicitation_fallback(
+                "high_risk_approval",
+                summary,
+                None,
+                Some(&schema),
+                &err.message(),
+            ),
+        }
     }
 
     async fn await_elicitation(
@@ -931,6 +1092,20 @@ impl McpServer {
                     owner.to_string(),
                     ClientElicitationCaps::from_client_capabilities(&client_caps),
                 );
+                let mut experimental = Map::new();
+                experimental.insert(
+                    SEP_1865_EXTENSION_KEY.to_string(),
+                    json!({
+                        "protocol": "sep-1865",
+                        "protocolVersion": SEP_1865_PROTOCOL_VERSION,
+                        "resourceUri": LIVE_MIRROR_RESOURCE_URI,
+                        "mimeType": MCP_APP_MIME_TYPE,
+                        "displayModes": ["inline", "fullscreen"],
+                        "clickToContext": true,
+                        "privacyCurtain": "fail-closed",
+                        "operatorOnlyResumeBlocked": true,
+                    }),
+                );
                 let mut capabilities = json!({
                     "tools": { "listChanged": true },
                     "resources": { "listChanged": false },
@@ -946,14 +1121,16 @@ impl McpServer {
                     // Elicitation is a *client* capability in MCP; the server only issues
                     // `elicitation/create` for modes the client declared, and never for
                     // OPERATOR_ONLY controls.
-                    capabilities["experimental"] = json!({
-                        "agent-android/elicitation": {
+                    experimental.insert(
+                        "agent-android/elicitation".to_string(),
+                        json!({
                             "modes": ["form", "url"],
                             "requiresClientCapability": true,
                             "operatorOnlyBlocked": true,
-                        }
-                    });
+                        }),
+                    );
                 }
+                capabilities["experimental"] = Value::Object(experimental);
                 Ok(json!({
                     "protocolVersion": negotiated,
                     "capabilities": capabilities,
@@ -1049,6 +1226,41 @@ impl McpServer {
                 }
                 let content = self.read_live_mirror_resource().await;
                 Ok(json!({ "contents": [content] }))
+            }
+            "ui/initialize" => {
+                let requested = params.get("protocolVersion").and_then(Value::as_str);
+                let (device_label, fg_pkg, curtain_active, curtain_reason) =
+                    self.evaluate_live_mirror_curtain().await;
+                if curtain_active {
+                    self.frame_lease.revoke_all();
+                }
+                Ok(build_ui_initialize_result(
+                    requested,
+                    &device_label,
+                    curtain_active,
+                    curtain_reason.as_deref(),
+                    fg_pkg.as_deref(),
+                ))
+            }
+            "ui/update-model-context" => {
+                let (_, _, curtain_active, curtain_reason) =
+                    self.evaluate_live_mirror_curtain().await;
+                if curtain_active {
+                    self.frame_lease.revoke_all();
+                    Ok(build_click_to_context_payload(
+                        None,
+                        true,
+                        curtain_reason.as_deref(),
+                    ))
+                } else {
+                    match parse_ui_element_pick(&params) {
+                        Ok(pick) => Ok(build_click_to_context_payload(Some(&pick), false, None)),
+                        Err(msg) => Err(json!({
+                            "code": -32602,
+                            "message": msg,
+                        })),
+                    }
+                }
             }
             "tools/call" => {
                 let name = params
@@ -1251,11 +1463,7 @@ impl McpServer {
         Ok(json!({ "task": snap.to_json() }))
     }
 
-    async fn read_live_mirror_resource(&self) -> McpResourceContent {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+    async fn evaluate_live_mirror_curtain(&self) -> (String, Option<String>, bool, Option<String>) {
         let gate = PrivacyCurtainGate::default();
 
         let status_res = if !self.has_strict_local_policy_override()
@@ -1273,19 +1481,12 @@ impl McpServer {
         let status = match status_res {
             Ok(v) => v,
             Err(_) => {
-                self.frame_lease.revoke_all();
-                let curtain = LeasedFrame {
-                    data_url: None,
-                    curtain_active: true,
-                    curtain_reason: Some("status_unavailable".to_string()),
-                    foreground_package: None,
-                    width: 0,
-                    height: 0,
-                    captured_at_epoch_ms: now_ms,
-                    expires_at_epoch_ms: now_ms,
-                };
-                let label = self.client.configured_serial().unwrap_or("Android device");
-                return build_live_mirror_resource_content(Some(&curtain), label);
+                let label = self
+                    .client
+                    .configured_serial()
+                    .unwrap_or("Android device")
+                    .to_string();
+                return (label, None, true, Some("status_unavailable".to_string()));
             }
         };
 
@@ -1363,6 +1564,16 @@ impl McpServer {
                 curtain_reason = Some("sensitive_app".to_string());
             }
         }
+        (device_label, fg_pkg, curtain_active, curtain_reason)
+    }
+
+    async fn read_live_mirror_resource(&self) -> McpResourceContent {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let (device_label, fg_pkg, curtain_active, curtain_reason) =
+            self.evaluate_live_mirror_curtain().await;
 
         if curtain_active {
             self.frame_lease.revoke_all();
@@ -1408,6 +1619,14 @@ impl McpServer {
 
         match cap_res {
             Ok(cap) => {
+                let cap_flag_secure = cap
+                    .get("flag_secure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || cap
+                        .get("capture_blocked")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                 let mime = cap
                     .get("mime_type")
                     .and_then(Value::as_str)
@@ -1416,6 +1635,24 @@ impl McpServer {
                     .get("image_base64")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if cap_flag_secure || b64.is_empty() {
+                    self.frame_lease.revoke_all();
+                    let curtain = LeasedFrame {
+                        data_url: None,
+                        curtain_active: true,
+                        curtain_reason: Some(if cap_flag_secure {
+                            "flag_secure".to_string()
+                        } else {
+                            "no_frame_pixels".to_string()
+                        }),
+                        foreground_package: fg_pkg,
+                        width: 0,
+                        height: 0,
+                        captured_at_epoch_ms: now_ms,
+                        expires_at_epoch_ms: now_ms,
+                    };
+                    return build_live_mirror_resource_content(Some(&curtain), &device_label);
+                }
                 let width = cap.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let height = cap.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
                 let frame = LeasedFrame {
@@ -11474,5 +11711,155 @@ mod tests {
                 serde_json::from_str(bad_res["content"][0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(bad_body["error"], "INVALID_PARAMS");
         }
+    }
+
+    #[tokio::test]
+    async fn sep_1865_mcp_apps_ui_initialize_click_to_context_and_elicitation_fallbacks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = Arc::new(AndroidClient::mock(
+            true,
+            false,
+            false,
+            None,
+            Some(tmp.path()),
+        ));
+        let srv = McpServer::new(client, "android_", None, SchemaProfile::default());
+
+        // 1. initialize advertises SEP-1865 MCP Apps extension
+        let init_resp = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {}
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("initialize response");
+        assert_eq!(
+            init_resp["result"]["capabilities"]["experimental"][SEP_1865_EXTENSION_KEY]["resourceUri"],
+            LIVE_MIRROR_RESOURCE_URI
+        );
+
+        // 2. tools/list attaches _meta.ui.resourceUri to android_observe & android_canvas
+        let list_resp = srv
+            .handle_json_line(
+                &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string(),
+            )
+            .await
+            .expect("tools/list response");
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        let observe_tool = tools
+            .iter()
+            .find(|t| t["name"] == "android_observe")
+            .unwrap();
+        assert_eq!(
+            observe_tool["_meta"]["ui"]["resourceUri"],
+            LIVE_MIRROR_RESOURCE_URI
+        );
+
+        // 3. ui/initialize & ui/update-model-context succeed when curtain is not active
+        let ui_init = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "ui/initialize",
+                    "params": { "protocolVersion": "2026-01-26" }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("ui/initialize response");
+        assert_eq!(ui_init["result"]["resourceUri"], LIVE_MIRROR_RESOURCE_URI);
+        assert_eq!(ui_init["result"]["context"]["curtainActive"], false);
+
+        let pick_resp = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "ui/update-model-context",
+                    "params": { "ref": "@e3", "label": "Settings", "x": 120, "y": 340 }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("ui/update-model-context response");
+        assert_eq!(pick_resp["result"]["accepted"], true);
+        assert_eq!(pick_resp["result"]["structuredContent"]["ref"], "@e3");
+
+        // 4. ui/notifications/initialized notification returns None
+        let notif = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "ui/notifications/initialized",
+                    "params": {}
+                })
+                .to_string(),
+            )
+            .await;
+        assert!(notif.is_none());
+
+        // 5. Elicitation fallbacks when client has no elicitation capabilities + OPERATOR_ONLY block
+        let fb_ask = srv
+            .elicit_ask_human_or_fallback(
+                LOCAL_OWNER,
+                "Choose option",
+                Some(vec!["A".into(), "B".into()]),
+                None,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(fb_ask["fallback"], true);
+        assert_eq!(fb_ask["elicitation_supported"], false);
+
+        let fb_auth = srv
+            .elicit_auth_handoff_or_fallback(
+                LOCAL_OWNER,
+                "Sign in on phone",
+                "https://example.com/auth",
+                None,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(fb_auth["fallback"], true);
+        assert_eq!(fb_auth["recommended_tool"], "android_wait_auth");
+
+        let blocked_op = srv
+            .elicit_high_risk_approval_or_fallback(
+                LOCAL_OWNER,
+                "resume",
+                "Attempt resume",
+                None,
+                Duration::from_secs(1),
+            )
+            .await;
+        assert_eq!(blocked_op["error"], "OPERATOR_ONLY");
+        assert_eq!(blocked_op["approved"], false);
+
+        // 6. When device is paused, ui/update-model-context fails closed with Privacy Curtain
+        srv.client().policy().pause(Some("human_pause".into()));
+        let curtained_pick = srv
+            .handle_json_line(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "ui/update-model-context",
+                    "params": { "ref": "@e3", "label": "Secret", "x": 10, "y": 20 }
+                })
+                .to_string(),
+            )
+            .await
+            .expect("curtained pick response");
+        assert_eq!(curtained_pick["result"]["accepted"], false);
+        assert_eq!(curtained_pick["result"]["curtainActive"], true);
+        assert_eq!(curtained_pick["result"]["error"], "PRIVACY_CURTAIN_ACTIVE");
     }
 }

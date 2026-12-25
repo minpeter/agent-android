@@ -24,17 +24,26 @@ pub const LIVE_MIRROR_RESOURCE_URI: &str = "ui://agent-android/live-mirror";
 /// MCP Apps HTML resource MIME type (`text/html;profile=mcp-app`).
 pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
+/// SEP-1865 MCP Apps extension key advertised in `capabilities.experimental`.
+pub const SEP_1865_EXTENSION_KEY: &str = "io.modelcontextprotocol/ui";
+
+/// SEP-1865 MCP Apps UI bridge protocol revision.
+pub const SEP_1865_PROTOCOL_VERSION: &str = "2026-01-26";
+
 /// Default maximum lifetime (in seconds) for a leased live-mirror frame.
 pub const DEFAULT_FRAME_LEASE_SECS: u64 = 5;
 
 /// MCP `resources/list` entry describing a UI or data resource exposed by the server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpResourceDefinition {
     pub uri: String,
     pub name: String,
     pub description: String,
     #[serde(rename = "mimeType", alias = "mime_type")]
     pub mime_type: String,
+    /// SEP-1865 MCP Apps metadata (`_meta.ui`).
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
 }
 
 /// MCP `resources/templates/list` entry describing a URI template exposed by the server.
@@ -49,12 +58,46 @@ pub struct McpResourceTemplateDefinition {
 }
 
 /// MCP `resources/read` content item returned to the host client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpResourceContent {
     pub uri: String,
     #[serde(rename = "mimeType", alias = "mime_type")]
     pub mime_type: String,
     pub text: String,
+    /// SEP-1865 MCP Apps metadata (`_meta.ui`).
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<serde_json::Value>,
+}
+
+/// Build the SEP-1865 `_meta` object describing the live-mirror MCP App contract.
+pub fn live_mirror_resource_meta(
+    curtain_active: Option<bool>,
+    curtain_reason: Option<&str>,
+) -> serde_json::Value {
+    let mut ui = serde_json::json!({
+        "resourceUri": LIVE_MIRROR_RESOURCE_URI,
+        "protocol": "sep-1865",
+        "protocolVersion": SEP_1865_PROTOCOL_VERSION,
+        "availableDisplayModes": ["inline", "fullscreen"],
+        "prefersBorder": true,
+        "clickToContext": true,
+        "privacyCurtain": "fail-closed",
+        "operatorOnlyResumeBlocked": true,
+        "csp": {
+            "defaultSrc": ["'none'"],
+            "imgSrc": ["data:"],
+            "styleSrc": ["'unsafe-inline'"],
+            "connectDomains": [],
+            "resourceDomains": [],
+        },
+    });
+    if let Some(active) = curtain_active {
+        ui["curtainActive"] = serde_json::Value::Bool(active);
+    }
+    if let Some(reason) = curtain_reason.map(str::trim).filter(|s| !s.is_empty()) {
+        ui["curtainReason"] = serde_json::Value::String(reason.to_string());
+    }
+    serde_json::json!({ "ui": ui })
 }
 
 /// Return the static catalog of MCP resources exposed by `agent-android-mcp`.
@@ -65,6 +108,7 @@ pub fn list_mcp_resources() -> Vec<McpResourceDefinition> {
         description: "Privacy-curtain-gated read-only Android live mirror MCP App with a 5-second frame lease."
             .to_string(),
         mime_type: MCP_APP_MIME_TYPE.to_string(),
+        meta: Some(live_mirror_resource_meta(None, None)),
     }]
 }
 
@@ -335,11 +379,282 @@ pub fn build_live_mirror_resource_content(
     frame: Option<&LeasedFrame>,
     device_label: &str,
 ) -> McpResourceContent {
+    let gate = PrivacyCurtainGate::default();
+    let (curtain_active, curtain_reason) = match frame {
+        None => (true, Some("no_active_frame_lease".to_string())),
+        Some(f) => {
+            let sensitive_pkg = f
+                .foreground_package
+                .as_deref()
+                .is_some_and(|p| gate.is_blocked_package(p));
+            let valid_url = f.data_url.as_deref().is_some_and(is_valid_image_data_url);
+            if f.curtain_active || sensitive_pkg || !valid_url {
+                let reason = f
+                    .curtain_reason
+                    .clone()
+                    .or_else(|| sensitive_pkg.then(|| "sensitive_app".to_string()))
+                    .or_else(|| (!valid_url).then(|| "no_frame_pixels".to_string()))
+                    .or_else(|| Some("privacy_curtain".to_string()));
+                (true, reason)
+            } else {
+                (false, None)
+            }
+        }
+    };
     McpResourceContent {
         uri: LIVE_MIRROR_RESOURCE_URI.to_string(),
         mime_type: MCP_APP_MIME_TYPE.to_string(),
         text: render_live_mirror_resource_html(frame, device_label),
+        meta: Some(live_mirror_resource_meta(
+            Some(curtain_active),
+            curtain_reason.as_deref(),
+        )),
     }
+}
+
+/// Element pick payload sent from a SEP-1865 MCP App view to the host/server
+/// (`ui/update-model-context`) for click-to-context inspection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiElementPick {
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    pub element_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+}
+
+/// Parse and validate a click-to-context element pick from `ui/update-model-context` params.
+pub fn parse_ui_element_pick(params: &serde_json::Value) -> Result<UiElementPick, String> {
+    let source = params
+        .get("element")
+        .or_else(|| params.get("pick"))
+        .unwrap_or(params);
+    let Some(obj) = source.as_object() else {
+        return Err("ui/update-model-context requires an object payload".to_string());
+    };
+
+    let element_ref = obj
+        .get("ref")
+        .or_else(|| obj.get("element_ref"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            if let Some(rest) = raw.strip_prefix('@') {
+                format!("@{rest}")
+            } else if raw.starts_with('e')
+                && raw.len() > 1
+                && raw[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                format!("@{raw}")
+            } else {
+                raw.to_string()
+            }
+        });
+    let selector = obj
+        .get("selector")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let label = obj
+        .get("label")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let serial = obj
+        .get("serial")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let x = obj.get("x").and_then(serde_json::Value::as_f64);
+    let y = obj.get("y").and_then(serde_json::Value::as_f64);
+    if x.is_some() != y.is_some() {
+        return Err("Both x and y coordinates must be provided together".to_string());
+    }
+    if let (Some(xv), Some(yv)) = (x, y)
+        && (!xv.is_finite() || !yv.is_finite() || xv < 0.0 || yv < 0.0)
+    {
+        return Err("Coordinates x and y must be finite non-negative numbers".to_string());
+    }
+
+    let bounds = if let Some(arr) = obj.get("bounds").and_then(serde_json::Value::as_array) {
+        if arr.len() != 4 {
+            return Err("bounds must be a 4-element [x, y, width, height] array".to_string());
+        }
+        let mut parsed = [0.0; 4];
+        for (idx, val) in arr.iter().enumerate() {
+            let num = val
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| "bounds entries must be finite non-negative numbers".to_string())?;
+            parsed[idx] = num;
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if element_ref.is_none() && selector.is_none() && (x.is_none() || y.is_none()) {
+        return Err(
+            "ui/update-model-context requires at least one of ref, selector, or (x, y)".to_string(),
+        );
+    }
+
+    Ok(UiElementPick {
+        element_ref,
+        selector,
+        label,
+        x,
+        y,
+        bounds,
+        serial,
+    })
+}
+
+/// Build the SEP-1865 `ui/initialize` response payload with fail-closed Privacy Curtain status.
+pub fn build_ui_initialize_result(
+    requested_protocol_version: Option<&str>,
+    device_label: &str,
+    curtain_active: bool,
+    curtain_reason: Option<&str>,
+    foreground_package: Option<&str>,
+) -> serde_json::Value {
+    let protocol_version = requested_protocol_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SEP_1865_PROTOCOL_VERSION);
+    let clean_label = if device_label.trim().is_empty() {
+        "Android device"
+    } else {
+        device_label.trim()
+    };
+    serde_json::json!({
+        "protocolVersion": protocol_version,
+        "protocol": "sep-1865",
+        "resourceUri": LIVE_MIRROR_RESOURCE_URI,
+        "mimeType": MCP_APP_MIME_TYPE,
+        "appInfo": {
+            "name": "agent-android-live-mirror",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "hostCapabilities": {
+            "updateModelContext": true,
+            "displayModes": ["inline", "fullscreen"],
+            "clickToContext": true,
+            "privacyCurtain": "fail-closed",
+            "operatorOnlyResumeBlocked": true,
+        },
+        "context": {
+            "device": clean_label,
+            "foregroundPackage": if curtain_active { serde_json::Value::Null } else { foreground_package.map(|s| serde_json::Value::String(s.to_string())).unwrap_or(serde_json::Value::Null) },
+            "curtainActive": curtain_active,
+            "curtainReason": curtain_reason,
+            "frameLeaseSecs": DEFAULT_FRAME_LEASE_SECS,
+        },
+    })
+}
+
+/// Build a SEP-1865 click-to-context `ui/update-model-context` response payload.
+///
+/// Fail-closed: whenever `curtain_active` is `true`, no picked element metadata, selector,
+/// label, or coordinates are emitted into model context.
+pub fn build_click_to_context_payload(
+    pick: Option<&UiElementPick>,
+    curtain_active: bool,
+    curtain_reason: Option<&str>,
+) -> serde_json::Value {
+    if curtain_active {
+        let reason = curtain_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("privacy_curtain");
+        return serde_json::json!({
+            "accepted": false,
+            "method": "ui/update-model-context",
+            "curtainActive": true,
+            "curtainReason": reason,
+            "error": "PRIVACY_CURTAIN_ACTIVE",
+            "content": [],
+            "structuredContent": {
+                "curtainActive": true,
+                "curtainReason": reason,
+            },
+        });
+    }
+
+    let Some(pick) = pick else {
+        return serde_json::json!({
+            "accepted": false,
+            "method": "ui/update-model-context",
+            "curtainActive": false,
+            "error": "INVALID_PARAMS",
+            "content": [],
+        });
+    };
+
+    let mut summary_parts = Vec::new();
+    if let Some(ref r) = pick.element_ref {
+        summary_parts.push(format!("ref={r}"));
+    }
+    if let Some(ref sel) = pick.selector {
+        summary_parts.push(format!("selector={sel}"));
+    }
+    if let (Some(x), Some(y)) = (pick.x, pick.y) {
+        summary_parts.push(format!("coords=({x:.0},{y:.0})"));
+    }
+    let fenced_label = pick
+        .label
+        .as_deref()
+        .map(|l| format!("<untrusted>{l}</untrusted>"));
+    if let Some(ref fl) = fenced_label {
+        summary_parts.push(format!("label={fl}"));
+    }
+
+    let cli_snippet = if let Some(ref r) = pick.element_ref {
+        format!("agent-android tap --ref {r}")
+    } else if let Some(ref sel) = pick.selector {
+        format!("agent-android tap --selector {sel:?}")
+    } else if let (Some(x), Some(y)) = (pick.x, pick.y) {
+        format!("agent-android tap {:.0} {:.0}", x, y)
+    } else {
+        "agent-android observe".to_string()
+    };
+
+    let summary = format!("Selected Android UI element: {}", summary_parts.join(" "));
+    serde_json::json!({
+        "accepted": true,
+        "method": "ui/update-model-context",
+        "curtainActive": false,
+        "content": [
+            {
+                "type": "text",
+                "text": summary,
+            }
+        ],
+        "structuredContent": {
+            "ref": pick.element_ref,
+            "selector": pick.selector,
+            "label": fenced_label,
+            "x": pick.x,
+            "y": pick.y,
+            "bounds": pick.bounds,
+            "serial": pick.serial,
+            "cliSnippet": cli_snippet,
+        },
+    })
 }
 
 /// Render a self-contained, privacy-curtain-gated dark-mode HTML view for the MCP App resource.
@@ -451,6 +766,7 @@ pub fn render_live_mirror_resource_html(frame: Option<&LeasedFrame>, device_labe
         ("pill curtain", "Privacy Curtain", curtain_html)
     };
 
+    let curtain_attr = if show_image { "false" } else { "true" };
     let mut html = String::with_capacity(2048);
     let _ = write!(
         html,
@@ -490,7 +806,7 @@ body{{margin:0;padding:12px;background:#0b0d10;color:#e2e8f0;font:13px/1.45 ui-s
 </style>\
 </head>\
 <body>\
-<section class=\"card\">\
+<section class=\"card\" data-resource-uri=\"{LIVE_MIRROR_RESOURCE_URI}\" data-mcp-app-protocol=\"sep-1865\" data-curtain-active=\"{curtain_attr}\" data-click-to-context=\"supported\">\\
 <header class=\"header\">\
 <div class=\"title-wrap\">\
 <span class=\"title\">agent-android live mirror</span>\
@@ -566,6 +882,73 @@ mod tests {
         let content_json = serde_json::to_value(&content).expect("serialize McpResourceContent");
         assert_eq!(content_json["uri"], LIVE_MIRROR_RESOURCE_URI);
         assert_eq!(content_json["mimeType"], MCP_APP_MIME_TYPE);
+        assert_eq!(
+            json_val["_meta"]["ui"]["resourceUri"],
+            LIVE_MIRROR_RESOURCE_URI
+        );
+        assert_eq!(json_val["_meta"]["ui"]["protocol"], "sep-1865");
+        assert_eq!(content_json["_meta"]["ui"]["curtainActive"], true);
+    }
+
+    #[test]
+    fn sep_1865_ui_initialize_and_click_to_context_fail_closed_under_curtain() {
+        let init_live = build_ui_initialize_result(
+            Some("2026-01-26"),
+            "Pixel 9",
+            false,
+            None,
+            Some("com.example.demo"),
+        );
+        assert_eq!(init_live["protocolVersion"], "2026-01-26");
+        assert_eq!(init_live["resourceUri"], LIVE_MIRROR_RESOURCE_URI);
+        assert_eq!(init_live["context"]["curtainActive"], false);
+        assert_eq!(
+            init_live["context"]["foregroundPackage"],
+            "com.example.demo"
+        );
+
+        let init_curtain = build_ui_initialize_result(
+            None,
+            "Pixel 9",
+            true,
+            Some("flag_secure"),
+            Some("com.bank.app"),
+        );
+        assert_eq!(init_curtain["context"]["curtainActive"], true);
+        assert_eq!(init_curtain["context"]["curtainReason"], "flag_secure");
+        assert!(init_curtain["context"]["foregroundPackage"].is_null());
+
+        let pick = parse_ui_element_pick(&serde_json::json!({
+            "ref": "e7",
+            "selector": "label=\"Continue\"",
+            "label": "Continue",
+            "x": 540,
+            "y": 1200,
+        }))
+        .expect("valid pick");
+        assert_eq!(pick.element_ref.as_deref(), Some("@e7"));
+
+        let ok_ctx = build_click_to_context_payload(Some(&pick), false, None);
+        assert_eq!(ok_ctx["accepted"], true);
+        assert_eq!(ok_ctx["structuredContent"]["ref"], "@e7");
+        assert_eq!(
+            ok_ctx["structuredContent"]["label"],
+            "<untrusted>Continue</untrusted>"
+        );
+        assert_eq!(
+            ok_ctx["structuredContent"]["cliSnippet"],
+            "agent-android tap --ref @e7"
+        );
+
+        let blocked_ctx = build_click_to_context_payload(Some(&pick), true, Some("flag_secure"));
+        assert_eq!(blocked_ctx["accepted"], false);
+        assert_eq!(blocked_ctx["curtainActive"], true);
+        assert_eq!(blocked_ctx["error"], "PRIVACY_CURTAIN_ACTIVE");
+        assert_eq!(blocked_ctx["content"].as_array().unwrap().len(), 0);
+        assert!(blocked_ctx["structuredContent"].get("ref").is_none());
+
+        assert!(parse_ui_element_pick(&serde_json::json!({"x": 10})).is_err());
+        assert!(parse_ui_element_pick(&serde_json::json!({})).is_err());
     }
 
     #[test]

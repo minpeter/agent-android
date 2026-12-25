@@ -15,7 +15,9 @@
 //!   consumption, and delegates signature verification to [`Es256SignatureVerifier`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,7 @@ use crate::anti_self_approval::{
     verify_current_process_not_agent_descendant, verify_current_process_not_agent_descendant_in_dir,
 };
 use crate::error::{CoreError, CoreResult};
+use crate::push_approval::PushApprovalNotifier;
 
 /// Default TTL for human approval cards (60 seconds, auto fail-closed `Deny`).
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
@@ -35,8 +38,26 @@ pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 60;
 /// Default TTL for WebAuthn passkey challenges (60 seconds).
 pub const DEFAULT_PASSKEY_CHALLENGE_TTL_SECS: u64 = 60;
 
+/// Maximum TTL for single-use push-link approval grants (`#grant=...`, 60 seconds).
+pub const MAX_CARD_APPROVE_GRANT_TTL_SECS: u64 = 60;
+
 /// Filename inside `<runtime_dir>` persisting cross-process approval cards (`0600`).
 pub const APPROVALS_FILENAME: &str = "approvals.json";
+
+/// Filename inside `<runtime_dir>` persisting the 32-byte HMAC-SHA256 seal key (`0600`).
+pub const APPROVAL_HMAC_KEY_FILENAME: &str = ".approvals.hmac.key";
+
+/// Opt-out env var disabling OS keychain mirroring for the approval HMAC seal key.
+pub const APPROVAL_DISABLE_KEYCHAIN_SEAL_ENV: &str = "AGENT_ANDROID_DISABLE_KEYCHAIN_SEAL";
+
+/// OS keychain service name used when mirroring the approval HMAC seal key.
+const APPROVAL_KEYCHAIN_SERVICE: &str = "agent-android.approval-seal";
+
+/// Domain separator for HMAC-SHA256 sealing of `approvals.json`.
+const APPROVAL_HMAC_DOMAIN: &[u8] = b"agent-android.approvals.v1\0";
+
+/// Envelope schema version for HMAC-sealed `approvals.json`.
+const SIGNED_BROKER_STATE_VERSION: u32 = 1;
 
 /// WebAuthn authenticatorData User Present (UP) flag bit.
 const WEBAUTHN_FLAG_UP: u8 = 0x01;
@@ -1637,6 +1658,484 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// Pure-Rust zeroizing 32-byte HMAC seal key (`#![forbid(unsafe_code)]`).
+#[derive(Clone)]
+struct ZeroizingKey32([u8; 32]);
+
+impl ZeroizingKey32 {
+    const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ZeroizingKey32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZeroizingKey32([REDACTED])")
+    }
+}
+
+impl Drop for ZeroizingKey32 {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            *b = 0;
+            std::hint::black_box(&*b);
+        }
+        compiler_fence(Ordering::SeqCst);
+        std::hint::black_box(&self.0);
+    }
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let bytes = s.trim().as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = hex_val(pair[0])?;
+        let lo = hex_val(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+/// Skip a JSON value starting at `pos`, returning the byte offset immediately after it.
+fn skip_json_value(raw: &[u8], mut pos: usize) -> Option<usize> {
+    while pos < raw.len() && raw[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= raw.len() {
+        return None;
+    }
+    match raw[pos] {
+        b'"' => {
+            pos += 1;
+            while pos < raw.len() {
+                match raw[pos] {
+                    b'\\' => pos += 2,
+                    b'"' => return Some(pos + 1),
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let mut stack = vec![raw[pos]];
+            pos += 1;
+            let mut in_str = false;
+            let mut esc = false;
+            while pos < raw.len() && !stack.is_empty() {
+                let b = raw[pos];
+                pos += 1;
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'{' | b'[' => stack.push(b),
+                    b'}' if stack.pop() != Some(b'{') => return None,
+                    b']' if stack.pop() != Some(b'[') => return None,
+                    _ => {}
+                }
+            }
+            stack.is_empty().then_some(pos)
+        }
+        _ => {
+            let start = pos;
+            while pos < raw.len()
+                && !matches!(raw[pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                pos += 1;
+            }
+            (pos > start).then_some(pos)
+        }
+    }
+}
+
+/// Extract a top-level field's exact raw JSON slice from a JSON object, rejecting duplicate keys.
+fn extract_raw_top_level_field<'a>(raw: &'a [u8], target_key: &str) -> CoreResult<&'a [u8]> {
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < raw.len() && raw[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if raw.get(pos) != Some(&b'{') {
+        return Err(CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            "Signed approvals store must be a JSON object.",
+        ));
+    }
+    pos += 1;
+    let mut seen_keys = HashSet::<String>::new();
+    let mut found: Option<&'a [u8]> = None;
+
+    loop {
+        skip_ws(&mut pos);
+        if raw.get(pos) == Some(&b'}') {
+            pos += 1;
+            skip_ws(&mut pos);
+            if pos != raw.len() {
+                return Err(CoreError::policy(
+                    "APPROVAL_STORE_CORRUPT",
+                    "Trailing bytes after signed approvals JSON object.",
+                ));
+            }
+            break;
+        }
+        if raw.get(pos) != Some(&b'"') {
+            return Err(CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Expected quoted key in signed approvals JSON object.",
+            ));
+        }
+        let key_start = pos;
+        let key_end = skip_json_value(raw, pos).ok_or_else(|| {
+            CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Unterminated string key in signed approvals JSON.",
+            )
+        })?;
+        let key: String = serde_json::from_slice(&raw[key_start..key_end]).map_err(|_| {
+            CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Invalid UTF-8/escape in signed approvals JSON key.",
+            )
+        })?;
+        if !seen_keys.insert(key.clone()) {
+            return Err(CoreError::policy(
+                "APPROVAL_STORE_TAMPERED",
+                format!("Duplicate top-level key '{key}' in signed approvals store."),
+            ));
+        }
+        pos = key_end;
+        skip_ws(&mut pos);
+        if raw.get(pos) != Some(&b':') {
+            return Err(CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Missing ':' after key in signed approvals JSON.",
+            ));
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        let val_start = pos;
+        let val_end = skip_json_value(raw, pos).ok_or_else(|| {
+            CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Malformed value in signed approvals JSON.",
+            )
+        })?;
+        if key == target_key {
+            found = Some(&raw[val_start..val_end]);
+        }
+        pos = val_end;
+        skip_ws(&mut pos);
+        match raw.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+            }
+            Some(&b'}') => {}
+            _ => {
+                return Err(CoreError::policy(
+                    "APPROVAL_STORE_CORRUPT",
+                    "Expected ',' or '}' in signed approvals JSON.",
+                ));
+            }
+        }
+    }
+
+    found.ok_or_else(|| {
+        CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            format!("Missing required field '{target_key}' in signed approvals store."),
+        )
+    })
+}
+
+/// Compact a JSON slice (preserving exact key order and tokens while removing outer whitespace).
+fn compact_json_bytes(raw: &[u8]) -> CoreResult<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in raw {
+        if in_str {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+            out.push(b);
+        } else if !b.is_ascii_whitespace() {
+            out.push(b);
+        }
+    }
+    if in_str {
+        return Err(CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            "Unterminated string while compacting signed approvals state.",
+        ));
+    }
+    Ok(out)
+}
+
+fn compute_state_seal_hmac(key: &[u8; 32], version: u32, compact_state_json: &[u8]) -> [u8; 32] {
+    let ver_bytes = version.to_be_bytes();
+    hmac_sha256(key, &[APPROVAL_HMAC_DOMAIN, &ver_bytes, compact_state_json])
+}
+
+fn is_legacy_unsigned_broker_state(raw: &[u8]) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw) else {
+        return false;
+    };
+    map.contains_key("cards") && !map.contains_key("hmac_sha256") && !map.contains_key("state")
+}
+
+fn verify_and_decode_signed_state(raw: &[u8], key: &[u8; 32]) -> CoreResult<BrokerState> {
+    if is_legacy_unsigned_broker_state(raw) {
+        return Err(CoreError::policy(
+            "APPROVAL_STORE_LEGACY_UNSIGNED",
+            "Refusing legacy unsigned approvals.json; remove or re-initialize the approvals store with an operator HMAC seal.",
+        ));
+    }
+    let version_raw = extract_raw_top_level_field(raw, "version")?;
+    let version: u32 = serde_json::from_slice(version_raw).map_err(|_| {
+        CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            "Invalid 'version' field in signed approvals store.",
+        )
+    })?;
+    if version != SIGNED_BROKER_STATE_VERSION {
+        return Err(CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            format!("Unsupported signed approvals store version {version}."),
+        ));
+    }
+    let sig_raw = extract_raw_top_level_field(raw, "hmac_sha256")?;
+    let sig_hex: String = serde_json::from_slice(sig_raw).map_err(|_| {
+        CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            "Invalid 'hmac_sha256' field in signed approvals store.",
+        )
+    })?;
+    let presented = hex_decode(&sig_hex)
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| {
+            CoreError::policy(
+                "APPROVAL_STORE_TAMPERED",
+                "Malformed HMAC-SHA256 seal in approvals.json.",
+            )
+        })?;
+    let state_raw = extract_raw_top_level_field(raw, "state")?;
+    let state_compact = compact_json_bytes(state_raw)?;
+    let expected = compute_state_seal_hmac(key, version, &state_compact);
+    if !constant_time_eq(&presented, &expected) {
+        return Err(CoreError::policy(
+            "APPROVAL_STORE_TAMPERED",
+            "HMAC-SHA256 verification failed for approvals.json (possible local tampering or wrong seal key).",
+        ));
+    }
+    serde_json::from_slice::<BrokerState>(&state_compact).map_err(|e| {
+        CoreError::policy(
+            "APPROVAL_STORE_CORRUPT",
+            format!("Failed to decode verified approvals.json state: {e}"),
+        )
+    })
+}
+
+fn encode_signed_state(st: &BrokerState, key: &[u8; 32]) -> CoreResult<Vec<u8>> {
+    let state_compact = serde_json::to_vec(st).map_err(|e| {
+        CoreError::coded(
+            "APPROVAL_PERSIST_FAILED",
+            format!("Failed to serialize {APPROVALS_FILENAME} state: {e}"),
+        )
+    })?;
+    let mac = compute_state_seal_hmac(key, SIGNED_BROKER_STATE_VERSION, &state_compact);
+    let mac_hex = hex_encode(&mac);
+    let mut out = Vec::with_capacity(state_compact.len() + 128);
+    out.extend_from_slice(b"{\"version\":");
+    out.extend_from_slice(SIGNED_BROKER_STATE_VERSION.to_string().as_bytes());
+    out.extend_from_slice(b",\"state\":");
+    out.extend_from_slice(&state_compact);
+    out.extend_from_slice(b",\"hmac_sha256\":\"");
+    out.extend_from_slice(mac_hex.as_bytes());
+    out.extend_from_slice(b"\"}");
+    Ok(out)
+}
+
+fn keychain_seal_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    !std::env::var(APPROVAL_DISABLE_KEYCHAIN_SEAL_ENV)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn keychain_account_for_dir(parent: &Path) -> String {
+    let canonical = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hex = hex_encode(&digest);
+    format!("seal-{}", &hex[..16])
+}
+
+/// Build the stdin command fed to macOS `security -i` so the hex key never appears in argv.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_macos_security_stdin_command(account: &str, key_hex: &str) -> String {
+    format!("add-generic-password -U -s {APPROVAL_KEYCHAIN_SERVICE} -a {account} -w {key_hex}\n")
+}
+
+fn try_keychain_load_seal_key(account: &str) -> Option<ZeroizingKey32> {
+    if !keychain_seal_enabled() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                APPROVAL_KEYCHAIN_SERVICE,
+                "-a",
+                account,
+                "-w",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let hex_str = String::from_utf8(out.stdout).ok()?;
+        let bytes = hex_decode(&hex_str)?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(ZeroizingKey32::new(arr))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
+        let out = std::process::Command::new("secret-tool")
+            .args([
+                "lookup",
+                "service",
+                APPROVAL_KEYCHAIN_SERVICE,
+                "account",
+                account,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let hex_str = String::from_utf8(out.stdout).ok()?;
+        let bytes = hex_decode(&hex_str)?;
+        let arr: [u8; 32] = bytes.try_into().ok()?;
+        Some(ZeroizingKey32::new(arr))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = account;
+        None
+    }
+}
+
+fn try_keychain_store_seal_key(account: &str, key: &ZeroizingKey32) {
+    if !keychain_seal_enabled() {
+        return;
+    }
+    let key_hex = hex_encode(key.as_bytes());
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        if let Ok(mut child) = std::process::Command::new("security")
+            .arg("-i")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let cmd = build_macos_security_stdin_command(account, &key_hex);
+                let _ = stdin.write_all(cmd.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            return;
+        }
+        if let Ok(mut child) = std::process::Command::new("secret-tool")
+            .args([
+                "store",
+                "--label=agent-android approval seal",
+                "service",
+                APPROVAL_KEYCHAIN_SERVICE,
+                "account",
+                account,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(key_hex.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (account, key_hex);
+    }
+}
+
+fn parse_seal_key_file_bytes(raw: &[u8]) -> Option<ZeroizingKey32> {
+    if raw.len() == 32 {
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(raw);
+        return Some(ZeroizingKey32::new(arr));
+    }
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    let decoded = hex_decode(text)?;
+    let arr: [u8; 32] = decoded.try_into().ok()?;
+    Some(ZeroizingKey32::new(arr))
+}
+
+/// Single-use short-lived approval link grant record (stores SHA-256 hash only, never raw grant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CardApproveGrantRecord {
+    card_id: String,
+    grant_sha256: String,
+    expires_at_ms: u64,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct BrokerState {
     #[serde(default)]
@@ -1657,9 +2156,12 @@ struct BrokerState {
     /// Consumed receipt IDs mapped to their expiry (pruned once expired; replays fail anyway).
     #[serde(default)]
     consumed_receipts: HashMap<String, u64>,
+    /// Active single-use push-link approval grants keyed by `grant_sha256`.
+    #[serde(default)]
+    card_approve_grants: HashMap<String, CardApproveGrantRecord>,
 }
 
-/// Thread-safe, optionally `0600` disk-persisted gateway-enforced human approval broker.
+/// Thread-safe, optionally `0600` HMAC-sealed disk-persisted gateway-enforced human approval broker.
 #[derive(Debug)]
 pub struct ApprovalBroker {
     default_ttl_secs: u64,
@@ -1668,6 +2170,8 @@ pub struct ApprovalBroker {
     allowed_origins: Vec<String>,
     verifier: Arc<dyn Es256SignatureVerifier>,
     disk_path: Option<PathBuf>,
+    seal_key: StdMutex<Option<ZeroizingKey32>>,
+    push_notifier: StdMutex<Option<Arc<PushApprovalNotifier>>>,
     state: StdMutex<BrokerState>,
 }
 
@@ -1686,20 +2190,141 @@ impl ApprovalBroker {
             allowed_origins: Vec::new(),
             verifier: Arc::new(P256Es256Verifier::default()),
             disk_path: None,
+            seal_key: StdMutex::new(None),
+            push_notifier: StdMutex::new(None),
             state: StdMutex::new(BrokerState::default()),
         }
     }
 
-    /// Persist and synchronize approval cards & decisions across processes (`MCP`, `daemon`,
-    /// `mirror`, and `agent-android approve` CLI) via an atomic `0600` JSON file.
-    pub fn with_disk_path(mut self, path: PathBuf) -> Self {
-        if let Ok(bytes) = std::fs::read(&path)
-            && let Ok(loaded) = serde_json::from_slice::<BrokerState>(&bytes)
-        {
-            self.state = StdMutex::new(loaded);
-        }
-        self.disk_path = Some(path);
+    /// Supply an explicit 32-byte HMAC-SHA256 seal key (for operator injection or deterministic tests).
+    pub fn with_hmac_key(self, key: [u8; 32]) -> Self {
+        *self.seal_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(ZeroizingKey32::new(key));
         self
+    }
+
+    /// Attach an out-of-band [`PushApprovalNotifier`] invoked automatically when new approval
+    /// cards are created.
+    pub fn with_push_notifier(self, notifier: Arc<PushApprovalNotifier>) -> Self {
+        *self.push_notifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
+        self
+    }
+
+    /// Replace or clear the attached [`PushApprovalNotifier`] at runtime.
+    pub fn set_push_notifier(&self, notifier: Option<Arc<PushApprovalNotifier>>) {
+        *self.push_notifier.lock().unwrap_or_else(|e| e.into_inner()) = notifier;
+    }
+
+    /// Persist and synchronize approval cards & decisions across processes (`MCP`, `daemon`,
+    /// `mirror`, and `agent-android approve` CLI) via an atomic `0600` HMAC-SHA256 sealed JSON file.
+    pub fn with_disk_path(mut self, path: PathBuf) -> Self {
+        self.disk_path = Some(path);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.reload_from_disk_locked(&mut st);
+        drop(st);
+        self
+    }
+
+    /// Explicitly verify the HMAC-SHA256 integrity of the on-disk `approvals.json` store.
+    ///
+    /// Returns `Ok(())` when no disk path is configured, the file does not yet exist, or the
+    /// HMAC seal matches; returns `APPROVAL_STORE_TAMPERED`, `APPROVAL_STORE_LEGACY_UNSIGNED`,
+    /// or `APPROVAL_STORE_CORRUPT` on integrity failure.
+    pub fn verify_disk_store_integrity(&self) -> CoreResult<()> {
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st)
+    }
+
+    fn ensure_seal_key_for_parent(&self, parent: &Path) -> CoreResult<ZeroizingKey32> {
+        {
+            let guard = self.seal_key.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref key) = *guard {
+                return Ok(key.clone());
+            }
+        }
+        std::fs::create_dir_all(parent).map_err(|e| {
+            CoreError::coded(
+                "APPROVAL_PERSIST_FAILED",
+                format!(
+                    "Failed to create approval runtime dir {}: {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+        let key_path = parent.join(APPROVAL_HMAC_KEY_FILENAME);
+        if let Ok(meta) = std::fs::symlink_metadata(&key_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::policy(
+                    "APPROVAL_STORE_TAMPERED",
+                    format!("Refusing symlink HMAC key file {}.", key_path.display()),
+                ));
+            }
+            let raw = std::fs::read(&key_path).map_err(|e| {
+                CoreError::coded(
+                    "APPROVAL_PERSIST_FAILED",
+                    format!("Failed to read HMAC key file {}: {e}", key_path.display()),
+                )
+            })?;
+            let key = parse_seal_key_file_bytes(&raw).ok_or_else(|| {
+                CoreError::policy(
+                    "APPROVAL_STORE_TAMPERED",
+                    format!("Corrupt HMAC key file {}.", key_path.display()),
+                )
+            })?;
+            *self.seal_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
+            return Ok(key);
+        }
+
+        let account = keychain_account_for_dir(parent);
+        let key = if let Some(loaded) = try_keychain_load_seal_key(&account) {
+            loaded
+        } else {
+            ZeroizingKey32::new(fresh_random_32())
+        };
+
+        // Persist 0600 key file with create_new so concurrent processes share the first key.
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&key_path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                if let Err(e) = f.write_all(key.as_bytes()).and_then(|_| f.sync_all()) {
+                    let _ = std::fs::remove_file(&key_path);
+                    return Err(CoreError::coded(
+                        "APPROVAL_PERSIST_FAILED",
+                        format!("Failed to write HMAC key file {}: {e}", key_path.display()),
+                    ));
+                }
+                try_keychain_store_seal_key(&account, &key);
+                *self.seal_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
+                Ok(key)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let raw = std::fs::read(&key_path).map_err(|err| {
+                    CoreError::coded(
+                        "APPROVAL_PERSIST_FAILED",
+                        format!("Failed to read existing HMAC key file: {err}"),
+                    )
+                })?;
+                let existing = parse_seal_key_file_bytes(&raw).ok_or_else(|| {
+                    CoreError::policy(
+                        "APPROVAL_STORE_TAMPERED",
+                        format!("Corrupt HMAC key file {}.", key_path.display()),
+                    )
+                })?;
+                *self.seal_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(existing.clone());
+                Ok(existing)
+            }
+            Err(e) => Err(CoreError::coded(
+                "APPROVAL_PERSIST_FAILED",
+                format!("Failed to create HMAC key file {}: {e}", key_path.display()),
+            )),
+        }
     }
 
     fn acquire_disk_gate(&self) -> CoreResult<Option<std::fs::File>> {
@@ -1747,15 +2372,41 @@ impl ApprovalBroker {
         Ok(Some(gate_file))
     }
 
-    fn reload_from_disk_locked(&self, st: &mut BrokerState) {
+    fn reload_from_disk_locked(&self, st: &mut BrokerState) -> CoreResult<()> {
         let Some(ref path) = self.disk_path else {
-            return;
+            return Ok(());
         };
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(loaded) = serde_json::from_slice::<BrokerState>(&bytes)
-        {
-            *st = loaded;
+        let Some(parent) = path.parent() else {
+            return Ok(());
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::policy(
+                    "APPROVAL_STORE_TAMPERED",
+                    format!("Refusing symlink approvals store {}.", path.display()),
+                ));
+            }
         }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(CoreError::coded(
+                    "APPROVAL_PERSIST_FAILED",
+                    format!("Failed to read approvals store {}: {e}", path.display()),
+                ));
+            }
+        };
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Err(CoreError::policy(
+                "APPROVAL_STORE_CORRUPT",
+                "Empty approvals.json store.",
+            ));
+        }
+        let key = self.ensure_seal_key_for_parent(parent)?;
+        let loaded = verify_and_decode_signed_state(&bytes, key.as_bytes())?;
+        *st = loaded;
+        Ok(())
     }
 
     fn persist_to_disk_locked(&self, st: &BrokerState) -> CoreResult<()> {
@@ -1774,12 +2425,8 @@ impl ApprovalBroker {
                 ),
             )
         })?;
-        let bytes = serde_json::to_vec_pretty(st).map_err(|e| {
-            CoreError::coded(
-                "APPROVAL_PERSIST_FAILED",
-                format!("Failed to serialize {APPROVALS_FILENAME}: {e}"),
-            )
-        })?;
+        let key = self.ensure_seal_key_for_parent(parent)?;
+        let bytes = encode_signed_state(st, key.as_bytes())?;
         let tmp = parent.join(format!(
             ".{APPROVALS_FILENAME}.tmp.{}.{}",
             std::process::id(),
@@ -1845,6 +2492,129 @@ impl ApprovalBroker {
         Ok(())
     }
 
+    fn dispatch_push_for_new_card(&self, card: &ApprovalCard) {
+        let notifier = self
+            .push_notifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(notifier) = notifier else {
+            return;
+        };
+        let grant = if notifier.config().approve_public_url.is_some() {
+            self.mint_card_approve_grant(&card.card_id, None).ok()
+        } else {
+            None
+        };
+        notifier.notify_card_with_grant_best_effort(card.clone(), grant);
+    }
+
+    /// Mint a short-lived (capped at 60s), single-use approval link grant (`cgr_<hex>`)
+    /// bound to `card_id`. Only the SHA-256 digest of the grant is persisted on disk.
+    pub fn mint_card_approve_grant(
+        &self,
+        card_id: &str,
+        ttl_secs: Option<u64>,
+    ) -> CoreResult<String> {
+        self.mint_card_approve_grant_at(card_id, ttl_secs, now_epoch_ms())
+    }
+
+    pub fn mint_card_approve_grant_at(
+        &self,
+        card_id: &str,
+        ttl_secs: Option<u64>,
+        now_ms: u64,
+    ) -> CoreResult<String> {
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st)?;
+        let card = st.cards.get(card_id).ok_or_else(|| {
+            CoreError::policy(
+                "APPROVAL_NOT_FOUND",
+                format!("Approval card {card_id:?} does not exist."),
+            )
+        })?;
+        if card.status != ApprovalCardStatus::Pending || card.is_expired_at(now_ms) {
+            return Err(CoreError::policy(
+                "APPROVAL_GRANT_INVALID",
+                format!("Cannot mint approve grant for non-pending or expired card {card_id:?}."),
+            ));
+        }
+        let ttl = ttl_secs
+            .unwrap_or(MAX_CARD_APPROVE_GRANT_TTL_SECS)
+            .clamp(1, MAX_CARD_APPROVE_GRANT_TTL_SECS);
+        let expires_at_ms = card
+            .expires_at_ms
+            .min(now_ms.saturating_add(ttl.saturating_mul(1000)));
+        let raw_bytes = fresh_random_32();
+        let grant = format!("cgr_{}", hex_encode(&raw_bytes));
+        let grant_sha256 = hex_encode(&Sha256::digest(grant.as_bytes()));
+        st.card_approve_grants
+            .retain(|_, rec| rec.expires_at_ms > now_ms);
+        st.card_approve_grants.insert(
+            grant_sha256.clone(),
+            CardApproveGrantRecord {
+                card_id: card_id.to_string(),
+                grant_sha256,
+                expires_at_ms,
+            },
+        );
+        self.persist_to_disk_locked(&st)?;
+        Ok(grant)
+    }
+
+    /// Atomically validate and consume a single-use approval link grant for `card_id`.
+    pub fn exchange_card_approve_grant(&self, card_id: &str, grant: &str) -> CoreResult<()> {
+        self.exchange_card_approve_grant_at(card_id, grant, now_epoch_ms())
+    }
+
+    pub fn exchange_card_approve_grant_at(
+        &self,
+        card_id: &str,
+        grant: &str,
+        now_ms: u64,
+    ) -> CoreResult<()> {
+        let trimmed = grant.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::policy(
+                "APPROVAL_GRANT_INVALID",
+                "Empty card approve grant.",
+            ));
+        }
+        let _gate = self.acquire_disk_gate()?;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_from_disk_locked(&mut st)?;
+        let presented_hash = hex_encode(&Sha256::digest(trimmed.as_bytes()));
+        let rec = st
+            .card_approve_grants
+            .remove(&presented_hash)
+            .ok_or_else(|| {
+                CoreError::policy(
+                    "APPROVAL_GRANT_INVALID",
+                    "Approval link grant is unknown or already consumed.",
+                )
+            })?;
+        // Persist burn immediately so replays or cross-card probes fail closed.
+        st.card_approve_grants
+            .retain(|_, r| r.expires_at_ms > now_ms);
+        self.persist_to_disk_locked(&st)?;
+        if rec.card_id != card_id
+            || !constant_time_eq(rec.grant_sha256.as_bytes(), presented_hash.as_bytes())
+        {
+            return Err(CoreError::policy(
+                "APPROVAL_GRANT_INVALID",
+                "Approval link grant is bound to a different card.",
+            ));
+        }
+        if now_ms >= rec.expires_at_ms {
+            return Err(CoreError::policy(
+                "APPROVAL_GRANT_EXPIRED",
+                "Approval link grant has expired.",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn with_default_ttl_secs(mut self, ttl_secs: u64) -> Self {
         self.default_ttl_secs = ttl_secs.max(1);
         self
@@ -1877,7 +2647,9 @@ impl ApprovalBroker {
     pub fn register_passkey(&self, credential: PasskeyCredential) {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        if self.reload_from_disk_locked(&mut st).is_err() {
+            return;
+        }
         st.credentials
             .insert(credential.credential_id.clone(), credential);
         let _ = self.persist_to_disk_locked(&st);
@@ -1920,9 +2692,10 @@ impl ApprovalBroker {
         };
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
-        st.challenges.insert(challenge_id, challenge.clone());
-        let _ = self.persist_to_disk_locked(&st);
+        if self.reload_from_disk_locked(&mut st).is_ok() {
+            st.challenges.insert(challenge_id, challenge.clone());
+            let _ = self.persist_to_disk_locked(&st);
+        }
         challenge
     }
 
@@ -1941,7 +2714,7 @@ impl ApprovalBroker {
     ) -> CoreResult<PasskeyVerificationReceipt> {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let challenge = st
             .challenges
             .get(&assertion.challenge_id)
@@ -2055,7 +2828,9 @@ impl ApprovalBroker {
         tool: &str,
     ) -> Option<ApprovalDecisionKind> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        if self.reload_from_disk_locked(&mut st).is_err() {
+            return None;
+        }
         if st
             .always_grants
             .contains(&(device_id.to_string(), tool.to_string()))
@@ -2100,16 +2875,16 @@ impl ApprovalBroker {
         let want_digest = binding.compute_digest();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.reload_from_disk_locked(&mut st);
-            if let Some(existing) = st
-                .cards
-                .values()
-                .find(|c| {
-                    c.status == ApprovalCardStatus::Pending
-                        && !c.is_expired_at(now_ms)
-                        && c.binding_digest == want_digest
-                })
-                .cloned()
+            if self.reload_from_disk_locked(&mut st).is_ok()
+                && let Some(existing) = st
+                    .cards
+                    .values()
+                    .find(|c| {
+                        c.status == ApprovalCardStatus::Pending
+                            && !c.is_expired_at(now_ms)
+                            && c.binding_digest == want_digest
+                    })
+                    .cloned()
             {
                 return existing;
             }
@@ -2193,11 +2968,15 @@ impl ApprovalBroker {
             requires_passkey,
             passkey_challenge_id,
         };
-        let _gate = self.acquire_disk_gate().ok();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
-        st.cards.insert(card_id, card.clone());
-        let _ = self.persist_to_disk_locked(&st);
+        {
+            let _gate = self.acquire_disk_gate().ok();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reload_from_disk_locked(&mut st).is_ok() {
+                st.cards.insert(card_id, card.clone());
+                let _ = self.persist_to_disk_locked(&st);
+            }
+        }
+        self.dispatch_push_for_new_card(&card);
         card
     }
 
@@ -2246,11 +3025,15 @@ impl ApprovalBroker {
             requires_passkey,
             passkey_challenge_id,
         };
-        let _gate = self.acquire_disk_gate().ok();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
-        st.cards.insert(card_id, card.clone());
-        let _ = self.persist_to_disk_locked(&st);
+        {
+            let _gate = self.acquire_disk_gate().ok();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.reload_from_disk_locked(&mut st).is_ok() {
+                st.cards.insert(card_id, card.clone());
+                let _ = self.persist_to_disk_locked(&st);
+            }
+        }
+        self.dispatch_push_for_new_card(&card);
         card
     }
 
@@ -2319,7 +3102,7 @@ impl ApprovalBroker {
         let required_challenge_id = {
             let _gate = self.acquire_disk_gate()?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.reload_from_disk_locked(&mut st);
+            self.reload_from_disk_locked(&mut st)?;
             let card = st.cards.get_mut(card_id).ok_or_else(|| {
                 CoreError::policy(
                     "APPROVAL_NOT_FOUND",
@@ -2373,7 +3156,7 @@ impl ApprovalBroker {
 
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let card = st.cards.get_mut(card_id).ok_or_else(|| {
             CoreError::policy(
                 "APPROVAL_NOT_FOUND",
@@ -2470,7 +3253,7 @@ impl ApprovalBroker {
 
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let card = st.cards.get_mut(card_id).ok_or_else(|| {
             CoreError::policy(
                 "APPROVAL_NOT_FOUND",
@@ -2596,7 +3379,7 @@ impl ApprovalBroker {
         let card_id = {
             let _gate = self.acquire_disk_gate()?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.reload_from_disk_locked(&mut st);
+            self.reload_from_disk_locked(&mut st)?;
             st.cards
                 .values()
                 .find(|c| c.approval_token.as_deref() == Some(approval_token))
@@ -2653,7 +3436,7 @@ impl ApprovalBroker {
         let expected_base = ApprovalBinding::new(session_id, device_id, lease_id, tool, args);
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let card = st
             .cards
             .values_mut()
@@ -2788,7 +3571,9 @@ impl ApprovalBroker {
     pub fn list_pending_at(&self, now_ms: u64) -> Vec<ApprovalCard> {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        if self.reload_from_disk_locked(&mut st).is_err() {
+            return Vec::new();
+        }
         let mut dirty = false;
         let mut pending = Vec::new();
         for card in st.cards.values_mut() {
@@ -2819,7 +3604,9 @@ impl ApprovalBroker {
     pub fn get_card_at(&self, card_id: &str, now_ms: u64) -> Option<ApprovalCard> {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        if self.reload_from_disk_locked(&mut st).is_err() {
+            return None;
+        }
         let card = st.cards.get_mut(card_id)?;
         let mut dirty = false;
         if card.status == ApprovalCardStatus::Pending && card.is_expired_at(now_ms) {
@@ -2840,7 +3627,9 @@ impl ApprovalBroker {
     pub fn revoke_grants(&self, session_id: Option<&str>, include_always: bool) {
         let _gate = self.acquire_disk_gate().ok();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        if self.reload_from_disk_locked(&mut st).is_err() {
+            return;
+        }
         if let Some(sid) = session_id {
             st.task_grants.retain(|(s, _, _)| s != sid);
         } else {
@@ -2989,7 +3778,7 @@ impl ApprovalBroker {
         }
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let card = st.cards.get_mut(card_id).ok_or_else(|| {
             CoreError::policy(
                 "APPROVAL_NOT_FOUND",
@@ -3091,7 +3880,7 @@ impl ApprovalBroker {
     ) -> CoreResult<VerifiedApprovalReceipt> {
         let _gate = self.acquire_disk_gate()?;
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.reload_from_disk_locked(&mut st);
+        self.reload_from_disk_locked(&mut st)?;
         let Some(key) = st
             .receipt_mac_key_b64url
             .as_deref()
@@ -4594,5 +5383,129 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(replay.code(), "APPROVAL_ALREADY_CONSUMED");
+    }
+
+    #[test]
+    fn hmac_sealed_approvals_store_detects_tampering_legacy_and_wrong_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join(APPROVALS_FILENAME);
+
+        let broker_a = ApprovalBroker::new(RP).with_disk_path(store_path.clone());
+        let args = json!({"ref": "@e4", "label": "Submit"});
+        let t0 = 1_700_000_000_000u64;
+        let card = broker_a.request_approval_at(
+            "sess-seal",
+            "emulator-5554",
+            "lease-seal",
+            "tap",
+            &args,
+            "Tap Submit",
+            Some(60),
+            false,
+            t0,
+        );
+
+        // Seal key file was persisted alongside approvals.json.
+        assert!(dir.path().join(APPROVAL_HMAC_KEY_FILENAME).is_file());
+        // Fresh broker sharing the same runtime dir loads and verifies cleanly.
+        let broker_b = ApprovalBroker::new(RP).with_disk_path(store_path.clone());
+        broker_b.verify_disk_store_integrity().unwrap();
+        assert!(broker_b.get_card_at(&card.card_id, t0 + 50).is_some());
+
+        // Wrong HMAC key fails closed with APPROVAL_STORE_TAMPERED.
+        let wrong_key_broker = ApprovalBroker::new(RP)
+            .with_hmac_key([0x5au8; 32])
+            .with_disk_path(store_path.clone());
+        let err = wrong_key_broker.verify_disk_store_integrity().unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_STORE_TAMPERED");
+
+        // Simulate local rogue agent self-approval edit on approvals.json.
+        let raw = std::fs::read_to_string(&store_path).unwrap();
+        let tampered = raw.replace("\"pending\"", "\"decided\"");
+        assert_ne!(raw, tampered);
+        std::fs::write(&store_path, tampered).unwrap();
+
+        let err = broker_b
+            .consume_decision_at(
+                &card.card_id,
+                "sess-seal",
+                "emulator-5554",
+                "lease-seal",
+                "tap",
+                &args,
+                t0 + 100,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_STORE_TAMPERED");
+        assert!(broker_b.get_card_at(&card.card_id, t0 + 100).is_none());
+
+        // Legacy unsigned JSON is rejected fail-closed with APPROVAL_STORE_LEGACY_UNSIGNED.
+        let legacy_path = dir.path().join("legacy_approvals.json");
+        std::fs::write(&legacy_path, r#"{"cards":{}}"#).unwrap();
+        let legacy_broker = ApprovalBroker::new(RP).with_disk_path(legacy_path);
+        let err = legacy_broker.verify_disk_store_integrity().unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_STORE_LEGACY_UNSIGNED");
+    }
+
+    #[test]
+    fn card_approve_grant_is_single_use_card_bound_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join(APPROVALS_FILENAME);
+        let broker = ApprovalBroker::new(RP).with_disk_path(store_path.clone());
+        let t0 = 1_700_000_000_000u64;
+        let args = json!({"ref": "@e1"});
+        let card = broker.request_approval_at(
+            "sess-g",
+            "dev-g",
+            "lease-g",
+            "tap",
+            &args,
+            "Confirm action",
+            Some(60),
+            false,
+            t0,
+        );
+
+        let grant = broker
+            .mint_card_approve_grant_at(&card.card_id, Some(30), t0 + 1000)
+            .unwrap();
+        assert!(grant.starts_with("cgr_"));
+        // Plaintext grant is never persisted in approvals.json (SHA-256 digest only).
+        let raw = std::fs::read_to_string(&store_path).unwrap();
+        assert!(!raw.contains(&grant));
+
+        // Wrong card burns the grant and fails closed.
+        let grant_bad = broker
+            .mint_card_approve_grant_at(&card.card_id, Some(30), t0 + 1000)
+            .unwrap();
+        let err = broker
+            .exchange_card_approve_grant_at("other-card-id", &grant_bad, t0 + 2000)
+            .unwrap_err();
+        assert_eq!(err.code(), "APPROVAL_GRANT_INVALID");
+
+        // Valid card exchange succeeds once, replay fails closed.
+        broker
+            .exchange_card_approve_grant_at(&card.card_id, &grant, t0 + 2000)
+            .unwrap();
+        let replay = broker
+            .exchange_card_approve_grant_at(&card.card_id, &grant, t0 + 2500)
+            .unwrap_err();
+        assert_eq!(replay.code(), "APPROVAL_GRANT_INVALID");
+
+        // Expired grant fails closed.
+        let grant_exp = broker
+            .mint_card_approve_grant_at(&card.card_id, Some(5), t0 + 1000)
+            .unwrap();
+        let expired = broker
+            .exchange_card_approve_grant_at(&card.card_id, &grant_exp, t0 + 10_000)
+            .unwrap_err();
+        assert_eq!(expired.code(), "APPROVAL_GRANT_EXPIRED");
+    }
+
+    #[test]
+    fn macos_security_stdin_command_formats_without_argv_secret() {
+        let cmd = build_macos_security_stdin_command("seal-0123456789abcdef", "deadbeef");
+        assert!(cmd.contains("add-generic-password -U -s agent-android.approval-seal"));
+        assert!(cmd.contains("-a seal-0123456789abcdef -w deadbeef"));
     }
 }
