@@ -57,6 +57,7 @@ import android.text.style.ClickableSpan;
 import android.util.Base64;
 import android.util.Base64OutputStream;
 import android.util.SparseArray;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyCharacterMap;
@@ -195,19 +196,33 @@ public final class AgentHelper {
         }
     }
 
+    private static final int MAX_VDISPLAY_CACHED_PNG_CHARS = 4 * 1024 * 1024;
+    private static final int STREAM_SOCKET_TIMEOUT_MS = 5_000;
+
     private static final class VirtualDisplayEntry {
+        final Object lock = new Object();
         final VirtualDisplay display;
-        final ImageReader reader;
         final int displayId;
-        final int width;
-        final int height;
+        volatile ImageReader reader;
+        volatile int width;
+        volatile int height;
+        volatile int dpi;
+        volatile int appliedFlags;
         volatile String lastPngBase64;
-        VirtualDisplayEntry(VirtualDisplay display, ImageReader reader, int displayId, int width, int height) {
+        volatile long lastPngAtMs;
+        VirtualDisplayEntry(VirtualDisplay display, ImageReader reader, int displayId,
+                            int width, int height, int dpi, int appliedFlags) {
             this.display = display;
             this.reader = reader;
             this.displayId = displayId;
             this.width = width;
             this.height = height;
+            this.dpi = dpi;
+            this.appliedFlags = appliedFlags;
+        }
+        void clearCachedPng() {
+            this.lastPngBase64 = null;
+            this.lastPngAtMs = 0L;
         }
     }
 
@@ -358,7 +373,7 @@ public final class AgentHelper {
         }
     }
 
-    // Shell-context wrappers (scrcpy-style FakeContext behaviour, original code).
+    // Shell-context wrappers (scrcpy-style FakeContext behaviour, hardened for Android 16/17).
     private static class ShellContext extends ContextWrapper {
         ShellContext(Context base) {
             super(base);
@@ -378,6 +393,49 @@ public final class AgentHelper {
         @Override
         public int getDeviceId() {
             return 0;
+        }
+        @Override
+        public Object getSystemService(String name) {
+            Object svc = super.getSystemService(name);
+            if (svc != null && (Context.CLIPBOARD_SERVICE.equals(name)
+                    || "semclipboard".equals(name)
+                    || Context.ACTIVITY_SERVICE.equals(name))) {
+                patchServiceContext(svc, this);
+            }
+            return svc;
+        }
+        @Override
+        public Context createWindowContext(int type, Bundle options) {
+            try {
+                return super.createWindowContext(type, options);
+            } catch (RuntimeException ignored) {
+                return this;
+            }
+        }
+        @Override
+        public Context createWindowContext(Display display, int type, Bundle options) {
+            try {
+                return super.createWindowContext(display, type, options);
+            } catch (RuntimeException ignored) {
+                return this;
+            }
+        }
+        private static void patchServiceContext(Object svc, Context target) {
+            Class<?> cls = svc.getClass();
+            while (cls != null && cls != Object.class) {
+                try {
+                    Field f = cls.getDeclaredField("mContext");
+                    f.setAccessible(true);
+                    if (f.get(svc) != target) {
+                        f.set(svc, target);
+                    }
+                    return;
+                } catch (NoSuchFieldException ignored) {
+                    cls = cls.getSuperclass();
+                } catch (Throwable ignored) {
+                    return;
+                }
+            }
         }
     }
 
@@ -433,8 +491,10 @@ public final class AgentHelper {
 
     private final Object commandLock = new Object();
     private final Map<String, FutureTask<String>> axInflight = new HashMap<>();
+    private final AtomicInteger axConsecutiveTimeouts = new AtomicInteger(0);
+    private final AtomicLong axSaturationSinceUptime = new AtomicLong(0L);
     private final ThreadPoolExecutor axExecutor = new ThreadPoolExecutor(
-            2, 2, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(4), new ThreadFactory() {
+            2, 4, 30L, TimeUnit.SECONDS, new ArrayBlockingQueue<Runnable>(4), new ThreadFactory() {
                 private final AtomicInteger n = new AtomicInteger();
                 @Override
                 public Thread newThread(Runnable r) {
@@ -511,7 +571,7 @@ public final class AgentHelper {
             }
             if (socketName != null) {
                 if (selfWatchdog) {
-                    ServerWatchdog w = new ServerWatchdog();
+                    ServerWatchdog w = new ServerWatchdog(helper);
                     serverWatchdog = w;
                     w.start();
                 }
@@ -545,19 +605,22 @@ public final class AgentHelper {
 
     /**
      * Two-tier self-healing watchdog. Tier (a): a dedicated HandlerThread must acknowledge a tiny heartbeat
-     * runnable posted every TICK_MS; if one stays unacknowledged for HANG_MS of awake time the process exits 12.
-     * Tier (b): core system binders (activity/package/window) are pinged every BINDER_MS; BINDER_FAIL_LIMIT
-     * consecutive failed rounds exit 13. The host daemon observes the exit code and restarts the helper.
+     * runnable posted every TICK_MS; if one stays unacknowledged for HANG_MS of awake time (or if `axExecutor`
+     * remains saturated/wedged past AX_SATURATION_HANG_MS) the process exits 12.
+     * Tier (b): core system binders (activity/package/window/accessibility) are pinged every BINDER_MS;
+     * BINDER_FAIL_LIMIT consecutive failed rounds exit 13. The host daemon observes the exit code and restarts.
      */
     static final class ServerWatchdog extends Thread {
         static final long TICK_MS = 5_000L;
         static final long HANG_MS = 60_000L;
+        static final long AX_SATURATION_HANG_MS = 30_000L;
         static final long BINDER_MS = 15_000L;
         static final int BINDER_FAIL_LIMIT = 3;
         static final int EXIT_HANG = 12;
         static final int EXIT_BINDER = 13;
-        private static final String[] SERVICES = {"activity", "package", "window"};
+        private static final String[] SERVICES = {"activity", "package", "window", "accessibility"};
 
+        private final AgentHelper owner;
         private final AtomicLong beats = new AtomicLong();
         private final AtomicBoolean pending = new AtomicBoolean(false);
         private volatile long pendingSinceUptime;
@@ -565,8 +628,9 @@ public final class AgentHelper {
         private Handler beatHandler;
         private Method getService;
 
-        ServerWatchdog() {
+        ServerWatchdog(AgentHelper owner) {
             super("agent-android-self-watchdog");
+            this.owner = owner;
             setDaemon(true);
         }
 
@@ -613,6 +677,10 @@ public final class AgentHelper {
                     if (!beatHandler.post(beat)) {
                         pending.set(false);
                     }
+                }
+                if (owner != null && owner.isAxExecutorWedged(now, AX_SATURATION_HANG_MS)) {
+                    die("axExecutor saturated/wedged (active=" + owner.axExecutor.getActiveCount()
+                            + ", consecutive_timeouts=" + owner.axConsecutiveTimeouts.get() + ")", EXIT_HANG);
                 }
                 if (getService != null && now - lastBinder >= BINDER_MS) {
                     lastBinder = now;
@@ -899,7 +967,8 @@ public final class AgentHelper {
                             + ",\"auth\":true,\"auth_required\":" + requireAuth
                             + ",\"set_progress\":true,\"set_text_at\":true,\"ime_enter\":" + (Build.VERSION.SDK_INT >= 30)
                             + ",\"display_info\":true,\"vdisplay_park\":" + (Build.VERSION.SDK_INT >= 29)
-                            + ",\"set_display_power\":true"
+                            + ",\"vdisplay_resize\":" + (Build.VERSION.SDK_INT >= 29)
+                            + ",\"set_display_power\":true,\"keep_active\":true"
                             + ",\"uhid_available\":" + probeUhidAvailable()
                             + ",\"audio_capture_supported\":" + (Build.VERSION.SDK_INT >= 30)
                             + ",\"video_channel_supported\":true"
@@ -912,6 +981,8 @@ public final class AgentHelper {
                             + ",\"socket_ms\":" + socketMs + "}}";
                 case "set_display_power":
                     return setDisplayPowerJson(payload);
+                case "keep_active":
+                    return keepActiveJson(payload);
                 case "dump":
                 case "dump_ax":
                     return dumpAccessibilityTree(payload);
@@ -948,6 +1019,8 @@ public final class AgentHelper {
                     return windowStateJson(payload);
                 case "vdisplay_create":
                     return vdisplayCreateJson(payload);
+                case "vdisplay_resize":
+                    return vdisplayResizeJson(payload);
                 case "vdisplay_capture":
                     return vdisplayCaptureJson(payload);
                 case "vdisplay_handoff":
@@ -1049,10 +1122,41 @@ public final class AgentHelper {
         }
     }
 
+    private boolean isAxExecutorWedged(long nowUptimeMs, long maxSaturationMs) {
+        int active = axExecutor.getActiveCount();
+        int maxPool = axExecutor.getMaximumPoolSize();
+        boolean saturated = active >= maxPool || (active >= 2 && axConsecutiveTimeouts.get() >= 3);
+        if (!saturated) {
+            axSaturationSinceUptime.set(0L);
+            return false;
+        }
+        long since = axSaturationSinceUptime.get();
+        if (since == 0L) {
+            axSaturationSinceUptime.compareAndSet(0L, nowUptimeMs);
+            return false;
+        }
+        return (nowUptimeMs - since) >= maxSaturationMs;
+    }
+
+    private void recordAxSuccess() {
+        axConsecutiveTimeouts.set(0);
+        axSaturationSinceUptime.set(0L);
+    }
+
+    private void recordAxTimeoutOrBusy() {
+        axConsecutiveTimeouts.incrementAndGet();
+        axSaturationSinceUptime.compareAndSet(0L, SystemClock.uptimeMillis());
+    }
+
     private String awaitAx(FutureTask<String> task, long timeoutMs, String what) throws Exception {
         try {
-            return task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            String res = task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            recordAxSuccess();
+            return res;
         } catch (TimeoutException te) {
+            task.cancel(true);
+            axExecutor.purge();
+            recordAxTimeoutOrBusy();
             return errJson("AX_TIMEOUT", what + " did not finish within " + timeoutMs
                     + "ms (AccessibilityManager Binder may be wedged).");
         } catch (ExecutionException ee) {
@@ -1096,17 +1200,25 @@ public final class AgentHelper {
                         axInflight.remove(key);
                     }
                 }
+                task.cancel(true);
+                axExecutor.purge();
+                recordAxTimeoutOrBusy();
                 return errJson("AX_BUSY", "Accessibility worker pool is saturated by wedged requests.");
             }
         }
         try {
-            return task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            String res = task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            recordAxSuccess();
+            return res;
         } catch (TimeoutException te) {
             synchronized (axInflight) {
                 if (axInflight.get(key) == task) {
                     axInflight.remove(key);
                 }
             }
+            task.cancel(true);
+            axExecutor.purge();
+            recordAxTimeoutOrBusy();
             return errJson("AX_TIMEOUT", key + " did not finish within " + timeoutMs
                     + "ms (AccessibilityManager Binder may be wedged).");
         } catch (ExecutionException ee) {
@@ -1123,6 +1235,9 @@ public final class AgentHelper {
         try {
             axExecutor.execute(task);
         } catch (RejectedExecutionException rej) {
+            task.cancel(true);
+            axExecutor.purge();
+            recordAxTimeoutOrBusy();
             return errJson("AX_BUSY", "Accessibility worker pool is saturated by wedged requests.");
         }
         return awaitAx(task, timeoutMs, what);
@@ -1275,7 +1390,11 @@ public final class AgentHelper {
                 if (et == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                         || et == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                         || et == AccessibilityEvent.TYPE_WINDOWS_CHANGED
-                        || et == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+                        || et == AccessibilityEvent.TYPE_VIEW_SCROLLED
+                        || et == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+                        || et == AccessibilityEvent.TYPE_VIEW_SELECTED
+                        || et == AccessibilityEvent.TYPE_VIEW_FOCUSED
+                        || et == AccessibilityEvent.TYPE_VIEW_CLICKED) {
                     axTreeSeq.incrementAndGet();
                     axEventSeq.incrementAndGet();
                     axCacheDirty.set(true);
@@ -1550,16 +1669,25 @@ public final class AgentHelper {
                 if (aa != bb) {
                     return aa ? -1 : 1;
                 }
+                // Sort TYPE_APPLICATION windows by layer descending (highest layer first) so
+                // non-focusable PopupWindow dropdowns/menus above an active Activity are never
+                // sorted behind it and pruned; use `active` only as a tie-breaker (or when layer is unknown).
+                if (a.win.layer >= 0 && b.win.layer >= 0) {
+                    int byLayer = Integer.compare(b.win.layer, a.win.layer);
+                    if (byLayer != 0) {
+                        return byLayer;
+                    }
+                }
                 if (aa && a.win.active != b.win.active) {
                     return a.win.active ? -1 : 1;
                 }
                 return Integer.compare(b.win.layer, a.win.layer);
             }
         });
-        // Prune occluded lower-layer full-screen TYPE_APPLICATION windows per displayId
-        // (e.g. animating-out previous Activity behind the active Activity) so a fullscreen window
-        // on display 0 never prunes VirtualDisplay / secondary display windows.
-        Set<Integer> opaqueFullscreenDisplays = new HashSet<>();
+        // Prune occluded lower-layer TYPE_APPLICATION windows per displayId using the highest
+        // opaque fullscreen layer seen on that display. Higher-layer popups/dropdowns and the
+        // active window are preserved; animating-out previous Activities underneath are pruned.
+        Map<Integer, Integer> opaqueLayerByDisplay = new HashMap<>();
         Iterator<RootEntry> it = rs.entries.iterator();
         while (it.hasNext()) {
             RootEntry entry = it.next();
@@ -1567,19 +1695,26 @@ public final class AgentHelper {
                 continue;
             }
             int winDisplayId = entry.win.displayId;
-            if (opaqueFullscreenDisplays.contains(winDisplayId)) {
+            Integer opaqueLayer = opaqueLayerByDisplay.get(winDisplayId);
+            if (opaqueLayer != null && !entry.win.active && entry.win.layer < opaqueLayer) {
                 recycleNode(entry.root);
                 it.remove();
                 continue;
             }
             Rect disp = displayRect(winDisplayId);
+            boolean isFullscreen = false;
             if (entry.win.bounds != null && disp != null && disp.width() > 0 && disp.height() > 0) {
                 if (entry.win.bounds.width() >= disp.width() * 0.85f
                         && entry.win.bounds.height() >= disp.height() * 0.85f) {
-                    opaqueFullscreenDisplays.add(winDisplayId);
+                    isFullscreen = true;
                 }
             } else if (entry.win.active) {
-                opaqueFullscreenDisplays.add(winDisplayId);
+                isFullscreen = true;
+            }
+            if (isFullscreen && entry.win.layer >= 0) {
+                if (opaqueLayer == null || entry.win.layer > opaqueLayer) {
+                    opaqueLayerByDisplay.put(winDisplayId, entry.win.layer);
+                }
             }
         }
         return rs;
@@ -1717,24 +1852,104 @@ public final class AgentHelper {
         }
         StringBuilder diag = new StringBuilder();
         IBinder token = resolveDisplayToken(displayId, diag);
-        if (token == null) {
-            return errJson("DISPLAY_POWER_UNSUPPORTED",
-                    "No physical display token on API " + Build.VERSION.SDK_INT + " (" + Build.MANUFACTURER
-                            + "): " + diag);
+        if (token != null) {
+            try {
+                Class<?> sc = Class.forName("android.view.SurfaceControl");
+                Method set = sc.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
+                set.setAccessible(true);
+                set.invoke(null, token, mode);
+                return "{\"ok\":true,\"mode\":" + mode + ",\"power_on\":" + (mode == POWER_MODE_NORMAL)
+                        + ",\"display_id\":" + displayId + ",\"method\":\"SurfaceControl\"}";
+            } catch (Throwable t) {
+                Throwable root = unwrap(t);
+                diag.append("SurfaceControl.setDisplayPowerMode: ")
+                        .append(root.getClass().getSimpleName()).append(": ")
+                        .append(root.getMessage()).append("; ");
+            }
         }
+        // API 35+ fallback: IDisplayManager.requestDisplayPower(int displayId, boolean on)
+        if (Build.VERSION.SDK_INT >= 35 && displayId <= Integer.MAX_VALUE) {
+            Object dm = ensureDisplayManagerService();
+            if (dm != null) {
+                try {
+                    Method req = dm.getClass().getMethod("requestDisplayPower", int.class, boolean.class);
+                    Object res = req.invoke(dm, (int) displayId, mode == POWER_MODE_NORMAL);
+                    if (!(res instanceof Boolean) || (Boolean) res) {
+                        return "{\"ok\":true,\"mode\":" + mode + ",\"power_on\":" + (mode == POWER_MODE_NORMAL)
+                                + ",\"display_id\":" + displayId + ",\"method\":\"DisplayManager\"}";
+                    }
+                    diag.append("DisplayManager.requestDisplayPower returned false; ");
+                } catch (Throwable t) {
+                    Throwable root = unwrap(t);
+                    diag.append("DisplayManager.requestDisplayPower: ")
+                            .append(root.getClass().getSimpleName()).append(": ")
+                            .append(root.getMessage()).append("; ");
+                }
+            }
+        }
+        return errJson("DISPLAY_POWER_UNSUPPORTED",
+                "Unable to set display power on API " + Build.VERSION.SDK_INT + " (" + Build.MANUFACTURER
+                        + "): " + diag);
+    }
+
+    /** Non-invasive IPowerManager.userActivity(displayId, uptimeMillis, 0, 0) keep-active pulse. */
+    private boolean pulseUserActivity(int displayId) {
+        Object pm = ensurePowerService();
+        if (pm == null) {
+            return false;
+        }
+        long now = SystemClock.uptimeMillis();
+        // API 30+ per-display signature: userActivity(int displayId, long eventTime, int event, int flags)
         try {
-            Class<?> sc = Class.forName("android.view.SurfaceControl");
-            Method set = sc.getDeclaredMethod("setDisplayPowerMode", IBinder.class, int.class);
-            set.setAccessible(true);
-            set.invoke(null, token, mode);
-        } catch (Throwable t) {
-            Throwable root = unwrap(t);
-            return errJson("DISPLAY_POWER_UNSUPPORTED",
-                    "SurfaceControl.setDisplayPowerMode failed: " + root.getClass().getSimpleName() + ": "
-                            + root.getMessage());
+            Method m = pm.getClass().getMethod("userActivity", int.class, long.class, int.class, int.class);
+            m.invoke(pm, displayId, now, 0, 0);
+            return true;
+        } catch (Throwable ignored) {
         }
-        return "{\"ok\":true,\"mode\":" + mode + ",\"power_on\":" + (mode == POWER_MODE_NORMAL)
-                + ",\"display_id\":" + displayId + "}";
+        // Fallback 3-arg signature for API 29 or OEMs lacking per-display overload
+        if (displayId <= 0) {
+            try {
+                Method m = pm.getClass().getMethod("userActivity", long.class, int.class, int.class);
+                m.invoke(pm, now, 0, 0);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    private String keepActiveJson(String payload) {
+        int displayId = 0;
+        if (payload != null && !payload.trim().isEmpty()) {
+            String t = payload.trim();
+            if (t.startsWith("{")) {
+                try {
+                    JSONObject obj = new JSONObject(t);
+                    if (obj.has("display_id") && !obj.isNull("display_id")) {
+                        displayId = obj.getInt("display_id");
+                    } else if (obj.has("displayId") && !obj.isNull("displayId")) {
+                        displayId = obj.getInt("displayId");
+                    }
+                } catch (Throwable e) {
+                    return errJson("INVALID_PARAMS", "Invalid keep_active JSON payload: " + e.getMessage());
+                }
+            } else {
+                Integer parsed = parseDisplayIdArg(t);
+                if (parsed == null) {
+                    return errJson("INVALID_PARAMS", "keep_active displayId must be a non-negative integer");
+                }
+                displayId = parsed;
+            }
+        }
+        if (displayId < 0) {
+            return errJson("INVALID_PARAMS", "keep_active displayId must be >= 0");
+        }
+        boolean pulsed = pulseUserActivity(displayId);
+        if (!pulsed) {
+            return errJson("KEEP_ACTIVE_UNSUPPORTED",
+                    "IPowerManager.userActivity failed for display " + displayId);
+        }
+        return "{\"ok\":true,\"display_id\":" + displayId + ",\"pulsed\":true}";
     }
 
     /** Resolves the SurfaceControl display token for displayId (0 = built-in/internal; else a physical display id). */
@@ -1914,7 +2129,9 @@ public final class AgentHelper {
     }
 
     private static boolean isWindowStateMarkerLine(String line) {
-        return line.contains("Window #")
+        return line.contains("Display: mDisplayId=")
+                || line.contains("mDisplayId=")
+                || line.contains("Window #")
                 || line.contains("mViewVisibility=")
                 || line.contains("isOnScreen=")
                 || line.contains("isVisible=")
@@ -1926,9 +2143,14 @@ public final class AgentHelper {
     }
 
     private static boolean isActivityStateMarkerLine(String line) {
-        return line.contains("topResumedActivity")
+        return line.contains("Display #")
+                || line.contains("Display: mDisplayId=")
+                || line.contains("topResumedActivity")
                 || line.contains("mResumedActivity")
-                || line.contains("ResumedActivity");
+                || line.contains("ResumedActivity")
+                || line.contains("Hist #")
+                || line.contains("Hist  #")
+                || line.contains("ProcessRecord{");
     }
 
     /**
@@ -2410,17 +2632,20 @@ public final class AgentHelper {
             error = "";
         }
 
-        String labeledBy = "";
+        boolean clickable = node.isClickable();
+        boolean longClickable = node.isLongClickable();
+        boolean checkable = node.isCheckable();
+        boolean editable = false;
+        int inputType = 0;
+        int maxTextLength = -1;
+        boolean multiLine = false;
+        String containerTitle = "";
         try {
-            AccessibilityNodeInfo lb = node.getLabeledBy();
-            if (lb != null) {
-                if (!lb.isPassword()) {
-                    labeledBy = charSeqStr(lb.getText());
-                    if (labeledBy.isEmpty()) {
-                        labeledBy = charSeqStr(lb.getContentDescription());
-                    }
-                }
-                recycleNode(lb);
+            editable = node.isEditable();
+            if (editable) {
+                inputType = node.getInputType();
+                maxTextLength = node.getMaxTextLength();
+                multiLine = node.isMultiLine();
             }
         } catch (Throwable ignored) {
         }
@@ -2498,27 +2723,57 @@ public final class AgentHelper {
             } catch (Throwable ignored) {
             }
         }
-
-        // rev 7 editable / embedded-framework semantics (ints/bools only for password nodes).
-        boolean editable = false;
-        int inputType = 0;
-        int maxTextLength = -1;
-        boolean multiLine = false;
-        String containerTitle = "";
-        try {
-            editable = node.isEditable();
-            if (editable) {
-                inputType = node.getInputType();
-                maxTextLength = node.getMaxTextLength();
-                multiLine = node.isMultiLine();
-            }
-        } catch (Throwable ignored) {
-        }
         if (Build.VERSION.SDK_INT >= 34 && !password) {
             try {
                 containerTitle = charSeqStr(node.getContainerTitle());
             } catch (Throwable ignored) {
             }
+        }
+
+        // Skip expensive getLabeledBy() Binder IPC on non-interactive/non-editable leaf nodes (One UI perf win).
+        String labeledBy = "";
+        boolean mayHaveLabel = childCount > 0 || editable || checkable || clickable
+                || longClickable || focusable || haveRange || actionClick || supportsSetText;
+        if (mayHaveLabel) {
+            try {
+                AccessibilityNodeInfo lb = node.getLabeledBy();
+                if (lb != null) {
+                    if (!lb.isPassword()) {
+                        labeledBy = charSeqStr(lb.getText());
+                        if (labeledBy.isEmpty()) {
+                            labeledBy = charSeqStr(lb.getContentDescription());
+                        }
+                    }
+                    recycleNode(lb);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        // CollectionInfo / CollectionItemInfo (prefetched on AccessibilityNodeInfo — zero extra Binder IPCs).
+        int collectionRows = -1;
+        int collectionCols = -1;
+        boolean hasCollection = false;
+        try {
+            AccessibilityNodeInfo.CollectionInfo ci = node.getCollectionInfo();
+            if (ci != null) {
+                collectionRows = ci.getRowCount();
+                collectionCols = ci.getColumnCount();
+                hasCollection = collectionRows >= 0 || collectionCols >= 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        int itemRow = -1;
+        int itemCol = -1;
+        boolean hasCollectionItem = false;
+        try {
+            AccessibilityNodeInfo.CollectionItemInfo cii = node.getCollectionItemInfo();
+            if (cii != null) {
+                itemRow = cii.getRowIndex();
+                itemCol = cii.getColumnIndex();
+                hasCollectionItem = itemRow >= 0 || itemCol >= 0;
+            }
+        } catch (Throwable ignored) {
         }
 
         StringBuilder spans = null;
@@ -2568,17 +2823,17 @@ public final class AgentHelper {
           .append(",\"y\":").append(outBounds.top)
           .append(",\"width\":").append(Math.max(0, outBounds.width()))
           .append(",\"height\":").append(Math.max(0, outBounds.height())).append('}');
-        sb.append(",\"clickable\":").append(node.isClickable());
-        sb.append(",\"long_clickable\":").append(node.isLongClickable());
+        sb.append(",\"clickable\":").append(clickable);
+        sb.append(",\"long_clickable\":").append(longClickable);
         sb.append(",\"enabled\":").append(node.isEnabled());
         sb.append(",\"focused\":").append(node.isFocused());
         sb.append(",\"selected\":").append(node.isSelected());
         sb.append(",\"checked\":").append(node.isChecked());
         sb.append(",\"scrollable\":").append(node.isScrollable());
-        sb.append(",\"editable\":").append(node.isEditable());
+        sb.append(",\"editable\":").append(editable);
         sb.append(",\"password\":").append(password);
         sb.append(",\"visible\":").append(!clippedOut && (node.isVisibleToUser() || nextWebView));
-        sb.append(",\"checkable\":").append(node.isCheckable());
+        sb.append(",\"checkable\":").append(checkable);
         if (!stateDesc.isEmpty()) {
             sb.append(",\"state_desc\":").append(jsonStr(stateDesc));
         }
@@ -2653,6 +2908,14 @@ public final class AgentHelper {
         }
         if (!containerTitle.isEmpty()) {
             sb.append(",\"container_title\":").append(jsonStr(containerTitle));
+        }
+        if (hasCollection) {
+            sb.append(",\"collection\":{\"rows\":").append(collectionRows)
+              .append(",\"cols\":").append(collectionCols).append('}');
+        }
+        if (hasCollectionItem) {
+            sb.append(",\"collection_item\":{\"row\":").append(itemRow)
+              .append(",\"col\":").append(itemCol).append('}');
         }
         String framework = frameworkName(fw);
         if (!framework.isEmpty()) {
@@ -3765,10 +4028,42 @@ public final class AgentHelper {
         if (Build.VERSION.SDK_INT < 29) {
             return errJson("VDISPLAY_UNSUPPORTED", "Headless VirtualDisplay requires Android 10 (API 29) or higher.");
         }
-        String[] parts = payload.trim().split("\\s+");
-        int width = parts.length >= 1 && !parts[0].isEmpty() ? Integer.parseInt(parts[0]) : 1080;
-        int height = parts.length >= 2 ? Integer.parseInt(parts[1]) : 1920;
-        int dpi = parts.length >= 3 ? Integer.parseInt(parts[2]) : 320;
+        int width = 1080;
+        int height = 1920;
+        int dpi = 320;
+        boolean desktopMode = false;
+        String vdName = "agent-android-vd";
+        String trimmed = payload == null ? "" : payload.trim();
+        if (trimmed.startsWith("{")) {
+            JSONObject obj = new JSONObject(trimmed);
+            width = obj.optInt("width", width);
+            height = obj.optInt("height", height);
+            dpi = obj.optInt("dpi", dpi);
+            desktopMode = obj.optBoolean("desktop_mode", obj.optBoolean("desktopMode", false));
+            String n = obj.optString("name", "").trim();
+            if (!n.isEmpty()) {
+                vdName = n;
+            }
+        } else if (!trimmed.isEmpty()) {
+            String[] parts = trimmed.split("\\s+");
+            if (parts.length >= 1 && !parts[0].isEmpty()) {
+                width = Integer.parseInt(parts[0]);
+            }
+            if (parts.length >= 2) {
+                height = Integer.parseInt(parts[1]);
+            }
+            if (parts.length >= 3) {
+                dpi = Integer.parseInt(parts[2]);
+            }
+            if (parts.length >= 4) {
+                String f = parts[3].toLowerCase(Locale.ROOT);
+                desktopMode = "1".equals(f) || "true".equals(f) || "desktop".equals(f) || "desktop_mode=1".equals(f)
+                        || "desktop_mode=true".equals(f);
+            }
+        }
+        if (width < 64 || height < 64 || dpi < 72) {
+            return errJson("INVALID_ARGS", "vdisplay_create requires width>=64, height>=64, dpi>=72.");
+        }
         if (virtualDisplays.size() >= 4) {
             return errJson("VDISPLAY_LIMIT", "Maximum 4 concurrent virtual displays allowed.");
         }
@@ -3776,6 +4071,7 @@ public final class AgentHelper {
         Context shellCtx = createShellContext();
         ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
         VirtualDisplay vd = null;
+        int appliedFlags = 0;
         try {
             // Non-secure flags only (FLAG_SECURE is strictly preserved by Android).
             int publicFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
@@ -3789,25 +4085,43 @@ public final class AgentHelper {
                     | (1 << 11) // OWN_DISPLAY_GROUP
                     | (1 << 12) // ALWAYS_UNLOCKED
                     | (1 << 13); // TOUCH_FEEDBACK_DISABLED
-            int api34Flags = api33Flags
+            int api34CoreFlags = api33Flags
                     | (1 << 14) // OWN_FOCUS
                     | (1 << 16); // STEAL_TOP_FOCUS_DISABLED (never steals focus from display 0)
+            int api34GroupFlags = api34CoreFlags
+                    | (1 << 15); // DEVICE_DISPLAY_GROUP (API 34+)
 
-            int[] flagTiers;
+            List<Integer> tiers = new ArrayList<>(6);
             if (Build.VERSION.SDK_INT >= 34) {
-                flagTiers = new int[]{api34Flags, api33Flags, baseFlags, publicFlags};
+                if (desktopMode) {
+                    // Android 17+ ALLOWS_CONTENT_MODE_SWITCH (1<<17) requires omitting OWN_CONTENT_ONLY
+                    // and SHOULD_SHOW_SYSTEM_DECORATIONS (1<<9).
+                    int desktopFlags = (api34GroupFlags & ~DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                            & ~(1 << 9))
+                            | (1 << 17); // ALLOWS_CONTENT_MODE_SWITCH
+                    tiers.add(desktopFlags);
+                }
+                tiers.add(api34GroupFlags);
+                tiers.add(api34CoreFlags);
+                tiers.add(api33Flags);
+                tiers.add(baseFlags);
+                tiers.add(publicFlags);
             } else if (Build.VERSION.SDK_INT >= 33) {
-                flagTiers = new int[]{api33Flags, baseFlags, publicFlags};
+                tiers.add(api33Flags);
+                tiers.add(baseFlags);
+                tiers.add(publicFlags);
             } else {
-                flagTiers = new int[]{baseFlags, publicFlags};
+                tiers.add(baseFlags);
+                tiers.add(publicFlags);
             }
 
             Throwable lastErr = null;
-            for (int f : flagTiers) {
+            for (int f : tiers) {
                 try {
                     vd = createVirtualDisplayCompat(
-                            shellCtx, "agent-android-vd", width, height, dpi, reader.getSurface(), f, -1);
+                            shellCtx, vdName, width, height, dpi, reader.getSurface(), f, -1);
                     if (vd != null) {
+                        appliedFlags = f;
                         break;
                     }
                 } catch (Throwable t) {
@@ -3835,9 +4149,19 @@ public final class AgentHelper {
 
             // Keep soft IME off display 0 when automating on this virtual display.
             hideImeOnDisplay(displayId);
+            // Android 17 Dozing regression guard: pulse userActivity on the newly created display so it
+            // wakes out of Dozing and renders frames without mutating global power settings.
+            boolean woke = pulseUserActivity(displayId);
 
-            virtualDisplays.put(displayId, new VirtualDisplayEntry(vd, reader, displayId, width, height));
-            return "{\"ok\":true,\"display_id\":" + displayId + ",\"width\":" + width + ",\"height\":" + height + ",\"dpi\":" + dpi + "}";
+            int isolationMask = (1 << 10) | (1 << 14) | (1 << 16);
+            boolean focusIsolated = (appliedFlags & isolationMask) == isolationMask;
+
+            virtualDisplays.put(displayId,
+                    new VirtualDisplayEntry(vd, reader, displayId, width, height, dpi, appliedFlags));
+            return "{\"ok\":true,\"display_id\":" + displayId + ",\"width\":" + width + ",\"height\":" + height
+                    + ",\"dpi\":" + dpi + ",\"display_flags\":" + appliedFlags
+                    + ",\"focus_isolated\":" + focusIsolated + ",\"desktop_mode\":" + desktopMode
+                    + ",\"user_activity_pulsed\":" + woke + "}";
         } catch (Throwable t) {
             if (vd != null) {
                 try {
@@ -3854,6 +4178,85 @@ public final class AgentHelper {
             }
             throw new RuntimeException(t);
         }
+    }
+
+    /** Swap ImageReader safely when a VirtualDisplay rotates or is explicitly resized. */
+    private boolean swapVirtualDisplayReaderLocked(VirtualDisplayEntry entry, int newW, int newH, int newDpi,
+                                                   boolean callDisplayResize) {
+        if (newW < 64 || newH < 64) {
+            return false;
+        }
+        ImageReader nextReader = ImageReader.newInstance(newW, newH, PixelFormat.RGBA_8888, 2);
+        ImageReader oldReader = entry.reader;
+        try {
+            if (callDisplayResize) {
+                entry.display.resize(newW, newH, newDpi > 0 ? newDpi : entry.dpi);
+            }
+            entry.display.setSurface(nextReader.getSurface());
+            entry.reader = nextReader;
+            entry.width = newW;
+            entry.height = newH;
+            if (newDpi > 0) {
+                entry.dpi = newDpi;
+            }
+            entry.clearCachedPng();
+            displayRectCache.remove(entry.displayId);
+        } catch (Throwable t) {
+            try {
+                nextReader.close();
+            } catch (Throwable ignored) {
+            }
+            return false;
+        }
+        if (oldReader != null && oldReader != nextReader) {
+            try {
+                oldReader.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        return true;
+    }
+
+    private String vdisplayResizeJson(String payload) {
+        if (Build.VERSION.SDK_INT < 29) {
+            return errJson("VDISPLAY_UNSUPPORTED", "Headless VirtualDisplay requires Android 10 (API 29) or higher.");
+        }
+        if (payload == null || payload.trim().isEmpty()) {
+            return errJson("INVALID_ARGS", "Usage: vdisplay_resize <displayId> <width> <height> [dpi]");
+        }
+        String[] parts = payload.trim().split("\\s+");
+        if (parts.length < 3) {
+            return errJson("INVALID_ARGS", "Usage: vdisplay_resize <displayId> <width> <height> [dpi]");
+        }
+        int displayId;
+        int width;
+        int height;
+        int dpi;
+        try {
+            displayId = Integer.parseInt(parts[0]);
+            width = Integer.parseInt(parts[1]);
+            height = Integer.parseInt(parts[2]);
+            dpi = parts.length >= 4 ? Integer.parseInt(parts[3]) : -1;
+        } catch (NumberFormatException e) {
+            return errJson("INVALID_ARGS", "vdisplay_resize arguments must be integers");
+        }
+        if (width < 64 || height < 64 || (dpi != -1 && dpi < 72)) {
+            return errJson("INVALID_ARGS", "vdisplay_resize requires width>=64, height>=64, dpi>=72");
+        }
+        VirtualDisplayEntry entry = virtualDisplays.get(displayId);
+        if (entry == null) {
+            return errJson("VDISPLAY_NOT_FOUND", "Unknown virtual display_id: " + displayId);
+        }
+        boolean ok;
+        synchronized (entry.lock) {
+            ok = swapVirtualDisplayReaderLocked(entry, width, height, dpi, true);
+        }
+        if (!ok) {
+            return errJson("VDISPLAY_RESIZE_FAILED", "Failed to resize virtual display " + displayId);
+        }
+        pulseUserActivity(displayId);
+        return "{\"ok\":true,\"display_id\":" + displayId + ",\"width\":" + entry.width
+                + ",\"height\":" + entry.height + ",\"dpi\":" + entry.dpi + "}";
     }
 
     private Integer parseDisplayIdArg(String payload) {
@@ -3899,50 +4302,88 @@ public final class AgentHelper {
         if (entry == null) {
             return errJson("VDISPLAY_NOT_FOUND", "Unknown virtual display_id: " + displayId);
         }
-        Image img = entry.reader.acquireLatestImage();
-        boolean cached = false;
-        if (img == null) {
-            String cachedPng = entry.lastPngBase64;
-            if (cachedPng != null) {
-                // Static content produces no new frame: serve the last rendered PNG.
-                return captureJson(entry, cachedPng, true);
+        synchronized (entry.lock) {
+            // Handle app-driven rotation / geometry change safely before acquiring from ImageReader.
+            Object info = queryDisplayInfo(displayId);
+            if (info != null) {
+                int liveW = intField(info, "logicalWidth", 0);
+                int liveH = intField(info, "logicalHeight", 0);
+                if (liveW >= 64 && liveH >= 64 && (liveW != entry.width || liveH != entry.height)) {
+                    swapVirtualDisplayReaderLocked(entry, liveW, liveH, entry.dpi, false);
+                }
             }
-            // P0-AH-02: freshly created display may not have rendered yet; poll up to 500ms.
-            long deadline = SystemClock.uptimeMillis() + 500L;
-            while (img == null && SystemClock.uptimeMillis() < deadline) {
-                Thread.sleep(25);
-                img = entry.reader.acquireLatestImage();
-            }
+            Image img = entry.reader.acquireLatestImage();
+            boolean cached = false;
             if (img == null) {
-                return errJson("VDISPLAY_NO_FRAME", "No frame available yet on virtual display " + displayId);
+                String cachedPng = entry.lastPngBase64;
+                if (cachedPng != null) {
+                    // Static content produces no new frame: serve the last rendered PNG.
+                    return captureJson(entry, cachedPng, true);
+                }
+                // P0-AH-02: freshly created/rotated display may not have rendered yet; pulse & poll up to 500ms.
+                pulseUserActivity(displayId);
+                long deadline = SystemClock.uptimeMillis() + 500L;
+                while (img == null && SystemClock.uptimeMillis() < deadline) {
+                    Thread.sleep(25);
+                    img = entry.reader.acquireLatestImage();
+                }
+                if (img == null) {
+                    return errJson("VDISPLAY_NO_FRAME", "No frame available yet on virtual display " + displayId);
+                }
             }
-        }
-        try {
-            Image.Plane plane = img.getPlanes()[0];
-            ByteBuffer buf = plane.getBuffer();
-            int pixelStride = plane.getPixelStride();
-            int rowStride = plane.getRowStride();
-            int rowPadding = rowStride - pixelStride * entry.width;
-            Bitmap bmp = Bitmap.createBitmap(
-                    entry.width + rowPadding / pixelStride, entry.height, Bitmap.Config.ARGB_8888);
-            bmp.copyPixelsFromBuffer(buf);
-            Bitmap cropped = (bmp.getWidth() == entry.width)
-                    ? bmp
-                    : Bitmap.createBitmap(bmp, 0, 0, entry.width, entry.height);
-            // P2-AH-04: stream PNG straight into a Base64 encoder (no intermediate raw byte[] + String copy).
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
-            Base64OutputStream b64s = new Base64OutputStream(baos, Base64.NO_WRAP);
-            cropped.compress(Bitmap.CompressFormat.PNG, 100, b64s);
-            b64s.close();
-            if (cropped != bmp) {
-                cropped.recycle();
+            Bitmap bmp = null;
+            Bitmap cropped = null;
+            try {
+                int imgW = img.getWidth();
+                int imgH = img.getHeight();
+                if (imgW <= 0 || imgH <= 0) {
+                    imgW = entry.width;
+                    imgH = entry.height;
+                }
+                Image.Plane plane = img.getPlanes()[0];
+                ByteBuffer buf = plane.getBuffer();
+                int pixelStride = plane.getPixelStride();
+                int rowStride = plane.getRowStride();
+                int strideWidth = pixelStride > 0 ? (rowStride / pixelStride) : imgW;
+                if (strideWidth < imgW) {
+                    strideWidth = imgW;
+                }
+                long neededBytes = (long) rowStride * Math.max(0, imgH - 1) + (long) imgW * Math.max(1, pixelStride);
+                if (buf.remaining() < neededBytes) {
+                    // Mid-rotation buffer/stride mismatch: rebuild ImageReader to match live geometry and fail cleanly.
+                    swapVirtualDisplayReaderLocked(entry, imgW, imgH, entry.dpi, false);
+                    return errJson("VDISPLAY_GEOMETRY_CHANGED",
+                            "Virtual display " + displayId + " buffer geometry changed mid-capture; retry.");
+                }
+                bmp = Bitmap.createBitmap(strideWidth, imgH, Bitmap.Config.ARGB_8888);
+                bmp.copyPixelsFromBuffer(buf);
+                cropped = (bmp.getWidth() == imgW && bmp.getHeight() == imgH)
+                        ? bmp
+                        : Bitmap.createBitmap(bmp, 0, 0, imgW, imgH);
+                // P2-AH-04: stream PNG straight into a Base64 encoder (no intermediate raw byte[] + String copy).
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(64 * 1024);
+                try (Base64OutputStream b64s = new Base64OutputStream(baos, Base64.NO_WRAP)) {
+                    cropped.compress(Bitmap.CompressFormat.PNG, 100, b64s);
+                }
+                String b64 = new String(baos.toByteArray(), StandardCharsets.US_ASCII);
+                entry.width = imgW;
+                entry.height = imgH;
+                if (b64.length() <= MAX_VDISPLAY_CACHED_PNG_CHARS) {
+                    entry.lastPngBase64 = b64;
+                    entry.lastPngAtMs = SystemClock.uptimeMillis();
+                } else {
+                    entry.clearCachedPng();
+                }
+                return captureJson(entry, b64, cached);
+            } finally {
+                if (cropped != null && cropped != bmp) {
+                    cropped.recycle();
+                }
+                if (bmp != null) {
+                    bmp.recycle();
+                }
+                img.close();
             }
-            bmp.recycle();
-            String b64 = new String(baos.toByteArray(), StandardCharsets.US_ASCII);
-            entry.lastPngBase64 = b64;
-            return captureJson(entry, b64, cached);
-        } finally {
-            img.close();
         }
     }
 
@@ -4003,13 +4444,19 @@ public final class AgentHelper {
         DisplayTaskOpResult res = moveOrRemoveDisplayTasks(displayId, false);
         VirtualDisplayEntry entry = virtualDisplays.remove(displayId);
         if (entry != null) {
-            try {
-                entry.display.release();
-            } catch (Throwable ignored) {
-            }
-            try {
-                entry.reader.close();
-            } catch (Throwable ignored) {
+            synchronized (entry.lock) {
+                entry.clearCachedPng();
+                try {
+                    entry.display.release();
+                } catch (Throwable ignored) {
+                }
+                ImageReader r = entry.reader;
+                if (r != null) {
+                    try {
+                        r.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
         }
         return res;
@@ -6170,6 +6617,18 @@ public final class AgentHelper {
             }
         }
 
+        private boolean startsWithBytes(byte[] data, byte[] prefix) {
+            if (prefix == null || prefix.length == 0 || data == null || data.length < prefix.length) {
+                return false;
+            }
+            for (int i = 0; i < prefix.length; i++) {
+                if (data[i] != prefix[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         private void runNetLoop() {
             while (running.get()) {
                 LocalSocket client;
@@ -6197,6 +6656,9 @@ public final class AgentHelper {
                     cfg = lastConfigPacket;
                 }
                 try {
+                    // Prevent half-open socket deadlocks / DMA-BUF leaks on abrupt USB disconnect
+                    // (LocalSocket.setSoTimeout sets both SO_RCVTIMEO and SO_SNDTIMEO on Android).
+                    client.setSoTimeout(STREAM_SOCKET_TIMEOUT_MS);
                     OutputStream out = client.getOutputStream();
                     byte[] hdr12 = new byte[12];
                     // 12-byte stream header: codec_id ("h264" u32 BE) + width (u32 BE) + height (u32 BE).
@@ -6215,18 +6677,28 @@ public final class AgentHelper {
 
                     while (running.get()) {
                         VideoPacket pkt;
+                        byte[] keyCfg = null;
                         synchronized (queueLock) {
                             while (running.get() && queue.isEmpty()) {
                                 queueLock.wait(250);
                             }
                             pkt = queue.pollFirst();
+                            if (pkt != null && pkt.isKeyFrame && !pkt.isConfig) {
+                                keyCfg = lastConfigPacket;
+                            }
                         }
                         if (pkt == null) {
                             continue;
                         }
+                        boolean prependCfg = keyCfg != null && keyCfg.length > 0
+                                && !startsWithBytes(pkt.data, keyCfg);
+                        int totalLen = pkt.data.length + (prependCfg ? keyCfg.length : 0);
                         putLongBE(hdr12, 0, pkt.ptsAndFlags);
-                        putIntBE(hdr12, 8, pkt.data.length);
+                        putIntBE(hdr12, 8, totalLen);
                         out.write(hdr12, 0, 12);
+                        if (prependCfg) {
+                            out.write(keyCfg);
+                        }
                         out.write(pkt.data);
                         out.flush();
                     }
@@ -6494,6 +6966,8 @@ public final class AgentHelper {
                     }
                     activeClient = client;
                     try {
+                        // Prevent half-open socket deadlocks on abrupt USB disconnect (sets SO_SNDTIMEO = 5s).
+                        client.setSoTimeout(STREAM_SOCKET_TIMEOUT_MS);
                         record.startRecording();
                         OutputStream out = client.getOutputStream();
                         byte[] hdr12 = new byte[12];

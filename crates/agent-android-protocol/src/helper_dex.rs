@@ -42,7 +42,7 @@ pub const HELPER_DEX_REV: u32 = 8;
 pub const HELPER_V7_MIN_REV: u32 = 7;
 /// SHA-256 of `assets/agent-android-helper.dex` (rebuilt via `scripts/build_helper_dex.sh`).
 pub const EMBEDDED_HELPER_DEX_SHA256: &str =
-    "11461d2b8f2e3f6aaad46f922a9ae1127350a5aa9a1cb3da632cc410badd37db";
+    "bdf215e8fa774b26734132a3786b0ea9c46d74be1a56b2ce05bc35059dba1999";
 
 /// Compiled clean-room `agent-android-helper.dex` embedded directly in the binary.
 pub const EMBEDDED_HELPER_DEX: &[u8] = include_bytes!("../assets/agent-android-helper.dex");
@@ -182,6 +182,7 @@ pub(crate) fn helper_cmd_requires_persistent_socket(cmd: &str) -> bool {
     matches!(
         cmd,
         "vdisplay_create"
+            | "vdisplay_resize"
             | "vdisplay_capture"
             | "vdisplay_handoff"
             | "vdisplay_destroy"
@@ -1040,7 +1041,35 @@ impl HelperDexClient {
         dpi: u32,
         timeout: Duration,
     ) -> ProtocolResult<Value> {
-        let payload = format!("{width} {height} {dpi}");
+        self.vdisplay_create_with_options(width, height, dpi, false, None, timeout)
+            .await
+    }
+
+    /// Create a headless `VirtualDisplay` with opt-in `desktop_mode` (`VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS`
+    /// without `OWN_CONTENT_ONLY` or `1<<9`) and optional custom display name.
+    pub async fn vdisplay_create_with_options(
+        &self,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        desktop_mode: bool,
+        name: Option<&str>,
+        timeout: Duration,
+    ) -> ProtocolResult<Value> {
+        let payload = if desktop_mode || name.is_some_and(|n| !n.trim().is_empty()) {
+            let mut obj = serde_json::json!({
+                "width": width,
+                "height": height,
+                "dpi": dpi,
+                "desktop_mode": desktop_mode,
+            });
+            if let Some(n) = name.map(str::trim).filter(|n| !n.is_empty()) {
+                obj["name"] = serde_json::json!(n);
+            }
+            obj.to_string()
+        } else {
+            format!("{width} {height} {dpi}")
+        };
         let resp = self.request("vdisplay_create", &payload, timeout).await?;
         if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             return Err(ProtocolError::coded(
@@ -1050,6 +1079,33 @@ impl HelperDexClient {
                 resp.get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("vdisplay_create failed"),
+            ));
+        }
+        Ok(resp)
+    }
+
+    /// Resize a managed headless `VirtualDisplay` and atomically recreate its `ImageReader` surface.
+    pub async fn vdisplay_resize(
+        &self,
+        display_id: u32,
+        width: u32,
+        height: u32,
+        dpi: Option<u32>,
+        timeout: Duration,
+    ) -> ProtocolResult<Value> {
+        let payload = match dpi {
+            Some(d) => format!("{display_id} {width} {height} {d}"),
+            None => format!("{display_id} {width} {height}"),
+        };
+        let resp = self.request("vdisplay_resize", &payload, timeout).await?;
+        if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(ProtocolError::coded(
+                resp.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("VDISPLAY_ERROR"),
+                resp.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("vdisplay_resize failed"),
             ));
         }
         Ok(resp)
@@ -1494,6 +1550,28 @@ impl HelperDexClient {
                 resp.get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("set_display_power failed"),
+            ));
+        }
+        Ok(resp)
+    }
+
+    /// Non-invasively pulse `IPowerManager.userActivity(display_id)` to keep a display awake
+    /// without injecting synthetic key events or triggering `requestDisplayPower`.
+    pub async fn keep_active(
+        &self,
+        display_id: Option<u32>,
+        timeout: Duration,
+    ) -> ProtocolResult<Value> {
+        let payload = display_id.unwrap_or(0).to_string();
+        let resp = self.request("keep_active", &payload, timeout).await?;
+        if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(ProtocolError::coded(
+                resp.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("KEEP_ACTIVE_UNSUPPORTED"),
+                resp.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("keep_active failed"),
             ));
         }
         Ok(resp)
@@ -5130,6 +5208,103 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "WINDOW_STATE_EMPTY");
+        client.close().await;
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_vdisplay_options_resize_and_keep_active_wire_contracts() {
+        assert!(helper_cmd_requires_persistent_socket("vdisplay_resize"));
+        assert!(!helper_cmd_is_read_only("vdisplay_resize"));
+        assert!(!helper_cmd_is_read_only("keep_active"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(sock);
+            let mut reader = BufReader::new(r);
+
+            // 1. vdisplay_create_with_options -> JSON payload with desktop_mode & name
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let rest = line
+                .trim()
+                .strip_prefix("vdisplay_create ")
+                .expect("vdisplay_create wire prefix");
+            let decoded = String::from_utf8(B64.decode(rest).unwrap()).unwrap();
+            let req_json: Value = serde_json::from_str(&decoded).unwrap();
+            assert_eq!(req_json["width"], 1280);
+            assert_eq!(req_json["height"], 800);
+            assert_eq!(req_json["dpi"], 240);
+            assert_eq!(req_json["desktop_mode"], true);
+            assert_eq!(req_json["name"], "agent-desk");
+            w.write_all(b"{\"ok\":true,\"display_id\":5,\"desktop_mode\":true}\n")
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+
+            // 2. vdisplay_resize -> space-separated payload
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let rest = line
+                .trim()
+                .strip_prefix("vdisplay_resize ")
+                .expect("vdisplay_resize wire prefix");
+            let decoded = String::from_utf8(B64.decode(rest).unwrap()).unwrap();
+            assert_eq!(decoded, "5 800 1280 280");
+            w.write_all(
+                b"{\"ok\":true,\"display_id\":5,\"width\":800,\"height\":1280,\"dpi\":280}\n",
+            )
+            .await
+            .unwrap();
+            w.flush().await.unwrap();
+
+            // 3. keep_active -> display_id payload
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let rest = line
+                .trim()
+                .strip_prefix("keep_active ")
+                .expect("keep_active wire prefix");
+            let decoded = String::from_utf8(B64.decode(rest).unwrap()).unwrap();
+            assert_eq!(decoded, "5");
+            w.write_all(b"{\"ok\":true,\"display_id\":5,\"pulsed\":true}\n")
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        });
+
+        let client = HelperDexClient::connect_socket(addr, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let created = client
+            .vdisplay_create_with_options(
+                1280,
+                800,
+                240,
+                true,
+                Some("agent-desk"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["display_id"], 5);
+
+        let resized = client
+            .vdisplay_resize(5, 800, 1280, Some(280), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resized["width"], 800);
+        assert_eq!(resized["dpi"], 280);
+
+        let active = client
+            .keep_active(Some(5), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(active["pulsed"], true);
+
         client.close().await;
         srv.await.unwrap();
     }

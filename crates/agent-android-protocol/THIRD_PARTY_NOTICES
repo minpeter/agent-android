@@ -8,9 +8,9 @@ All **third-party Rust dependencies and optional runtime components** are strict
 
 ## 1. Key Rust Dependencies & External Protocol / Tooling Notices
 
-- **`Genymobile/scrcpy` (`v5.1`, Apache License 2.0)** — <https://github.com/Genymobile/scrcpy>
-  - External optional runtime server JAR (`scrcpy-server-v5.1`, SHA-256 `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`) downloaded on demand by the user (`agent-android setup scrcpy --download`) and invoked over ADB. Not bundled in the repository or crates.
-  - `crates/agent-android-protocol/src/scrcpy.rs` and `crates/agent-android-protocol/src/scrcpy_cache.rs` implement a clean-room client pinned to `scrcpy-server` `v5.1` supporting `scrcpy` v3/v4/v5 wire-protocol framing.
+- **`Genymobile/scrcpy` (`v5.2`, Apache License 2.0)** — <https://github.com/Genymobile/scrcpy>
+  - External optional runtime server JAR (`scrcpy-server-v5.2`, SHA-256 `24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56`) downloaded on demand by the user (`agent-android setup scrcpy --download`) and invoked over ADB. Not bundled in the repository or crates.
+  - `crates/agent-android-protocol/src/scrcpy.rs` and `crates/agent-android-protocol/src/scrcpy_cache.rs` implement a clean-room client pinned to `scrcpy-server` `v5.2` supporting `scrcpy` v3/v4/v5 wire-protocol framing.
 - **`rusty_h264-decoder`, `rusty_h264-common`, `rusty_h264-encoder` (BSD-2-Clause License)** — Pure-Rust H.264 decoding/encoding used by `crates/agent-android-protocol` so `scrcpy` and Helper DEX Channel B video streams decode without GPL/LGPL libraries.
 - **`rquickjs` (MIT License)** — Embedded QuickJS JavaScript engine used by `crates/agent-android-core/src/scripting.rs` for `agent-android script`.
 - **`option-ext` (MPL-2.0 License)** — Unmodified transitive crates.io dependency (via `dirs` / `dirs-sys`), weak file-level copyleft (compatible with AGPL-3.0).

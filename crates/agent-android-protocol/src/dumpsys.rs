@@ -8,8 +8,10 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::types::{
-    AuthState, BannerState, CallState, DisplayState, FlagSecureState, ForegroundState,
-    NotificationEntry, SurfaceFlingerDisplay, UiAutomationOwner,
+    ActivityRecordPid, AppExitInfoEntry, AuthState, BannerState, BatteryState, CallState,
+    DevicePowerThermalTelemetry, DisplayState, DropboxCrashEntry, FlagSecureState, ForegroundState,
+    NotificationEntry, StructuredNotification, SurfaceFlingerDisplay, ThermalSensorReading,
+    ThermalSeverity, ThermalState, UiAutomationOwner,
 };
 
 fn push_unique(vec: &mut Vec<String>, item: String) {
@@ -206,18 +208,57 @@ fn parse_sf_flags_value(rhs: &str) -> (bool, bool) {
     (is_secure, is_hidden)
 }
 
-/// Parse foreground package, activity, and visible multi-window packages from `dumpsys`.
-pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> ForegroundState {
-    static RESUMED_RE: OnceLock<Regex> = OnceLock::new();
-    static CURRENT_FOCUS_RE: OnceLock<Regex> = OnceLock::new();
-    static FOCUSED_APP_RE: OnceLock<Regex> = OnceLock::new();
-
-    let resumed_re = RESUMED_RE.get_or_init(|| {
+/// Parse a display section header line (`Display: mDisplayId=0`, `Display #2:`,
+/// `DisplayContent displayId=2`, or standalone `mDisplayId=0`) into its logical display id.
+fn parse_display_section_header(line: &str) -> Option<u32> {
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HEADER_RE.get_or_init(|| {
         Regex::new(
-            r"(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+            r"^\s*(?:Display\s*:\s*mDisplayId=(\d+)|Display\s+#(\d+)\b|DisplayContent\b[^\n]*?\bdisplayId=(\d+)|mDisplayId=(\d+)\b)",
         )
         .unwrap()
     });
+    let caps = re.captures(line)?;
+    caps.get(1)
+        .or_else(|| caps.get(2))
+        .or_else(|| caps.get(3))
+        .or_else(|| caps.get(4))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
+/// Split a `dumpsys` output into per-display sections keyed by `Some(display_id)`, keeping lines
+/// before the first display header under `None`.
+fn split_by_display_sections(dump: &str) -> (BTreeMap<Option<u32>, String>, bool) {
+    let mut sections: BTreeMap<Option<u32>, String> = BTreeMap::new();
+    let mut cur_display: Option<u32> = None;
+    let mut saw_header = false;
+
+    for line in dump.lines() {
+        if let Some(did) = parse_display_section_header(line) {
+            cur_display = Some(did);
+            saw_header = true;
+        }
+        let entry = sections.entry(cur_display).or_default();
+        entry.push_str(line);
+        entry.push('\n');
+    }
+    (sections, saw_header)
+}
+
+/// Extract `(focused_window, focused_package, fallback_activity, visible_pkgs, has_win)` from a
+/// single display-scoped slice of `dumpsys window`.
+fn parse_window_focus_slice(
+    windows_slice: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    bool,
+) {
+    static CURRENT_FOCUS_RE: OnceLock<Regex> = OnceLock::new();
+    static FOCUSED_APP_RE: OnceLock<Regex> = OnceLock::new();
+
     let current_focus_re = CURRENT_FOCUS_RE.get_or_init(|| {
         Regex::new(r"mCurrentFocus=Window\{[0-9a-fA-F]+\s+u\d+\s+([^}\n]+)\}").unwrap()
     });
@@ -225,29 +266,13 @@ pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> Foregr
         Regex::new(r"mFocusedApp=(?:AppWindowToken|ActivityRecord)\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)").unwrap()
     });
 
-    let mut primary_activity: Option<String> = None;
-    let mut primary_package: Option<String> = None;
-    let mut visible_packages: Vec<String> = Vec::new();
-
-    for caps in resumed_re.captures_iter(activities_out) {
-        let comp = caps[1].trim().to_string();
-        if let Some(pkg) = extract_package_from_component(&comp) {
-            if primary_activity.is_none() {
-                primary_activity = Some(comp);
-                primary_package = Some(pkg.clone());
-            }
-            push_unique(&mut visible_packages, pkg);
-        }
-    }
-
-    // Compute has_act BEFORE merging windows_out so source attribution is exact.
-    let has_act = primary_package.is_some() || !visible_packages.is_empty();
-
     let mut focused_window: Option<String> = None;
     let mut focused_package: Option<String> = None;
+    let mut focused_activity: Option<String> = None;
+    let mut visible_packages: Vec<String> = Vec::new();
     let mut has_win = false;
 
-    for caps in current_focus_re.captures_iter(windows_out) {
+    for caps in current_focus_re.captures_iter(windows_slice) {
         let title = caps[1].trim();
         if title.eq_ignore_ascii_case("null") {
             continue;
@@ -260,17 +285,161 @@ pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> Foregr
         }
     }
 
-    for caps in focused_app_re.captures_iter(windows_out) {
+    for caps in focused_app_re.captures_iter(windows_slice) {
         let comp = caps[1].trim();
         has_win = true;
         if let Some(pkg) = extract_package_from_component(comp) {
             if focused_package.is_none() {
                 focused_package = Some(pkg.clone());
             }
-            if primary_activity.is_none() {
-                primary_activity = Some(comp.to_string());
+            if focused_activity.is_none() {
+                focused_activity = Some(comp.to_string());
             }
             push_unique(&mut visible_packages, pkg);
+        }
+    }
+
+    (
+        focused_window,
+        focused_package,
+        focused_activity,
+        visible_packages,
+        has_win,
+    )
+}
+
+/// Parse foreground package, activity, and visible multi-window packages from `dumpsys`.
+///
+/// On Android 15+ multi-display dumps (`Display: mDisplayId=...`), automatically scopes focus to
+/// display `0` when display sections are present so virtual/secondary displays appearing before or
+/// after display `0` never clobber display `0`'s focused window/package.
+pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> ForegroundState {
+    parse_foreground_state_for_display(activities_out, windows_out, None)
+}
+
+/// [`parse_foreground_state`] scoped to an explicit logical `target_display` (`None` prefers
+/// display `0` when multi-display sections are present, falling back to non-0 only if display `0`
+/// has no focus).
+pub fn parse_foreground_state_for_display(
+    activities_out: &str,
+    windows_out: &str,
+    target_display: Option<u32>,
+) -> ForegroundState {
+    static RESUMED_RE: OnceLock<Regex> = OnceLock::new();
+
+    let resumed_re = RESUMED_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{[^\n]*?\su\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+        )
+        .unwrap()
+    });
+
+    let mut primary_activity: Option<String> = None;
+    let mut primary_package: Option<String> = None;
+    let mut visible_packages: Vec<String> = Vec::new();
+
+    let (act_sections, act_has_headers) = split_by_display_sections(activities_out);
+    let selected_act_slices: Vec<&str> = if act_has_headers {
+        match target_display {
+            Some(did) => act_sections
+                .get(&Some(did))
+                .map(String::as_str)
+                .into_iter()
+                .collect(),
+            None => {
+                // Prefer display 0 first (plus unscoped preamble if display 0 has no resumed act),
+                // then other displays only as fallback.
+                let mut order = Vec::new();
+                if let Some(s0) = act_sections.get(&Some(0)) {
+                    order.push(s0.as_str());
+                }
+                if let Some(sp) = act_sections.get(&None) {
+                    order.push(sp.as_str());
+                }
+                for (k, v) in &act_sections {
+                    if *k != Some(0) && k.is_some() {
+                        order.push(v.as_str());
+                    }
+                }
+                order
+            }
+        }
+    } else if target_display.is_none() || target_display == Some(0) {
+        vec![activities_out]
+    } else {
+        Vec::new()
+    };
+
+    for slice in selected_act_slices {
+        let mut slice_found = false;
+        for caps in resumed_re.captures_iter(slice) {
+            let comp = caps[1].trim().to_string();
+            if let Some(pkg) = extract_package_from_component(&comp) {
+                slice_found = true;
+                if primary_activity.is_none() {
+                    primary_activity = Some(comp);
+                    primary_package = Some(pkg.clone());
+                }
+                push_unique(&mut visible_packages, pkg);
+            }
+        }
+        // When unscoped on a multi-display activity dump, stop after the first display section
+        // (display 0) that yielded a resumed activity so secondary displays don't pollute it.
+        if act_has_headers && target_display.is_none() && slice_found {
+            break;
+        }
+    }
+
+    // Compute has_act BEFORE merging windows_out so source attribution is exact.
+    let has_act = primary_package.is_some() || !visible_packages.is_empty();
+
+    let (win_sections, win_has_headers) = split_by_display_sections(windows_out);
+    let win_candidates: Vec<&str> = if win_has_headers {
+        match target_display {
+            Some(did) => win_sections
+                .get(&Some(did))
+                .map(String::as_str)
+                .into_iter()
+                .collect(),
+            None => {
+                let mut order = Vec::new();
+                if let Some(s0) = win_sections.get(&Some(0)) {
+                    order.push(s0.as_str());
+                }
+                if let Some(sp) = win_sections.get(&None) {
+                    order.push(sp.as_str());
+                }
+                for (k, v) in &win_sections {
+                    if *k != Some(0) && k.is_some() {
+                        order.push(v.as_str());
+                    }
+                }
+                order
+            }
+        }
+    } else if target_display.is_none() || target_display == Some(0) {
+        vec![windows_out]
+    } else {
+        Vec::new()
+    };
+
+    let mut focused_window: Option<String> = None;
+    let mut focused_package: Option<String> = None;
+    let mut has_win = false;
+
+    for slice in win_candidates {
+        let (fw, fp, fa, vpkgs, slice_has_win) = parse_window_focus_slice(slice);
+        if slice_has_win {
+            has_win = true;
+            focused_window = fw;
+            focused_package = fp;
+            if primary_activity.is_none() {
+                primary_activity = fa;
+            }
+            for pkg in vpkgs {
+                push_unique(&mut visible_packages, pkg);
+            }
+            break;
         }
     }
 
@@ -294,6 +463,111 @@ pub fn parse_foreground_state(activities_out: &str, windows_out: &str) -> Foregr
         focused_package,
         source,
     }
+}
+
+/// Extract `ActivityRecord` -> hosting `ProcessRecord` PID mappings from `Hist #` entries in
+/// `dumpsys activity activities` (Android 10–16).
+pub fn parse_activity_record_pids(activities_out: &str) -> Vec<ActivityRecordPid> {
+    static HIST_RE: OnceLock<Regex> = OnceLock::new();
+    static PROC_RE: OnceLock<Regex> = OnceLock::new();
+
+    let hist_re = HIST_RE.get_or_init(|| {
+        Regex::new(
+            r"\bHist\s+#\d+\s*:\s*ActivityRecord\{([0-9a-fA-F]+)\s+u(\d+)\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+        )
+        .unwrap()
+    });
+    let proc_re = PROC_RE.get_or_init(|| {
+        Regex::new(r"ProcessRecord\{[0-9a-fA-F]+\s+(\d+):([^/\s}]+)(?:/[^}]*)?\}").unwrap()
+    });
+
+    let mut out: Vec<ActivityRecordPid> = Vec::new();
+    let mut pending: Option<(String, u32, String, usize)> = None;
+
+    for line in activities_out.lines() {
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+
+        if let Some(caps) = hist_re.captures(line) {
+            let record_id = caps[1].to_string();
+            let user_id = caps[2].parse::<u32>().ok().unwrap_or(0);
+            let activity = caps[3].trim().to_string();
+            // Handle rare single-line Hist + ProcessRecord.
+            if let Some(pcaps) = proc_re.captures(line) {
+                if let Ok(pid) = pcaps[1].parse::<u32>() {
+                    if !out.iter().any(|e| e.record_id == record_id) {
+                        out.push(ActivityRecordPid {
+                            activity,
+                            record_id,
+                            pid,
+                            process: pcaps[2].to_string(),
+                            user_id: Some(user_id),
+                        });
+                    }
+                    pending = None;
+                    continue;
+                }
+            }
+            pending = Some((record_id, user_id, activity, indent));
+            continue;
+        }
+
+        if let Some((ref record_id, user_id, ref activity, hist_indent)) = pending {
+            if !trimmed.is_empty() && indent <= hist_indent && !trimmed.starts_with("app=") {
+                pending = None;
+                continue;
+            }
+            if let Some(pcaps) = proc_re.captures(line) {
+                if let Ok(pid) = pcaps[1].parse::<u32>() {
+                    if !out.iter().any(|e| e.record_id == *record_id) {
+                        out.push(ActivityRecordPid {
+                            activity: activity.clone(),
+                            record_id: record_id.clone(),
+                            pid,
+                            process: pcaps[2].to_string(),
+                            user_id: Some(user_id),
+                        });
+                    }
+                    pending = None;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Resolve the hosting PID of the top resumed `ActivityRecord` by joining
+/// `topResumedActivity`/`mResumedActivity`/`ResumedActivity` with `Hist #` `ProcessRecord` lines.
+pub fn resolve_resumed_activity_pid(activities_out: &str) -> Option<ActivityRecordPid> {
+    static RESUMED_ID_RE: OnceLock<Regex> = OnceLock::new();
+    let resumed_re = RESUMED_ID_RE.get_or_init(|| {
+        Regex::new(
+            r"(?:topResumedActivity|mResumedActivity|ResumedActivity)\s*[:=]\s*ActivityRecord\{([0-9a-fA-F]+)\s+u\d+\s+([A-Za-z0-9_.$]+/[A-Za-z0-9_.$/]+)",
+        )
+        .unwrap()
+    });
+
+    let pids = parse_activity_record_pids(activities_out);
+    if pids.is_empty() {
+        return None;
+    }
+
+    for caps in resumed_re.captures_iter(activities_out) {
+        let rec_id = &caps[1];
+        let comp = caps[2].trim();
+        if let Some(found) = pids
+            .iter()
+            .find(|p| p.record_id.eq_ignore_ascii_case(rec_id))
+        {
+            return Some(found.clone());
+        }
+        if let Some(found) = pids.iter().find(|p| p.activity == comp) {
+            return Some(found.clone());
+        }
+    }
+
+    None
 }
 
 /// Detect `FLAG_SECURE` windows from `dumpsys window windows` and optional `SurfaceFlinger`.
@@ -1267,6 +1541,644 @@ pub fn parse_credential_type(lock_settings_out: &str) -> Option<String> {
     Some(kind.to_string())
 }
 
+/// Parse rich structured notifications from `dumpsys notification --noredact`, including
+/// `channel_id`, `sub_text`, `snoozed`, `importance`, `uid`, and action button labels.
+pub fn parse_structured_notifications(
+    dumpsys_notification_noredact: &str,
+) -> Vec<StructuredNotification> {
+    static PKG_RE: OnceLock<Regex> = OnceLock::new();
+    static KEY_RE: OnceLock<Regex> = OnceLock::new();
+    static FLAGS_RE: OnceLock<Regex> = OnceLock::new();
+    static CATEGORY_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    static CHANNEL_RE: OnceLock<Regex> = OnceLock::new();
+    static CHANNEL_OBJ_RE: OnceLock<Regex> = OnceLock::new();
+    static IMPORTANCE_RE: OnceLock<Regex> = OnceLock::new();
+    static UID_RE: OnceLock<Regex> = OnceLock::new();
+    static ACTION_TITLE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let pkg_re = PKG_RE.get_or_init(|| Regex::new(r"\bpkg=([A-Za-z0-9_.]+)").unwrap());
+    let key_re = KEY_RE.get_or_init(|| Regex::new(r"\bkey=(\S+)").unwrap());
+    let flags_re = FLAGS_RE.get_or_init(|| Regex::new(r"\bflags=0x([0-9a-fA-F]+)").unwrap());
+    let category_re = CATEGORY_RE.get_or_init(|| Regex::new(r"\bcategory=([A-Za-z_]+)").unwrap());
+    let time_re = TIME_RE.get_or_init(|| {
+        Regex::new(r"\b(postTime|when|mCreationTimeMs|mRankingTimeMs)=(\d{10,})").unwrap()
+    });
+    let channel_re =
+        CHANNEL_RE.get_or_init(|| Regex::new(r"\b(?:channel|channelId)=([^\s,)]+)").unwrap());
+    let channel_obj_re = CHANNEL_OBJ_RE
+        .get_or_init(|| Regex::new(r"NotificationChannel\{[^\n]*?\bmId='([^']+)'").unwrap());
+    let importance_re = IMPORTANCE_RE.get_or_init(|| Regex::new(r"\bimportance=(-?\d+)").unwrap());
+    let uid_re = UID_RE.get_or_init(|| Regex::new(r"\buid=(\d+)").unwrap());
+    let action_title_re = ACTION_TITLE_RE.get_or_init(|| {
+        Regex::new(r#"(?:Action\([^\n]*?\btitle=|title=)(?:"([^"]+)"|'([^']+)'|([^,\)\}\n]+))"#)
+            .unwrap()
+    });
+
+    let lines: Vec<&str> = dumpsys_notification_noredact.lines().collect();
+    let mut entries: Vec<StructuredNotification> = Vec::new();
+    let mut in_snoozed_section = false;
+    let mut snoozed_indent: usize = 0;
+    let mut idx = 0;
+
+    while idx < lines.len() {
+        let line = lines[idx];
+        let trimmed = line.trim();
+        let indent = line.len() - line.trim_start().len();
+
+        if trimmed
+            .to_ascii_lowercase()
+            .starts_with("snoozed notifications")
+        {
+            in_snoozed_section = true;
+            snoozed_indent = indent;
+            idx += 1;
+            continue;
+        }
+        if in_snoozed_section && !trimmed.is_empty() && indent <= snoozed_indent {
+            in_snoozed_section = false;
+        }
+
+        if !line.contains("NotificationRecord(") {
+            idx += 1;
+            continue;
+        }
+
+        let header = line;
+        let header_indent = indent;
+        let mut end = idx + 1;
+        while end < lines.len() {
+            let next_line = lines[end];
+            if next_line.contains("NotificationRecord(") {
+                break;
+            }
+            let next_indent = next_line.len() - next_line.trim_start().len();
+            if !next_line.trim().is_empty() && next_indent <= header_indent {
+                break;
+            }
+            end += 1;
+        }
+        let block = &lines[idx..end];
+        idx = end;
+
+        let package = pkg_re
+            .captures(header)
+            .map(|c| c[1].to_string())
+            .unwrap_or_default();
+        let key = block[1..]
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("key="))
+            .map(|k| k.trim().to_string())
+            .or_else(|| {
+                key_re
+                    .captures(header)
+                    .map(|c| c[1].trim_end_matches(':').to_string())
+            })
+            .unwrap_or_default();
+        let title = notification_extra(block, "android.title");
+        let mut text = notification_extra(block, "android.text");
+        if text.is_empty() {
+            text = notification_extra(block, "android.bigText");
+        }
+        let sub_text = notification_extra(block, "android.subText");
+        let joined = block.join("\n");
+        let channel_id = channel_re
+            .captures(&joined)
+            .map(|c| c[1].to_string())
+            .or_else(|| channel_obj_re.captures(&joined).map(|c| c[1].to_string()))
+            .filter(|c| c != "null")
+            .unwrap_or_default();
+        let posted_at_ms = ["postTime", "when", "mCreationTimeMs", "mRankingTimeMs"]
+            .iter()
+            .find_map(|wanted| {
+                time_re
+                    .captures_iter(&joined)
+                    .find(|c| &c[1] == *wanted)
+                    .and_then(|c| c[2].parse::<i64>().ok())
+                    .filter(|v| *v > 0)
+            });
+        let flags = flags_re
+            .captures(&joined)
+            .and_then(|c| u64::from_str_radix(&c[1], 16).ok())
+            .unwrap_or(0);
+        let ongoing = (flags & 0x2) != 0 || joined.contains("ONGOING_EVENT");
+        let category = category_re
+            .captures(&joined)
+            .map(|c| c[1].to_string())
+            .filter(|c| c != "null")
+            .unwrap_or_default();
+        let importance = importance_re
+            .captures(&joined)
+            .and_then(|c| c[1].parse::<i32>().ok());
+        let uid = uid_re
+            .captures(&joined)
+            .and_then(|c| c[1].parse::<u32>().ok());
+
+        let mut actions: Vec<String> = Vec::new();
+        let mut in_actions = false;
+        let mut actions_indent = 0usize;
+        for b_line in &block[1..] {
+            let bt = b_line.trim();
+            let bi = b_line.len() - b_line.trim_start().len();
+            if bt.starts_with("actions=") || bt.starts_with("mActions=") {
+                in_actions = true;
+                actions_indent = bi;
+            } else if in_actions && !bt.is_empty() && bi <= actions_indent && !bt.starts_with(']') {
+                in_actions = false;
+            }
+            if in_actions || bt.contains("Action(") || bt.starts_with("action[") {
+                for caps in action_title_re.captures_iter(bt) {
+                    let raw = caps
+                        .get(1)
+                        .or_else(|| caps.get(2))
+                        .or_else(|| caps.get(3))
+                        .map(|m| m.as_str().trim())
+                        .unwrap_or("");
+                    if !raw.is_empty() && raw != "null" {
+                        push_unique(&mut actions, raw.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Some(existing) = entries.iter_mut().find(|e| {
+            if key.is_empty() {
+                e.package == package && e.title == title && e.text == text
+            } else {
+                e.key == key
+            }
+        }) {
+            if in_snoozed_section {
+                existing.snoozed = true;
+            }
+            if existing.channel_id.is_empty() && !channel_id.is_empty() {
+                existing.channel_id = channel_id;
+            }
+            continue;
+        }
+
+        entries.push(StructuredNotification {
+            package,
+            key,
+            channel_id,
+            title,
+            text,
+            sub_text,
+            posted_at_ms,
+            ongoing,
+            snoozed: in_snoozed_section,
+            category,
+            importance,
+            uid,
+            actions,
+        });
+    }
+
+    entries
+}
+
+fn map_battery_status(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "1" | "UNKNOWN" => "unknown".into(),
+        "2" | "CHARGING" => "charging".into(),
+        "3" | "DISCHARGING" => "discharging".into(),
+        "4" | "NOT_CHARGING" => "not_charging".into(),
+        "5" | "FULL" => "full".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn map_battery_health(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "1" | "UNKNOWN" => "unknown".into(),
+        "2" | "GOOD" => "good".into(),
+        "3" | "OVERHEAT" => "overheat".into(),
+        "4" | "DEAD" => "dead".into(),
+        "5" | "OVER_VOLTAGE" => "over_voltage".into(),
+        "6" | "UNSPECIFIED_FAILURE" => "unspecified_failure".into(),
+        "7" | "COLD" => "cold".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Parse battery telemetry from `dumpsys battery`.
+pub fn parse_battery_state(dumpsys_battery: &str) -> BatteryState {
+    let mut state = BatteryState::default();
+    let mut raw_level: Option<u32> = None;
+
+    for line in dumpsys_battery.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "ac powered" => state.ac_powered = val.eq_ignore_ascii_case("true"),
+            "usb powered" => state.usb_powered = val.eq_ignore_ascii_case("true"),
+            "wireless powered" => state.wireless_powered = val.eq_ignore_ascii_case("true"),
+            "present" => state.present = val.eq_ignore_ascii_case("true"),
+            "level" => raw_level = val.parse::<u32>().ok(),
+            "scale" => state.scale = val.parse::<u32>().ok(),
+            "voltage" => state.voltage_mv = val.parse::<u32>().ok(),
+            "status" => state.status = Some(map_battery_status(val)),
+            "health" => state.health = Some(map_battery_health(val)),
+            "temperature" => {
+                if let Ok(tenths) = val.parse::<i64>() {
+                    state.temperature_c = Some((tenths as f64) / 10.0);
+                } else if let Ok(c) = val.parse::<f64>() {
+                    if c.is_finite() {
+                        state.temperature_c = Some(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    state.level = match (raw_level, state.scale) {
+        (Some(lvl), Some(scale)) if scale > 0 && scale != 100 => {
+            Some(((u64::from(lvl) * 100) / u64::from(scale)).min(100) as u32)
+        }
+        (Some(lvl), _) => Some(lvl),
+        (None, _) => None,
+    };
+
+    state
+}
+
+fn map_thermal_sensor_type(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "0" | "CPU" => "cpu".into(),
+        "1" | "GPU" => "gpu".into(),
+        "2" | "BATTERY" => "battery".into(),
+        "3" | "SKIN" => "skin".into(),
+        "4" | "USB_PORT" => "usb_port".into(),
+        "5" | "POWER_AMPLIFIER" => "power_amplifier".into(),
+        "6" | "BCL_VOLTAGE" => "bcl_voltage".into(),
+        "7" | "BCL_CURRENT" => "bcl_current".into(),
+        "8" | "BCL_PERCENTAGE" => "bcl_percentage".into(),
+        "9" | "NPU" => "npu".into(),
+        "10" | "TPU" => "tpu".into(),
+        "11" | "DISPLAY" => "display".into(),
+        "12" | "MODEM" => "modem".into(),
+        "13" | "SOC" => "soc".into(),
+        "14" | "WIFI" => "wifi".into(),
+        "15" | "CAMERA" => "camera".into(),
+        "16" | "FLASHLIGHT" => "flashlight".into(),
+        "17" | "SPEAKER" => "speaker".into(),
+        "18" | "AMBIENT" => "ambient".into(),
+        "19" | "POGO" => "pogo".into(),
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn parse_thermal_severity_token(raw: &str) -> (ThermalSeverity, Option<i32>) {
+    let trimmed = raw.trim();
+    if let Ok(code) = trimmed.parse::<i32>() {
+        return (ThermalSeverity::from_status_code(code), Some(code));
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "NONE" | "THERMAL_STATUS_NONE" => (ThermalSeverity::None, Some(0)),
+        "LIGHT" | "THERMAL_STATUS_LIGHT" => (ThermalSeverity::Light, Some(1)),
+        "MODERATE" | "THERMAL_STATUS_MODERATE" => (ThermalSeverity::Moderate, Some(2)),
+        "SEVERE" | "THERMAL_STATUS_SEVERE" => (ThermalSeverity::Severe, Some(3)),
+        "CRITICAL" | "THERMAL_STATUS_CRITICAL" => (ThermalSeverity::Critical, Some(4)),
+        "EMERGENCY" | "THERMAL_STATUS_EMERGENCY" => (ThermalSeverity::Emergency, Some(5)),
+        "SHUTDOWN" | "THERMAL_STATUS_SHUTDOWN" => (ThermalSeverity::Shutdown, Some(6)),
+        _ => (ThermalSeverity::Unknown, None),
+    }
+}
+
+/// Parse device thermal status and sensor readings from `dumpsys thermalservice`.
+pub fn parse_thermal_state(dumpsys_thermalservice: &str) -> ThermalState {
+    static STATUS_RE: OnceLock<Regex> = OnceLock::new();
+    static TEMP_RE: OnceLock<Regex> = OnceLock::new();
+
+    let status_re = STATUS_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:Current\s+thermal\s+status|Thermal\s+Status)\s*:\s*([A-Za-z0-9_-]+)",
+        )
+        .unwrap()
+    });
+    let temp_re = TEMP_RE.get_or_init(|| {
+        Regex::new(
+            r"Temperature\{mValue=([^,}\s]+),\s*mType=([^,}\s]+),\s*mName=([^,}]+),\s*mStatus=([^,}\s]+)\}",
+        )
+        .unwrap()
+    });
+
+    let mut state = ThermalState::default();
+    for line in dumpsys_thermalservice.lines() {
+        if let Some(caps) = status_re.captures(line) {
+            let (sev, code) = parse_thermal_severity_token(&caps[1]);
+            state.severity = sev;
+            state.status_code = code;
+            continue;
+        }
+        if let Some(caps) = temp_re.captures(line) {
+            let Ok(val) = caps[1].trim().parse::<f64>() else {
+                continue;
+            };
+            // Filter NaN and HAL sentinel placeholders (e.g. -999.0).
+            if !val.is_finite() || !(-50.0..=180.0).contains(&val) {
+                continue;
+            }
+            let sensor_type = map_thermal_sensor_type(&caps[2]);
+            let name = caps[3].trim().to_string();
+            let (status, _) = parse_thermal_severity_token(&caps[4]);
+            let reading = ThermalSensorReading {
+                name: name.clone(),
+                sensor_type: sensor_type.clone(),
+                temperature_c: val,
+                status,
+            };
+            // Later HAL readings replace earlier cached entries for the same sensor.
+            if let Some(existing) = state
+                .sensors
+                .iter_mut()
+                .find(|s| s.name == name && s.sensor_type == sensor_type)
+            {
+                *existing = reading;
+            } else {
+                state.sensors.push(reading);
+            }
+        }
+    }
+
+    let mut max_temp: Option<f64> = None;
+    let mut skin_temp: Option<f64> = None;
+    let mut worst_sensor_sev = ThermalSeverity::Unknown;
+
+    for sensor in &state.sensors {
+        max_temp = Some(match max_temp {
+            Some(cur) if cur >= sensor.temperature_c => cur,
+            _ => sensor.temperature_c,
+        });
+        if sensor.sensor_type == "skin" || sensor.name.to_ascii_lowercase().contains("skin") {
+            skin_temp = Some(match skin_temp {
+                Some(cur) if cur >= sensor.temperature_c => cur,
+                _ => sensor.temperature_c,
+            });
+        }
+        if sensor.status.severity_rank() > worst_sensor_sev.severity_rank()
+            || (worst_sensor_sev == ThermalSeverity::Unknown
+                && sensor.status == ThermalSeverity::None)
+        {
+            worst_sensor_sev = sensor.status;
+        }
+    }
+
+    state.max_temperature_c = max_temp;
+    state.skin_temperature_c = skin_temp;
+    if state.severity == ThermalSeverity::Unknown && worst_sensor_sev != ThermalSeverity::Unknown {
+        state.severity = worst_sensor_sev;
+    }
+
+    state
+}
+
+/// Combine `dumpsys battery` and `dumpsys thermalservice` into a single power/thermal snapshot.
+pub fn parse_power_thermal_telemetry(
+    dumpsys_battery: &str,
+    dumpsys_thermalservice: &str,
+) -> DevicePowerThermalTelemetry {
+    DevicePowerThermalTelemetry {
+        battery: parse_battery_state(dumpsys_battery),
+        thermal: parse_thermal_state(dumpsys_thermalservice),
+    }
+}
+
+fn parse_size_kb(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some(num) = upper.strip_suffix("GB") {
+        return num
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1024.0 * 1024.0).round() as u64);
+    }
+    if let Some(num) = upper.strip_suffix("MB") {
+        return num
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1024.0).round() as u64);
+    }
+    if let Some(num) = upper.strip_suffix("KB") {
+        return num.trim().parse::<f64>().ok().map(|v| v.round() as u64);
+    }
+    if let Some(num) = upper.strip_suffix('B') {
+        return num.trim().parse::<u64>().ok().map(|v| v / 1024);
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+/// Parse Android 11+ `ApplicationExitInfo` records from `dumpsys activity exit-info`.
+pub fn parse_app_exit_info(exit_info_out: &str) -> Vec<AppExitInfoEntry> {
+    static PKG_HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_ENTRY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let pkg_re =
+        PKG_HEADER_RE.get_or_init(|| Regex::new(r"^\s*PackageName:\s*([A-Za-z0-9_.]+)").unwrap());
+    let inline_re =
+        INLINE_ENTRY_RE.get_or_init(|| Regex::new(r"ApplicationExitInfo\(([^)\n]+)\)").unwrap());
+
+    let mut entries: Vec<AppExitInfoEntry> = Vec::new();
+    let mut cur_package = String::new();
+    let mut current: Option<AppExitInfoEntry> = None;
+
+    let flush = |cur: &mut Option<AppExitInfoEntry>, out: &mut Vec<AppExitInfoEntry>| {
+        if let Some(mut item) = cur.take() {
+            if item.package.is_empty() && !item.process.is_empty() {
+                item.package = item
+                    .process
+                    .split(':')
+                    .next()
+                    .unwrap_or(&item.process)
+                    .to_string();
+            }
+            if !item.process.is_empty() || item.pid.is_some() || !item.reason.is_empty() {
+                out.push(item);
+            }
+        }
+    };
+
+    for line in exit_info_out.lines() {
+        let trimmed = line.trim();
+        if let Some(caps) = pkg_re.captures(line) {
+            flush(&mut current, &mut entries);
+            cur_package = caps[1].to_string();
+            continue;
+        }
+        if trimmed.starts_with("ApplicationExitInfo #") {
+            flush(&mut current, &mut entries);
+            current = Some(AppExitInfoEntry {
+                package: cur_package.clone(),
+                ..AppExitInfoEntry::default()
+            });
+            continue;
+        }
+        if let Some(caps) = inline_re.captures(trimmed) {
+            flush(&mut current, &mut entries);
+            let mut item = AppExitInfoEntry {
+                package: cur_package.clone(),
+                ..AppExitInfoEntry::default()
+            };
+            let body = &caps[1];
+            for token in body.split_whitespace() {
+                let Some((k, v)) = token.split_once('=') else {
+                    continue;
+                };
+                match k {
+                    "timestamp" => item.timestamp = v.to_string(),
+                    "pid" => item.pid = v.parse::<u32>().ok(),
+                    "realUid" | "uid" => item.uid = v.parse::<u32>().ok(),
+                    "process" => item.process = v.to_string(),
+                    "reason" => item.reason = v.to_string(),
+                    "subreason" => item.subreason = v.to_string(),
+                    "status" => item.status = v.parse::<i32>().ok(),
+                    "importance" => item.importance = v.to_string(),
+                    "pss" => item.pss_kb = parse_size_kb(v),
+                    "rss" => item.rss_kb = parse_size_kb(v),
+                    "description" => item.description = v.to_string(),
+                    _ => {}
+                }
+            }
+            current = Some(item);
+            flush(&mut current, &mut entries);
+            continue;
+        }
+
+        if let Some(ref mut item) = current {
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let val = v.trim();
+                match k.trim() {
+                    "timestamp" => item.timestamp = val.to_string(),
+                    "pid" => item.pid = val.parse::<u32>().ok(),
+                    "realUid" | "packageUid" => {
+                        if item.uid.is_none() || k.trim() == "realUid" {
+                            item.uid = val.parse::<u32>().ok();
+                        }
+                    }
+                    "process" => item.process = val.to_string(),
+                    "reason" => item.reason = val.to_string(),
+                    "subreason" => item.subreason = val.to_string(),
+                    "status" => item.status = val.parse::<i32>().ok(),
+                    "importance" => item.importance = val.to_string(),
+                    "pss" => item.pss_kb = parse_size_kb(val),
+                    "rss" => item.rss_kb = parse_size_kb(val),
+                    "description" => item.description = val.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    flush(&mut current, &mut entries);
+    entries
+}
+
+fn classify_dropbox_kind(tag: &str) -> String {
+    let lower = tag.to_ascii_lowercase();
+    if lower.contains("anr") {
+        "anr".into()
+    } else if lower.contains("native_crash") || lower.contains("tombstone") {
+        "native_crash".into()
+    } else if lower.contains("crash") {
+        "crash".into()
+    } else {
+        lower
+    }
+}
+
+/// Parse crash & ANR entries from `dumpsys dropbox --print data_app_crash data_app_anr data_app_native_crash`.
+pub fn parse_dropbox_crashes(dropbox_out: &str) -> Vec<DropboxCrashEntry> {
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let header_re = HEADER_RE.get_or_init(|| {
+        Regex::new(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+(\S+)\s+\(").unwrap()
+    });
+
+    let mut entries: Vec<DropboxCrashEntry> = Vec::new();
+    let mut current: Option<DropboxCrashEntry> = None;
+    let mut in_body = false;
+
+    let flush = |cur: &mut Option<DropboxCrashEntry>, out: &mut Vec<DropboxCrashEntry>| {
+        if let Some(mut item) = cur.take() {
+            if item.package.is_empty() && !item.process.is_empty() {
+                item.package = item
+                    .process
+                    .split(':')
+                    .next()
+                    .unwrap_or(&item.process)
+                    .to_string();
+            }
+            out.push(item);
+        }
+    };
+
+    for line in dropbox_out.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("========") {
+            flush(&mut current, &mut entries);
+            in_body = false;
+            continue;
+        }
+        if let Some(caps) = header_re.captures(trimmed) {
+            flush(&mut current, &mut entries);
+            let tag = caps[2].to_string();
+            current = Some(DropboxCrashEntry {
+                timestamp: caps[1].to_string(),
+                kind: classify_dropbox_kind(&tag),
+                tag,
+                ..DropboxCrashEntry::default()
+            });
+            in_body = false;
+            continue;
+        }
+
+        let Some(ref mut item) = current else {
+            continue;
+        };
+
+        if !in_body {
+            if trimmed.is_empty() {
+                in_body = true;
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let val = v.trim();
+                match k.trim() {
+                    "Process" => item.process = val.to_string(),
+                    "PID" => item.pid = val.parse::<u32>().ok(),
+                    "Package" => {
+                        if let Some(pkg) = val.split_whitespace().next() {
+                            item.package = pkg.to_string();
+                        }
+                    }
+                    "Subject" => item.subject = val.to_string(),
+                    _ => {}
+                }
+                continue;
+            }
+            in_body = true;
+        }
+
+        if in_body && !trimmed.is_empty() && item.summary_lines.len() < 8 {
+            item.summary_lines.push(trimmed.to_string());
+        }
+    }
+
+    flush(&mut current, &mut entries);
+    entries
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1641,5 +2553,221 @@ Current Notification Manager state:
   flags=0x00000082 (OPAQUE | SECURE)
 ";
         assert!(parse_flag_secure("", sf_visible_symbolic).flag_secure);
+    }
+
+    #[test]
+    fn android15_per_display_focus_scoping_protects_display_zero() {
+        // Secondary display appears AFTER display 0 (would previously clobber display 0 focus).
+        let windows = "\
+WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+  Display: mDisplayId=0
+    mCurrentFocus=Window{111 u0 com.primary.app/com.primary.app.HomeActivity}
+    mFocusedApp=ActivityRecord{a1 u0 com.primary.app/.HomeActivity t10}
+  Display: mDisplayId=2
+    mCurrentFocus=Window{222 u0 com.virtual.app/com.virtual.app.WorkerActivity}
+    mFocusedApp=ActivityRecord{b2 u0 com.virtual.app/.WorkerActivity t11}
+";
+        let activities = "\
+  Display #2 (activities from top to bottom):
+    topResumedActivity=ActivityRecord{b2 u0 com.virtual.app/.WorkerActivity t11}
+  Display #0 (activities from top to bottom):
+    topResumedActivity=ActivityRecord{a1 u0 com.primary.app/.HomeActivity t10}
+";
+        let fg0 = parse_foreground_state(activities, windows);
+        assert_eq!(fg0.primary_package.as_deref(), Some("com.primary.app"));
+        assert_eq!(fg0.focused_package.as_deref(), Some("com.primary.app"));
+        assert_eq!(
+            fg0.focused_window.as_deref(),
+            Some("com.primary.app/com.primary.app.HomeActivity")
+        );
+
+        // Explicit display 2 scoping returns the virtual display's foreground state.
+        let fg2 = parse_foreground_state_for_display(activities, windows, Some(2));
+        assert_eq!(fg2.primary_package.as_deref(), Some("com.virtual.app"));
+        assert_eq!(fg2.focused_package.as_deref(), Some("com.virtual.app"));
+        assert_eq!(
+            fg2.focused_window.as_deref(),
+            Some("com.virtual.app/com.virtual.app.WorkerActivity")
+        );
+
+        // Unknown display returns empty cleanly.
+        let fg9 = parse_foreground_state_for_display(activities, windows, Some(9));
+        assert_eq!(fg9.primary_package, None);
+        assert_eq!(fg9.focused_window, None);
+        assert_eq!(fg9.source, "none");
+    }
+
+    #[test]
+    fn extracts_hist_activity_record_pids_and_resolves_resumed_pid() {
+        let act = "\
+  topResumedActivity=ActivityRecord{deadbeef u0 com.example.shop/.CheckoutActivity t42}
+  * Hist  #0: ActivityRecord{deadbeef u0 com.example.shop/.CheckoutActivity t42}
+      packageName=com.example.shop processName=com.example.shop:checkout
+      app=ProcessRecord{1234567 24819:com.example.shop:checkout/u0a312}
+  * Hist  #1: ActivityRecord{cafe0001 u0 com.android.launcher/.Launcher t1}
+      packageName=com.android.launcher processName=com.android.launcher
+      app=ProcessRecord{7654321 3102:com.android.launcher/u0a88}
+";
+        let all = parse_activity_record_pids(act);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].record_id, "deadbeef");
+        assert_eq!(all[0].pid, 24819);
+        assert_eq!(all[0].process, "com.example.shop:checkout");
+        assert_eq!(all[1].pid, 3102);
+
+        let resumed = resolve_resumed_activity_pid(act).expect("resumed pid");
+        assert_eq!(resumed.pid, 24819);
+        assert_eq!(resumed.activity, "com.example.shop/.CheckoutActivity");
+        assert_eq!(resumed.user_id, Some(0));
+    }
+
+    #[test]
+    fn parses_battery_and_thermal_telemetry() {
+        let bat = "\
+Current Battery Service state:
+  AC powered: false
+  USB powered: true
+  Wireless powered: false
+  status: 2
+  health: 2
+  present: true
+  level: 78
+  scale: 100
+  voltage: 4120
+  temperature: 342
+";
+        let therm = "\
+IsStatusOverride: false
+Thermal Status: 2
+Cached temperatures:
+  Temperature{mValue=34.0, mType=3, mName=VIRTUAL-SKIN, mStatus=1}
+  Temperature{mValue=-999.0, mType=0, mName=invalid-sensor, mStatus=0}
+HAL Ready: true
+Current temperatures from HAL:
+  Temperature{mValue=37.5, mType=3, mName=VIRTUAL-SKIN, mStatus=2}
+  Temperature{mValue=44.2, mType=0, mName=cpu0-usr, mStatus=1}
+";
+        let tel = parse_power_thermal_telemetry(bat, therm);
+        assert_eq!(tel.battery.level, Some(78));
+        assert_eq!(tel.battery.scale, Some(100));
+        assert_eq!(tel.battery.temperature_c, Some(34.2));
+        assert_eq!(tel.battery.voltage_mv, Some(4120));
+        assert_eq!(tel.battery.status.as_deref(), Some("charging"));
+        assert_eq!(tel.battery.health.as_deref(), Some("good"));
+        assert!(tel.battery.usb_powered);
+        assert!(!tel.battery.ac_powered);
+        assert!(tel.battery.present);
+
+        assert_eq!(tel.thermal.severity, ThermalSeverity::Moderate);
+        assert_eq!(tel.thermal.status_code, Some(2));
+        assert!(!tel.thermal.severity.is_throttling());
+        assert_eq!(tel.thermal.sensors.len(), 2);
+        assert_eq!(tel.thermal.skin_temperature_c, Some(37.5));
+        assert_eq!(tel.thermal.max_temperature_c, Some(44.2));
+    }
+
+    #[test]
+    fn parses_app_exit_info_and_dropbox_crashes() {
+        let exit_out = "\
+PackageName: com.example.app
+  Historical Process Exit for userId=0
+    ApplicationExitInfo #0:
+      timestamp=2026-12-25 14:22:10.123
+      pid=14235
+      realUid=10234
+      process=com.example.app
+      reason=4 (APP CRASH(EXCEPTION))
+      subreason=0 (UNKNOWN)
+      status=0
+      importance=100
+      pss=128MB
+      rss=256MB
+      description=Process com.example.app (pid 14235) has died
+";
+        let exits = parse_app_exit_info(exit_out);
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].package, "com.example.app");
+        assert_eq!(exits[0].pid, Some(14235));
+        assert_eq!(exits[0].uid, Some(10234));
+        assert_eq!(exits[0].reason, "4 (APP CRASH(EXCEPTION))");
+        assert_eq!(exits[0].pss_kb, Some(131_072));
+        assert_eq!(exits[0].rss_kb, Some(262_144));
+        assert!(exits[0].description.contains("has died"));
+
+        let dropbox = "\
+========================================
+2026-12-25 14:22:11 data_app_crash (text, 1842 bytes)
+Process: com.example.app
+PID: 14235
+Package: com.example.app v102 (1.0.2)
+
+java.lang.NullPointerException: missing view
+\tat com.example.app.MainActivity.onCreate(MainActivity.java:42)
+========================================
+2026-12-25 14:25:00 data_app_anr (text, 4096 bytes)
+Process: com.example.app:bg
+PID: 15001
+Package: com.example.app v102 (1.0.2)
+Subject: Input dispatching timed out
+
+DALVIK THREADS (24):
+";
+        let crashes = parse_dropbox_crashes(dropbox);
+        assert_eq!(crashes.len(), 2);
+        assert_eq!(crashes[0].kind, "crash");
+        assert_eq!(crashes[0].package, "com.example.app");
+        assert_eq!(crashes[0].pid, Some(14235));
+        assert!(
+            crashes[0]
+                .summary_lines
+                .first()
+                .is_some_and(|l| l.contains("NullPointerException"))
+        );
+        assert_eq!(crashes[1].kind, "anr");
+        assert_eq!(crashes[1].process, "com.example.app:bg");
+        assert_eq!(crashes[1].subject, "Input dispatching timed out");
+    }
+
+    #[test]
+    fn parses_structured_notifications_with_channel_snoozed_and_actions() {
+        let out = "\
+Current Notification Manager state:
+  Notification List:
+    NotificationRecord(0x0a1b2c3d: pkg=com.kakao.talk user=UserHandle{0} id=2 tag=null importance=4 key=0|com.kakao.talk|2|null|10123: Notification(channel=direct_msg pri=1 flags=0x10 category=msg))
+      uid=10123 userId=0
+      key=0|com.kakao.talk|2|null|10123
+      notification=
+        when=1765180000123
+        actions=[
+          Action(icon=0x1, title=\"Reply\", actionIntent=PendingIntent{...})
+          Action(icon=0x2, title=\"Mark as read\", actionIntent=PendingIntent{...})
+        ]
+        extras={
+          android.title=String (Alice)
+          android.text=SpannableString (On my way)
+          android.subText=String (Work)
+        }
+  Snoozed notifications:
+    NotificationRecord(0x0a1b2c3d: pkg=com.kakao.talk user=UserHandle{0} id=2 tag=null importance=4 key=0|com.kakao.talk|2|null|10123: Notification(channel=direct_msg))
+    NotificationRecord(0x99887766: pkg=com.slack user=UserHandle{0} id=9 tag=null importance=3 key=0|com.slack|9|null|10400: Notification(channel=mentions flags=0x0))
+      uid=10400
+      key=0|com.slack|9|null|10400
+      extras={
+        android.title=String (#eng)
+        android.text=String (Build green)
+      }
+";
+        let items = parse_structured_notifications(out);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].package, "com.kakao.talk");
+        assert_eq!(items[0].channel_id, "direct_msg");
+        assert_eq!(items[0].sub_text, "Work");
+        assert_eq!(items[0].importance, Some(4));
+        assert_eq!(items[0].uid, Some(10123));
+        assert!(items[0].snoozed);
+        assert_eq!(items[0].actions, vec!["Reply", "Mark as read"]);
+        assert_eq!(items[1].package, "com.slack");
+        assert_eq!(items[1].channel_id, "mentions");
+        assert!(items[1].snoozed);
     }
 }
