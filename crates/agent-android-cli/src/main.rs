@@ -10773,7 +10773,7 @@ mod tests {
         assert_eq!(method, "observe");
         assert_eq!(
             params["output_path"].as_str().unwrap(),
-            cwd.join("out/shot.png").display().to_string()
+            cwd.join("out").join("shot.png").display().to_string()
         );
 
         let shot_cli = parse_cli(["agent-android", "screenshot", "./sub/../screen.png"]).unwrap();
@@ -10784,12 +10784,14 @@ mod tests {
             cwd.join("screen.png").display().to_string()
         );
 
-        let abs_cli = parse_cli(["agent-android", "screenshot", "/tmp/already_abs.png"]).unwrap();
+        let abs_path: PathBuf = std::env::temp_dir()
+            .components()
+            .collect::<PathBuf>()
+            .join("already_abs.png");
+        let abs_str = abs_path.display().to_string();
+        let abs_cli = parse_cli(["agent-android", "screenshot", abs_str.as_str()]).unwrap();
         let (_, params3) = cli_to_daemon_rpc(&abs_cli, None).unwrap().unwrap();
-        assert_eq!(
-            params3["output_path"].as_str().unwrap(),
-            "/tmp/already_abs.png"
-        );
+        assert_eq!(params3["output_path"].as_str().unwrap(), abs_str);
     }
 
     #[test]
