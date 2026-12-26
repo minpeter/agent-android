@@ -37,7 +37,22 @@ BIN="$REPO_ROOT/target/debug/agent-android"
 MCP_BIN="$REPO_ROOT/target/debug/agent-android-mcp"
 
 echo "[3/5] Running headless multi-device --canvas CLI smoke..."
+# Verify default LockPolicy::Strict fails closed when no lock is held
 "$BIN" --mock --no-daemon --runtime-dir "$TMP_RT" observe --canvas \
+  --devices "pixel=android:emulator-5554,galaxy=android:192.168.1.20:5555" \
+  --layout horizontal \
+  --emit-events > "$TMP_RT/canvas-unheld.json" || true
+
+python3 - "$TMP_RT/canvas-unheld.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["ok"] is False, data
+assert data["error"] == "CONTROL_LOCK_NOT_HELD", data
+print("  OK: canvas observe default strict fail-closed verified (CONTROL_LOCK_NOT_HELD)")
+PY
+
+# Verify read-only multi-device observe with explicit advisory lock policy
+"$BIN" --mock --no-daemon --lock-policy advisory --runtime-dir "$TMP_RT" observe --canvas \
   --devices "pixel=android:emulator-5554,galaxy=android:192.168.1.20:5555" \
   --layout horizontal \
   --emit-events > "$TMP_RT/canvas-obs.json"
@@ -69,49 +84,71 @@ assert data["results"][0]["error_code"] == "CONTROL_DISABLED", data
 print("  OK: canvas act read-only fail-closed verified (CONTROL_DISABLED)")
 PY
 
-# Verify --allow-control concurrent multi-device act
-"$BIN" --mock --no-daemon --allow-control --runtime-dir "$TMP_RT" canvas act \
+# Verify --allow-control strict-lock acquire -> observe + concurrent multi-device act -> release
+"$BIN" --mock --no-daemon --allow-control --runtime-dir "$TMP_RT" --session ci-smoke \
+  lock acquire --reason "ci headless canvas smoke" > "$TMP_RT/canvas-lock.json"
+
+python3 - "$TMP_RT/canvas-lock.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["ok"] is True and data["control_lock"] is not None, data
+PY
+
+"$BIN" --mock --no-daemon --allow-control --runtime-dir "$TMP_RT" --session ci-smoke canvas act \
   --devices "pixel=android:emulator-5554,galaxy=android:R58M12345" \
   --actions '[{"action":"home","target":"pixel"},{"action":"home","target":"galaxy"}]' \
   --emit-events > "$TMP_RT/canvas-rw.json"
 
-python3 - "$TMP_RT/canvas-rw.json" <<'PY'
+"$BIN" --mock --no-daemon --allow-control --runtime-dir "$TMP_RT" --session ci-smoke \
+  lock release > "$TMP_RT/canvas-unlock.json"
+
+python3 - "$TMP_RT/canvas-rw.json" "$TMP_RT/canvas-unlock.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["ok"] is True and data["outcome"] == "done", data
 assert data["succeeded"] == 2 and data["failed"] == 0, data
 assert len(data["lucy_vd_events"]) == 2, data
-print("  OK: canvas act --allow-control verified (2/2 succeeded)")
+unlock = json.load(open(sys.argv[2]))
+assert unlock["ok"] is True and unlock["control_lock"] is None, unlock
+print("  OK: canvas act --allow-control verified under strict lock (2/2 succeeded)")
 PY
 
 echo "[4/5] Running headless MCP stdio JSON-RPC 2.0 smoke (android_canvas)..."
 python3 - "$MCP_BIN" "$TMP_RT" <<'PY'
 import json, subprocess, sys
 mcp_bin, tmp_rt = sys.argv[1], sys.argv[2]
-p = subprocess.Popen(
-    [mcp_bin, "--mock", "--no-daemon", "--runtime-dir", tmp_rt],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL,
-    text=True,
-)
-def send(msg):
-    p.stdin.write(json.dumps(msg) + "\n")
-    p.stdin.flush()
-send({
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-        "protocolVersion": "2025-03-26",
-        "capabilities": {},
-        "clientInfo": {"name": "ci-smoke", "version": "1.0"},
-    },
-})
-init_resp = json.loads(p.stdout.readline())
-assert init_resp.get("id") == 1 and "result" in init_resp, init_resp
-send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-send({
+
+def start_mcp(extra_args):
+    p = subprocess.Popen(
+        [mcp_bin, "--mock", "--no-daemon", "--runtime-dir", tmp_rt, *extra_args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    def rpc(msg):
+        p.stdin.write(json.dumps(msg) + "\n")
+        p.stdin.flush()
+        if "id" in msg:
+            return json.loads(p.stdout.readline())
+        return None
+    init_resp = rpc({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "ci-smoke", "version": "1.0"},
+        },
+    })
+    assert init_resp.get("id") == 1 and "result" in init_resp, init_resp
+    rpc({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+    return p, rpc
+
+# 1. Default strict mode fails closed without an active lock
+p, rpc = start_mcp([])
+unheld = rpc({
     "jsonrpc": "2.0",
     "id": 2,
     "method": "tools/call",
@@ -124,15 +161,60 @@ send({
             "elements_mode": "ax",
         },
     },
-})
-call_line = p.stdout.readline()
-call_resp = json.loads(call_line)["result"]
+})["result"]
+assert unheld["isError"] is True, unheld
+unheld_body = json.loads(unheld["content"][0]["text"])
+assert unheld_body["error"] == "CONTROL_LOCK_NOT_HELD", unheld_body
+p.stdin.close()
+p.wait(timeout=10)
+
+# 2. Strict lock lifecycle: acquire -> android_canvas observe -> release
+p, rpc = start_mcp(["--allow-control"])
+lock_res = rpc({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+        "name": "android_control_lock",
+        "arguments": {
+            "operation": "acquire",
+            "reason": "ci headless canvas smoke",
+        },
+    },
+})["result"]
+assert lock_res["isError"] is False, lock_res
+
+call_resp = rpc({
+    "jsonrpc": "2.0",
+    "id": 3,
+    "method": "tools/call",
+    "params": {
+        "name": "android_canvas",
+        "arguments": {
+            "op": "observe",
+            "devices": ["pixel=android:emulator-5554", "galaxy=android:R58M12345"],
+            "include_image": False,
+            "elements_mode": "ax",
+        },
+    },
+})["result"]
 assert call_resp["isError"] is False, call_resp
 body = json.loads(call_resp["content"][0]["text"])
 assert body["schema"] == "agent-canvas/v1" and body["succeeded_count"] == 2, body
+
+rel_res = rpc({
+    "jsonrpc": "2.0",
+    "id": 4,
+    "method": "tools/call",
+    "params": {
+        "name": "android_control_lock",
+        "arguments": {"operation": "release"},
+    },
+})["result"]
+assert rel_res["isError"] is False, rel_res
 p.stdin.close()
 p.wait(timeout=10)
-print("  OK: MCP android_canvas observe verified over stdio JSON-RPC 2.0")
+print("  OK: MCP android_canvas strict-lock fail-closed + acquire/observe/release verified over stdio JSON-RPC 2.0")
 PY
 
 echo "[5/5] Running anomalyco/tear deterministic PBT & MBT suites (runs=$TEAR_RUNS)..."
