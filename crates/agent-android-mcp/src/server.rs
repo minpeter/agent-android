@@ -6253,10 +6253,26 @@ async fn serve_http_mcp_on_listener_with_deadline(
                         }
                         let _ = stream.flush().await;
                         let mut deleted_rx = sess_mgr.subscribe_deleted();
+                        if !sess_mgr.is_active(sid) {
+                            return;
+                        }
                         let mut keepalive = tokio::time::interval(Duration::from_secs(15));
                         keepalive.tick().await;
                         loop {
                             tokio::select! {
+                                biased;
+                                del = deleted_rx.recv() => {
+                                    match del {
+                                        Ok(deleted_id) if deleted_id == sid => break,
+                                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                                            if !sess_mgr.is_active(sid) {
+                                                break;
+                                            }
+                                        }
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                        Ok(_) => {}
+                                    }
+                                }
                                 recv = rx.recv() => {
                                     match recv {
                                         Ok(ev) => {
@@ -6273,13 +6289,6 @@ async fn serve_http_mcp_on_listener_with_deadline(
                                         }
                                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
                                         Err(broadcast::error::RecvError::Closed) => break,
-                                    }
-                                }
-                                del = deleted_rx.recv() => {
-                                    if let Ok(deleted_id) = del {
-                                        if deleted_id == sid {
-                                            break;
-                                        }
                                     }
                                 }
                                 _ = keepalive.tick() => {
@@ -9492,12 +9501,12 @@ mod tests {
         .await;
         assert!(del_ok.starts_with("HTTP/1.1 200 OK"), "{del_ok}");
 
-        let mut eof_buf = [0u8; 64];
-        let eof_n = tokio::time::timeout(Duration::from_secs(2), sse_stream.read(&mut eof_buf))
-            .await
-            .expect("SSE stream did not exit promptly after DELETE /mcp")
-            .unwrap();
-        assert_eq!(eof_n, 0, "expected SSE EOF after DELETE /mcp");
+        assert_stream_reaches_eof(
+            &mut sse_stream,
+            Duration::from_secs(2),
+            "SSE stream after DELETE /mcp",
+        )
+        .await;
 
         // 7. Connection semaphore saturation -> 503 Service Unavailable.
         let mut held_conns = Vec::with_capacity(MAX_CONCURRENT_HTTP_CONNS);
@@ -10133,12 +10142,33 @@ mod tests {
         .await;
         assert!(del.starts_with("HTTP/1.1 200 OK"), "{del}");
         assert_eq!(srv.tasks().list(&sid, None, 10).unwrap().0.len(), 0);
-        let eof = tokio::time::timeout(Duration::from_secs(2), sse.read(&mut buf))
-            .await
-            .expect("stream must end")
-            .unwrap();
-        assert_eq!(eof, 0);
+        assert_stream_reaches_eof(
+            &mut sse,
+            Duration::from_secs(2),
+            "replayed SSE stream after DELETE /mcp",
+        )
+        .await;
         http_task.abort();
+    }
+
+    async fn assert_stream_reaches_eof(
+        stream: &mut tokio::net::TcpStream,
+        timeout: Duration,
+        context: &str,
+    ) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut buf = [0u8; 2048];
+        loop {
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("{context}: stream did not reach EOF within {timeout:?}")
+                })
+                .unwrap();
+            if n == 0 {
+                return;
+            }
+        }
     }
 
     #[tokio::test]
