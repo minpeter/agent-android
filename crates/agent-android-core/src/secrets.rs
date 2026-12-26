@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
@@ -24,6 +25,7 @@ use crate::policy::DEFAULT_BLOCKED_PACKAGE_PREFIXES;
 pub const SECRET_BINDINGS_CONFIG_ENV: &str = "AGENT_ANDROID_SECRET_BINDINGS";
 
 /// Maximum secret byte size accepted from an `fd://<N>` handle (64 KiB).
+#[cfg(unix)]
 const MAX_FD_SECRET_BYTES: usize = 64 * 1024;
 
 /// System OS lockscreen/keyguard/biometric surfaces that are ALWAYS blocked for secret injection,
@@ -690,10 +692,10 @@ impl FdSecretProvider {
         #[cfg(not(unix))]
         {
             let _ = fd;
-            return Err(CoreError::policy(
+            Err(CoreError::policy(
                 "SECRET_DENIED",
                 "fd:// secret handles are only supported on Unix hosts.",
-            ));
+            ))
         }
         #[cfg(unix)]
         {

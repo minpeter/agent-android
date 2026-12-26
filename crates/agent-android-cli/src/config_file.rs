@@ -334,6 +334,7 @@ pub fn init_config_at(path: &Path, force: bool) -> CoreResult<(UserConfig, bool)
     Ok((cfg, true))
 }
 
+#[cfg(unix)]
 fn is_private_config_parent(parent: &Path) -> bool {
     if parent
         .file_name()

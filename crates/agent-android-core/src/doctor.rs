@@ -3,7 +3,9 @@
 //!
 //! Pure Rust (`#![forbid(unsafe_code)]`), read-only, and completely offline-testable.
 
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use agent_android_protocol::{discover_usb_adb_devices, discover_usb_aoa_devices};
 use serde::{Deserialize, Serialize};

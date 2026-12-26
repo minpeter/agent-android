@@ -453,7 +453,7 @@ fn normalize_cdp_role(raw_role: &str) -> String {
         "menuitem" | "menuitemcheckbox" | "menuitemradio" => "menuitem".into(),
         "heading" => "heading".into(),
         "image" | "img" => "image".into(),
-        "statictext" | "inlineTextBox" | "inlinetextbox" | "paragraph" => "text".into(),
+        "statictext" | "inlinetextbox" | "paragraph" => "text".into(),
         other if !other.is_empty() => other.to_string(),
         _ => "element".into(),
     }
