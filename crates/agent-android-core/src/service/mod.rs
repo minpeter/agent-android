@@ -842,10 +842,12 @@ impl AndroidClient {
         let estop = Arc::new(EstopController::new(runtime_dir.clone()));
         let steering = Arc::new(SteeringQueue::new(runtime_dir.clone()));
         let takeover_guard = Arc::new(TakeoverObservationGuard::new(runtime_dir.clone()));
-        let approval_broker = Arc::new(
-            ApprovalBroker::new("agent-android.local")
-                .with_disk_path(runtime_dir.join(APPROVALS_FILENAME)),
-        );
+        let mut approval_broker = ApprovalBroker::new("agent-android.local");
+        if is_mock {
+            approval_broker = approval_broker.without_keychain();
+        }
+        let approval_broker =
+            Arc::new(approval_broker.with_disk_path(runtime_dir.join(APPROVALS_FILENAME)));
         let secret_bindings = Arc::new(load_default_secret_bindings(&runtime_dir));
         let ephemeral_scrubber = Arc::new(EphemeralSecretScrubber::new());
         Self {

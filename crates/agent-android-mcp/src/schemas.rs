@@ -4,8 +4,8 @@
 //! `resume`, `estop_clear`, and `quarantine_clear` are intentionally omitted
 //! (strictly local terminal `OPERATOR_ONLY`).
 
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use schemars::{JsonSchema, schema_for};
@@ -59,7 +59,7 @@ pub struct McpToolExecution {
 }
 
 /// Which subset of the catalog `tools/list` exposes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ToolProfile {
     /// All 41 `android_*` tools (never `resume`, `estop_clear`, or `quarantine_clear`).
     #[default]
@@ -1380,8 +1380,16 @@ fn set_prop_schema(schema: &mut Value, prop: &str, replacement: Value) {
     }
 }
 
-/// Build the Layer-1 canonical semantic source schema for tool `suffix`.
-fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
+/// Build the Layer-1 canonical semantic source schema for tool `suffix` (lazily cached via `OnceLock`).
+fn semantic_source_schema<T: JsonSchema>(suffix: &'static str) -> Value {
+    static SOURCE_SCHEMA_CACHE: OnceLock<RwLock<HashMap<&'static str, Value>>> = OnceLock::new();
+    let cache = SOURCE_SCHEMA_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(guard) = cache.read()
+        && let Some(hit) = guard.get(suffix)
+    {
+        return hit.clone();
+    }
+
     let raw = serde_json::to_value(schema_for!(T))
         .unwrap_or_else(|_| serde_json::json!({ "type": "object", "additionalProperties": false }));
     let mut defs = BTreeMap::new();
@@ -1672,16 +1680,57 @@ fn semantic_source_schema<T: JsonSchema>(suffix: &str) -> Value {
         _ => {}
     }
 
-    canonicalize_json(&schema)
+    let canonical = canonicalize_json(&schema);
+    if let Ok(mut guard) = cache.write() {
+        guard.insert(suffix, canonical.clone());
+    }
+    canonical
 }
 
 /// Compiled MCP tool catalog together with Layer-1 semantic source schemas, Layer-3 decoders,
 /// and any tools withheld fail-closed under strict profiles.
+#[derive(Debug, Clone)]
 pub struct CompiledToolCatalog {
     pub tools: Vec<McpToolDefinition>,
     pub source_schemas: BTreeMap<String, Value>,
     pub decoders: BTreeMap<String, Decoder>,
     pub blocked_tools: BTreeMap<String, Vec<SchemaDiagnostic>>,
+}
+
+type CatalogCacheKey = (String, bool, SchemaProfile, ToolProfile);
+
+/// Lazily build and cache the compiled MCP tool catalog for `(prefix, control_enabled, profile, tool_profile)`.
+pub fn cached_compiled_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+    tool_profile: ToolProfile,
+) -> Arc<CompiledToolCatalog> {
+    static CATALOG_CACHE: OnceLock<RwLock<HashMap<CatalogCacheKey, Arc<CompiledToolCatalog>>>> =
+        OnceLock::new();
+    let cache = CATALOG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (prefix.to_owned(), control_enabled, profile, tool_profile);
+    if let Ok(guard) = cache.read()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+    let built = Arc::new(match tool_profile {
+        ToolProfile::Full => build_compiled_tool_catalog_uncached(prefix, control_enabled, profile),
+        ToolProfile::Compact => {
+            build_compiled_compact_tool_catalog_uncached(prefix, control_enabled, profile)
+        }
+        ToolProfile::Code => {
+            build_compiled_code_tool_catalog_uncached(prefix, control_enabled, profile)
+        }
+        ToolProfile::Repl => {
+            build_compiled_repl_tool_catalog_uncached(prefix, control_enabled, profile)
+        }
+    });
+    if let Ok(mut guard) = cache.write() {
+        return Arc::clone(guard.entry(key).or_insert_with(|| Arc::clone(&built)));
+    }
+    built
 }
 
 /// Compile one tool entry into `catalog`, failing closed (withholding the tool and recording
@@ -1730,6 +1779,14 @@ pub fn push_compiled_tool(
 /// Build all 41 MCP tool definitions with `prefix` (`"android_"` default or `"phone_"`),
 /// returning compiled wire definitions alongside their Layer-1 source schemas and decoders.
 pub fn build_compiled_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    (*cached_compiled_tool_catalog(prefix, control_enabled, profile, ToolProfile::Full)).clone()
+}
+
+fn build_compiled_tool_catalog_uncached(
     prefix: &str,
     control_enabled: bool,
     profile: SchemaProfile,
@@ -2013,6 +2070,14 @@ pub fn build_compiled_compact_tool_catalog(
     control_enabled: bool,
     profile: SchemaProfile,
 ) -> CompiledToolCatalog {
+    (*cached_compiled_tool_catalog(prefix, control_enabled, profile, ToolProfile::Compact)).clone()
+}
+
+fn build_compiled_compact_tool_catalog_uncached(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
     let ctrl_note = if control_enabled {
         "Control is enabled for this session."
     } else {
@@ -2096,6 +2161,14 @@ pub fn build_compiled_code_tool_catalog(
     control_enabled: bool,
     profile: SchemaProfile,
 ) -> CompiledToolCatalog {
+    (*cached_compiled_tool_catalog(prefix, control_enabled, profile, ToolProfile::Code)).clone()
+}
+
+fn build_compiled_code_tool_catalog_uncached(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
     let ctrl_note = if control_enabled {
         "Control is enabled for this session."
     } else {
@@ -2154,6 +2227,14 @@ pub fn build_code_tool_definitions_for_profile(
 
 /// Build the 1-tool Sticky QuickJS REPL MCP catalog (`repl`) with `prefix`.
 pub fn build_compiled_repl_tool_catalog(
+    prefix: &str,
+    control_enabled: bool,
+    profile: SchemaProfile,
+) -> CompiledToolCatalog {
+    (*cached_compiled_tool_catalog(prefix, control_enabled, profile, ToolProfile::Repl)).clone()
+}
+
+fn build_compiled_repl_tool_catalog_uncached(
     prefix: &str,
     control_enabled: bool,
     profile: SchemaProfile,
@@ -3718,5 +3799,32 @@ mod task_elicitation_tests {
         );
         assert_eq!(fb["fallback"], true);
         assert_eq!(fb["recommended_tool"], "android_wait_auth");
+    }
+
+    #[test]
+    fn cached_compiled_tool_catalog_reuses_arc_via_oncelock() {
+        let a = cached_compiled_tool_catalog(
+            "android_",
+            false,
+            SchemaProfile::Gemini,
+            ToolProfile::Full,
+        );
+        let b = cached_compiled_tool_catalog(
+            "android_",
+            false,
+            SchemaProfile::Gemini,
+            ToolProfile::Full,
+        );
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.tools.len(), 41);
+
+        let compact = cached_compiled_tool_catalog(
+            "android_",
+            false,
+            SchemaProfile::Gemini,
+            ToolProfile::Compact,
+        );
+        assert_eq!(compact.tools.len(), 5);
+        assert!(!Arc::ptr_eq(&a, &compact));
     }
 }

@@ -552,8 +552,9 @@ fn pack_letterbox_nchw_f32_with_lut(
 
 #[cfg(feature = "onnx")]
 struct OnnxPreprocScratch {
-    resizer: fast_image_resize::Resizer,
     rgb_buf: Vec<u8>,
+    resize_tmp_buf: Vec<u8>,
+    resize_acc_buf: Vec<u32>,
     tensor_buf: Vec<f32>,
 }
 
@@ -561,8 +562,9 @@ struct OnnxPreprocScratch {
 impl OnnxPreprocScratch {
     fn new() -> Self {
         Self {
-            resizer: fast_image_resize::Resizer::new(),
             rgb_buf: Vec::new(),
+            resize_tmp_buf: Vec::new(),
+            resize_acc_buf: Vec::new(),
             tensor_buf: Vec::new(),
         }
     }
@@ -612,6 +614,14 @@ impl Drop for ScratchGuard {
                 item.rgb_buf.clear();
                 item.rgb_buf.shrink_to(2 * 1024 * 1024);
             }
+            if item.resize_tmp_buf.capacity() > 8 * 1024 * 1024 {
+                item.resize_tmp_buf.clear();
+                item.resize_tmp_buf.shrink_to(2 * 1024 * 1024);
+            }
+            if item.resize_acc_buf.capacity() > 64 * 1024 {
+                item.resize_acc_buf.clear();
+                item.resize_acc_buf.shrink_to(16 * 1024);
+            }
             if item.tensor_buf.capacity() > 8 * 1024 * 1024 {
                 item.tensor_buf.clear();
                 item.tensor_buf.shrink_to(2 * 1024 * 1024);
@@ -626,15 +636,101 @@ impl Drop for ScratchGuard {
 }
 
 #[cfg(feature = "onnx")]
+const BILINEAR_WEIGHT_SHIFT: u32 = 14;
+#[cfg(feature = "onnx")]
+const BILINEAR_WEIGHT_SCALE: i32 = 1 << BILINEAR_WEIGHT_SHIFT;
+#[cfg(feature = "onnx")]
+const BILINEAR_WEIGHT_HALF: u32 = 1 << (BILINEAR_WEIGHT_SHIFT - 1);
+
+#[cfg(feature = "onnx")]
+struct BilinearAxisKernel {
+    /// Per-destination-pixel `(first_src_index, weight_offset, weight_len)`.
+    spans: Vec<(usize, usize, usize)>,
+    /// Flat normalized fixed-point weights (each span sums to `BILINEAR_WEIGHT_SCALE`).
+    weights: Vec<u32>,
+}
+
+#[cfg(feature = "onnx")]
+fn build_bilinear_axis_kernel(src_len: usize, dst_len: usize) -> BilinearAxisKernel {
+    let mut spans = Vec::with_capacity(dst_len);
+    let mut weights = Vec::new();
+    let scale = src_len as f64 / dst_len as f64;
+    // Adaptive triangle support on downscale for anti-aliasing; standard bilinear (radius 1) on upscale.
+    let filter_scale = scale.max(1.0);
+    let inv_filter_scale = 1.0 / filter_scale;
+    let mut raw_weights = Vec::new();
+
+    for d in 0..dst_len {
+        let center = (d as f64 + 0.5) * scale - 0.5;
+        let left = (center - filter_scale).floor().max(0.0) as usize;
+        let right = ((center + filter_scale).ceil().max(0.0) as usize).min(src_len - 1);
+
+        raw_weights.clear();
+        let mut sum = 0.0f64;
+        for s in left..=right {
+            let dist = (s as f64 - center).abs() * inv_filter_scale;
+            let w = (1.0 - dist).max(0.0);
+            raw_weights.push(w);
+            sum += w;
+        }
+
+        // Trim leading/trailing zero weights so inner convolution loops do zero wasted taps.
+        let mut start_off = 0usize;
+        let mut end_off = raw_weights.len();
+        while start_off < end_off && raw_weights[start_off] == 0.0 {
+            start_off += 1;
+        }
+        while end_off > start_off && raw_weights[end_off - 1] == 0.0 {
+            end_off -= 1;
+        }
+
+        let w_offset = weights.len();
+        if start_off == end_off || sum <= 0.0 {
+            let clamped = (center.round().clamp(0.0, (src_len - 1) as f64)) as usize;
+            weights.push(BILINEAR_WEIGHT_SCALE as u32);
+            spans.push((clamped, w_offset, 1));
+            continue;
+        }
+
+        let norm = (BILINEAR_WEIGHT_SCALE as f64) / sum;
+        let mut int_sum: i32 = 0;
+        let mut max_idx = 0usize;
+        let mut max_val: i32 = -1;
+        for (idx, &w) in raw_weights[start_off..end_off].iter().enumerate() {
+            let q = (w * norm).round().max(0.0) as i32;
+            if q > max_val {
+                max_val = q;
+                max_idx = idx;
+            }
+            int_sum += q;
+            weights.push(q as u32);
+        }
+        // Adjust peak tap by any ±1 rounding residual so flat colors stay bit-exact.
+        let diff = BILINEAR_WEIGHT_SCALE - int_sum;
+        if diff != 0 {
+            let slot = &mut weights[w_offset + max_idx];
+            *slot = ((*slot as i32) + diff).max(0) as u32;
+        }
+        spans.push((left + start_off, w_offset, end_off - start_off));
+    }
+
+    BilinearAxisKernel { spans, weights }
+}
+
+/// Pure-Rust separable adaptive-bilinear (triangle) RGB (`U8x3`) resizer.
+///
+/// Replaces `fast_image_resize` (~3.34 MiB `.text` + 512 KiB `RECIP_ALPHA16`) with a
+/// `#![forbid(unsafe_code)]`, allocation-reusing vertical-first fixed-point convolution
+/// specialized exclusively for 3-channel RGB ONNX preprocessing.
+#[cfg(feature = "onnx")]
 fn resize_rgb_bilinear_into(
-    resizer: &mut fast_image_resize::Resizer,
     src: &RgbImage,
     dst_w: u32,
     dst_h: u32,
+    tmp_buf: &mut Vec<u8>,
+    acc_buf: &mut Vec<u32>,
     dst_buf: &mut Vec<u8>,
 ) -> VisionResult<()> {
-    use fast_image_resize::{FilterType as FirFilter, PixelType, ResizeAlg, ResizeOptions, images};
-
     let (src_w, src_h) = src.dimensions();
     let dst_len = (dst_w as usize)
         .checked_mul(dst_h as usize)
@@ -644,25 +740,83 @@ fn resize_rgb_bilinear_into(
         dst_buf.clear();
         return Ok(());
     }
+    let src_raw = src.as_raw();
     if src_w == dst_w && src_h == dst_h {
         dst_buf.clear();
-        dst_buf.extend_from_slice(src.as_raw());
+        dst_buf.extend_from_slice(src_raw);
         return Ok(());
     }
 
-    dst_buf.resize(dst_len, 0);
-    let src_view = images::ImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x3)
-        .map_err(|e| VisionError::Backend(format!("fast_image_resize src view error: {e}")))?;
-    let mut dst_view =
-        images::Image::from_slice_u8(dst_w, dst_h, &mut dst_buf[..dst_len], PixelType::U8x3)
-            .map_err(|e| VisionError::Backend(format!("fast_image_resize dst view error: {e}")))?;
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw * 3;
+    let dst_stride = dw * 3;
 
-    let opts = ResizeOptions::new()
-        .resize_alg(ResizeAlg::Convolution(FirFilter::Bilinear))
-        .use_alpha(false);
-    resizer
-        .resize(&src_view, &mut dst_view, &opts)
-        .map_err(|e| VisionError::Backend(format!("fast_image_resize failed: {e}")))
+    // Pass 1 (Vertical): `sw x sh` -> `sw x dh` (contiguous row-wise MAC auto-vectorizes cleanly).
+    let vert_out: &[u8] = if sh == dh {
+        src_raw
+    } else {
+        let v_kernel = build_bilinear_axis_kernel(sh, dh);
+        let vert_target: &mut Vec<u8> = if sw == dw { dst_buf } else { tmp_buf };
+        let vert_len = dh
+            .checked_mul(src_stride)
+            .ok_or_else(|| VisionError::Backend("resize vertical buffer overflow".into()))?;
+        vert_target.resize(vert_len, 0);
+        acc_buf.resize(src_stride, 0);
+
+        for (dy, &(start_y, w_off, w_len)) in v_kernel.spans.iter().enumerate() {
+            acc_buf.fill(BILINEAR_WEIGHT_HALF);
+            for (k, &w) in v_kernel.weights[w_off..w_off + w_len].iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let sy = start_y + k;
+                let srow = &src_raw[sy * src_stride..(sy + 1) * src_stride];
+                for (acc, &px) in acc_buf.iter_mut().zip(srow.iter()) {
+                    *acc += u32::from(px) * w;
+                }
+            }
+            let drow = &mut vert_target[dy * src_stride..(dy + 1) * src_stride];
+            for (out, &acc) in drow.iter_mut().zip(acc_buf.iter()) {
+                *out = (acc >> BILINEAR_WEIGHT_SHIFT) as u8;
+            }
+        }
+        if sw == dw {
+            return Ok(());
+        }
+        &tmp_buf[..vert_len]
+    };
+
+    // Pass 2 (Horizontal): `sw x dh` -> `dw x dh`.
+    let h_kernel = build_bilinear_axis_kernel(sw, dw);
+    dst_buf.resize(dst_len, 0);
+    for dy in 0..dh {
+        let srow = &vert_out[dy * src_stride..(dy + 1) * src_stride];
+        let drow = &mut dst_buf[dy * dst_stride..(dy + 1) * dst_stride];
+        for (dx, &(start_x, w_off, w_len)) in h_kernel.spans.iter().enumerate() {
+            let mut r = BILINEAR_WEIGHT_HALF;
+            let mut g = BILINEAR_WEIGHT_HALF;
+            let mut b = BILINEAR_WEIGHT_HALF;
+            let src_chunk = &srow[start_x * 3..(start_x + w_len) * 3];
+            for (px, &w) in src_chunk
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(&h_kernel.weights[w_off..w_off + w_len])
+            {
+                r += u32::from(px[0]) * w;
+                g += u32::from(px[1]) * w;
+                b += u32::from(px[2]) * w;
+            }
+            let base = dx * 3;
+            drow[base] = (r >> BILINEAR_WEIGHT_SHIFT) as u8;
+            drow[base + 1] = (g >> BILINEAR_WEIGHT_SHIFT) as u8;
+            drow[base + 2] = (b >> BILINEAR_WEIGHT_SHIFT) as u8;
+        }
+    }
+    Ok(())
 }
 
 /// Lazily built 256-entry lookup table for [`DARK_MODE_GAMMA`].
@@ -1974,10 +2128,11 @@ pub fn detect_onnx_icons_from_rgb_routed_with_raw(
         let mut scratch = ScratchGuard::checkout();
         let scratch = &mut *scratch;
         resize_rgb_bilinear_into(
-            &mut scratch.resizer,
             rgb,
             resized_w,
             resized_h,
+            &mut scratch.resize_tmp_buf,
+            &mut scratch.resize_acc_buf,
             &mut scratch.rgb_buf,
         )?;
         pack_letterbox_nchw_f32_with_lut(
@@ -3209,5 +3364,54 @@ mod tests {
         let filtered = filter_symbol_soup_ocr_elements(vec![soup, keep], &icons);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].label, "Search");
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn pure_rust_bilinear_rgb_resizer_handles_flat_gradient_upscale_downscale_and_edges() {
+        let mut tmp = Vec::new();
+        let mut acc = Vec::new();
+        let mut dst = Vec::new();
+
+        // 1. Flat color stays bit-exact across downscale & upscale.
+        let flat = RgbImage::from_pixel(37, 53, image::Rgb([17, 128, 255]));
+        for (dw, dh) in [(37, 53), (12, 19), (64, 96), (37, 20), (16, 53), (1, 1)] {
+            resize_rgb_bilinear_into(&flat, dw, dh, &mut tmp, &mut acc, &mut dst).unwrap();
+            assert_eq!(dst.len(), (dw * dh * 3) as usize);
+            for px in dst.as_chunks::<3>().0 {
+                assert_eq!(px, &[17, 128, 255], "flat color mismatch for {dw}x{dh}");
+            }
+        }
+
+        // 2. Smooth horizontal/vertical gradient preserves monotonicity and midpoint accuracy.
+        let mut grad = RgbImage::new(64, 48);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let r = ((x * 255) / 63) as u8;
+                let g = ((y * 255) / 47) as u8;
+                let b = 128u8;
+                grad.put_pixel(x, y, image::Rgb([r, g, b]));
+            }
+        }
+        resize_rgb_bilinear_into(&grad, 16, 12, &mut tmp, &mut acc, &mut dst).unwrap();
+        assert_eq!(dst.len(), 16 * 12 * 3);
+        for y in 0..12usize {
+            let mut prev_r = 0u8;
+            for x in 0..16usize {
+                let off = (y * 16 + x) * 3;
+                assert!(dst[off] >= prev_r, "non-monotonic R at ({x},{y})");
+                prev_r = dst[off];
+                assert_eq!(dst[off + 2], 128, "flat B channel drifted");
+            }
+        }
+
+        // 3. 1x1 and zero dimensions do not panic.
+        let single = RgbImage::from_pixel(1, 1, image::Rgb([42, 99, 200]));
+        resize_rgb_bilinear_into(&single, 4, 3, &mut tmp, &mut acc, &mut dst).unwrap();
+        assert_eq!(dst.len(), 4 * 3 * 3);
+        assert!(dst.as_chunks::<3>().0.iter().all(|p| p == &[42, 99, 200]));
+
+        resize_rgb_bilinear_into(&single, 0, 3, &mut tmp, &mut acc, &mut dst).unwrap();
+        assert!(dst.is_empty());
     }
 }

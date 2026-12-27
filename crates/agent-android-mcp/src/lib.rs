@@ -43,8 +43,9 @@ pub use schemas::{
     build_compact_tool_definitions_for_profile, build_compiled_compact_tool_catalog,
     build_compiled_tool_catalog, build_elicitation_complete_notification,
     build_form_elicitation_request, build_tool_definitions_for_profile,
-    build_url_elicitation_request, filter_tools, filter_tools_for_profile, iso8601_utc,
-    parse_elicitation_result, push_compiled_tool, tool_supports_task,
+    build_url_elicitation_request, cached_compiled_tool_catalog, filter_tools,
+    filter_tools_for_profile, iso8601_utc, parse_elicitation_result, push_compiled_tool,
+    tool_supports_task,
 };
 pub use server::{
     BoundedSessionManager, ELICITATION_TIMEOUT_SECS, HTTP_REQUEST_DEADLINE_SECS, HTTP_TOKEN_ENV,

@@ -43,25 +43,23 @@ use crate::resources::{
     list_mcp_resource_templates, list_mcp_resources, parse_ui_element_pick,
 };
 use crate::schema_compat::{
-    Decoder, SchemaDiagnostic, SchemaProfile, closest_match, decode_arguments_for_schema,
-    normalize_integer_floats, sanitize_error_snippet, validate_arguments_against_source,
-    validate_catalog,
+    Decoder, SchemaProfile, closest_match, decode_arguments_for_schema, normalize_integer_floats,
+    sanitize_error_snippet, validate_arguments_against_source, validate_catalog,
 };
 use crate::schemas::{
     ActParams, AppsParams, AudioListenParams, AxParams, BatchParams, BenchParams, CanvasParams,
-    ClientElicitationCaps, CompactControlParams, CompactDescribeParams, ConnectParams,
-    ControlLockParams, DevicesParams, DiagnoseParams, DndParams, DoctorParams, ElicitationError,
-    ElicitationOutcome, ElicitationSchema, EmptySessionParams, EstopParams, EvalParams,
-    FillSecretParams, FindParams, FlowParams, LogcatParams, ManageWorkflowsParams,
+    ClientElicitationCaps, CompactControlParams, CompactDescribeParams, CompiledToolCatalog,
+    ConnectParams, ControlLockParams, DevicesParams, DiagnoseParams, DndParams, DoctorParams,
+    ElicitationError, ElicitationOutcome, ElicitationSchema, EmptySessionParams, EstopParams,
+    EvalParams, FillSecretParams, FindParams, FlowParams, LogcatParams, ManageWorkflowsParams,
     McpToolDefinition, ObserveParams, OtgParams, PauseParams, PullParams, PushParams, QaParams,
     RELATED_TASK_META_KEY, ReadParams, RecordParams, ReplParams, ScriptParams, SteeringParams,
     TASK_LIST_PAGE_SIZE, TaskError, TaskOutcome, TaskRegistry, TaskSnapshot, ToolProfile,
     VdisplayParams, VisionDagParams, VisualAssertParams, VisualQueryParams, WaitAuthParams,
-    WaitParams, WaitReadyParams, build_compiled_code_tool_catalog,
-    build_compiled_compact_tool_catalog, build_compiled_repl_tool_catalog,
-    build_compiled_tool_catalog, build_elicitation_complete_notification,
+    WaitParams, WaitReadyParams, build_elicitation_complete_notification,
     build_elicitation_fallback, build_form_elicitation_request, build_url_elicitation_request,
-    filter_tools, is_operator_only_action, parse_elicitation_result, tool_supports_task,
+    cached_compiled_tool_catalog, filter_tools, is_operator_only_action, parse_elicitation_result,
+    tool_supports_task,
 };
 use crate::workflows::{WorkflowGroup, WorkflowRegistry};
 
@@ -170,10 +168,8 @@ pub struct McpServer {
     client: Arc<AndroidClient>,
     canvas: Arc<CanvasOrchestrator>,
     prefix: String,
-    tools: Vec<McpToolDefinition>,
-    source_schemas: BTreeMap<String, Value>,
-    decoders: BTreeMap<String, Decoder>,
-    blocked_tools: BTreeMap<String, Vec<SchemaDiagnostic>>,
+    tool_filter: Option<Vec<String>>,
+    catalog: OnceLock<Arc<CompiledToolCatalog>>,
     schema_profile: SchemaProfile,
     tool_profile: ToolProfile,
     daemon_endpoint: Option<PathBuf>,
@@ -207,38 +203,9 @@ impl McpServer {
         schema_profile: SchemaProfile,
     ) -> Self {
         let prefix_str = prefix.into();
-        let control_enabled = client.policy().allow_control;
-        let compiled = build_compiled_tool_catalog(&prefix_str, control_enabled, schema_profile);
-        let defs = filter_tools(compiled.tools, tool_filter);
-        let kept_names: std::collections::BTreeSet<String> =
-            defs.iter().map(|t| t.name.clone()).collect();
-        let source_schemas = compiled
-            .source_schemas
-            .into_iter()
-            .filter(|(k, _)| kept_names.contains(k))
-            .collect();
-        let decoders = compiled
-            .decoders
-            .into_iter()
-            .filter(|(k, _)| kept_names.contains(k))
-            .collect();
-        let blocked_tools = compiled.blocked_tools;
-        if !blocked_tools.is_empty() {
-            tracing::warn!(
-                profile = schema_profile.as_str(),
-                count = blocked_tools.len(),
-                tools = ?blocked_tools.keys().collect::<Vec<_>>(),
-                "Some MCP tools were withheld fail-closed under strict schema profile"
-            );
-        }
-        let violations = validate_catalog(&defs, schema_profile);
-        if !violations.is_empty() {
-            tracing::warn!(
-                profile = schema_profile.as_str(),
-                count = violations.len(),
-                "MCP tool schema catalog validation reported violations"
-            );
-        }
+        let tool_filter = tool_filter
+            .filter(|list| !list.is_empty())
+            .map(|list| list.to_vec());
         let (notifications_tx, _) = broadcast::channel(64);
         let (sse_tx, _) = broadcast::channel(SSE_REPLAY_CAPACITY);
         let canvas = Arc::new(CanvasOrchestrator::new(Arc::clone(&client)));
@@ -262,10 +229,8 @@ impl McpServer {
             client,
             canvas,
             prefix: prefix_str,
-            tools: defs,
-            source_schemas,
-            decoders,
-            blocked_tools,
+            tool_filter,
+            catalog: OnceLock::new(),
             schema_profile,
             tool_profile: ToolProfile::Full,
             daemon_endpoint: None,
@@ -688,9 +653,66 @@ impl McpServer {
         self.notifications_tx.subscribe()
     }
 
+    fn catalog(&self) -> &Arc<CompiledToolCatalog> {
+        self.catalog.get_or_init(|| {
+            let control_enabled = self.client.policy().allow_control;
+            let base = cached_compiled_tool_catalog(
+                &self.prefix,
+                control_enabled,
+                self.schema_profile,
+                self.tool_profile,
+            );
+            let catalog = if let Some(filter) = self.tool_filter.as_deref()
+                && !filter.is_empty()
+            {
+                let defs = filter_tools(base.tools.clone(), Some(filter));
+                let kept_names: std::collections::BTreeSet<String> =
+                    defs.iter().map(|t| t.name.clone()).collect();
+                let source_schemas = base
+                    .source_schemas
+                    .iter()
+                    .filter(|(k, _)| kept_names.contains(*k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let decoders = base
+                    .decoders
+                    .iter()
+                    .filter(|(k, _)| kept_names.contains(*k))
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                Arc::new(CompiledToolCatalog {
+                    tools: defs,
+                    source_schemas,
+                    decoders,
+                    blocked_tools: base.blocked_tools.clone(),
+                })
+            } else {
+                base
+            };
+            if !catalog.blocked_tools.is_empty() {
+                tracing::warn!(
+                    profile = self.schema_profile.as_str(),
+                    count = catalog.blocked_tools.len(),
+                    tools = ?catalog.blocked_tools.keys().collect::<Vec<_>>(),
+                    "Some MCP tools were withheld fail-closed under strict schema profile"
+                );
+            }
+            let violations = validate_catalog(&catalog.tools, self.schema_profile);
+            if !violations.is_empty() {
+                tracing::warn!(
+                    profile = self.schema_profile.as_str(),
+                    count = violations.len(),
+                    "MCP tool schema catalog validation reported violations"
+                );
+            }
+            catalog
+        })
+    }
+
     /// Return currently active tool definitions after applying [`WorkflowRegistry`].
     pub fn active_tools(&self) -> Vec<McpToolDefinition> {
-        self.tools
+        self.catalog()
+            .tools
             .iter()
             .filter(|t| {
                 let suffix = t.name.strip_prefix(&self.prefix).unwrap_or(&t.name);
@@ -712,27 +734,7 @@ impl McpServer {
     /// `tools/list` and `tools/call` only expose tools in the active profile.
     pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
         self.tool_profile = profile;
-        let allow_control = self.client.policy().allow_control;
-        let catalog = match profile {
-            ToolProfile::Full => {
-                build_compiled_tool_catalog(&self.prefix, allow_control, self.schema_profile)
-            }
-            ToolProfile::Compact => build_compiled_compact_tool_catalog(
-                &self.prefix,
-                allow_control,
-                self.schema_profile,
-            ),
-            ToolProfile::Code => {
-                build_compiled_code_tool_catalog(&self.prefix, allow_control, self.schema_profile)
-            }
-            ToolProfile::Repl => {
-                build_compiled_repl_tool_catalog(&self.prefix, allow_control, self.schema_profile)
-            }
-        };
-        self.tools = catalog.tools;
-        self.source_schemas = catalog.source_schemas;
-        self.decoders = catalog.decoders;
-        self.blocked_tools = catalog.blocked_tools;
+        self.catalog = OnceLock::new();
         self
     }
 
@@ -875,17 +877,18 @@ impl McpServer {
     }
 
     pub fn tools(&self) -> &[McpToolDefinition] {
-        &self.tools
+        &self.catalog().tools
     }
 
     /// Return the Layer-1 semantic source schema for `tool_name`, if registered.
     pub fn source_schema(&self, tool_name: &str) -> Option<&Value> {
-        self.source_schemas.get(tool_name)
+        self.catalog().source_schemas.get(tool_name)
     }
 
     /// Return the Layer-3 transport decoder for `tool_name`.
     pub fn decoder_for(&self, tool_name: &str) -> Decoder {
-        self.decoders
+        self.catalog()
+            .decoders
             .get(tool_name)
             .copied()
             .unwrap_or(Decoder::Identity)
@@ -1749,7 +1752,7 @@ impl McpServer {
                 "`resume`, `estop_clear`, and `quarantine_clear` are restricted to local terminal operator use and are never exposed over MCP.",
             ));
         }
-        if let Some(diags) = self.blocked_tools.get(name) {
+        if let Some(diags) = self.catalog().blocked_tools.get(name) {
             let safe_name = sanitize_error_snippet(name, 40);
             let codes: Vec<&str> = diags.iter().map(|d| d.code.as_str()).collect();
             return tool_error_result(&CoreError::with_details(
@@ -1808,7 +1811,7 @@ impl McpServer {
 
         // Layer-4 runtime transport decode + semantic source schema validation before execution.
         let mut args = args;
-        if let Some(src_schema) = self.source_schemas.get(name) {
+        if let Some(src_schema) = self.catalog().source_schemas.get(name) {
             let decoder = self.decoder_for(name);
             let decoded = decode_arguments_for_schema(src_schema, &args, decoder);
             if let Err(val_err) = validate_arguments_against_source(name, src_schema, &decoded) {

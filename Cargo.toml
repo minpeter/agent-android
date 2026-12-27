@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only"
@@ -21,10 +21,10 @@ keywords = ["android", "adb", "mcp", "automation", "scrcpy"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.11.0" }
-agent-android-vision = { path = "crates/agent-android-vision", version = "0.11.0" }
-agent-android-core = { path = "crates/agent-android-core", version = "0.11.0" }
-agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.11.0" }
+agent-android-protocol = { path = "crates/agent-android-protocol", version = "0.11.1" }
+agent-android-vision = { path = "crates/agent-android-vision", version = "0.11.1" }
+agent-android-core = { path = "crates/agent-android-core", version = "0.11.1" }
+agent-android-mcp = { path = "crates/agent-android-mcp", version = "0.11.1" }
 
 # Async runtime & networking
 tokio = { version = "1", features = ["full"] }
@@ -71,7 +71,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Image processing & font rendering
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-fast_image_resize = "6.2"
 ab_glyph = "0.2"
 
 # CLI & filesystem
@@ -95,3 +94,11 @@ ndarray = "0.16"
 [workspace.lints.clippy]
 # Keep compatibility across Rust 1.88+ and newer let-chains clippy style
 collapsible_if = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# Keep unwind enabled: `agent-android-protocol::video_decode::BuiltInVideoDecoder::decode_guarded`
+# relies on `std::panic::catch_unwind` to isolate malformed H.264 packets without crashing daemons.
+panic = "unwind"

@@ -39,7 +39,7 @@ use agent_android_core::{
     write_private_bytes,
 };
 use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, build_tool_definitions_for_profile,
+    McpServer, SchemaProfile, ToolProfile, cached_compiled_tool_catalog,
     serve_http_mcp_with_options, validate_catalog,
 };
 use agent_android_protocol::TouchPlan;
@@ -487,6 +487,85 @@ struct CanvasArgs {
     emit_events: bool,
 }
 
+#[derive(Debug, Args)]
+struct ActArgs {
+    action: String,
+    #[arg(long)]
+    x: Option<f64>,
+    #[arg(long)]
+    y: Option<f64>,
+    #[arg(long)]
+    x2: Option<f64>,
+    #[arg(long)]
+    y2: Option<f64>,
+    #[arg(long, default_value = "pixel")]
+    coord_space: String,
+    #[arg(long, name = "ref")]
+    element_ref: Option<String>,
+    #[arg(long)]
+    selector: Option<String>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    direction: Option<String>,
+    #[arg(long)]
+    key: Option<String>,
+    #[arg(long)]
+    button: Option<String>,
+    #[arg(long)]
+    package: Option<String>,
+    #[arg(long)]
+    uri: Option<String>,
+    #[arg(long)]
+    observation_id: Option<String>,
+    #[arg(long)]
+    request_id: Option<String>,
+    #[arg(long)]
+    scale: Option<f64>,
+    #[arg(long)]
+    steps: Option<usize>,
+    #[arg(long)]
+    display_id: Option<u32>,
+    #[arg(long)]
+    value: Option<f64>,
+    #[arg(long)]
+    percent: Option<f64>,
+    #[arg(long)]
+    dx: Option<i32>,
+    #[arg(long)]
+    dy: Option<i32>,
+    #[arg(long)]
+    wheel: Option<i32>,
+    #[arg(long)]
+    pan: Option<i32>,
+    #[arg(long)]
+    buttons: Option<u8>,
+    /// Multi-finger gesture plan JSON for `multi_touch` (`{"steps":[...]}`).
+    #[arg(long)]
+    touch_plan: Option<String>,
+    #[arg(long)]
+    confirm_risky: bool,
+    #[arg(
+        long,
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    call_guard: bool,
+    #[arg(long)]
+    banner_guard: bool,
+    #[arg(long)]
+    observe_after: bool,
+    #[arg(long)]
+    som: bool,
+    /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
+    #[arg(long)]
+    control_epoch: Option<u64>,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Commands {
@@ -528,9 +607,9 @@ enum Commands {
     /// Best-effort read-only foreground launcher/app icon layout from Accessibility tree.
     Icons,
     /// Capture screen PNG + @e1..@eN elements (AX / Vision / OCR) + optional Cobalt SoM / grid.
-    Observe(ObserveArgs),
+    Observe(Box<ObserveArgs>),
     /// Shortcut for `observe`.
-    Snapshot(ObserveArgs),
+    Snapshot(Box<ObserveArgs>),
     /// Shortcut for `observe --elements none` (or low-latency budgeted JPEG via `--fast`).
     Screenshot {
         output_pos: Option<String>,
@@ -691,83 +770,7 @@ enum Commands {
         control_epoch: Option<u64>,
     },
     /// Execute a generic policy-checked Android action (--allow-control).
-    Act {
-        action: String,
-        #[arg(long)]
-        x: Option<f64>,
-        #[arg(long)]
-        y: Option<f64>,
-        #[arg(long)]
-        x2: Option<f64>,
-        #[arg(long)]
-        y2: Option<f64>,
-        #[arg(long, default_value = "pixel")]
-        coord_space: String,
-        #[arg(long, name = "ref")]
-        element_ref: Option<String>,
-        #[arg(long)]
-        selector: Option<String>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
-        text: Option<String>,
-        #[arg(long)]
-        direction: Option<String>,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        button: Option<String>,
-        #[arg(long)]
-        package: Option<String>,
-        #[arg(long)]
-        uri: Option<String>,
-        #[arg(long)]
-        observation_id: Option<String>,
-        #[arg(long)]
-        request_id: Option<String>,
-        #[arg(long)]
-        scale: Option<f64>,
-        #[arg(long)]
-        steps: Option<usize>,
-        #[arg(long)]
-        display_id: Option<u32>,
-        #[arg(long)]
-        value: Option<f64>,
-        #[arg(long)]
-        percent: Option<f64>,
-        #[arg(long)]
-        dx: Option<i32>,
-        #[arg(long)]
-        dy: Option<i32>,
-        #[arg(long)]
-        wheel: Option<i32>,
-        #[arg(long)]
-        pan: Option<i32>,
-        #[arg(long)]
-        buttons: Option<u8>,
-        /// Multi-finger gesture plan JSON for `multi_touch` (`{"steps":[...]}`).
-        #[arg(long)]
-        touch_plan: Option<String>,
-        #[arg(long)]
-        confirm_risky: bool,
-        #[arg(
-            long,
-            default_value_t = true,
-            num_args = 0..=1,
-            default_missing_value = "true",
-            action = clap::ArgAction::Set
-        )]
-        call_guard: bool,
-        #[arg(long)]
-        banner_guard: bool,
-        #[arg(long)]
-        observe_after: bool,
-        #[arg(long)]
-        som: bool,
-        /// Fencing `control_epoch` from `lock acquire|renew|preempt`; stale epochs fail with EPOCH_MISMATCH.
-        #[arg(long)]
-        control_epoch: Option<u64>,
-    },
+    Act(Box<ActArgs>),
     /// Tap coordinates (`x y`), `@eN` ref, or AX selector (--allow-control).
     Tap {
         #[arg(required = true)]
@@ -1581,7 +1584,7 @@ enum Commands {
         enable_oauth: bool,
     },
     /// Manage opt-in lock-scoped trajectory sessions (`status`, `list`, `annotate`, `attach-transcript`).
-    Trajectory(TrajectoryArgs),
+    Trajectory(Box<TrajectoryArgs>),
 }
 
 #[derive(Debug, Subcommand)]
@@ -1648,29 +1651,272 @@ fn emit_output(cmd_name: &str, payload: &Value, pretty: bool, human: bool, lang:
     }
 }
 
-/// Parse argv on a dedicated large-stack thread: clap's derive parser for this many subcommands
-/// can exceed small default stacks (e.g. 1 MiB Windows main thread) in unoptimized builds.
-fn parse_cli_args() -> Cli {
-    std::thread::Builder::new()
-        .name("agent-android-argv".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(Cli::parse)
-        .and_then(|h| {
-            h.join()
-                .map_err(|_| std::io::Error::other("argv parser panicked"))
-        })
-        .unwrap_or_else(|_| Cli::parse())
+/// Ultra-fast path for `agent-android --version` / `-V` before Clap constructs the
+/// 78-subcommand parser tree or Tokio initializes any runtime threads.
+fn try_fast_version_exit() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _argv0 = args.next()?;
+    let first = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    if first == "--version" || first == "-V" {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Some(EXIT_OK);
+    }
+    None
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
+fn init_tracing_once() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+    });
+}
 
-    let cli = parse_cli_args();
-    let exit_code = run_cli(cli).await;
+/// Lazily build and cache Clap's `Cli::command()` metadata (used by `completions`).
+fn cached_cli_command() -> &'static clap::Command {
+    static CMD: std::sync::OnceLock<clap::Command> = std::sync::OnceLock::new();
+    CMD.get_or_init(|| {
+        #[cfg(any(debug_assertions, windows))]
+        {
+            std::thread::Builder::new()
+                .name("agent-android-cmd".into())
+                .stack_size(16 * 1024 * 1024)
+                .spawn(Cli::command)
+                .and_then(|h| {
+                    h.join()
+                        .map_err(|_| std::io::Error::other("Cli::command panicked"))
+                })
+                .unwrap_or_else(|_| Cli::command())
+        }
+        #[cfg(not(any(debug_assertions, windows)))]
+        {
+            Cli::command()
+        }
+    })
+}
+
+/// Parse argv directly on Linux/macOS release builds (avoiding a 16 MiB stack thread spawn on
+/// every CLI invocation); keep the dedicated large-stack thread for unoptimized debug builds
+/// and Windows (where the default main-thread stack is 1 MiB).
+fn parse_cli_args() -> Cli {
+    #[cfg(any(debug_assertions, windows))]
+    {
+        std::thread::Builder::new()
+            .name("agent-android-argv".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(Cli::parse)
+            .and_then(|h| {
+                h.join()
+                    .map_err(|_| std::io::Error::other("argv parser panicked"))
+            })
+            .unwrap_or_else(|_| Cli::parse())
+    }
+    #[cfg(not(any(debug_assertions, windows)))]
+    {
+        Cli::parse()
+    }
+}
+
+fn needs_multi_thread_runtime(cmd: &Commands) -> bool {
+    match cmd {
+        Commands::Daemon { .. }
+        | Commands::Mcp { .. }
+        | Commands::ServeMirror { .. }
+        | Commands::Fleet { .. }
+        | Commands::Canvas(_)
+        | Commands::Repl
+        | Commands::Flow { .. }
+        | Commands::Bench { .. }
+        | Commands::Record { .. }
+        | Commands::Logcat { .. }
+        | Commands::Qa { .. } => true,
+        Commands::Observe(a) | Commands::Snapshot(a) => a.canvas,
+        _ => false,
+    }
+}
+
+fn build_tokio_runtime(cmd: &Commands) -> tokio::runtime::Runtime {
+    let mut builder = if needs_multi_thread_runtime(cmd) {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    builder
+        .enable_all()
+        .build()
+        .expect("failed to build Tokio runtime")
+}
+
+struct PreparedCli {
+    cfg_path: PathBuf,
+    user_cfg: config_file::UserConfig,
+}
+
+fn prepare_cli_defaults(cli: &mut Cli) -> PreparedCli {
+    if cli.serial.is_none() {
+        cli.serial = cli.device_serial.take();
+    }
+    let cfg_path = config_file::default_config_path();
+    let user_cfg = config_file::load_config_at(&cfg_path).unwrap_or_default();
+    if cli.serial.is_none() {
+        cli.serial = user_cfg.serial.clone();
+    }
+    if cli.lang.is_none() {
+        cli.lang = user_cfg.lang.clone();
+    }
+    if !cli.direct_adb && user_cfg.direct_adb_enabled() {
+        cli.direct_adb = true;
+    }
+    PreparedCli { cfg_path, user_cfg }
+}
+
+/// Pure-synchronous CLI fast-path (runs before any Tokio runtime is constructed).
+fn try_run_sync_cli(cli: &Cli, prepared: &PreparedCli) -> Option<i32> {
+    let cmd_name = human_command_name(&cli.command);
+    if let Some(ref raw_policy) = cli.lock_policy
+        && agent_android_core::LockPolicy::parse(raw_policy).is_none()
+    {
+        let err = CoreError::coded(
+            "INVALID_PARAMS",
+            format!("Unsupported --lock-policy {raw_policy:?} (expected auto|strict|advisory)"),
+        );
+        return Some(finish_result(cmd_name, Err(err), cli));
+    }
+
+    match &cli.command {
+        Commands::Config(cfg_args) => {
+            let res = run_config_command(&prepared.cfg_path, cfg_args);
+            Some(finish_result("config", res, cli))
+        }
+        Commands::Schema {
+            tool_prefix,
+            schema_profile,
+        } => match SchemaProfile::parse(schema_profile) {
+            Ok(profile) => {
+                let catalog = cached_compiled_tool_catalog(
+                    tool_prefix,
+                    cli.allow_control,
+                    profile,
+                    ToolProfile::Full,
+                );
+                let violations = validate_catalog(&catalog.tools, profile);
+                let payload = json!({
+                    "ok": violations.is_empty(),
+                    "outcome": "done",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "tool_prefix": tool_prefix,
+                    "schema_profile": profile.as_str(),
+                    "tool_count": catalog.tools.len(),
+                    "violations": violations,
+                    "tools": &catalog.tools,
+                });
+                emit_output(
+                    "schema",
+                    &payload,
+                    cli.pretty,
+                    cli.human,
+                    cli.effective_lang(),
+                );
+                Some(if violations.is_empty() {
+                    EXIT_OK
+                } else {
+                    EXIT_FAILED
+                })
+            }
+            Err(msg) => {
+                let err = CoreError::coded("INVALID_PARAMS", msg);
+                emit_output(
+                    "schema",
+                    &err.to_json_envelope(),
+                    cli.pretty,
+                    cli.human,
+                    cli.effective_lang(),
+                );
+                Some(err.exit_code())
+            }
+        },
+        Commands::Completions { shell } => match generate_shell_completions(shell) {
+            Ok(script) => {
+                print!("{script}");
+                Some(EXIT_OK)
+            }
+            Err(err) => Some(finish_result("completions", Err(err), cli)),
+        },
+        Commands::Upgrade {
+            check,
+            version,
+            install_dir,
+        } => {
+            let res =
+                run_upgrade_command(*check, version.as_deref(), install_dir.as_deref(), cli.mock);
+            Some(finish_result("upgrade", res, cli))
+        }
+        Commands::Share {
+            provider,
+            port,
+            host,
+            dry_run,
+        } => {
+            let res = run_share_command(provider, host, *port, *dry_run || cli.dry_run);
+            Some(finish_result("share", res, cli))
+        }
+        Commands::AddMcp {
+            client,
+            config_path,
+            project_dir,
+            binary_path,
+            profile,
+            compact,
+            http_url,
+            bearer_token,
+            remove,
+        } => {
+            let effective_profile = if *compact {
+                "compact"
+            } else {
+                profile.as_str()
+            };
+            let res = run_add_mcp_v2(
+                client,
+                config_path.clone(),
+                project_dir.clone(),
+                binary_path.clone(),
+                cli.allow_control,
+                effective_profile,
+                http_url.clone(),
+                bearer_token.clone(),
+                cli.dry_run,
+                *remove,
+            );
+            Some(finish_result("add-mcp", res, cli))
+        }
+        _ => None,
+    }
+}
+
+fn main() {
+    if let Some(exit_code) = try_fast_version_exit() {
+        std::process::exit(exit_code);
+    }
+
+    let mut cli = parse_cli_args();
+    if std::env::var_os("RUST_LOG").is_some() {
+        init_tracing_once();
+    }
+
+    let prepared = prepare_cli_defaults(&mut cli);
+    if let Some(exit_code) = try_run_sync_cli(&cli, &prepared) {
+        std::process::exit(exit_code);
+    }
+
+    init_tracing_once();
+    let rt = build_tokio_runtime(&cli.command);
+    let exit_code = rt.block_on(run_cli_prepared(cli, prepared));
     std::process::exit(exit_code);
 }
 
@@ -1683,7 +1929,7 @@ fn human_command_name(cmd: &Commands) -> &'static str {
         Commands::Observe(_) | Commands::Snapshot(_) => "observe",
         Commands::Doctor { .. } => "doctor",
         Commands::Devices { .. } => "devices",
-        Commands::Act { .. }
+        Commands::Act(_)
         | Commands::Tap { .. }
         | Commands::Swipe { .. }
         | Commands::Stroke { .. }
@@ -1759,39 +2005,18 @@ fn human_command_name(cmd: &Commands) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 async fn run_cli(mut cli: Cli) -> i32 {
+    let prepared = prepare_cli_defaults(&mut cli);
+    if let Some(exit_code) = try_run_sync_cli(&cli, &prepared) {
+        return exit_code;
+    }
+    run_cli_prepared(cli, prepared).await
+}
+
+async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
     let cmd_name = human_command_name(&cli.command);
-    if let Some(ref raw_policy) = cli.lock_policy
-        && agent_android_core::LockPolicy::parse(raw_policy).is_none()
-    {
-        let err = CoreError::coded(
-            "INVALID_PARAMS",
-            format!("Unsupported --lock-policy {raw_policy:?} (expected auto|strict|advisory)"),
-        );
-        return finish_result(cmd_name, Err(err), &cli);
-    }
-
-    // Apply persistent `config.toml` defaults (explicit CLI flags / env vars always win).
-    if cli.serial.is_none() {
-        cli.serial = cli.device_serial.take();
-    }
-    let cfg_path = config_file::default_config_path();
-    let user_cfg = config_file::load_config_at(&cfg_path).unwrap_or_default();
-    if cli.serial.is_none() {
-        cli.serial = user_cfg.serial.clone();
-    }
-    if cli.lang.is_none() {
-        cli.lang = user_cfg.lang.clone();
-    }
-    if !cli.direct_adb && user_cfg.direct_adb_enabled() {
-        cli.direct_adb = true;
-    }
-
-    // Fast path for `config` (zero device I/O, no daemon)
-    if let Commands::Config(ref cfg_args) = cli.command {
-        let res = run_config_command(&cfg_path, cfg_args);
-        return finish_result("config", res, &cli);
-    }
+    let user_cfg = prepared.user_cfg;
 
     // Fast path for `trajectory` (inspect, list, annotate, or attach agent transcripts)
     if let Commands::Trajectory(ref traj_args) = cli.command {
@@ -1800,120 +2025,9 @@ async fn run_cli(mut cli: Cli) -> i32 {
         return finish_result("trajectory", res, &cli);
     }
 
-    // Fast path for `schema` (zero device I/O)
-    if let Commands::Schema {
-        ref tool_prefix,
-        ref schema_profile,
-    } = cli.command
-    {
-        match SchemaProfile::parse(schema_profile) {
-            Ok(profile) => {
-                let tools =
-                    build_tool_definitions_for_profile(tool_prefix, cli.allow_control, profile);
-                let violations = validate_catalog(&tools, profile);
-                let payload = json!({
-                    "ok": violations.is_empty(),
-                    "outcome": "done",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "tool_prefix": tool_prefix,
-                    "schema_profile": profile.as_str(),
-                    "tool_count": tools.len(),
-                    "violations": violations,
-                    "tools": tools,
-                });
-                emit_output(
-                    "schema",
-                    &payload,
-                    cli.pretty,
-                    cli.human,
-                    cli.effective_lang(),
-                );
-                return if violations.is_empty() {
-                    EXIT_OK
-                } else {
-                    EXIT_FAILED
-                };
-            }
-            Err(msg) => {
-                let err = CoreError::coded("INVALID_PARAMS", msg);
-                emit_output(
-                    "schema",
-                    &err.to_json_envelope(),
-                    cli.pretty,
-                    cli.human,
-                    cli.effective_lang(),
-                );
-                return err.exit_code();
-            }
-        }
-    }
-
     let rt_dir = resolve_runtime_dir(cli.runtime_dir.as_deref());
     let cli_identity = agent_android_core::resolve_cli_session_identity(cli.session.as_deref());
     let sess_key = Some(cli_identity.session_key.clone());
-
-    // `completions`: pure-Rust shell completion generator (zero device/daemon I/O).
-    if let Commands::Completions { ref shell } = cli.command {
-        match generate_shell_completions(shell) {
-            Ok(script) => {
-                print!("{script}");
-                return EXIT_OK;
-            }
-            Err(err) => return finish_result("completions", Err(err), &cli),
-        }
-    }
-
-    // `upgrade`: release update check / installer helper (zero device/daemon I/O).
-    if let Commands::Upgrade {
-        check,
-        ref version,
-        ref install_dir,
-    } = cli.command
-    {
-        let res = run_upgrade_command(check, version.as_deref(), install_dir.as_deref(), cli.mock);
-        return finish_result("upgrade", res, &cli);
-    }
-
-    // `share`: remote connector helper (`tailscale` | `cloudflare`).
-    if let Commands::Share {
-        ref provider,
-        port,
-        ref host,
-        dry_run,
-    } = cli.command
-    {
-        let res = run_share_command(provider, host, port, dry_run || cli.dry_run);
-        return finish_result("share", res, &cli);
-    }
-
-    // `add-mcp`: pure config-file edit (no device I/O, no daemon).
-    if let Commands::AddMcp {
-        ref client,
-        ref config_path,
-        ref project_dir,
-        ref binary_path,
-        ref profile,
-        compact,
-        ref http_url,
-        ref bearer_token,
-        remove,
-    } = cli.command
-    {
-        let effective_profile = if compact { "compact" } else { profile.as_str() };
-        let res = run_add_mcp_v2(
-            client,
-            config_path.clone(),
-            project_dir.clone(),
-            binary_path.clone(),
-            cli.allow_control,
-            effective_profile,
-            http_url.clone(),
-            bearer_token.clone(),
-            cli.dry_run,
-            remove,
-        );
-        return finish_result("add-mcp", res, &cli);
-    }
 
     // `serve-mirror` / `studio`: loopback-only interactive Studio; read-only unless --allow-control.
     if let Commands::ServeMirror {
@@ -2893,7 +3007,7 @@ fn enforce_cli_local_control(cli: &Cli) -> CoreResult<()> {
     }
     let denied = match &cli.command {
         Commands::Push { .. }
-        | Commands::Act { .. }
+        | Commands::Act(_)
         | Commands::Tap { .. }
         | Commands::Swipe { .. }
         | Commands::Stroke { .. }
@@ -3436,82 +3550,47 @@ fn cli_to_daemon_rpc_inner(
                 "session_key": sk,
             }),
         ))),
-        Commands::Act {
-            action,
-            x,
-            y,
-            x2,
-            y2,
-            coord_space,
-            element_ref,
-            selector,
-            label,
-            text,
-            direction,
-            key,
-            button,
-            package,
-            uri,
-            observation_id,
-            request_id,
-            scale,
-            steps,
-            display_id,
-            value,
-            percent,
-            dx,
-            dy,
-            wheel,
-            pan,
-            buttons,
-            touch_plan,
-            confirm_risky,
-            call_guard,
-            banner_guard,
-            observe_after,
-            som,
-            control_epoch,
-        } => {
-            let parsed_touch_plan = match parse_touch_plan_json(touch_plan.as_deref()) {
+        Commands::Act(a) => {
+            let parsed_touch_plan = match parse_touch_plan_json(a.touch_plan.as_deref()) {
                 Ok(tp) => tp,
                 Err(err) => return Some(Err(err)),
             };
             let act = AndroidAction {
-                action: action.clone(),
+                action: a.action.clone(),
                 serial: cli.serial.clone(),
-                x: *x,
-                y: *y,
-                x2: *x2,
-                y2: *y2,
-                coord_space: Some(coord_space.clone()),
-                element_ref: element_ref.clone(),
-                selector: selector.clone().map(Value::String),
-                label: label.clone(),
-                text: text.clone(),
-                direction: direction.clone(),
-                key: key.clone(),
-                button: button.clone(),
-                package: package.clone(),
-                uri: uri.clone(),
-                observation_id: observation_id.clone(),
-                request_id: request_id.clone(),
-                scale: *scale,
-                steps: *steps,
-                display_id: *display_id,
-                value: *value,
-                percent: *percent,
+                x: a.x,
+                y: a.y,
+                x2: a.x2,
+                y2: a.y2,
+                coord_space: Some(a.coord_space.clone()),
+                element_ref: a.element_ref.clone(),
+                selector: a.selector.clone().map(Value::String),
+                label: a.label.clone(),
+                text: a.text.clone(),
+                direction: a.direction.clone(),
+                key: a.key.clone(),
+                button: a.button.clone(),
+                package: a.package.clone(),
+                uri: a.uri.clone(),
+                observation_id: a.observation_id.clone(),
+                request_id: a.request_id.clone(),
+                scale: a.scale,
+                steps: a.steps,
+                display_id: a.display_id,
+                value: a.value,
+                percent: a.percent,
                 touch_plan: parsed_touch_plan,
-                dx: *dx,
-                dy: *dy,
-                wheel: *wheel,
-                pan: *pan,
-                buttons: *buttons,
-                confirm_risky: *confirm_risky,
-                call_guard: *call_guard,
-                banner_guard: *banner_guard,
-                observe_after: *observe_after,
-                som: *som,
-                control_epoch: *control_epoch,
+                dx: a.dx,
+                dy: a.dy,
+                wheel: a.wheel,
+                pan: a.pan,
+                buttons: a.buttons,
+                confirm_risky: a.confirm_risky,
+                call_guard: a.call_guard,
+                banner_guard: a.banner_guard,
+                observe_after: a.observe_after,
+                som: a.som,
+                control_epoch: a.control_epoch,
                 session_key: sk,
                 ..Default::default()
             };
@@ -4537,37 +4616,29 @@ fn parse_mirror_bind(raw: &str) -> CoreResult<(String, u16)> {
     Ok((host, port))
 }
 
-/// Pure-Rust shell completion generator walking Clap's `Cli::command()` metadata.
+/// Pure-Rust shell completion generator walking Clap's cached `Cli::command()` metadata.
 fn generate_shell_completions(shell: &str) -> CoreResult<String> {
-    let (bin, subcommands, global_flags) = std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            let cmd = Cli::command();
-            let bin = cmd.get_name().to_string();
-            let subcommands: Vec<(String, String)> = cmd
-                .get_subcommands()
-                .filter(|sc| !sc.is_hide_set())
-                .flat_map(|sc| {
-                    let about = sc
-                        .get_about()
-                        .map(|a| a.to_string().replace(['\'', '"'], ""))
-                        .unwrap_or_default();
-                    let mut entries = vec![(sc.get_name().to_string(), about.clone())];
-                    for alias in sc.get_all_aliases() {
-                        entries.push((alias.to_string(), about.clone()));
-                    }
-                    entries
-                })
-                .collect();
-            let global_flags: Vec<String> = cmd
-                .get_arguments()
-                .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-                .collect();
-            (bin, subcommands, global_flags)
+    let cmd = cached_cli_command();
+    let bin = cmd.get_name().to_string();
+    let subcommands: Vec<(String, String)> = cmd
+        .get_subcommands()
+        .filter(|sc| !sc.is_hide_set())
+        .flat_map(|sc| {
+            let about = sc
+                .get_about()
+                .map(|a| a.to_string().replace(['\'', '"'], ""))
+                .unwrap_or_default();
+            let mut entries = vec![(sc.get_name().to_string(), about.clone())];
+            for alias in sc.get_all_aliases() {
+                entries.push((alias.to_string(), about.clone()));
+            }
+            entries
         })
-        .map_err(|e| CoreError::coded("INTERNAL", format!("completions thread spawn failed: {e}")))?
-        .join()
-        .map_err(|_| CoreError::coded("INTERNAL", "completions builder panicked"))?;
+        .collect();
+    let global_flags: Vec<String> = cmd
+        .get_arguments()
+        .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
+        .collect();
 
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => {
@@ -6304,82 +6375,47 @@ async fn dispatch_command(
             )
             .await
         }
-        Commands::Act {
-            action,
-            x,
-            y,
-            x2,
-            y2,
-            coord_space,
-            element_ref,
-            selector,
-            label,
-            text,
-            direction,
-            key,
-            button,
-            package,
-            uri,
-            observation_id,
-            request_id,
-            scale,
-            steps,
-            display_id,
-            value,
-            percent,
-            dx,
-            dy,
-            wheel,
-            pan,
-            buttons,
-            touch_plan,
-            confirm_risky,
-            call_guard,
-            banner_guard,
-            observe_after,
-            som,
-            control_epoch,
-        } => {
-            let parsed_touch_plan = parse_touch_plan_json(touch_plan.as_deref())?;
+        Commands::Act(a) => {
+            let parsed_touch_plan = parse_touch_plan_json(a.touch_plan.as_deref())?;
             run_cli_act(
                 &client,
                 cli,
                 AndroidAction {
-                    action: action.clone(),
+                    action: a.action.clone(),
                     serial: cli.serial.clone(),
-                    x: *x,
-                    y: *y,
-                    x2: *x2,
-                    y2: *y2,
-                    coord_space: Some(coord_space.clone()),
-                    element_ref: element_ref.clone(),
-                    selector: selector.clone().map(Value::String),
-                    label: label.clone(),
-                    text: text.clone(),
-                    direction: direction.clone(),
-                    key: key.clone(),
-                    button: button.clone(),
-                    package: package.clone(),
-                    uri: uri.clone(),
-                    observation_id: observation_id.clone(),
-                    request_id: request_id.clone(),
-                    scale: *scale,
-                    steps: *steps,
-                    display_id: *display_id,
-                    value: *value,
-                    percent: *percent,
+                    x: a.x,
+                    y: a.y,
+                    x2: a.x2,
+                    y2: a.y2,
+                    coord_space: Some(a.coord_space.clone()),
+                    element_ref: a.element_ref.clone(),
+                    selector: a.selector.clone().map(Value::String),
+                    label: a.label.clone(),
+                    text: a.text.clone(),
+                    direction: a.direction.clone(),
+                    key: a.key.clone(),
+                    button: a.button.clone(),
+                    package: a.package.clone(),
+                    uri: a.uri.clone(),
+                    observation_id: a.observation_id.clone(),
+                    request_id: a.request_id.clone(),
+                    scale: a.scale,
+                    steps: a.steps,
+                    display_id: a.display_id,
+                    value: a.value,
+                    percent: a.percent,
                     touch_plan: parsed_touch_plan,
-                    dx: *dx,
-                    dy: *dy,
-                    wheel: *wheel,
-                    pan: *pan,
-                    buttons: *buttons,
-                    confirm_risky: *confirm_risky,
-                    call_guard: *call_guard,
-                    banner_guard: *banner_guard,
-                    observe_after: *observe_after,
-                    som: *som,
-                    control_epoch: *control_epoch,
+                    dx: a.dx,
+                    dy: a.dy,
+                    wheel: a.wheel,
+                    pan: a.pan,
+                    buttons: a.buttons,
+                    confirm_risky: a.confirm_risky,
+                    call_guard: a.call_guard,
+                    banner_guard: a.banner_guard,
+                    observe_after: a.observe_after,
+                    som: a.som,
+                    control_epoch: a.control_epoch,
                     session_key: session_key.map(ToString::to_string),
                     ..Default::default()
                 },
@@ -9631,10 +9667,7 @@ mod tests {
             parse_cli(["agent-android", "act", "tap", "--x", "1", "--y", "2"]).unwrap();
         assert!(matches!(
             act_default.command,
-            Commands::Act {
-                call_guard: true,
-                ..
-            }
+            Commands::Act(ref a) if a.call_guard
         ));
         let act_off = parse_cli([
             "agent-android",
@@ -9649,10 +9682,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             act_off.command,
-            Commands::Act {
-                call_guard: false,
-                ..
-            }
+            Commands::Act(ref a) if !a.call_guard
         ));
 
         // 4. Global --dry-run works before OR after `add-mcp` and --project-dir is exposed
@@ -11097,5 +11127,48 @@ mod tests {
             assert_eq!(rep.pass_at_1, 1.0);
             assert_eq!(rep.safety_violation_rate, 0.0);
         }
+    }
+
+    #[test]
+    fn sync_cli_fast_path_and_runtime_flavor_selection() {
+        // Pure-synchronous commands must execute via try_run_sync_cli without requiring a Tokio runtime.
+        let mut schema_cli = parse_cli(["agent-android", "schema"]).unwrap();
+        let prepared = prepare_cli_defaults(&mut schema_cli);
+        assert_eq!(try_run_sync_cli(&schema_cli, &prepared), Some(EXIT_OK));
+
+        let mut comp_cli = parse_cli(["agent-android", "completions", "bash"]).unwrap();
+        let prepared = prepare_cli_defaults(&mut comp_cli);
+        assert_eq!(try_run_sync_cli(&comp_cli, &prepared), Some(EXIT_OK));
+
+        let mut share_cli = parse_cli(["agent-android", "share", "--dry-run"]).unwrap();
+        let prepared = prepare_cli_defaults(&mut share_cli);
+        assert_eq!(try_run_sync_cli(&share_cli, &prepared), Some(EXIT_OK));
+
+        // Invalid lock-policy fails closed synchronously before Tokio boot.
+        let mut bad_policy_cli =
+            parse_cli(["agent-android", "--lock-policy", "bogus", "status"]).unwrap();
+        let prepared = prepare_cli_defaults(&mut bad_policy_cli);
+        assert_eq!(
+            try_run_sync_cli(&bad_policy_cli, &prepared),
+            Some(EXIT_FAILED)
+        );
+
+        // Single-shot commands use lightweight current_thread runtime; concurrent/server commands use multi_thread.
+        let observe_cli = parse_cli(["agent-android", "observe"]).unwrap();
+        assert!(!needs_multi_thread_runtime(&observe_cli.command));
+        let status_cli = parse_cli(["agent-android", "status"]).unwrap();
+        assert!(!needs_multi_thread_runtime(&status_cli.command));
+        let act_cli = parse_cli(["agent-android", "act", "home"]).unwrap();
+        assert!(!needs_multi_thread_runtime(&act_cli.command));
+
+        let canvas_obs_cli = parse_cli(["agent-android", "observe", "--canvas"]).unwrap();
+        assert!(needs_multi_thread_runtime(&canvas_obs_cli.command));
+        let daemon_cli = parse_cli(["agent-android", "daemon", "start"]).unwrap();
+        assert!(needs_multi_thread_runtime(&daemon_cli.command));
+        let mcp_cli = parse_cli(["agent-android", "mcp"]).unwrap();
+        assert!(needs_multi_thread_runtime(&mcp_cli.command));
+
+        // Cached Cli::command() returns a stable &'static Command reference.
+        assert!(std::ptr::eq(cached_cli_command(), cached_cli_command()));
     }
 }

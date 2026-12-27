@@ -4702,7 +4702,9 @@ mod tests {
     async fn api_approvals_list_decide_auth_and_cross_origin() {
         let h = harness().await;
         let rt_dir = h._dir.path().to_path_buf();
-        let broker = ApprovalBroker::default().with_disk_path(rt_dir.join("approvals.json"));
+        let broker = ApprovalBroker::default()
+            .without_keychain()
+            .with_disk_path(rt_dir.join("approvals.json"));
         let card1 = broker.request_approval(
             "sess-1",
             "mock-001",

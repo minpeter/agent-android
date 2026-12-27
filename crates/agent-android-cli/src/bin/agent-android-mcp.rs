@@ -10,7 +10,8 @@ use agent_android_core::{
     default_ipc_endpoint, register_active_agent_pids_in_dir, unregister_active_agent_pids_in_dir,
 };
 use agent_android_mcp::{
-    McpServer, SchemaProfile, ToolProfile, serve_http_mcp_with_options, validate_catalog,
+    McpServer, SchemaProfile, ToolProfile, cached_compiled_tool_catalog, filter_tools,
+    serve_http_mcp_with_options, validate_catalog,
 };
 
 #[allow(dead_code)]
@@ -108,12 +109,28 @@ struct McpCli {
     enable_oauth: bool,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
+fn try_fast_version_exit() -> bool {
+    let mut args = std::env::args_os();
+    let Some(_argv0) = args.next() else {
+        return false;
+    };
+    let Some(first) = args.next() else {
+        return false;
+    };
+    if args.next().is_some() {
+        return false;
+    }
+    if first == "--version" || first == "-V" {
+        println!("agent-android-mcp {}", env!("CARGO_PKG_VERSION"));
+        return true;
+    }
+    false
+}
+
+fn main() -> Result<()> {
+    if try_fast_version_exit() {
+        return Ok(());
+    }
 
     let args = McpCli::parse();
     let profile = SchemaProfile::parse(&args.schema_profile).map_err(anyhow::Error::msg)?;
@@ -141,13 +158,78 @@ async fn main() -> Result<()> {
             "--profile compact omits android_control_lock and cannot be combined with --lock-policy strict; use --lock-policy auto or --profile full"
         );
     }
+
+    let filter: Option<Vec<String>> = args.tools.as_ref().map(|s| {
+        s.split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    });
+
+    // Pure-synchronous fast-path for `--print-tools` (zero Tokio runtime, zero device/client init).
+    if args.print_tools {
+        let base = cached_compiled_tool_catalog(
+            &args.tool_prefix,
+            args.allow_control,
+            profile,
+            tool_profile,
+        );
+        let tools = match filter.as_deref() {
+            Some(list) if !list.is_empty() => filter_tools(base.tools.clone(), Some(list)),
+            _ => base.tools.clone(),
+        };
+        let violations = validate_catalog(&tools, profile);
+        let payload = serde_json::json!({
+            "ok": violations.is_empty(),
+            "schema_profile": profile.as_str(),
+            "tool_profile": tool_profile.as_str(),
+            "tool_count": tools.len(),
+            "violations": violations,
+            "tools": tools,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        if !violations.is_empty() {
+            anyhow::bail!(
+                "schema validation failed with {} violation(s)",
+                violations.len()
+            );
+        }
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_mcp_server(
+        args,
+        user_cfg,
+        profile,
+        tool_profile,
+        lock_policy,
+        filter,
+    ))
+}
+
+async fn run_mcp_server(
+    args: McpCli,
+    user_cfg: config_file::UserConfig,
+    profile: SchemaProfile,
+    tool_profile: ToolProfile,
+    lock_policy: LockPolicy,
+    filter: Option<Vec<String>>,
+) -> Result<()> {
     let trajectory_cfg = TrajectoryConfig::resolve_with_config(
         args.trajectory_dir.as_deref(),
         user_cfg.trajectory_capture_enabled(),
         user_cfg.trajectory_dir_path(),
     );
     let client = Arc::new(
-        (if args.mock || args.print_tools {
+        (if args.mock {
             AndroidClient::mock(
                 args.allow_control,
                 args.strict_block,
@@ -171,12 +253,6 @@ async fn main() -> Result<()> {
         .with_trajectory_dual_capture(user_cfg.trajectory_dual_capture_enabled()),
     );
 
-    let filter: Option<Vec<String>> = args.tools.map(|s| {
-        s.split(',')
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect()
-    });
     let has_strict_local_override = args.strict_block
         || args.dry_run
         || args.direct_adb
@@ -184,8 +260,7 @@ async fn main() -> Result<()> {
         || client.policy().dry_run
         || client.policy().lock_package.is_some()
         || client.policy().approval_mode != ApprovalPolicyMode::ConfirmFlag;
-    let daemon_ep = if args.mock || args.no_daemon || args.print_tools || has_strict_local_override
-    {
+    let daemon_ep = if args.mock || args.no_daemon || has_strict_local_override {
         None
     } else {
         let ep = default_ipc_endpoint(args.runtime_dir.as_deref());
@@ -219,26 +294,6 @@ async fn main() -> Result<()> {
             .with_tool_profile(tool_profile)
             .with_optional_daemon_endpoint(daemon_ep),
     );
-
-    if args.print_tools {
-        let violations = validate_catalog(server.tools(), profile);
-        let payload = serde_json::json!({
-            "ok": violations.is_empty(),
-            "schema_profile": profile.as_str(),
-            "tool_profile": tool_profile.as_str(),
-            "tool_count": server.tools().len(),
-            "violations": violations,
-            "tools": server.tools(),
-        });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-        if !violations.is_empty() {
-            anyhow::bail!(
-                "schema validation failed with {} violation(s)",
-                violations.len()
-            );
-        }
-        return Ok(());
-    }
 
     struct ActiveAgentPidGuard {
         runtime_dir: PathBuf,

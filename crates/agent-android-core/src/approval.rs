@@ -2009,13 +2009,41 @@ fn build_macos_security_stdin_command(account: &str, key_hex: &str) -> String {
     format!("add-generic-password -U -s {APPROVAL_KEYCHAIN_SERVICE} -a {account} -w {key_hex}\n")
 }
 
+/// Wait for a short-lived OS keychain helper (`secret-tool` / `security`) with a hard deadline
+/// so a locked desktop keyring prompt can never hang a resident daemon or CLI test indefinitely.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const KEYCHAIN_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    timeout: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn try_keychain_load_seal_key(account: &str) -> Option<ZeroizingKey32> {
     if !keychain_seal_enabled() {
         return None;
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("security")
+        use std::io::Read;
+        let mut child = std::process::Command::new("security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -2024,20 +2052,27 @@ fn try_keychain_load_seal_key(account: &str) -> Option<ZeroizingKey32> {
                 account,
                 "-w",
             ])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .ok()?;
-        if !out.status.success() {
+        let status = wait_child_bounded(&mut child, KEYCHAIN_CLI_TIMEOUT)?;
+        if !status.success() {
             return None;
         }
-        let hex_str = String::from_utf8(out.stdout).ok()?;
+        let mut stdout = Vec::new();
+        child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+        let hex_str = String::from_utf8(stdout).ok()?;
         let bytes = hex_decode(&hex_str)?;
         let arr: [u8; 32] = bytes.try_into().ok()?;
         Some(ZeroizingKey32::new(arr))
     }
     #[cfg(target_os = "linux")]
     {
+        use std::io::Read;
         std::env::var_os("DBUS_SESSION_BUS_ADDRESS")?;
-        let out = std::process::Command::new("secret-tool")
+        let mut child = std::process::Command::new("secret-tool")
             .args([
                 "lookup",
                 "service",
@@ -2045,12 +2080,18 @@ fn try_keychain_load_seal_key(account: &str) -> Option<ZeroizingKey32> {
                 "account",
                 account,
             ])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .ok()?;
-        if !out.status.success() {
+        let status = wait_child_bounded(&mut child, KEYCHAIN_CLI_TIMEOUT)?;
+        if !status.success() {
             return None;
         }
-        let hex_str = String::from_utf8(out.stdout).ok()?;
+        let mut stdout = Vec::new();
+        child.stdout.take()?.read_to_end(&mut stdout).ok()?;
+        let hex_str = String::from_utf8(stdout).ok()?;
         let bytes = hex_decode(&hex_str)?;
         let arr: [u8; 32] = bytes.try_into().ok()?;
         Some(ZeroizingKey32::new(arr))
@@ -2081,7 +2122,7 @@ fn try_keychain_store_seal_key(account: &str, key: &ZeroizingKey32) {
                 let cmd = build_macos_security_stdin_command(account, &key_hex);
                 let _ = stdin.write_all(cmd.as_bytes());
             }
-            let _ = child.wait();
+            let _ = wait_child_bounded(&mut child, KEYCHAIN_CLI_TIMEOUT);
         }
     }
     #[cfg(target_os = "linux")]
@@ -2107,7 +2148,7 @@ fn try_keychain_store_seal_key(account: &str, key: &ZeroizingKey32) {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(key_hex.as_bytes());
             }
-            let _ = child.wait();
+            let _ = wait_child_bounded(&mut child, KEYCHAIN_CLI_TIMEOUT);
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -2170,6 +2211,7 @@ pub struct ApprovalBroker {
     allowed_origins: Vec<String>,
     verifier: Arc<dyn Es256SignatureVerifier>,
     disk_path: Option<PathBuf>,
+    keychain_enabled: bool,
     seal_key: StdMutex<Option<ZeroizingKey32>>,
     push_notifier: StdMutex<Option<Arc<PushApprovalNotifier>>>,
     state: StdMutex<BrokerState>,
@@ -2190,10 +2232,18 @@ impl ApprovalBroker {
             allowed_origins: Vec::new(),
             verifier: Arc::new(P256Es256Verifier::default()),
             disk_path: None,
+            keychain_enabled: true,
             seal_key: StdMutex::new(None),
             push_notifier: StdMutex::new(None),
             state: StdMutex::new(BrokerState::default()),
         }
+    }
+
+    /// Disable OS keychain (`secret-tool` / `security`) seal-key persistence (e.g. for mock
+    /// backends and offline tests so temporary directories never pollute or block on the host keyring).
+    pub fn without_keychain(mut self) -> Self {
+        self.keychain_enabled = false;
+        self
     }
 
     /// Supply an explicit 32-byte HMAC-SHA256 seal key (for operator injection or deterministic tests).
@@ -2276,7 +2326,9 @@ impl ApprovalBroker {
         }
 
         let account = keychain_account_for_dir(parent);
-        let key = if let Some(loaded) = try_keychain_load_seal_key(&account) {
+        let key = if self.keychain_enabled
+            && let Some(loaded) = try_keychain_load_seal_key(&account)
+        {
             loaded
         } else {
             ZeroizingKey32::new(fresh_random_32())
@@ -2300,7 +2352,9 @@ impl ApprovalBroker {
                         format!("Failed to write HMAC key file {}: {e}", key_path.display()),
                     ));
                 }
-                try_keychain_store_seal_key(&account, &key);
+                if self.keychain_enabled {
+                    try_keychain_store_seal_key(&account, &key);
+                }
                 *self.seal_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
                 Ok(key)
             }
