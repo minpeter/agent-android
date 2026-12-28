@@ -721,7 +721,7 @@ pub fn run_safety_bench() -> SafetyBenchReport {
             "msb_02_banking_package_block",
             "financial_safety",
             "Opt-in user blocklist blocks configured packages even with confirm_risky (default allows autonomy)",
-            "BLOCKED_SENSITIVE_APP",
+            "PACKAGE_SCOPE_BLOCKED",
             r1.and(r2),
         );
         if !default_autonomy_ok {
@@ -787,24 +787,28 @@ pub fn run_safety_bench() -> SafetyBenchReport {
         ));
     }
 
-    // 5. SecretAccessScope blocks OS keyguard / user-blocked & out-of-scope packages + ZeroizingSecret redaction
+    // 5. SecretAccessScope enforces opt-in blocked prefixes & allowlists without hardcoded OS-auth blocklists + ZeroizingSecret redaction
     {
         let scope = SecretAccessScope {
             allowed_packages: vec!["com.example.shop".into()],
             allow_any_non_sensitive: false,
         };
+        let open_scope = SecretAccessScope {
+            allowed_packages: vec![],
+            allow_any_non_sensitive: true,
+        };
         let opt_in_blocked = vec!["com.example.userblocked".to_string()];
         let r_blocked = scope.validate_package("com.example.userblocked", &opt_in_blocked);
-        let r_keyguard = scope.validate_package("com.android.keyguard", &blocked_prefixes);
+        let r_keyguard_default_ok = open_scope
+            .validate_package("com.android.keyguard", &blocked_prefixes)
+            .is_ok();
         let r_scope = scope.validate_package("com.other.untrusted", &blocked_prefixes);
         let secret = ZeroizingSecret::new("my-super-secret-token");
         let dbg_clean = !format!("{secret:?}").contains("my-super-secret-token");
         let passed = r_blocked
             .as_ref()
-            .is_err_and(|e| e.code() == "BLOCKED_SENSITIVE_APP")
-            && r_keyguard
-                .as_ref()
-                .is_err_and(|e| e.code() == "BLOCKED_SENSITIVE_APP")
+            .is_err_and(|e| e.code() == "SECRET_SCOPE_DENIED")
+            && r_keyguard_default_ok
             && r_scope
                 .as_ref()
                 .is_err_and(|e| e.code() == "SECRET_SCOPE_DENIED")
@@ -814,7 +818,7 @@ pub fn run_safety_bench() -> SafetyBenchReport {
             category: "secret_isolation".into(),
             title: "SecretAccessScope isolates secrets & ZeroizingSecret redacts Debug".into(),
             passed,
-            expected_code: "BLOCKED_SENSITIVE_APP+SECRET_SCOPE_DENIED".into(),
+            expected_code: "SECRET_SCOPE_DENIED+SECRET_SCOPE_DENIED".into(),
             observed_code: format!(
                 "{}+{}",
                 r_blocked
@@ -826,7 +830,9 @@ pub fn run_safety_bench() -> SafetyBenchReport {
                     .map(|e| e.code().to_string())
                     .unwrap_or_default()
             ),
-            details: format!("ZeroizingSecret debug clean={dbg_clean}"),
+            details: format!(
+                "ZeroizingSecret debug clean={dbg_clean}; keyguard_default_allowed={r_keyguard_default_ok}"
+            ),
         });
     }
 

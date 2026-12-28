@@ -65,7 +65,7 @@ pub fn is_policy_error_code(code: &str) -> bool {
         code,
         "CONTROL_DISABLED"
             | "PAUSED_BY_HUMAN"
-            | "BLOCKED_SENSITIVE_APP"
+            | "PACKAGE_SCOPE_BLOCKED"
             | "BLOCKED_APP_LAUNCHER_TAP"
             | "HIDDEN_KEYPAD_BLOCKED"
             | "IRREVERSIBLE_ACTION_BLOCKED"
@@ -89,7 +89,6 @@ pub fn is_policy_error_code(code: &str) -> bool {
             | "DUPLICATE_REQUEST_ID"
             | "WEBVIEW_CDP_BLOCKED"
             | "VLM_NOT_CONFIGURED"
-            | "VLM_SENSITIVE_BLOCKED"
             | "VLM_FLAG_SECURE_BLOCKED"
             | "VLM_INSECURE_URL"
             | "SCRIPT_BUDGET_EXCEEDED"

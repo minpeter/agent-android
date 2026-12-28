@@ -1778,8 +1778,8 @@ impl AndroidClient {
         if let Some(sens) = fg_pkgs.iter().find(|p| self.policy.is_sensitive_package(p)) {
             self.policy.record_policy_refusal();
             return Err(CoreError::policy_with_details(
-                "BLOCKED_SENSITIVE_APP",
-                format!("Vision DAG refused while sensitive package '{sens}' is visible."),
+                "PACKAGE_SCOPE_BLOCKED",
+                format!("Vision DAG refused while user-blocked package '{sens}' is visible."),
                 json!({ "package": sens }),
             ));
         }
@@ -1878,8 +1878,8 @@ impl AndroidClient {
                                 if self.policy.is_sensitive_package(fg) {
                                     self.policy.record_policy_refusal();
                                     return Err(CoreError::policy_with_details(
-                                        "BLOCKED_SENSITIVE_APP",
-                                        format!("Vision DAG refused on sensitive package '{fg}'."),
+                                        "PACKAGE_SCOPE_BLOCKED",
+                                        format!("Vision DAG refused on user-blocked package '{fg}'."),
                                         json!({ "package": fg }),
                                     ));
                                 }
@@ -1897,9 +1897,9 @@ impl AndroidClient {
                                 {
                                     self.policy.record_policy_refusal();
                                     return Err(CoreError::policy_with_details(
-                                        "BLOCKED_SENSITIVE_APP",
+                                        "PACKAGE_SCOPE_BLOCKED",
                                         format!(
-                                            "Vision DAG refused while sensitive overlay package '{sens}' is visible."
+                                            "Vision DAG refused while user-blocked overlay package '{sens}' is visible."
                                         ),
                                         json!({ "package": sens }),
                                     ));
@@ -1913,9 +1913,9 @@ impl AndroidClient {
                                 {
                                     self.policy.record_policy_refusal();
                                     return Err(CoreError::policy_with_details(
-                                        "BLOCKED_SENSITIVE_APP",
+                                        "PACKAGE_SCOPE_BLOCKED",
                                         format!(
-                                            "Vision DAG refused while sensitive package '{sens}' is visible."
+                                            "Vision DAG refused while user-blocked package '{sens}' is visible."
                                         ),
                                         json!({ "package": sens }),
                                     ));
@@ -2098,8 +2098,8 @@ impl AndroidClient {
         }
         if let Some(sens) = fg_pkgs.iter().find(|p| self.policy.is_sensitive_package(p)) {
             return Err(CoreError::policy_with_details(
-                "BLOCKED_SENSITIVE_APP",
-                format!("Vision DAG refused while sensitive package '{sens}' is visible."),
+                "PACKAGE_SCOPE_BLOCKED",
+                format!("Vision DAG refused while user-blocked package '{sens}' is visible."),
                 json!({ "package": sens }),
             ));
         }
@@ -4487,8 +4487,8 @@ impl AndroidClient {
             .is_some_and(|p| self.policy.is_sensitive_package(p))
         {
             return Err(CoreError::policy(
-                "BLOCKED_SENSITIVE_APP",
-                "Refusing glimpse on sensitive/blocked foreground package.",
+                "PACKAGE_SCOPE_BLOCKED",
+                "Refusing glimpse on user-blocked foreground package.",
             ));
         }
         if capture.png_bytes.is_empty() {
@@ -5007,7 +5007,7 @@ impl AndroidClient {
 
     /// Strictly opt-in, PII-redacted VLM visual assertion (`allow_vlm` must be `true`, and
     /// `AGENT_ANDROID_VLM_BASE_URL` / `AGENT_ANDROID_VLM_MODEL` must be configured).
-    /// Fails closed with `VLM_NOT_CONFIGURED`, `FLAG_SECURE_BLOCKED`, or `BLOCKED_SENSITIVE_APP`.
+    /// Fails closed with `VLM_NOT_CONFIGURED`, `FLAG_SECURE_BLOCKED`, or `PACKAGE_SCOPE_BLOCKED`.
     pub async fn visual_assert(
         &self,
         prompt: &str,
@@ -5058,7 +5058,7 @@ impl AndroidClient {
     }
 
     /// Strictly opt-in, PII-redacted VLM visual query.
-    /// Fails closed with `VLM_NOT_CONFIGURED`, `FLAG_SECURE_BLOCKED`, or `BLOCKED_SENSITIVE_APP`.
+    /// Fails closed with `VLM_NOT_CONFIGURED`, `FLAG_SECURE_BLOCKED`, or `PACKAGE_SCOPE_BLOCKED`.
     pub async fn visual_query(
         &self,
         prompt: &str,
@@ -5391,8 +5391,8 @@ impl AndroidClient {
         if let Some(sens) = fg_pkgs.iter().find(|p| self.policy.is_sensitive_package(p)) {
             self.policy.record_policy_refusal();
             return Err(CoreError::policy_with_details(
-                "BLOCKED_SENSITIVE_APP",
-                format!("audio_listen refused while sensitive package '{sens}' is visible."),
+                "PACKAGE_SCOPE_BLOCKED",
+                format!("audio_listen refused while user-blocked package '{sens}' is visible."),
                 json!({ "package": sens }),
             ));
         }

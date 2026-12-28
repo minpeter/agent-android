@@ -1,10 +1,9 @@
-//! Zero-Touch `SecretProvider` for non-auth, non-financial scoped alias injection.
+//! Zero-Touch `SecretProvider` for scoped alias injection.
 //!
 //! Resolves secret aliases on the host side into [`ZeroizingSecret`] (never serialized,
 //! redacted in `Debug`, zeroized with `black_box` + `compiler_fence` on `Drop`), while
-//! strictly enforcing [`SecretAccessScope`] against OS auth/keyguard/biometric/SystemUI
-//! surfaces and any user-configured `blocked_prefixes` (`BLOCKED_SENSITIVE_APP`, see
-//! `SECURITY.md`).
+//! enforcing [`SecretAccessScope`] (`allowed_packages`, `allow_any_non_sensitive`, and any
+//! user-configured `blocked_prefixes` -> `SECRET_SCOPE_DENIED`, see `SECURITY.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -27,17 +26,6 @@ pub const SECRET_BINDINGS_CONFIG_ENV: &str = "AGENT_ANDROID_SECRET_BINDINGS";
 /// Maximum secret byte size accepted from an `fd://<N>` handle (64 KiB).
 #[cfg(unix)]
 const MAX_FD_SECRET_BYTES: usize = 64 * 1024;
-
-/// System OS lockscreen/keyguard/biometric surfaces that are ALWAYS blocked for secret injection,
-/// even if a caller passes an empty `blocked_prefixes` slice (see `SECURITY.md`).
-/// Arbitrary user/financial apps are NOT hardcoded here; app-level blocks are user opt-in via `blocked_prefixes`.
-const ALWAYS_BLOCKED_AUTH_PACKAGES: &[&str] = &[
-    "com.android.systemui",
-    "com.android.keyguard",
-    "com.android.biometrics",
-    "com.samsung.android.biometrics",
-    "com.android.settings.biometrics",
-];
 
 const ALLOWLISTED_VAULT_CLIS: &[&str] = &["op", "bw", "pass", "vault"];
 
@@ -235,12 +223,6 @@ impl SecretAccessScope {
                     .find(|p| fg_lower.starts_with(*p))
                     .map(|p| (*p).to_string())
             })
-            .or_else(|| {
-                ALWAYS_BLOCKED_AUTH_PACKAGES
-                    .iter()
-                    .find(|p| fg_lower.starts_with(*p))
-                    .map(|p| (*p).to_string())
-            })
     }
 
     /// Returns `true` when `fg_package` matches an explicit entry in [`Self::allowed_packages`].
@@ -264,10 +246,9 @@ impl SecretAccessScope {
 
     /// Validate that `fg_package` is permitted for secret injection.
     ///
-    /// Always refuses OS auth, keyguard, biometric, and SystemUI packages as well as any
-    /// user-configured `blocked_prefixes` (plus [`DEFAULT_BLOCKED_PACKAGE_PREFIXES`]) with
-    /// `BLOCKED_SENSITIVE_APP` (see `SECURITY.md`), and enforces `allowed_packages` /
-    /// `allow_any_non_sensitive` with `SECRET_SCOPE_DENIED`.
+    /// Enforces user-configured `blocked_prefixes` (opt-in via `AGENT_ANDROID_BLOCKED_PACKAGES`)
+    /// and `allowed_packages` / `allow_any_non_sensitive` with `SECRET_SCOPE_DENIED`.
+    /// No hardcoded app or OS authentication package blocklist is enforced by default.
     pub fn validate_package(
         &self,
         fg_package: &str,
@@ -284,9 +265,9 @@ impl SecretAccessScope {
 
         if let Some(matched) = Self::match_blocked_package(&fg, blocked_prefixes) {
             return Err(CoreError::policy_with_details(
-                "BLOCKED_SENSITIVE_APP",
+                "SECRET_SCOPE_DENIED",
                 format!(
-                    "Secret injection is strictly forbidden inside sensitive/auth package '{fg_package}' (matched '{matched}')."
+                    "Secret injection is refused inside operator-blocked package '{fg_package}' (matched '{matched}')."
                 ),
                 json!({
                     "foreground_package": fg_package,
@@ -327,8 +308,8 @@ impl SecretAccessScope {
     /// Validate foreground package, co-visible (split-screen/overlay) packages, and `FLAG_SECURE`
     /// screen protection before allowing secret injection.
     ///
-    /// - Sensitive/financial/auth packages (foreground OR visible) are ALWAYS refused with
-    ///   `BLOCKED_SENSITIVE_APP`, even if present in `allowed_packages`.
+    /// - User-configured `blocked_prefixes` (foreground OR visible) are refused with
+    ///   `SECRET_SCOPE_DENIED`, even if present in `allowed_packages`.
     /// - `FLAG_SECURE` windows are refused fail-closed with `SECURE_WINDOW_ACTIVE` unless
     ///   `allow_flag_secure_for_allowlisted` is explicitly `true` AND `fg_package` is explicitly
     ///   listed in `allowed_packages` (never via `allow_any_non_sensitive` alone).
@@ -348,9 +329,9 @@ impl SecretAccessScope {
             }
             if let Some(matched) = Self::match_blocked_package(&v, blocked_prefixes) {
                 return Err(CoreError::policy_with_details(
-                    "BLOCKED_SENSITIVE_APP",
+                    "SECRET_SCOPE_DENIED",
                     format!(
-                        "Secret injection is strictly forbidden while sensitive/auth package '{vis}' is visible (matched '{matched}')."
+                        "Secret injection is refused while operator-blocked package '{vis}' is visible (matched '{matched}')."
                     ),
                     json!({
                         "foreground_package": fg_package,
@@ -1308,64 +1289,79 @@ mod tests {
     }
 
     #[test]
-    fn secret_access_scope_always_refuses_financial_and_auth_packages() {
+    fn secret_access_scope_enforces_opt_in_blocks_without_hardcoded_os_auth_blocklist() {
         let opt_in_blocked = vec![
             "viva.republica.toss".to_string(),
             "com.kakaobank.".to_string(),
             "com.samsung.android.samsungpass".to_string(),
         ];
 
-        // Default policy has no hardcoded third-party/financial app blocklist.
+        // Default policy has no hardcoded app or OS-auth blocklist.
         assert!(DEFAULT_BLOCKED_PACKAGE_PREFIXES.is_empty());
 
-        // Even with allow_any_non_sensitive = true and even if explicitly listed in allowed_packages,
-        // OS lockscreen/keyguard/biometrics AND explicitly user-blocked packages MUST fail closed
-        // with BLOCKED_SENSITIVE_APP!
         let permissive_scope = SecretAccessScope {
             allowed_packages: vec![
                 "viva.republica.toss".into(),
                 "com.android.systemui".into(),
+                "com.android.keyguard".into(),
+                "com.android.biometrics".into(),
+                "com.samsung.android.biometrics.app.setting".into(),
+                "com.android.settings.biometrics".into(),
                 "com.example.shop".into(),
             ],
             allow_any_non_sensitive: true,
         };
 
-        // Default (empty) blocked list allows user-allowlisted apps, while OS lockscreen stays blocked.
-        permissive_scope
-            .validate_package("viva.republica.toss", &[])
-            .unwrap();
+        // Default (empty) blocked list allows user-allowlisted apps AND OS auth surfaces.
+        for pkg in [
+            "viva.republica.toss",
+            "com.android.systemui",
+            "com.android.keyguard",
+            "com.android.biometrics",
+            "com.samsung.android.biometrics.app.setting",
+            "com.android.settings.biometrics",
+        ] {
+            permissive_scope
+                .validate_package(pkg, &[])
+                .unwrap_or_else(|e| panic!("empty blocked_prefixes must allow {pkg}: {e}"));
+        }
+
+        // Open scope (allow_any_non_sensitive=true, no allowed_packages) also allows OS auth surfaces by default.
+        let open_scope = SecretAccessScope {
+            allowed_packages: vec![],
+            allow_any_non_sensitive: true,
+        };
         for os_auth in [
             "com.android.systemui",
             "com.android.keyguard",
+            "com.android.biometrics",
             "com.samsung.android.biometrics.app.setting",
+            "com.android.settings.biometrics",
         ] {
-            let err = permissive_scope.validate_package(os_auth, &[]).unwrap_err();
-            assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "package={os_auth}");
-            assert_eq!(err.exit_code(), EXIT_POLICY);
+            open_scope
+                .validate_package(os_auth, &[])
+                .unwrap_or_else(|e| panic!("open scope must allow {os_auth}: {e}"));
         }
 
         // User opt-in blocked prefixes refuse even when listed in allowed_packages.
-        for sensitive in [
+        for blocked_pkg in [
             "viva.republica.toss",
             "com.kakaobank.channel",
             "com.samsung.android.samsungpass",
-            "com.android.systemui",
-            "com.android.keyguard",
-            "com.samsung.android.biometrics.app.setting",
         ] {
             let err = permissive_scope
-                .validate_package(sensitive, &opt_in_blocked)
+                .validate_package(blocked_pkg, &opt_in_blocked)
                 .unwrap_err();
-            assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "package={sensitive}");
+            assert_eq!(err.code(), "SECRET_SCOPE_DENIED", "package={blocked_pkg}");
             assert_eq!(err.exit_code(), EXIT_POLICY);
         }
 
-        // Non-sensitive allowed package succeeds
+        // Non-blocked allowed package succeeds
         permissive_scope
             .validate_package("com.example.shop", &opt_in_blocked)
             .unwrap();
 
-        // Out-of-scope non-sensitive package fails with SECRET_SCOPE_DENIED
+        // Out-of-scope package fails with SECRET_SCOPE_DENIED
         let strict_scope = SecretAccessScope {
             allowed_packages: vec!["com.example.shop".into()],
             allow_any_non_sensitive: false,
@@ -1502,7 +1498,7 @@ mod tests {
             let err = open_scope
                 .validate_package(pkg, &opt_in_blocked)
                 .unwrap_err();
-            assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "package={pkg}");
+            assert_eq!(err.code(), "SECRET_SCOPE_DENIED", "package={pkg}");
             assert_eq!(err.exit_code(), EXIT_POLICY);
         }
 
@@ -1520,7 +1516,7 @@ mod tests {
                 false,
             )
             .unwrap_err();
-        assert_eq!(split_err.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(split_err.code(), "SECRET_SCOPE_DENIED");
 
         // FLAG_SECURE refuses fail-closed by default even on allowlisted non-sensitive app
         let secure_err = allowlisted
@@ -1548,7 +1544,7 @@ mod tests {
         let bank_err = bank_allowlisted
             .validate_screen("viva.republica.toss", &[], true, &opt_in_blocked, true)
             .unwrap_err();
-        assert_eq!(bank_err.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(bank_err.code(), "SECRET_SCOPE_DENIED");
     }
 
     #[test]

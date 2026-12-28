@@ -859,7 +859,7 @@ pub struct FillSecretParams {
     pub provider: Option<String>,
     /// Foreground package allowlist (exact name, or prefix when ending with `.`).
     pub allowed_packages: Option<Vec<String>>,
-    /// Permit any foreground package that is not auth / keyguard / SystemUI or user-configured via `AGENT_ANDROID_BLOCKED_PACKAGES`.
+    /// Permit any foreground package not restricted by user-configured `AGENT_ANDROID_BLOCKED_PACKAGES`.
     pub allow_any_non_sensitive: Option<bool>,
     /// Target element ref (e.g. `@e3`) from the latest observation.
     #[serde(rename = "ref")]

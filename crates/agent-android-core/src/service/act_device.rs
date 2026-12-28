@@ -912,9 +912,9 @@ impl AndroidClient {
                     {
                         self.policy.record_policy_refusal();
                         return Err(CoreError::policy_with_details(
-                            "BLOCKED_SENSITIVE_APP",
+                            "PACKAGE_SCOPE_BLOCKED",
                             format!(
-                                "vdisplay capture refused while sensitive package '{sens}' is visible."
+                                "vdisplay capture refused while user-blocked package '{sens}' is visible."
                             ),
                             json!({ "package": sens }),
                         ));
@@ -1193,9 +1193,9 @@ impl AndroidClient {
                     {
                         self.policy.record_policy_refusal();
                         let err = CoreError::policy_with_details(
-                            "BLOCKED_SENSITIVE_APP",
+                            "PACKAGE_SCOPE_BLOCKED",
                             format!(
-                                "Screen recording refused while sensitive package '{sens}' is visible."
+                                "Screen recording refused while user-blocked package '{sens}' is visible."
                             ),
                             json!({ "package": sens }),
                         );

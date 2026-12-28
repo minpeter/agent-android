@@ -354,7 +354,7 @@ impl AndroidClient {
         let effective_confirm = req.confirm_risky || req.approval_receipt.is_some();
 
         // For `press_button`, NEVER allow caller-supplied `req.label` to spoof an escape button
-        // (`home`/`sleep`/`recents`) to bypass `strict_block` / `BLOCKED_SENSITIVE_APP`.
+        // (`home`/`sleep`/`recents`) to bypass `strict_block` / `PACKAGE_SCOPE_BLOCKED`.
         let initial_label: Option<String> = if act_name == "press_button" {
             req.button.clone()
         } else {
@@ -2671,7 +2671,7 @@ impl AndroidClient {
     /// error strings.
     ///
     /// Fails closed with `CONTROL_DISABLED`, `PAUSED_BY_HUMAN`, `SESSION_TAINTED`,
-    /// `CONTROL_LOCK_NOT_HELD` / `CONTROL_LOCKED`, `EPOCH_MISMATCH`, `BLOCKED_SENSITIVE_APP`
+    /// `CONTROL_LOCK_NOT_HELD` / `CONTROL_LOCKED`, `EPOCH_MISMATCH`, `PACKAGE_SCOPE_BLOCKED`
     /// (banking / payment / wallet / auth / keyguard / SystemUI — never bypassable),
     /// `SECRET_SCOPE_DENIED`, `OBSERVATION_REQUIRED` or `STALE_OBSERVATION`.
     pub async fn fill_secret(&self, req: FillSecretRequest) -> CoreResult<Value> {
@@ -3686,7 +3686,7 @@ mod security_tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(spoof_err.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(spoof_err.code(), "PACKAGE_SCOPE_BLOCKED");
         assert_eq!(spoof_err.exit_code(), EXIT_POLICY);
 
         // Actual `button: "home"` escape still works.

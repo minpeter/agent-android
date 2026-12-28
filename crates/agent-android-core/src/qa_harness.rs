@@ -430,7 +430,7 @@ pub async fn run_qa_read_only(client: &AndroidClient, serial: Option<&str>) -> C
         let resume_err = client.dispatch("resume", json!({})).await.err();
         let ok = ro_err.as_ref().map(CoreError::code) == Some("CONTROL_DISABLED")
             && default_autonomy_ok
-            && opt_in_err.as_ref().map(CoreError::code) == Some("BLOCKED_SENSITIVE_APP")
+            && opt_in_err.as_ref().map(CoreError::code) == Some("PACKAGE_SCOPE_BLOCKED")
             && resume_err.as_ref().map(CoreError::code) == Some("OPERATOR_ONLY");
         checks.push(QaCheckResult {
             name: "fail_closed_policy_checks".into(),

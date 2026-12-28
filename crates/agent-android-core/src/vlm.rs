@@ -7,7 +7,7 @@
 //!   accepted via CLI flags or printed in `Debug`/logs.
 //! - Refuses plain `http://` for non-loopback hosts (`VLM_TLS_REQUIRED`).
 //! - Refuses `flag_secure == true` (`FLAG_SECURE_BLOCKED`) and sensitive/financial/auth packages
-//!   (`BLOCKED_SENSITIVE_APP`).
+//!   (`PACKAGE_SCOPE_BLOCKED`).
 //! - Coordinates PII masking (`mask_png_regions`) on the screenshot BEFORE JPEG encoding and tags
 //!   all VLM outputs as `untrusted: true` to defend against on-screen prompt injection.
 
@@ -480,7 +480,7 @@ pub fn validate_vlm_ready(
             .find(|p| !p.is_empty() && (lower == *p || lower.starts_with(p.as_str())));
         if let Some(prefix) = matched {
             return Err(CoreError::policy_with_details(
-                "BLOCKED_SENSITIVE_APP",
+                "PACKAGE_SCOPE_BLOCKED",
                 format!(
                     "VLM visual inspection is blocked inside user-blocked package '{pkg}' (matched '{prefix}')."
                 ),
@@ -2137,7 +2137,7 @@ mod tests {
         let bank_err =
             validate_vlm_ready(&local_http, false, Some("viva.republica.toss"), &blocked)
                 .unwrap_err();
-        assert_eq!(bank_err.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(bank_err.code(), "PACKAGE_SCOPE_BLOCKED");
         assert_eq!(bank_err.exit_code(), EXIT_POLICY);
     }
 
@@ -3202,7 +3202,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(e.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(e.code(), "PACKAGE_SCOPE_BLOCKED");
         // Without user-configured blocked_prefixes, validate_vlm_ready does NOT block arbitrary apps.
         validate_vlm_ready(&cfg, false, Some("viva.republica.toss"), &[]).unwrap();
         validate_vlm_ready(&cfg, false, Some("com.android.systemui"), &[]).unwrap();

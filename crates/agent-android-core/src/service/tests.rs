@@ -921,7 +921,7 @@ async fn wave2_safety_gates_record_ipc_resume_dangerous_keys_messenger_and_samsu
     rw_client.resume_local().unwrap();
     assert!(!rw_client.policy().is_paused());
 
-    // Sensitive foreground package blocks record("start")
+    // User-blocked foreground package blocks record("start")
     mock.state.lock().unwrap().foreground_package = "viva.republica.toss".into();
     assert_eq!(
         rw_client
@@ -929,7 +929,7 @@ async fn wave2_safety_gates_record_ipc_resume_dangerous_keys_messenger_and_samsu
             .await
             .unwrap_err()
             .code(),
-        "BLOCKED_SENSITIVE_APP"
+        "PACKAGE_SCOPE_BLOCKED"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
 
@@ -1013,7 +1013,7 @@ async fn wave2_safety_gates_record_ipc_resume_dangerous_keys_messenger_and_samsu
         })
         .await
         .unwrap_err();
-    assert_eq!(spay_err.code(), "BLOCKED_SENSITIVE_APP");
+    assert_eq!(spay_err.code(), "PACKAGE_SCOPE_BLOCKED");
 
     // 5. P1-CO-07: Default call_guard=true aborts mutating action when in_call=true
     mock.state.lock().unwrap().custom_ax_xml = None;
@@ -2010,25 +2010,42 @@ async fn fill_secret_refuses_financial_auth_secure_paused_and_read_only() {
         ..Default::default()
     };
 
-    // Banking / wallet / auth / SystemUI / keyguard are ALWAYS refused (no PIN bypass).
+    // User-configured blocked_prefixes are refused with SECRET_SCOPE_DENIED.
     for pkg in [
         "viva.republica.toss",
         "com.kakaobank.channel",
         "com.samsung.android.spay",
         "com.google.android.apps.walletnfcrel",
-        "com.android.systemui",
-        "com.android.keyguard",
         "com.onepassword.android",
     ] {
         mock.state.lock().unwrap().foreground_package = pkg.into();
         let mut r = req.clone();
         r.allowed_packages = vec![pkg.into()];
         let err = client.fill_secret(r).await.unwrap_err();
-        assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "{pkg}");
+        assert_eq!(err.code(), "SECRET_SCOPE_DENIED", "{pkg}");
         assert_eq!(err.exit_code(), EXIT_POLICY);
         assert!(!err.to_string().contains(TEST_FIXTURE_INPUT));
     }
     assert!(mock.state.lock().unwrap().typed_text.is_empty());
+
+    // OS surfaces (systemui/keyguard/biometrics) are NOT hardcoded-blocked when not in opt-in blocked_prefixes.
+    for os_pkg in [
+        "com.android.systemui",
+        "com.android.keyguard",
+        "com.android.biometrics",
+    ] {
+        mock.state.lock().unwrap().foreground_package = os_pkg.into();
+        mock.state.lock().unwrap().typed_text.clear();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut r = req.clone();
+        r.allowed_packages = vec![os_pkg.into()];
+        let ok = client.fill_secret(r).await.unwrap();
+        assert_eq!(ok["ok"], true, "{os_pkg}");
+        assert_eq!(ok["redacted"], true, "{os_pkg}");
+        assert!(!ok.to_string().contains(TEST_FIXTURE_INPUT));
+    }
+    mock.state.lock().unwrap().typed_text.clear();
+    tokio::time::sleep(Duration::from_millis(60)).await;
 
     // FLAG_SECURE windows are handed to the human.
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
@@ -2745,7 +2762,7 @@ async fn wave2_vlm_audio_flow_bench_and_diagnose_timeline_otel() {
         "VLM_NOT_CONFIGURED"
     );
 
-    // Loopback VLM server test + FLAG_SECURE / BLOCKED_SENSITIVE_APP fail-closed checks
+    // Loopback VLM server test + FLAG_SECURE / PACKAGE_SCOPE_BLOCKED fail-closed checks
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -2813,7 +2830,7 @@ async fn wave2_vlm_audio_flow_bench_and_diagnose_timeline_otel() {
             .await
             .unwrap_err()
             .code(),
-        "BLOCKED_SENSITIVE_APP"
+        "PACKAGE_SCOPE_BLOCKED"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
 
@@ -2969,7 +2986,7 @@ async fn banner_guard_and_ime_refuse_before_backend_mutations() {
     .with_blocked_prefixes(vec!["viva.republica.toss".into()]);
     mock.state.lock().unwrap().foreground_package = "viva.republica.toss".into();
     let err = rw_client.act(&make_action()).await.unwrap_err();
-    assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP");
+    assert_eq!(err.code(), "PACKAGE_SCOPE_BLOCKED");
     assert!(
         mock.state.lock().unwrap().action_log.is_empty(),
         "sensitive-app refusal must happen before banner_guard/IME backend calls"
@@ -3404,7 +3421,7 @@ async fn medium_security_gates_multitouch_uhid_slider_dnd_vdisplay_audio_connect
         })
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "got {err:?}");
+    assert_eq!(err.code(), "PACKAGE_SCOPE_BLOCKED", "got {err:?}");
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
 
     // 2) dnd_with_epoch must NOT persist prior_zen/settings_journal when read-only or paused!
@@ -3429,12 +3446,12 @@ async fn medium_security_gates_multitouch_uhid_slider_dnd_vdisplay_audio_connect
         .vdisplay_with_options("capture", None, 720, 1280, 320, None, None, None)
         .await
         .unwrap_err();
-    assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP");
+    assert_eq!(err.code(), "PACKAGE_SCOPE_BLOCKED");
 
-    // 4) audio_listen enforces !paused, !in_call, !flag_secure, !sensitive.
+    // 4) audio_listen enforces !paused, !in_call, !flag_secure, !user-blocked.
     mock.state.lock().unwrap().foreground_package = "viva.republica.toss".into();
     let err = rw.audio_listen(200, false, None, None).await.unwrap_err();
-    assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP");
+    assert_eq!(err.code(), "PACKAGE_SCOPE_BLOCKED");
 
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
     mock.state.lock().unwrap().flag_secure = true;
@@ -3535,7 +3552,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
             .await
             .unwrap_err()
             .code(),
-        "BLOCKED_SENSITIVE_APP"
+        "PACKAGE_SCOPE_BLOCKED"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
     let fast_res = rw.send_input_fast(&events, None, None, None).await.unwrap();
@@ -3567,7 +3584,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
             .await
             .unwrap_err()
             .code(),
-        "BLOCKED_SENSITIVE_APP"
+        "PACKAGE_SCOPE_BLOCKED"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
 
@@ -3603,7 +3620,7 @@ async fn wired_v51_channel_b_input_fast_otg_vision_dag_batch_feature_https_wiref
             .await
             .unwrap_err()
             .code(),
-        "BLOCKED_SENSITIVE_APP"
+        "PACKAGE_SCOPE_BLOCKED"
     );
     mock.state.lock().unwrap().foreground_package = "com.android.settings".into();
     let dag_res = ro
@@ -5421,7 +5438,7 @@ async fn v082_regression_vlm_no_stale_pii_dag_policy_codes_aoa_pool_reuse_act_th
         .run_vision_dag_with_options(&dag_json, Some("entry"), 4, true, None, None)
         .await
         .unwrap_err();
-    assert_eq!(dag_err.code(), "BLOCKED_SENSITIVE_APP");
+    assert_eq!(dag_err.code(), "PACKAGE_SCOPE_BLOCKED");
     assert_eq!(dag_err.exit_code(), crate::error::EXIT_POLICY);
     mock.state.lock().unwrap().foreground_package = "com.example.app".to_string();
 

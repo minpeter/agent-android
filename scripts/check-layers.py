@@ -58,6 +58,10 @@ DEFAULT_BANNED_CRATES: set[str] = {
 
 FORBIDDEN_COPYLEFT_SUBSTRINGS = ("GPL", "LGPL", "AGPL", "SSPL", "BSL")
 
+FORBIDDEN_BLOCKLIST_RE = re.compile(
+    r"\bALWAYS_BLOCKED_" + r"AUTH_PACKAGES\b|\"BLOCKED_" + r"SENSITIVE_APP\""
+)
+
 
 @dataclass(frozen=True)
 class ActivePackage:
@@ -245,8 +249,13 @@ def check_source_layers(crate_dirs: dict[str, pathlib.Path]) -> list[str]:
                 )
 
         for rs_file in sorted(src_dir.rglob("*.rs")):
-            cleaned = strip_rust_comments(rs_file.read_text(encoding="utf-8"))
+            raw_source = rs_file.read_text(encoding="utf-8")
+            cleaned = strip_rust_comments(raw_source)
             for lineno, line in enumerate(cleaned.splitlines(), start=1):
+                if FORBIDDEN_BLOCKLIST_RE.search(line):
+                    violations.append(
+                        f"{rs_file.relative_to(ROOT)}:{lineno}: forbidden hardcoded sensitive-app/OS-auth blocklist symbol"
+                    )
                 for match in import_re.finditer(line):
                     ident = match.group(1) or match.group(2)
                     target_pkg = all_ws_ident_to_pkg.get(ident)

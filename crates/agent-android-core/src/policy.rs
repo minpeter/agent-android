@@ -1,7 +1,7 @@
 //! Fail-closed real-device safety policy:
 //! - Read-only by default (`CONTROL_DISABLED`, exit 3)
 //! - Human takeover `pause` / terminal-only `resume` (`OPERATOR_ONLY` over MCP)
-//! - User opt-in package blocklist via `AGENT_ANDROID_BLOCKED_PACKAGES` (`BLOCKED_SENSITIVE_APP`; empty by default to preserve agent autonomy)
+//! - User opt-in package blocklist via `AGENT_ANDROID_BLOCKED_PACKAGES` (`PACKAGE_SCOPE_BLOCKED`; empty by default to preserve agent autonomy)
 //! - Optional `--lock-package <pkg>` fail-closed scope (`OUT_OF_SCOPE_APP`)
 //! - URI / deep-link scheme gate (`BLOCKED_URI_SCHEME`)
 //! - Risky UI label confirmation (`APPROVAL_REQUIRED`)
@@ -1659,16 +1659,16 @@ impl ControlPolicy {
                 if risk.level >= RiskLevel::Block {
                     let msg = if self.strict_block {
                         format!(
-                            "Package '{pkg}' is blocked by the financial/auth safety policy (strict_block=true)."
+                            "Package '{pkg}' is blocked by user-configured AGENT_ANDROID_BLOCKED_PACKAGES (strict_block=true)."
                         )
                     } else {
                         format!(
-                            "Financial action ({target_label:?}, matched {:?}) inside sensitive package '{pkg}' escalated to non-bypassable Block.",
+                            "Financial action ({target_label:?}, matched {:?}) inside user-blocked package '{pkg}' escalated to non-bypassable Block.",
                             risk.matched.as_deref().unwrap_or("")
                         )
                     };
                     return Err(CoreError::policy_with_details(
-                        "BLOCKED_SENSITIVE_APP",
+                        "PACKAGE_SCOPE_BLOCKED",
                         msg,
                         json!({
                             "package": pkg,
@@ -1681,9 +1681,9 @@ impl ControlPolicy {
                 }
                 if risk.level >= RiskLevel::Confirm && !confirm_risky {
                     return Err(CoreError::policy_with_details(
-                        "BLOCKED_SENSITIVE_APP",
+                        "PACKAGE_SCOPE_BLOCKED",
                         format!(
-                            "Package '{pkg}' is protected by the financial/auth safety policy; pass --confirm-risky for non-transactional navigation or pause for human takeover."
+                            "Package '{pkg}' is restricted by user-configured AGENT_ANDROID_BLOCKED_PACKAGES; pass --confirm-risky for non-transactional navigation or pause for human takeover."
                         ),
                         json!({
                             "package": pkg,
@@ -2282,7 +2282,7 @@ mod tests {
         );
 
         // Default policy has no hardcoded app blocklist (autonomy by default);
-        // user opt-in blocked_prefixes still enforces BLOCKED_SENSITIVE_APP.
+        // user opt-in blocked_prefixes still enforces PACKAGE_SCOPE_BLOCKED.
         let rw_default = ControlPolicy::from_flags(true, false, false, None, Some(tmp.path()));
         assert!(
             rw_default
@@ -2316,7 +2316,7 @@ mod tests {
             )
             .unwrap_err()
             .code(),
-            "BLOCKED_SENSITIVE_APP"
+            "PACKAGE_SCOPE_BLOCKED"
         );
         assert_eq!(
             rw.check_action(
@@ -2613,8 +2613,8 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 err.code(),
-                "BLOCKED_SENSITIVE_APP",
-                "Expected non-bypassable BLOCKED_SENSITIVE_APP for opt-in blocked+{label:?}"
+                "PACKAGE_SCOPE_BLOCKED",
+                "Expected non-bypassable PACKAGE_SCOPE_BLOCKED for opt-in blocked+{label:?}"
             );
         }
 
@@ -2630,7 +2630,7 @@ mod tests {
                 false,
             )
             .unwrap_err();
-        assert_eq!(nav_err.code(), "BLOCKED_SENSITIVE_APP");
+        assert_eq!(nav_err.code(), "PACKAGE_SCOPE_BLOCKED");
         assert!(
             p_opt_in
                 .check_action(

@@ -2723,7 +2723,7 @@ fn is_optional_swallowable_error(e: &CoreError) -> bool {
             | "INPUT_QUARANTINED"
             | "SESSION_TAINTED"
             | "CONTROL_DISABLED"
-            | "BLOCKED_SENSITIVE_APP"
+            | "SECRET_SCOPE_DENIED"
             | "IRREVERSIBLE_ACTION_BLOCKED"
             | "EPOCH_MISMATCH"
             | "APPROVAL_REQUIRED"
@@ -2845,7 +2845,7 @@ fn is_retryable_error(e: &CoreError) -> bool {
             | "INPUT_QUARANTINED"
             | "SESSION_TAINTED"
             | "CONTROL_DISABLED"
-            | "BLOCKED_SENSITIVE_APP"
+            | "SECRET_SCOPE_DENIED"
             | "IRREVERSIBLE_ACTION_BLOCKED"
             | "EPOCH_MISMATCH"
             | "APPROVAL_REQUIRED"
@@ -6465,7 +6465,7 @@ name: Optional Safety
             "INPUT_QUARANTINED",
             "SESSION_TAINTED",
             "CONTROL_DISABLED",
-            "BLOCKED_SENSITIVE_APP",
+            "SECRET_SCOPE_DENIED",
             "IRREVERSIBLE_ACTION_BLOCKED",
             "EPOCH_MISMATCH",
             "APPROVAL_REQUIRED",

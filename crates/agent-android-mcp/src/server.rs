@@ -7848,7 +7848,7 @@ mod tests {
         );
         let (target_ref, obs_id) = first_search_ref(&observe);
 
-        // Banking foreground is always refused, even with allow_any_non_sensitive / allowlist.
+        // User-blocked foreground is refused even with allow_any_non_sensitive / allowlist.
         for pkg in ["viva.republica.toss", "com.kakaobank.channel"] {
             mock.state.lock().unwrap().foreground_package = pkg.into();
             let res = srv
@@ -7864,7 +7864,7 @@ mod tests {
                 .await;
             assert_eq!(res["isError"], true, "{pkg}");
             let text = res["content"][0]["text"].as_str().unwrap();
-            assert!(text.contains("BLOCKED_SENSITIVE_APP"), "{pkg}: {text}");
+            assert!(text.contains("SECRET_SCOPE_DENIED"), "{pkg}: {text}");
             assert!(!text.contains(MCP_TEST_FIXTURE_INPUT));
         }
         assert!(mock.state.lock().unwrap().typed_text.is_empty());
@@ -10768,12 +10768,12 @@ mod tests {
         let mut batch = json!({
             "ok": false,
             "error": "CONTROL_DISABLED",
-            "steps": [{ "action": "tap", "error": "BLOCKED_SENSITIVE_APP" }],
+            "steps": [{ "action": "tap", "error": "PACKAGE_SCOPE_BLOCKED" }],
             "nodes": [{ "text": "hi", "error": "ax_node_err" }]
         });
         fence_untrusted_payload("batch", &mut batch);
         assert_eq!(batch["error"], "CONTROL_DISABLED");
-        assert_eq!(batch["steps"][0]["error"], "BLOCKED_SENSITIVE_APP");
+        assert_eq!(batch["steps"][0]["error"], "PACKAGE_SCOPE_BLOCKED");
         assert_eq!(
             batch["nodes"][0]["error"],
             "<untrusted>ax_node_err</untrusted>"

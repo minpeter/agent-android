@@ -329,9 +329,9 @@ impl WebViewCdpPolicy {
         }
         if self.is_blocked_package(&ctx.package) {
             return Err(CoreError::policy(
-                "BLOCKED_SENSITIVE_APP",
+                "PACKAGE_SCOPE_BLOCKED",
                 format!(
-                    "Refusing WebView CDP inspection inside blocked sensitive package '{}'.",
+                    "Refusing WebView CDP inspection inside user-blocked package '{}'.",
                     ctx.package
                 ),
             ));
@@ -879,7 +879,7 @@ Num       RefCount Protocol Flags    Type St Inode Path
             })
             .unwrap();
 
-        // Explicit user opt-in blocked_package_prefixes still fails closed with BLOCKED_SENSITIVE_APP.
+        // Explicit user opt-in blocked_package_prefixes still fails closed with PACKAGE_SCOPE_BLOCKED.
         let opt_in_policy = WebViewCdpPolicy {
             blocked_package_prefixes: vec![
                 "viva.republica.toss".into(),
@@ -903,7 +903,7 @@ Num       RefCount Protocol Flags    Type St Inode Path
                     viewport_offset: (0, 0),
                 })
                 .unwrap_err();
-            assert_eq!(err.code(), "BLOCKED_SENSITIVE_APP", "pkg={pkg}");
+            assert_eq!(err.code(), "PACKAGE_SCOPE_BLOCKED", "pkg={pkg}");
         }
 
         // Sensitive origins/paths refused

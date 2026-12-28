@@ -969,7 +969,7 @@ enum Commands {
         /// Foreground package allowlist (exact name, or prefix ending with `.`); repeatable.
         #[arg(long = "allowed-package")]
         allowed_package: Vec<String>,
-        /// Permit any foreground package that is not financial / auth / keyguard / SystemUI.
+        /// Permit any foreground package not restricted by user-configured `AGENT_ANDROID_BLOCKED_PACKAGES`.
         #[arg(long)]
         allow_any_non_sensitive: bool,
         /// Target element ref (e.g. `@e3`).
@@ -5864,7 +5864,7 @@ fn is_policy_error_code(code: &str) -> bool {
             code,
             "CONTROL_DISABLED"
                 | "PAUSED_BY_HUMAN"
-                | "BLOCKED_SENSITIVE_APP"
+                | "PACKAGE_SCOPE_BLOCKED"
                 | "IRREVERSIBLE_ACTION_BLOCKED"
                 | "OUT_OF_SCOPE_APP"
                 | "BLOCKED_URI_SCHEME"
