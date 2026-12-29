@@ -7,7 +7,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1380,6 +1380,7 @@ pub struct ScrcpyStreamClient {
     frame_seq_tx: Arc<watch::Sender<u64>>,
     stats: Arc<RwLock<ScrcpyStreamStats>>,
     control_writer: Option<Arc<Mutex<WriteHalf<BoxedAdbStream>>>>,
+    control_closed: Arc<AtomicBool>,
     last_clipboard: Arc<RwLock<Option<String>>>,
     last_ack_clipboard: Arc<RwLock<Option<u64>>>,
     clipboard_seq: Arc<AtomicU64>,
@@ -2121,6 +2122,7 @@ impl ScrcpyStreamClient {
 
         // Control channel (optional): set up before video_task so both IDR demand requests and
         // HW->SW ffmpeg restarts can trigger `RESET_VIDEO` immediately.
+        let control_closed = Arc::new(AtomicBool::new(control_stream.is_none()));
         let (control_writer, control_reader_task) = match control_stream {
             Some(stream) => {
                 let (control_read, control_write) = tokio::io::split(stream);
@@ -2128,6 +2130,7 @@ impl ScrcpyStreamClient {
                     control_read,
                     Arc::clone(&last_clipboard),
                     Arc::clone(&last_ack_clipboard),
+                    Arc::clone(&control_closed),
                 );
                 (Some(Arc::new(Mutex::new(control_write))), Some(reader_task))
             }
@@ -2565,6 +2568,7 @@ impl ScrcpyStreamClient {
             frame_seq_tx,
             stats,
             control_writer,
+            control_closed,
             last_clipboard,
             last_ack_clipboard,
             clipboard_seq,
@@ -2583,8 +2587,17 @@ impl ScrcpyStreamClient {
         mut reader: ReadHalf<BoxedAdbStream>,
         last_clipboard: Arc<RwLock<Option<String>>>,
         last_ack_clipboard: Arc<RwLock<Option<u64>>>,
+        control_closed: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
+        struct CloseOnExit(Arc<AtomicBool>);
+        impl Drop for CloseOnExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         tokio::spawn(async move {
+            let _guard = CloseOnExit(control_closed);
             let mut buf = Vec::with_capacity(4096);
             let mut tmp = [0u8; 4096];
             loop {
@@ -2627,9 +2640,19 @@ impl ScrcpyStreamClient {
         &self.meta
     }
 
-    /// Whether a control socket is attached (`false` when started with `control=false`).
+    /// Whether the video stream has ended and closed its MPA channel.
+    pub fn is_video_closed(&self) -> bool {
+        self.mpa_video.is_closed()
+    }
+
+    /// Whether the control socket is absent or its reader task has exited.
+    pub fn is_control_closed(&self) -> bool {
+        self.control_closed.load(Ordering::Acquire)
+    }
+
+    /// Whether a live control socket is attached (`false` when started with `control=false` or closed).
     pub fn control_enabled(&self) -> bool {
-        self.control_writer.is_some()
+        self.control_writer.is_some() && !self.is_control_closed()
     }
 
     /// Bounded (4 KiB) stdout/stderr tails of the owned scrcpy-server and `ffmpeg` children,
@@ -2883,7 +2906,8 @@ impl ScrcpyStreamClient {
     }
 
     /// Write raw encoded control packet bytes to the live scrcpy control socket
-    /// (`SCRCPY_CONTROL_DISABLED` when the stream was opened with `control=false`).
+    /// (`SCRCPY_CONTROL_DISABLED` when the stream was opened with `control=false`,
+    /// `SCRCPY_UNAVAILABLE` once the control channel has closed).
     pub async fn send_control(&self, packet: &[u8]) -> ProtocolResult<()> {
         let Some(control_writer) = self.control_writer.as_ref() else {
             return Err(ProtocolError::coded(
@@ -2891,7 +2915,17 @@ impl ScrcpyStreamClient {
                 "scrcpy stream was opened with control=false; control messages are unavailable.",
             ));
         };
-        write_control_packet_timed(control_writer, packet).await
+        if self.is_control_closed() {
+            return Err(ProtocolError::coded(
+                "SCRCPY_UNAVAILABLE",
+                "scrcpy control channel is closed.",
+            ));
+        }
+        if let Err(err) = write_control_packet_timed(control_writer, packet).await {
+            self.control_closed.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Send a scrcpy `INJECT_TOUCH_EVENT` packet using current stream dimensions.
@@ -2937,7 +2971,17 @@ impl ScrcpyStreamClient {
             let mut batch = [0u8; 64];
             batch[..32].copy_from_slice(&packets[base]);
             batch[32..64].copy_from_slice(&packets[base + 1]);
-            self.send_control(&batch).await?;
+            if let Err(err) = self.send_control(&batch).await {
+                if pair_idx > 0 {
+                    return Err(ProtocolError::coded(
+                        "SCRCPY_CONTROL_MID_FLIGHT",
+                        format!(
+                            "scrcpy pinch aborted after {pair_idx}/{pair_count} waypoint pair(s): {err}"
+                        ),
+                    ));
+                }
+                return Err(err);
+            }
             if !step_delay.is_zero() && pair_idx + 1 < pair_count {
                 tokio::time::sleep(step_delay).await;
             }
@@ -2994,6 +3038,7 @@ impl ScrcpyStreamClient {
 
     /// Shut down background video/control/ffmpeg tasks, kill scrcpy-server if owned, and clean up port forwards.
     pub async fn close(mut self) {
+        self.control_closed.store(true, Ordering::Release);
         self.mpa_hub.close_all();
         self.video_task.abort();
         if let Some(task) = self.idr_task.take() {
@@ -3032,6 +3077,7 @@ impl ScrcpyStreamClient {
 
 impl Drop for ScrcpyStreamClient {
     fn drop(&mut self) {
+        self.control_closed.store(true, Ordering::Release);
         self.mpa_hub.close_all();
         self.video_task.abort();
         if let Some(ref task) = self.idr_task {
@@ -4838,5 +4884,116 @@ mod tests {
 
         client.close().await;
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn tracks_video_and_control_close_independently_and_fails_closed_on_control_eof() {
+        let (video_listener, control_listener, video_addr, control_addr) = loopback_pair().await;
+        let (close_video_tx, close_video_rx) = tokio::sync::oneshot::channel::<()>();
+        let (close_ctrl_tx, close_ctrl_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let video_srv = tokio::spawn(async move {
+            let (mut sock, _) = video_listener.accept().await.unwrap();
+            sock.write_all(&[0u8]).await.unwrap();
+            let body = build_v5_handshake_body("CloseTrack", SCRCPY_CODEC_ID_H264, 0, 64, 64);
+            sock.write_all(&body).await.unwrap();
+            let _ = close_video_rx.await;
+            drop(sock);
+        });
+        let control_srv = tokio::spawn(async move {
+            let (mut sock, _) = control_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1];
+            sock.read_exact(&mut buf).await.unwrap();
+            assert_eq!(buf, [TYPE_RESET_VIDEO]);
+            let _ = close_ctrl_rx.await;
+            drop(sock);
+        });
+
+        let client = ScrcpyStreamClient::connect_sockets_with_ffmpeg(
+            video_addr,
+            control_addr,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        assert!(!client.is_video_closed());
+        assert!(!client.is_control_closed());
+        assert!(client.control_enabled());
+
+        // Dropping the video stream flips `is_video_closed`, while control stays open & usable.
+        let _ = close_video_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_video_closed() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!client.is_control_closed());
+        assert!(client.control_enabled());
+        client.reset_video().await.unwrap();
+
+        // Dropping the control stream flips `is_control_closed`, disables `control_enabled`,
+        // and causes `send_control` to fail fast with `SCRCPY_UNAVAILABLE`.
+        let _ = close_ctrl_tx.send(());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_control_closed() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!client.control_enabled());
+        let err = client.reset_video().await.unwrap_err();
+        assert_eq!(err.code(), "SCRCPY_UNAVAILABLE");
+
+        client.close().await;
+        video_srv.await.unwrap();
+        control_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_pinch_returns_non_fallback_mid_flight_error_if_control_closes_after_first_pair() {
+        let (video_listener, control_listener, video_addr, control_addr) = loopback_pair().await;
+        let (close_video_tx, close_video_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let video_srv = tokio::spawn(async move {
+            let (mut sock, _) = video_listener.accept().await.unwrap();
+            sock.write_all(&[0u8]).await.unwrap();
+            let body = build_v5_handshake_body("PinchMid", SCRCPY_CODEC_ID_H264, 0, 1080, 2400);
+            sock.write_all(&body).await.unwrap();
+            let _ = close_video_rx.await;
+            drop(sock);
+        });
+        let control_srv = tokio::spawn(async move {
+            let (mut sock, _) = control_listener.accept().await.unwrap();
+            // Read the first waypoint pair (2 * 32 = 64 bytes), then immediately close control.
+            let mut buf = [0u8; 64];
+            sock.read_exact(&mut buf).await.unwrap();
+            drop(sock);
+        });
+
+        let client = ScrcpyStreamClient::connect_sockets_with_ffmpeg(
+            video_addr,
+            control_addr,
+            None,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        let waypoints = [
+            (400, 1000, 680, 1000, 1.0),
+            (300, 1000, 780, 1000, 1.0),
+            (200, 1000, 880, 1000, 1.0),
+        ];
+        // Give the server's close a brief moment between waypoint pairs so `pair_idx > 0` observes closure.
+        let err = client
+            .send_pinch(&waypoints, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "SCRCPY_CONTROL_MID_FLIGHT");
+
+        let _ = close_video_tx.send(());
+        client.close().await;
+        video_srv.await.unwrap();
+        control_srv.await.unwrap();
     }
 }

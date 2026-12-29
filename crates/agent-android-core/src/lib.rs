@@ -90,7 +90,7 @@ pub use ax_dsl::{
 };
 pub use backend::{
     AdbBackend, AndroidBackend, AxSemanticElement, HelperCircuitBreaker, MOCK_DEVICE_SERIAL,
-    MockAndroidBackend, build_ax_semantic_elements, classify_transport_error,
+    MockAndroidBackend, TypeTextOptions, build_ax_semantic_elements, classify_transport_error,
     detect_am_start_error, is_helper_trippable_error, is_valid_android_component,
     is_watchdog_exit_error, normalize_readback_text, normalize_uri_scheme,
     parse_webview_cdp_targets_json, readback_matches_expected, readback_matches_masked_password,

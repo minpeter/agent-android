@@ -103,7 +103,7 @@ struct Cli {
     #[arg(long, global = true, env = "AGENT_ANDROID_RUNTIME_DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// Unheld control-lock admission policy: `auto` (default sliding lease), `strict` (require explicit lock), or `advisory`.
+    /// Unheld control-lock admission policy: `strict` (default; require explicit lock), `auto` (sliding lease), or `advisory`.
     #[arg(long, global = true, env = agent_android_core::LOCK_POLICY_ENV)]
     lock_policy: Option<String>,
 

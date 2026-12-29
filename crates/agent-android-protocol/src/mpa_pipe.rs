@@ -483,6 +483,11 @@ impl MpaChannel {
         self.subscriber_count() > 0 && !self.closed.load(Ordering::Acquire)
     }
 
+    /// `true` once [`Self::close`] has been called on this channel (lock-free).
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     /// Whether the encoder should produce an IDR / key frame as soon as possible.
     pub fn needs_idr(&self) -> bool {
         self.needs_idr.load(Ordering::Acquire)

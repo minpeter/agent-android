@@ -110,6 +110,21 @@ fn mutating_error_allows_fallback(err: &ProtocolError) -> bool {
     )
 }
 
+/// Returns `true` when a helper `set_text_ex` failure proves no text mutation occurred and
+/// falling back to keyboard/ADB input cannot double-insert.
+fn helper_set_text_allows_fallback(err: &ProtocolError) -> bool {
+    mutating_error_allows_fallback(err)
+        || matches!(
+            err.code(),
+            "NO_FOCUSED_INPUT"
+                | "NO_FOCUSED_NODE"
+                | "AX_BUSY"
+                | "ACTION_NOT_SUPPORTED"
+                | "NOT_APPLIED"
+                | "SET_TEXT_FAILED"
+        )
+}
+
 fn scrcpy_slot_key(serial: &str, is_camera: bool) -> String {
     if is_camera {
         format!("{serial}#camera")
@@ -776,6 +791,30 @@ pub struct FastRgbCapture {
     pub capture_blocked: bool,
 }
 
+/// Options for [`AndroidBackend::type_text_ex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeTextOptions {
+    pub method: String,
+    pub clear: bool,
+    pub submit: bool,
+    pub verify: bool,
+    pub display_id: Option<u32>,
+    pub no_clipboard_no_argv: bool,
+}
+
+impl Default for TypeTextOptions {
+    fn default() -> Self {
+        Self {
+            method: "auto".to_string(),
+            clear: false,
+            submit: false,
+            verify: true,
+            display_id: None,
+            no_clipboard_no_argv: false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait AndroidBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
@@ -1048,20 +1087,57 @@ pub trait AndroidBackend: Send + Sync {
         submit: bool,
         verify: bool,
     ) -> CoreResult<Value>;
-    #[allow(clippy::too_many_arguments)]
     async fn type_text_with_options(
         &self,
         text: &str,
-        clear: bool,
         submit: bool,
-        verify: bool,
         method: &str,
         _display_id: Option<u32>,
         _no_clipboard_no_argv: bool,
         serial: Option<&str>,
     ) -> CoreResult<Value> {
-        self.type_text(text, serial, method, clear, submit, verify)
+        self.type_text(text, serial, method, false, submit, true)
             .await
+    }
+    async fn type_text_ex(
+        &self,
+        text: &str,
+        serial: Option<&str>,
+        options: TypeTextOptions,
+    ) -> CoreResult<Value> {
+        if options.no_clipboard_no_argv {
+            return Err(CoreError::coded(
+                "SECRET_TRANSPORT_UNSAFE",
+                "Backend does not implement safe no-clipboard/no-argv secret typing.",
+            ));
+        }
+        if options.display_id.is_some() {
+            if options.clear || !options.verify {
+                return Err(CoreError::coded(
+                    "UNSUPPORTED_OPTIONS",
+                    "Backend does not implement type_text_ex with clear/verify overrides on secondary displays.",
+                ));
+            }
+            return self
+                .type_text_with_options(
+                    text,
+                    options.submit,
+                    &options.method,
+                    options.display_id,
+                    false,
+                    serial,
+                )
+                .await;
+        }
+        self.type_text(
+            text,
+            serial,
+            &options.method,
+            options.clear,
+            options.submit,
+            options.verify,
+        )
+        .await
     }
     #[allow(clippy::too_many_arguments)]
     async fn launch_app(
@@ -2146,57 +2222,71 @@ impl AdbBackend {
         serial: &str,
         expected: &str,
         max_text_length: Option<usize>,
+        display_id: Option<u32>,
         attempts: usize,
-    ) -> bool {
+    ) -> Option<bool> {
+        let mut saw_dump = false;
         for i in 0..attempts {
-            if let Ok((dump, _)) = self
+            match self
                 .dump_ax_tree(
                     Some(serial),
                     false,
                     false,
-                    None,
+                    display_id,
                     Some(Duration::from_secs(5)),
                 )
                 .await
             {
-                // Prefer focused `role == "input"` over focused container nodes in multi-window trees.
-                // Password fields (`password == true`) are verified by masked-bullet length readback.
-                let focused_input = dump
-                    .nodes
-                    .iter()
-                    .find(|n| n.focused && n.role == "input")
-                    .or_else(|| dump.nodes.iter().find(|n| n.focused));
-                if let Some(node) = focused_input {
-                    let matched = if node.password {
-                        readback_matches_masked_password(&node.text, expected, max_text_length)
-                            || readback_matches_masked_password(
-                                &node.label,
-                                expected,
-                                max_text_length,
-                            )
-                    } else {
-                        readback_matches_expected(&node.text, expected, max_text_length)
-                            || readback_matches_expected(&node.label, expected, max_text_length)
-                    };
-                    if matched {
-                        return true;
+                Ok((dump, _)) => {
+                    saw_dump = true;
+                    // Prefer focused `role == "input"` over focused container nodes in multi-window trees.
+                    // Password fields (`password == true`) are verified by masked-bullet length readback.
+                    let focused_input = dump
+                        .nodes
+                        .iter()
+                        .find(|n| n.focused && n.role == "input")
+                        .or_else(|| dump.nodes.iter().find(|n| n.focused));
+                    if let Some(node) = focused_input {
+                        let matched = if node.password {
+                            readback_matches_masked_password(&node.text, expected, max_text_length)
+                                || readback_matches_masked_password(
+                                    &node.label,
+                                    expected,
+                                    max_text_length,
+                                )
+                        } else {
+                            readback_matches_expected(&node.text, expected, max_text_length)
+                                || readback_matches_expected(&node.label, expected, max_text_length)
+                        };
+                        if matched {
+                            return Some(true);
+                        }
                     }
                 }
+                Err(err) if display_id.is_some() && err.code() == "HELPER_UNAVAILABLE" => {
+                    // Secondary display AX readback requires Helper DEX; do not spin or read display 0.
+                    return None;
+                }
+                Err(_) => {}
             }
             if i + 1 < attempts {
                 tokio::time::sleep(Duration::from_millis(220)).await;
             }
         }
-        false
+        if !saw_dump && display_id.is_some() {
+            None
+        } else {
+            Some(false)
+        }
     }
 
-    async fn focused_input_is_empty(&self, serial: &str) -> Option<bool> {
+    async fn focused_input_is_empty(&self, serial: &str, display_id: Option<u32>) -> Option<bool> {
         let (dump, _) = self
             .dump_ax_tree(
                 Some(serial),
                 false,
                 false,
-                None,
+                display_id,
                 Some(Duration::from_secs(4)),
             )
             .await
@@ -2277,31 +2367,47 @@ impl AdbBackend {
         let target = self.resolve_serial(serial).await?;
         let method = type_method.trim().to_ascii_lowercase();
 
+        if no_clipboard_no_argv && matches!(method.as_str(), "pasteboard" | "clipboard" | "argv") {
+            return Err(CoreError::coded(
+                "SECRET_TRANSPORT_UNSAFE",
+                format!(
+                    "Secret input refuses `{method}` transport; only ACTION_SET_TEXT or UHID is allowed."
+                ),
+            ));
+        }
+
         // 3-stage OEM-safe field clear:
         // (1) Helper DEX ACTION_SET_TEXT("") if available
         // (2) `ctrl+a` (checking exit-0 `is_adb_unknown_command` on Android <12) + `KEYCODE_DEL`
         // (3) Fallback `KEYCODE_MOVE_END` + burst `KEYCODE_DEL` / `KEYCODE_FORWARD_DEL`
-        if clear {
-            let mut cleared_via_helper = false;
+        // Skip pre-clear when `no_clipboard_no_argv` is true: secret injection replaces the field
+        // atomically via Helper DEX ACTION_SET_TEXT and must not wipe the field before failing
+        // closed with `SECRET_TRANSPORT_UNSAFE` when Helper DEX is unavailable.
+        let mut cleared_ok = false;
+        if clear && !no_clipboard_no_argv {
             if let Some(helper) = self.helper_for(&target).await {
-                let clear_res = if display_id.is_some() {
-                    helper
-                        .set_text_ex("", None, display_id, true, None, Duration::from_secs(4))
-                        .await
-                } else {
-                    helper.set_text("", Duration::from_secs(4)).await
-                };
-                if let Ok(resp) = clear_res {
-                    if resp.get("applied").and_then(Value::as_bool) == Some(true) {
-                        cleared_via_helper = true;
+                match helper
+                    .set_text_ex("", None, display_id, true, None, Duration::from_secs(4))
+                    .await
+                {
+                    Ok(resp) => {
+                        if resp.get("applied").and_then(Value::as_bool) == Some(true) {
+                            cleared_ok = true;
+                        }
+                    }
+                    Err(err) => {
+                        self.record_helper_failure(&target, &err).await;
+                        if !helper_set_text_allows_fallback(&err) {
+                            return Err(classify_transport_error("Clear text (set_text)", err));
+                        }
                     }
                 }
             }
-            if !cleared_via_helper {
+            if !cleared_ok {
                 let mut keycombo_ok = false;
                 let ctrl_a = resolve_key_spec("ctrl+a")?;
                 if let Some(helper) = self.helper_for(&target).await {
-                    if helper
+                    match helper
                         .inject_key_on_display(
                             ctrl_a.keycode,
                             ctrl_a.metastate,
@@ -2310,9 +2416,16 @@ impl AdbBackend {
                             Duration::from_secs(4),
                         )
                         .await
-                        .is_ok()
                     {
-                        keycombo_ok = true;
+                        Ok(_) => {
+                            keycombo_ok = true;
+                        }
+                        Err(err) => {
+                            self.record_helper_failure(&target, &err).await;
+                            if !mutating_error_allows_fallback(&err) {
+                                return Err(classify_transport_error("Clear text (ctrl+a)", err));
+                            }
+                        }
                     }
                 }
                 if !keycombo_ok {
@@ -2331,7 +2444,15 @@ impl AdbBackend {
                         Ok(out) => {
                             keycombo_ok = !is_adb_unknown_command(&out);
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            let unsupported = err.code() == "ADB_COMMAND_FAILED"
+                                && is_adb_unknown_command(&err.to_string());
+                            if !unsupported && !mutating_error_allows_fallback(&err) {
+                                return Err(classify_transport_error(
+                                    "Clear text (keycombination)",
+                                    err,
+                                ));
+                            }
                             keycombo_ok = false;
                         }
                     }
@@ -2343,38 +2464,74 @@ impl AdbBackend {
                         modifier_keycodes: Vec::new(),
                         canonical: "backspace".into(),
                     };
-                    let _ = self
-                        .press_key(&del, Some(&target), 1, 0.03, display_id)
-                        .await;
+                    self.press_key(&del, Some(&target), 1, 0.03, display_id)
+                        .await?;
+                    cleared_ok = true;
                 } else {
-                    // Stage 3 fallback for OEMs / Android <12 lacking `keycombination`
+                    // Stage 3 fallback for OEMs / Android <12 lacking `keycombination`.
+                    // Propagate errors immediately (never send more keystrokes after an unknown
+                    // outcome) and confirm emptiness before claiming `cleared: true`.
                     let move_end = KeyStroke {
                         keycode: KEYCODE_MOVE_END,
                         metastate: 0,
                         modifier_keycodes: Vec::new(),
                         canonical: "move_end".into(),
                     };
-                    let _ = self
-                        .press_key(&move_end, Some(&target), 1, 0.03, display_id)
-                        .await;
+                    self.press_key(&move_end, Some(&target), 1, 0.03, display_id)
+                        .await?;
                     let del = KeyStroke {
                         keycode: KEYCODE_DEL,
                         metastate: 0,
                         modifier_keycodes: Vec::new(),
                         canonical: "backspace".into(),
                     };
-                    let _ = self
-                        .press_key(&del, Some(&target), 24, 0.02, display_id)
-                        .await;
+                    self.press_key(&del, Some(&target), 24, 0.02, display_id)
+                        .await
+                        .map_err(|e| {
+                            if e.outcome() == crate::error::Outcome::Unknown {
+                                e
+                            } else {
+                                CoreError::unknown(
+                                    e.code(),
+                                    format!("Clear text failed after move_end: {e}"),
+                                )
+                            }
+                        })?;
                     let fwd = KeyStroke {
                         keycode: KEYCODE_FORWARD_DEL,
                         metastate: 0,
                         modifier_keycodes: Vec::new(),
                         canonical: "forward_delete".into(),
                     };
-                    let _ = self
-                        .press_key(&fwd, Some(&target), 8, 0.02, display_id)
-                        .await;
+                    self.press_key(&fwd, Some(&target), 8, 0.02, display_id)
+                        .await
+                        .map_err(|e| {
+                            if e.outcome() == crate::error::Outcome::Unknown {
+                                e
+                            } else {
+                                CoreError::unknown(
+                                    e.code(),
+                                    format!("Clear text failed after backspace burst: {e}"),
+                                )
+                            }
+                        })?;
+                    match self.focused_input_is_empty(&target, display_id).await {
+                        Some(true) => {
+                            cleared_ok = true;
+                        }
+                        Some(false) => {
+                            return Err(CoreError::unknown(
+                                "CLEAR_FAILED",
+                                "Field still contains text after fallback deletion sequence; refusing to append.",
+                            ));
+                        }
+                        None => {
+                            return Err(CoreError::unknown(
+                                "CLEAR_UNVERIFIED",
+                                "Fallback deletion sequence could not be verified as empty (keycombination and AX readback unavailable); refusing to append.",
+                            ));
+                        }
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -2391,28 +2548,20 @@ impl AdbBackend {
         let mut verified: Option<bool> = None;
         let mut clipboard_restored = false;
 
-        if no_clipboard_no_argv && matches!(method.as_str(), "pasteboard" | "clipboard" | "argv") {
-            return Err(CoreError::coded(
-                "SECRET_TRANSPORT_UNSAFE",
-                format!(
-                    "Secret input refuses `{method}` transport; only ACTION_SET_TEXT or UHID is allowed."
-                ),
-            ));
-        }
-
         // Tier 0: Live scrcpy `SET_CLIPBOARD(paste=true)` fast path when a stream is active (display 0 only)
         if !no_clipboard_no_argv
             && display_id.is_none()
             && matches!(method.as_str(), "auto" | "pasteboard")
         {
             // A closed stream may still accept one control write that never reaches the device.
+            // Release `scrcpy_streams` lock before checking stream liveness.
             let active_stream = self
                 .scrcpy_streams
                 .lock()
                 .unwrap()
                 .get(&target)
-                .filter(|s| !s.nalu_metrics().closed)
-                .cloned();
+                .cloned()
+                .filter(|s| !s.is_video_closed() && !s.is_control_closed());
             if let Some(stream) = active_stream {
                 if stream.control_enabled() {
                     let prev_clip = stream.latest_clipboard().await;
@@ -2436,20 +2585,34 @@ impl AdbBackend {
                         }
                     }
                     // Restore previous clipboard only when we have a prior value; never overwrite with "".
+                    // If restoration fails after clipboard mutation, surface `outcome: "unknown"`
+                    // instead of returning success while typed text remains on the clipboard.
+                    let mut restore_err: Option<CoreError> = None;
                     if clipboard_mutated {
                         if let Some(ref prev) = prev_clip {
-                            clipboard_restored = stream.set_clipboard(prev, false).await.is_ok();
+                            match stream.set_clipboard(prev, false).await {
+                                Ok(_) => clipboard_restored = true,
+                                Err(err) => {
+                                    restore_err = Some(CoreError::unknown(
+                                        "CLIPBOARD_RESTORE_FAILED",
+                                        format!(
+                                            "Type text pasted via scrcpy, but restoring the prior clipboard failed: {err}"
+                                        ),
+                                    ));
+                                }
+                            }
                         }
                     }
-                    if let Some(err) = mid_flight_err {
+                    if let Some(err) = mid_flight_err.or(restore_err) {
                         return Err(err);
                     }
                     if all_ok {
                         used_method = Some("scrcpy_clipboard_paste");
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         if verify {
-                            verified =
-                                Some(self.poll_verify_focused_text(&target, text, None, 4).await);
+                            verified = self
+                                .poll_verify_focused_text(&target, text, None, display_id, 4)
+                                .await;
                         }
                     }
                 }
@@ -2515,7 +2678,8 @@ impl AdbBackend {
                 } else if helper_verified && chunks.len() == 1 {
                     Some(true)
                 } else {
-                    Some(self.poll_verify_focused_text(&target, text, None, 4).await)
+                    self.poll_verify_focused_text(&target, text, None, display_id, 4)
+                        .await
                 };
             }
         }
@@ -2582,26 +2746,42 @@ impl AdbBackend {
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
                 }
-                // Unconditionally restore previous clipboard whenever mutated (even on error!)
+                // Unconditionally restore previous clipboard whenever mutated (even on error!).
+                // Surface `outcome: "unknown"` if restoration/cleanup fails after mutating the clipboard.
+                let mut restore_err: Option<CoreError> = None;
                 if clipboard_mutated {
                     if let Some(ref prev) = prev_clip {
-                        clipboard_restored = helper
-                            .set_clipboard(prev, Duration::from_secs(4))
-                            .await
-                            .is_ok();
-                    } else {
-                        let _ = helper.set_clipboard("", Duration::from_secs(4)).await;
+                        match helper.set_clipboard(prev, Duration::from_secs(4)).await {
+                            Ok(_) => clipboard_restored = true,
+                            Err(err) => {
+                                restore_err = Some(CoreError::unknown(
+                                    "CLIPBOARD_RESTORE_FAILED",
+                                    format!(
+                                        "Type text pasted via helper clipboard, but restoring the prior clipboard failed: {err}"
+                                    ),
+                                ));
+                            }
+                        }
+                    } else if let Err(err) = helper.set_clipboard("", Duration::from_secs(4)).await
+                    {
+                        restore_err = Some(CoreError::unknown(
+                            "CLIPBOARD_RESTORE_FAILED",
+                            format!(
+                                "Type text pasted via helper clipboard, but clearing the temporary clipboard failed: {err}"
+                            ),
+                        ));
                     }
                 }
-                if let Some(err) = mid_flight_err {
+                if let Some(err) = mid_flight_err.or(restore_err) {
                     return Err(err);
                 }
                 if all_ok {
                     used_method = Some("helper_clipboard_paste");
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     if verify {
-                        verified =
-                            Some(self.poll_verify_focused_text(&target, text, None, 4).await);
+                        verified = self
+                            .poll_verify_focused_text(&target, text, None, display_id, 4)
+                            .await;
                     }
                 }
             }
@@ -2615,43 +2795,66 @@ impl AdbBackend {
             || (!no_clipboard_no_argv
                 && method == "auto"
                 && verified == Some(false)
-                && self.focused_input_is_empty(&target).await.unwrap_or(false));
+                && self
+                    .focused_input_is_empty(&target, display_id)
+                    .await
+                    .unwrap_or(false));
         if should_try_tier2 {
             if let Some(helper) = self.helper_for(&target).await {
-                let set_res = if display_id.is_some() {
-                    helper
-                        .set_text_ex(text, None, display_id, false, None, Duration::from_secs(5))
-                        .await
-                } else {
-                    helper.set_text(text, Duration::from_secs(5)).await
-                };
-                if let Ok(resp) = set_res {
-                    if resp.get("applied").and_then(Value::as_bool) == Some(true) {
-                        used_method = Some("helper_action_set_text");
-                        if resp.get("password").and_then(Value::as_bool) == Some(true) {
-                            verified = None;
-                        } else {
-                            let rb = resp
-                                .get("readback_text")
-                                .or_else(|| resp.get("text"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            let truncated = resp
-                                .get("truncated")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let max_len = if truncated {
-                                Some(rb.chars().count())
+                let set_res = helper
+                    .set_text_ex(
+                        text,
+                        None,
+                        display_id,
+                        clear || no_clipboard_no_argv,
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                match set_res {
+                    Ok(resp) => {
+                        if resp.get("applied").and_then(Value::as_bool) == Some(true) {
+                            used_method = Some("helper_action_set_text");
+                            if clear {
+                                cleared_ok = true;
+                            }
+                            if !verify
+                                || resp.get("password").and_then(Value::as_bool) == Some(true)
+                            {
+                                verified = None;
                             } else {
-                                None
-                            };
-                            verified = Some(
-                                resp.get("verified").and_then(Value::as_bool) == Some(true)
+                                let rb = resp
+                                    .get("readback_text")
+                                    .or_else(|| resp.get("text"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let truncated = resp
+                                    .get("truncated")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let max_len = if truncated {
+                                    Some(rb.chars().count())
+                                } else {
+                                    None
+                                };
+                                verified = if resp.get("verified").and_then(Value::as_bool)
+                                    == Some(true)
                                     || readback_matches_expected(rb, text, max_len)
-                                    || self
-                                        .poll_verify_focused_text(&target, text, max_len, 2)
-                                        .await,
-                            );
+                                {
+                                    Some(true)
+                                } else {
+                                    self.poll_verify_focused_text(
+                                        &target, text, max_len, display_id, 2,
+                                    )
+                                    .await
+                                };
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.record_helper_failure(&target, &err).await;
+                        if !helper_set_text_allows_fallback(&err) {
+                            return Err(classify_transport_error("Type text (set_text)", err));
                         }
                     }
                 }
@@ -2707,7 +2910,9 @@ impl AdbBackend {
             }
             used_method = Some("adb_input_ascii");
             if verify {
-                verified = Some(self.poll_verify_focused_text(&target, text, None, 3).await);
+                verified = self
+                    .poll_verify_focused_text(&target, text, None, display_id, 3)
+                    .await;
             }
         }
 
@@ -2770,7 +2975,7 @@ impl AdbBackend {
             "method": final_method,
             "length": text.chars().count(),
             "chunks": chunks.len(),
-            "cleared": clear,
+            "cleared": cleared_ok,
             "submitted": submitted,
             "verified": verified,
             "clipboard_restored": clipboard_restored,
@@ -4168,6 +4373,15 @@ impl AndroidBackend for AdbBackend {
             }
         }
 
+        if let Some(id) = display_id.filter(|&id| id != 0) {
+            return Err(CoreError::coded(
+                "HELPER_UNAVAILABLE",
+                format!(
+                    "Accessibility dump for secondary display {id} requires Helper DEX (`uiautomator dump` only inspects display 0)."
+                ),
+            ));
+        }
+
         // 2. Fallback to `uiautomator dump [--compressed] /dev/tty`, with 3x retry on `null root node`
         //    and Android 14-16 non-PTY `/data/local/tmp` fallback.
         let (windows_out, activities_out) =
@@ -5541,7 +5755,9 @@ impl AndroidBackend for AdbBackend {
                 for item in &combo {
                     refs.push(item.as_str());
                 }
-                self.adb.shell(&target, &refs, Duration::from_secs(8)).await
+                self.adb
+                    .shell_merged(&target, &refs, Duration::from_secs(8))
+                    .await
             } else if hold_s >= 0.35 {
                 let mut refs: Vec<&str> = vec!["input"];
                 if let Some(ref disp) = disp_str {
@@ -5549,7 +5765,9 @@ impl AndroidBackend for AdbBackend {
                     refs.push(disp.as_str());
                 }
                 refs.extend_from_slice(&["keyevent", "--longpress", &kc]);
-                self.adb.shell(&target, &refs, Duration::from_secs(8)).await
+                self.adb
+                    .shell_merged(&target, &refs, Duration::from_secs(8))
+                    .await
             } else {
                 let mut refs: Vec<&str> = vec!["input"];
                 if let Some(ref disp) = disp_str {
@@ -5557,16 +5775,29 @@ impl AndroidBackend for AdbBackend {
                     refs.push(disp.as_str());
                 }
                 refs.extend_from_slice(&["keyevent", &kc]);
-                self.adb.shell(&target, &refs, Duration::from_secs(8)).await
+                self.adb
+                    .shell_merged(&target, &refs, Duration::from_secs(8))
+                    .await
             };
-            if let Err(err) = res {
-                if i > 0 {
-                    return Err(CoreError::unknown(
-                        "INPUT_TRANSPORT_ERROR",
-                        format!("Key event failed after {i}/{n} press(es) landed: {err}"),
-                    ));
+            match res {
+                Ok(out) if is_adb_unknown_command(&out) => {
+                    let msg = format!("ADB `input` rejected key event: {}", out.trim());
+                    return Err(if i > 0 {
+                        CoreError::unknown("INPUT_UNSUPPORTED", msg)
+                    } else {
+                        CoreError::coded("INPUT_UNSUPPORTED", msg)
+                    });
                 }
-                return Err(classify_transport_error("Key event", err));
+                Ok(_) => {}
+                Err(err) => {
+                    if i > 0 {
+                        return Err(CoreError::unknown(
+                            "INPUT_TRANSPORT_ERROR",
+                            format!("Key event failed after {i}/{n} press(es) landed: {err}"),
+                        ));
+                    }
+                    return Err(classify_transport_error("Key event", err));
+                }
             }
         }
         Ok(json!({
@@ -5677,9 +5908,7 @@ impl AndroidBackend for AdbBackend {
     async fn type_text_with_options(
         &self,
         text: &str,
-        clear: bool,
         submit: bool,
-        verify: bool,
         method: &str,
         display_id: Option<u32>,
         no_clipboard_no_argv: bool,
@@ -5689,11 +5918,30 @@ impl AndroidBackend for AdbBackend {
             text,
             serial,
             method,
-            clear,
+            false,
             submit,
-            verify,
+            true,
             display_id,
             no_clipboard_no_argv,
+        )
+        .await
+    }
+
+    async fn type_text_ex(
+        &self,
+        text: &str,
+        serial: Option<&str>,
+        options: TypeTextOptions,
+    ) -> CoreResult<Value> {
+        self.type_text_inner(
+            text,
+            serial,
+            &options.method,
+            options.clear,
+            options.submit,
+            options.verify,
+            options.display_id,
+            options.no_clipboard_no_argv,
         )
         .await
     }
@@ -7690,16 +7938,36 @@ impl AndroidBackend for MockAndroidBackend {
     async fn type_text_with_options(
         &self,
         text: &str,
-        clear: bool,
         submit: bool,
-        verify: bool,
         method: &str,
         display_id: Option<u32>,
         no_clipboard_no_argv: bool,
-        _serial: Option<&str>,
+        serial: Option<&str>,
     ) -> CoreResult<Value> {
-        let m = method.trim().to_ascii_lowercase();
-        if no_clipboard_no_argv && matches!(m.as_str(), "pasteboard" | "clipboard" | "argv") {
+        self.type_text_ex(
+            text,
+            serial,
+            TypeTextOptions {
+                method: method.to_string(),
+                clear: false,
+                submit,
+                verify: true,
+                display_id,
+                no_clipboard_no_argv,
+            },
+        )
+        .await
+    }
+
+    async fn type_text_ex(
+        &self,
+        text: &str,
+        _serial: Option<&str>,
+        options: TypeTextOptions,
+    ) -> CoreResult<Value> {
+        let m = options.method.trim().to_ascii_lowercase();
+        if options.no_clipboard_no_argv && matches!(m.as_str(), "pasteboard" | "clipboard" | "argv")
+        {
             return Err(CoreError::coded(
                 "SECRET_TRANSPORT_UNSAFE",
                 format!(
@@ -7708,12 +7976,12 @@ impl AndroidBackend for MockAndroidBackend {
             ));
         }
         let mut st = self.state.lock().unwrap();
-        if clear {
+        if options.clear || options.no_clipboard_no_argv {
             st.typed_text = text.to_string();
         } else {
             st.typed_text.push_str(text);
         }
-        let used_method = if no_clipboard_no_argv {
+        let used_method = if options.no_clipboard_no_argv {
             "mock_action_set_text"
         } else {
             "mock_pasteboard"
@@ -7722,11 +7990,11 @@ impl AndroidBackend for MockAndroidBackend {
             "action": "type_text",
             "method": used_method,
             "length": text.chars().count(),
-            "cleared": clear,
-            "submitted": submit,
-            "verified": if verify { Some(true) } else { None },
-            "clipboard_restored": !no_clipboard_no_argv,
-            "display_id": display_id.unwrap_or(0),
+            "cleared": options.clear,
+            "submitted": options.submit,
+            "verified": if options.verify { Some(true) } else { None },
+            "clipboard_restored": !options.no_clipboard_no_argv,
+            "display_id": options.display_id.unwrap_or(0),
         }))
     }
 
@@ -8218,39 +8486,44 @@ mod tests {
     async fn type_text_with_options_and_audio_source_work_on_mock_backend() {
         let mock = MockAndroidBackend::new();
 
-        // Secret mode refuses clipboard/argv transports
+        // Legacy 6-arg `type_text_with_options` remains SemVer-compatible.
         let err = mock
-            .type_text_with_options(
-                "sample-input",
-                false,
-                false,
-                true,
-                "pasteboard",
-                Some(2),
-                true,
-                None,
-            )
+            .type_text_with_options("sample-input", false, "pasteboard", Some(2), true, None)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "SECRET_TRANSPORT_UNSAFE");
 
-        // Secret mode with auto uses ACTION_SET_TEXT and preserves display_id
         let ok = mock
-            .type_text_with_options(
-                "sample-input",
-                false,
-                true,
-                true,
-                "auto",
-                Some(2),
-                true,
-                None,
-            )
+            .type_text_with_options("sample-input", true, "auto", Some(2), true, None)
             .await
             .unwrap();
         assert_eq!(ok["method"], "mock_action_set_text");
         assert_eq!(ok["display_id"], 2);
         assert_eq!(ok["submitted"], true);
+        assert_eq!(ok["cleared"], false);
+        assert_eq!(ok["verified"], true);
+
+        // `type_text_ex` honors `clear: true`, `verify: false`, and `display_id: Some(2)`.
+        let ex = mock
+            .type_text_ex(
+                "replaced-text",
+                None,
+                TypeTextOptions {
+                    method: "auto".into(),
+                    clear: true,
+                    submit: false,
+                    verify: false,
+                    display_id: Some(2),
+                    no_clipboard_no_argv: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ex["method"], "mock_pasteboard");
+        assert_eq!(ex["display_id"], 2);
+        assert_eq!(ex["cleared"], true);
+        assert!(ex["verified"].is_null());
+        assert_eq!(mock.state.lock().unwrap().typed_text, "replaced-text");
 
         // capture_audio_with_source delegates cleanly
         let cap = mock
@@ -8656,7 +8929,7 @@ mod tests {
                 .is_none()
         );
         assert!(stream.nalu_metrics().closed);
-        assert!(stream.control_enabled());
+        assert!(stream.is_video_closed());
 
         // Loopback ADB server that records the shell services it is asked to open.
         let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8737,6 +9010,138 @@ mod tests {
         adb_srv.abort();
     }
 
+    #[tokio::test]
+    async fn type_text_skips_control_closed_scrcpy_stream_and_falls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Loopback scrcpy server: video socket stays open while control socket closes with EOF.
+        let video_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let video_addr = video_listener.local_addr().unwrap();
+        let control_addr = control_listener.local_addr().unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let scrcpy_srv = tokio::spawn(async move {
+            let (mut video, _) = video_listener.accept().await.unwrap();
+            let (mut control, _) = control_listener.accept().await.unwrap();
+            let mut hs = [0u8; 77];
+            hs[1..13].copy_from_slice(b"CtrlDropMock");
+            hs[65..69].copy_from_slice(&agent_android_protocol::SCRCPY_CODEC_ID_H264.to_be_bytes());
+            hs[69..73].copy_from_slice(&608u32.to_be_bytes());
+            hs[73..77].copy_from_slice(&1280u32.to_be_bytes());
+            video.write_all(&hs).await.unwrap();
+            video.flush().await.unwrap();
+            // Drop ONLY the control socket -> EOF while video stays alive.
+            let _ = control.shutdown().await;
+            drop(control);
+            let _ = hold_rx.await;
+            drop(video);
+        });
+        let stream = Arc::new(
+            ScrcpyStreamClient::connect_sockets_with_ffmpeg(
+                video_addr,
+                control_addr,
+                None,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+        );
+        for _ in 0..100 {
+            if stream.is_control_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !stream.is_video_closed(),
+            "video socket must remain open for control-only disconnect test"
+        );
+        assert!(
+            stream.is_control_closed(),
+            "control socket EOF must flip is_control_closed() true"
+        );
+        assert!(!stream.control_enabled());
+
+        // Loopback ADB server recording shell services.
+        let adb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adb_port = adb_listener.local_addr().unwrap().port();
+        let services = Arc::new(Mutex::new(Vec::<String>::new()));
+        let services_srv = Arc::clone(&services);
+        let adb_srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = adb_listener.accept().await {
+                loop {
+                    let mut len = [0u8; 4];
+                    if sock.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut req = vec![0u8; n];
+                    sock.read_exact(&mut req).await.unwrap();
+                    let req = String::from_utf8(req).unwrap();
+                    sock.write_all(b"OKAY").await.unwrap();
+                    if req.starts_with("host:tport") || req.starts_with("host:transport") {
+                        continue;
+                    }
+                    if req.starts_with("host") {
+                        sock.write_all(b"0008shell_v2").await.unwrap();
+                    } else {
+                        services_srv.lock().unwrap().push(req);
+                        sock.write_all(&[3, 1, 0, 0, 0, 0]).await.unwrap();
+                    }
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent-adb-offline-test")),
+            agent_android_protocol::AdbServerRpc::new("127.0.0.1", adb_port),
+        );
+        let backend = AdbBackend::new(adb, tmp.path().to_path_buf(), false);
+        backend.attach_scrcpy_stream("CTRL-CLOSED-SCRCPY-1", stream);
+
+        let res = backend
+            .type_text(
+                "hello",
+                Some("CTRL-CLOSED-SCRCPY-1"),
+                "auto",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["method"], "adb_input_ascii");
+        assert!(
+            services
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("input text hello")),
+            "text must fall back when control socket is closed: {:?}",
+            services.lock().unwrap()
+        );
+
+        let err = backend
+            .type_text(
+                "안녕하세요",
+                Some("CTRL-CLOSED-SCRCPY-1"),
+                "auto",
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "UNICODE_INPUT_UNAVAILABLE");
+
+        let _ = hold_tx.send(());
+        let _ = scrcpy_srv.await;
+        adb_srv.abort();
+    }
+
     #[test]
     fn readback_matches_masked_password_bullets_and_max_length() {
         for bullet in ['•', '●', '*', '·', '∙'] {
@@ -8812,5 +9217,103 @@ mod tests {
         fast_ax_display_seq_set("test-serial-multi", 2, 12);
         assert_eq!(fast_ax_display_seq_get("test-serial-multi", 0), Some(11));
         assert_eq!(fast_ax_display_seq_get("test-serial-multi", 2), Some(12));
+    }
+
+    #[tokio::test]
+    async fn clear_fails_closed_without_appending_when_fallback_deletion_unverified() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let services = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let services_srv = Arc::clone(&services);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                loop {
+                    let mut len = [0u8; 4];
+                    if sock.read_exact(&mut len).await.is_err() {
+                        break;
+                    }
+                    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                    let mut req = vec![0u8; n];
+                    sock.read_exact(&mut req).await.unwrap();
+                    let req = String::from_utf8(req).unwrap();
+                    sock.write_all(b"OKAY").await.unwrap();
+                    if req.starts_with("host:tport") || req.starts_with("host:transport") {
+                        continue;
+                    }
+                    if req.starts_with("host") {
+                        sock.write_all(b"0008shell_v2").await.unwrap();
+                    } else {
+                        services_srv.lock().unwrap().push(req.clone());
+                        let body = if req.contains("keycombination") {
+                            "Error: Unknown command 'keycombination'\n"
+                        } else {
+                            ""
+                        };
+                        let mut frame = Vec::with_capacity(body.len() + 11);
+                        if !body.is_empty() {
+                            frame.push(1u8);
+                            frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                            frame.extend_from_slice(body.as_bytes());
+                        }
+                        frame.extend_from_slice(&[3, 1, 0, 0, 0, 0]);
+                        sock.write_all(&frame).await.unwrap();
+                    }
+                    break;
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let adb = AdbClient::with_rpc(
+            Some(PathBuf::from("/nonexistent-adb-clear-test")),
+            agent_android_protocol::AdbServerRpc::new("127.0.0.1", port),
+        );
+        let backend = AdbBackend::new(adb, tmp.path().to_path_buf(), false);
+        let err = backend
+            .type_text_ex(
+                "should-not-append",
+                Some("CLEAR-FAIL-1"),
+                TypeTextOptions {
+                    method: "auto".into(),
+                    clear: true,
+                    submit: true,
+                    verify: false,
+                    display_id: Some(2),
+                    no_clipboard_no_argv: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "CLEAR_UNVERIFIED");
+        assert_eq!(err.outcome(), crate::error::Outcome::Unknown);
+        let sent = services.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|s| s.contains("text should-not-append")),
+            "failed/unverified clear must NOT proceed to type or submit: {sent:?}"
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn helper_set_text_and_scrcpy_mid_flight_fallback_guards() {
+        for safe_code in ["NO_FOCUSED_INPUT", "AX_BUSY", "NOT_APPLIED"] {
+            assert!(
+                helper_set_text_allows_fallback(&ProtocolError::coded(safe_code, "pre-mutation")),
+                "{safe_code} must allow fallback without tainting session"
+            );
+        }
+        for unsafe_code in ["HELPER_TIMEOUT", "SCRCPY_CONTROL_MID_FLIGHT", "ADB_TIMEOUT"] {
+            assert!(
+                !helper_set_text_allows_fallback(&ProtocolError::coded(unsafe_code, "ambiguous")),
+                "{unsafe_code} must NOT allow fallback"
+            );
+            assert!(
+                !mutating_error_allows_fallback(&ProtocolError::coded(unsafe_code, "ambiguous")),
+                "{unsafe_code} must NOT allow mutating fallback"
+            );
+        }
     }
 }

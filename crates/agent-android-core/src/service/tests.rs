@@ -1912,25 +1912,40 @@ async fn typing_on_secondary_display_honors_clear_and_verify() {
                 y: Some(200.0),
                 text: Some("new".into()),
                 clear: true,
+                submit: true,
                 display_id: Some(2),
                 ..Default::default()
             })
             .await
             .unwrap();
         assert_eq!(res["cleared"], true, "{action}");
+        assert_eq!(res["submitted"], true, "{action}");
         assert!(res["verified"].is_null(), "{action}: verify was not asked");
         let sent = services.lock().unwrap().clone();
         let select_all = sent
             .iter()
             .position(|s| s.contains("input -d 2 keycombination 113 29"));
+        let del = sent
+            .iter()
+            .position(|s| s.contains("input -d 2 keyevent 67"));
         let typed = sent.iter().position(|s| s.contains("input -d 2 text new"));
+        let enter = sent
+            .iter()
+            .position(|s| s.contains("input -d 2 keyevent 66"));
         assert!(
-            select_all.is_some() && select_all < typed,
-            "{action}: field must be cleared on display 2 before typing: {sent:?}"
+            select_all.is_some()
+                && del.is_some()
+                && typed.is_some()
+                && enter.is_some()
+                && select_all < del
+                && del < typed
+                && typed < enter,
+            "{action}: expected select-all -> KEYCODE_DEL(67) -> text -> KEYCODE_ENTER(66) on display 2: {sent:?}"
         );
     }
 
-    // `clear=false` keeps existing text, and `verify=true` still reads the field back.
+    // `clear=false` keeps existing text, and `verify=true` on a secondary display without
+    // Helper DEX returns `verified: null` rather than falling back to display-0 `uiautomator`.
     services.lock().unwrap().clear();
     let res = client
         .act(&AndroidAction {
@@ -1943,9 +1958,169 @@ async fn typing_on_secondary_display_honors_clear_and_verify() {
         .await
         .unwrap();
     assert_eq!(res["cleared"], false);
-    assert!(res["verified"].is_boolean());
+    assert!(
+        res["verified"].is_null(),
+        "secondary display without helper must report unverifiable (null), not read display 0: {res}"
+    );
     let sent = services.lock().unwrap().clone();
     assert!(!sent.iter().any(|s| s.contains("keycombination")));
+    assert!(
+        !sent.iter().any(|s| s.contains("uiautomator")),
+        "secondary display verification must not invoke display-0 uiautomator: {sent:?}"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn secondary_display_verify_and_fill_secret_clear_fail_safely_without_helper() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let services = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let services_srv = Arc::clone(&services);
+    let srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            loop {
+                let mut len = [0u8; 4];
+                if sock.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                let mut req = vec![0u8; n];
+                sock.read_exact(&mut req).await.unwrap();
+                let req = String::from_utf8(req).unwrap();
+                sock.write_all(b"OKAY").await.unwrap();
+                if req.starts_with("host:tport") || req.starts_with("host:transport") {
+                    continue;
+                }
+                if req.starts_with("host") {
+                    sock.write_all(b"0008shell_v2").await.unwrap();
+                } else {
+                    services_srv.lock().unwrap().push(req.clone());
+                    let body = if req.contains("dumpsys window") {
+                        "  mCurrentFocus=Window{abc u0 com.example.app/Main}\n"
+                    } else if req.contains("dumpsys activity") {
+                        "  topResumedActivity=ActivityRecord{abc u0 com.example.app/.Main t1}\n"
+                    } else if req.contains("uiautomator dump") {
+                        // Even if display-0 uiautomator had matching text, secondary display must not read it!
+                        "<hierarchy rotation=\"0\"><node text=\"sample\" focused=\"true\" class=\"android.widget.EditText\" bounds=\"[0,0][100,40]\"/></hierarchy>"
+                    } else {
+                        ""
+                    };
+                    let mut frame = Vec::with_capacity(5 + body.len() + 6);
+                    if !body.is_empty() {
+                        frame.push(1u8);
+                        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(body.as_bytes());
+                    }
+                    frame.extend_from_slice(&[3, 1, 0, 0, 0, 0]);
+                    sock.write_all(&frame).await.unwrap();
+                }
+                break;
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = InMemorySecretProvider::new();
+    provider
+        .insert("demo_entry", "example-test-placeholder")
+        .unwrap();
+    let adb = AdbClient::with_rpc(
+        Some(PathBuf::from("/nonexistent-adb-offline-test")),
+        agent_android_protocol::AdbServerRpc::new("127.0.0.1", port),
+    );
+    let client = AndroidClient::with_backend(
+        Arc::new(AdbBackend::new(adb, tmp.path().to_path_buf(), false)),
+        Some("NO-HELPER-1".into()),
+        true,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    )
+    .with_secret_provider(Arc::new(provider));
+
+    // 1. Secondary display `verify: true` without helper returns `verified: null` and never
+    //    reads display-0 `uiautomator dump`.
+    let res = client
+        .act(&AndroidAction {
+            action: "type_text".into(),
+            text: Some("sample".into()),
+            verify: true,
+            display_id: Some(2),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        res["verified"].is_null(),
+        "must not falsely verify secondary display from display-0 uiautomator: {res}"
+    );
+    assert!(
+        !services
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("uiautomator")),
+        "uiautomator must not run for secondary display verification"
+    );
+
+    // 2. `fill_secret` with `clear: true` fails closed with `SECRET_TRANSPORT_UNSAFE` without
+    //    sending destructive shell clear key events when helper is unavailable.
+    client
+        .control_lock_op(
+            "acquire",
+            Some("sess-no-helper"),
+            Some("qa"),
+            Some("secret-clear-guard"),
+            Some(60),
+            false,
+        )
+        .await
+        .unwrap();
+    let obs_id = "obs_1_no_helper".to_string();
+    *client.last_obs.lock().unwrap() = Some(CachedObservation {
+        observation_id: obs_id.clone(),
+        refs_generation: 1,
+        takeover_gen: 0,
+        sha256: "seed".into(),
+        width: 1080,
+        height: 2400,
+        foreground_package: Some("com.example.app".into()),
+        elements: Vec::new(),
+        ax_nodes: Vec::new(),
+        ime_bounds: None,
+    });
+    services.lock().unwrap().clear();
+    let err = client
+        .fill_secret(FillSecretRequest {
+            alias: "demo_entry".into(),
+            x: Some(100.0),
+            y: Some(200.0),
+            clear: true,
+            allow_any_non_sensitive: true,
+            observation_id: Some(obs_id),
+            session_key: Some("sess-no-helper".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "SECRET_TRANSPORT_UNSAFE");
+    assert!(!err.to_string().contains("example-test-placeholder"));
+    let sent = services.lock().unwrap().clone();
+    assert!(
+        !sent.iter().any(|s| {
+            s.contains("keycombination")
+                || s.contains("keyevent 67")
+                || s.contains("keyevent 123")
+                || s.contains("keyevent 112")
+                || s.contains("input text")
+        }),
+        "fill_secret must not clear or inject via shell before SECRET_TRANSPORT_UNSAFE: {sent:?}"
+    );
     srv.abort();
 }
 
@@ -4596,13 +4771,18 @@ async fn connect_mdns_connects_to_the_requested_device_or_fails() {
     }
     assert_eq!(*connects.lock().unwrap(), vec!["192.0.2.20:40002"; 5]);
 
-    // An unknown target must fail without connecting to any other device.
-    for target in ["adb-FAKECCCC-cccccc", "192.0.2.2"] {
+    // An unknown target or wrong port must fail without connecting to any other device.
+    for target in [
+        "adb-FAKECCCC-cccccc",
+        "192.0.2.2",
+        "192.0.2.20:9999",
+        "adb-FAKEBBBB-bbbbbb._adb._tcp",
+    ] {
         let err = client
             .connect_op("connect-mdns", Some(target))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), "MDNS_NOT_FOUND");
+        assert_eq!(err.code(), "MDNS_NOT_FOUND", "target {target}");
         assert!(err.to_string().contains(target));
     }
     assert_eq!(connects.lock().unwrap().len(), 5);
@@ -4611,6 +4791,282 @@ async fn connect_mdns_connects_to_the_requested_device_or_fails() {
     let res = client.connect_op("connect-mdns", None).await.unwrap();
     assert_eq!(res["connected"], "192.0.2.10:40001");
     srv.abort();
+}
+
+#[test]
+fn mdns_service_matches_handles_ipv6_legacy_serials_and_service_suffixes() {
+    use agent_android_protocol::MdnsService;
+
+    // Bracketed IPv6 host matches both bare and bracketed forms, rejects wrong port.
+    let ipv6_svc = MdnsService {
+        instance: "adb-R5CT1-abc123".into(),
+        service_type: "_adb-tls-connect._tcp".into(),
+        endpoint: "[fe80::1]:40002".into(),
+    };
+    assert!(super::act_device::mdns_service_matches(
+        &ipv6_svc, "fe80::1"
+    ));
+    assert!(super::act_device::mdns_service_matches(
+        &ipv6_svc,
+        "[fe80::1]"
+    ));
+    assert!(super::act_device::mdns_service_matches(
+        &ipv6_svc,
+        "[fe80::1]:40002"
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &ipv6_svc,
+        "[fe80::1]:9999"
+    ));
+
+    // Unbracketed port-less IPv6 MUST NEVER split on `:` into a truncated address.
+    let unbracketed_v6 = MdnsService {
+        instance: "adb-R5CT1-abc123".into(),
+        service_type: "_adb-tls-connect._tcp".into(),
+        endpoint: "2001:db8::1:2".into(),
+    };
+    assert!(super::act_device::mdns_service_matches(
+        &unbracketed_v6,
+        "2001:db8::1:2"
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &unbracketed_v6,
+        "2001:db8::1"
+    ));
+
+    // Space-bearing instance names extract serial from first whitespace token.
+    let spaced_tls = MdnsService {
+        instance: "adb-R5CT1-abc Pixel 9".into(),
+        service_type: "_adb-tls-connect._tcp.local.".into(),
+        endpoint: "192.0.2.30:41234".into(),
+    };
+    assert!(super::act_device::mdns_service_matches(
+        &spaced_tls,
+        "R5CT1"
+    ));
+    assert!(super::act_device::mdns_service_matches(
+        &spaced_tls,
+        "adb-R5CT1-abc Pixel 9._adb-tls-connect._tcp"
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &spaced_tls,
+        "adb-R5CT1-abc Pixel 9._adb._tcp"
+    ));
+
+    // Legacy `_adb._tcp` strips only `adb-` (preserving hyphenated serials).
+    let legacy_simple = MdnsService {
+        instance: "adb-R5CT1".into(),
+        service_type: "_adb._tcp".into(),
+        endpoint: "192.0.2.40:5555".into(),
+    };
+    assert!(super::act_device::mdns_service_matches(
+        &legacy_simple,
+        "R5CT1"
+    ));
+    assert!(super::act_device::mdns_service_matches(
+        &legacy_simple,
+        "adb-R5CT1._adb._tcp.local."
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &legacy_simple,
+        "adb-R5CT1._adb-tls-connect._tcp"
+    ));
+
+    let legacy_hyphen = MdnsService {
+        instance: "adb-ABC-DEF".into(),
+        service_type: "_adb._tcp".into(),
+        endpoint: "192.0.2.41:5555".into(),
+    };
+    assert!(super::act_device::mdns_service_matches(
+        &legacy_hyphen,
+        "ABC-DEF"
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &legacy_hyphen,
+        "ABC"
+    ));
+    assert!(!super::act_device::mdns_service_matches(
+        &legacy_hyphen,
+        "192.0.2.41:9999"
+    ));
+}
+
+#[tokio::test]
+async fn connect_mdns_excludes_pairing_services_and_aligns_tls_port_fallback() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Part A: `_adb-tls-pairing` is excluded even when it is the only advertised service.
+    let pairing_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pairing_port = pairing_listener.local_addr().unwrap().port();
+    let pairing_connects = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let pairing_connects_srv = Arc::clone(&pairing_connects);
+    let pairing_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = pairing_listener.accept().await {
+            let mut len = [0u8; 4];
+            if sock.read_exact(&mut len).await.is_err() {
+                continue;
+            }
+            let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+            let mut req = vec![0u8; n];
+            sock.read_exact(&mut req).await.unwrap();
+            let req = String::from_utf8(req).unwrap();
+            let body = if req == "host:mdns:services" {
+                "adb-PAIR1-xyz\t_adb-tls-pairing._tcp\t192.0.2.50:37001\n".to_string()
+            } else if req == "host:devices-l" {
+                String::new()
+            } else if let Some(ep) = req.strip_prefix("host:connect:") {
+                pairing_connects_srv.lock().unwrap().push(ep.to_string());
+                format!("connected to {ep}")
+            } else {
+                String::new()
+            };
+            sock.write_all(format!("OKAY{:04x}{body}", body.len()).as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let tmp_pair = tempfile::tempdir().unwrap();
+    let pair_client = AndroidClient::with_backend(
+        Arc::new(AdbBackend::new(
+            AdbClient::with_rpc(
+                Some(PathBuf::from("/nonexistent-adb-offline-test")),
+                agent_android_protocol::AdbServerRpc::new("127.0.0.1", pairing_port),
+            ),
+            tmp_pair.path().to_path_buf(),
+            false,
+        )),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp_pair.path().to_path_buf(),
+    );
+    for target in [
+        None,
+        Some("PAIR1"),
+        Some("192.0.2.50"),
+        Some("adb-PAIR1-xyz"),
+    ] {
+        let err = pair_client
+            .connect_op("connect-mdns", target)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MDNS_NOT_FOUND", "target={target:?}");
+    }
+    assert!(pairing_connects.lock().unwrap().is_empty());
+    pairing_srv.abort();
+
+    // Part B: `service.adb.tls.port` fallback with 2 online devices and empty `host:mdns:services`.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fb_port = fb_listener.local_addr().unwrap().port();
+    let fb_connects = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let fb_connects_srv = Arc::clone(&fb_connects);
+    let fb_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = fb_listener.accept().await {
+            let mut selected_serial = String::new();
+            loop {
+                let mut len = [0u8; 4];
+                if sock.read_exact(&mut len).await.is_err() {
+                    break;
+                }
+                let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+                let mut req = vec![0u8; n];
+                sock.read_exact(&mut req).await.unwrap();
+                let req = String::from_utf8(req).unwrap();
+                if let Some(serial) = req.strip_prefix("host:transport:") {
+                    selected_serial = serial.to_string();
+                    sock.write_all(b"OKAY").await.unwrap();
+                    continue;
+                }
+                if req == "host:mdns:services" {
+                    sock.write_all(b"OKAY0000").await.unwrap();
+                } else if req == "host:devices-l" {
+                    let body = "FAKEAAAA               device usb:1-1 model:M1 transport_id:1\n\
+                                FAKEBBBB               device usb:1-2 model:M2 transport_id:2\n";
+                    sock.write_all(format!("OKAY{:04x}{body}", body.len()).as_bytes())
+                        .await
+                        .unwrap();
+                } else if let Some(ep) = req.strip_prefix("host:connect:") {
+                    fb_connects_srv.lock().unwrap().push(ep.to_string());
+                    let body = format!("connected to {ep}");
+                    sock.write_all(format!("OKAY{:04x}{body}", body.len()).as_bytes())
+                        .await
+                        .unwrap();
+                } else if req.starts_with("host") {
+                    sock.write_all(b"OKAY0008shell_v2").await.unwrap();
+                } else {
+                    sock.write_all(b"OKAY").await.unwrap();
+                    let body = match (selected_serial.as_str(), req.as_str()) {
+                        ("FAKEAAAA", c) if c.contains("service.adb.tls.port") => "40001\n",
+                        ("FAKEBBBB", c) if c.contains("service.adb.tls.port") => "40002\n",
+                        ("FAKEAAAA", c) if c.contains("ip route") => {
+                            "default via 192.0.2.1 dev wlan0 src 192.0.2.10\n"
+                        }
+                        ("FAKEBBBB", c) if c.contains("ip route") => {
+                            "default via 192.0.2.1 dev wlan0 src 192.0.2.20\n"
+                        }
+                        _ => "",
+                    };
+                    let mut frame = Vec::with_capacity(5 + body.len() + 6);
+                    if !body.is_empty() {
+                        frame.push(1u8);
+                        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                        frame.extend_from_slice(body.as_bytes());
+                    }
+                    frame.extend_from_slice(&[3, 1, 0, 0, 0, 0]);
+                    sock.write_all(&frame).await.unwrap();
+                }
+                break;
+            }
+        }
+    });
+
+    let tmp_fb = tempfile::tempdir().unwrap();
+    let fb_client = AndroidClient::with_backend(
+        Arc::new(AdbBackend::new(
+            AdbClient::with_rpc(
+                Some(PathBuf::from("/nonexistent-adb-offline-test")),
+                agent_android_protocol::AdbServerRpc::new("127.0.0.1", fb_port),
+            ),
+            tmp_fb.path().to_path_buf(),
+            false,
+        )),
+        None,
+        true,
+        false,
+        false,
+        None,
+        tmp_fb.path().to_path_buf(),
+    );
+
+    // Exact serial, `adb-<serial>-<suffix>`, IP host, and `ip:port` all route to FAKEBBBB.
+    for target in [
+        "FAKEBBBB",
+        "adb-FAKEBBBB-xyz999",
+        "192.0.2.20",
+        "192.0.2.20:40002",
+    ] {
+        let res = fb_client
+            .connect_op("connect-mdns", Some(target))
+            .await
+            .unwrap();
+        assert_eq!(res["connected"], "192.0.2.20:40002", "target={target}");
+        assert_eq!(res["service_type"], "prop_fallback");
+    }
+    assert_eq!(*fb_connects.lock().unwrap(), vec!["192.0.2.20:40002"; 4]);
+
+    // Unknown serial, unknown IP, or wrong port fail closed with `MDNS_NOT_FOUND`.
+    for bad in ["UNKNOWN_SERIAL", "192.0.2.99", "192.0.2.20:9999"] {
+        let err = fb_client
+            .connect_op("connect-mdns", Some(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "MDNS_NOT_FOUND", "bad target={bad}");
+    }
+    assert_eq!(fb_connects.lock().unwrap().len(), 4);
+    fb_srv.abort();
 }
 
 #[tokio::test]
