@@ -694,6 +694,28 @@ const BIOMETRIC_MARKERS: &[&str] = &[
     "keyguardbouncer",
 ];
 
+/// Whether `dumpsys trust` reports the current user as locked.
+///
+/// Profiles have their own line and lock state: a locked Samsung Secure Folder prints
+/// `deviceLocked=1` while the phone itself is unlocked. When no line is marked `(current)`,
+/// any locked line counts.
+fn is_current_user_locked(trust_out: &str) -> bool {
+    let is_locked = |line: &str| {
+        ["isDeviceLocked=true", "deviceLocked=true", "deviceLocked=1"]
+            .iter()
+            .any(|marker| line.contains(marker))
+    };
+    let mut current = trust_out
+        .lines()
+        .filter(|line| line.contains("(current)"))
+        .peekable();
+    if current.peek().is_some() {
+        current.any(is_locked)
+    } else {
+        trust_out.lines().any(is_locked)
+    }
+}
+
 /// Detect lockscreen / Keyguard and AOSP or Samsung One UI BiometricPrompt overlays.
 pub fn parse_auth_state(
     policy_out: &str,
@@ -725,10 +747,7 @@ pub fn parse_auth_state(
         push_unique(&mut lock_reasons, "windows:KeyguardStateMonitor".into());
     }
 
-    if trust_out.contains("isDeviceLocked=true")
-        || trust_out.contains("deviceLocked=true")
-        || trust_out.contains("deviceLocked=1")
-    {
+    if is_current_user_locked(trust_out) {
         push_unique(&mut lock_reasons, "trust:deviceLocked".into());
     }
 
@@ -2896,5 +2915,28 @@ Current Notification Manager state:
             "the sibling section must not add a second state"
         );
         assert_eq!(state.telecom_calls.len(), 1);
+    }
+
+    #[test]
+    fn auth_state_ignores_a_locked_profile_when_the_current_user_is_unlocked() {
+        // Galaxy S26 / Android 17 with Dual Messenger (95) and a locked Secure Folder (150).
+        let trust = " User \"Owner\" (id=0, flags=0x4c13) (current): trustState=UNTRUSTED, trustManaged=0, deviceLocked=0, isActiveUnlockRunning=0, strongAuthRequired=0x0\n User \"Dual\" (id=95, flags=0x20001010) (profile with unified challenge): deviceLocked=0\n User \"Folder\" (id=150, flags=0x61010) (profile with separate challenge): deviceLocked=1\n";
+        let unlocked = parse_auth_state("", trust, "", "", "");
+        assert!(!unlocked.locked);
+        assert!(!unlocked.auth_required);
+        assert!(unlocked.lock_reasons.is_empty());
+
+        let locked = parse_auth_state(
+            "",
+            &trust.replace(
+                "trustManaged=0, deviceLocked=0",
+                "trustManaged=0, deviceLocked=1",
+            ),
+            "",
+            "",
+            "",
+        );
+        assert!(locked.locked);
+        assert_eq!(locked.lock_reasons, vec!["trust:deviceLocked"]);
     }
 }
