@@ -1968,7 +1968,7 @@ fn build_compiled_tool_catalog_uncached(
     push_tool(
         "fill_secret",
         format!(
-            "Inject a host-stored secret by alias into a target input field without ever exposing the raw value to the model or logs. Use for passwords, API keys, or credentials stored in the local secret provider. Do not use for ordinary non-sensitive text input; use android_act(action=\"type_text\"|\"fill\") instead. Returns injection outcome without echoing the secret. Refuses auth/keyguard/FLAG_SECURE and blocked packages; requires allowed_packages or allow_any_non_sensitive and an active control lease. {ctrl_note}"
+            "Inject a host-stored secret by alias into a target input field without ever exposing the raw value to the model or logs. Use for passwords, API keys, or credentials stored in the local secret provider. Do not use for ordinary non-sensitive text input; use android_act(action=\"type_text\"|\"fill\") instead. Returns injection outcome without echoing the secret. Refuses FLAG_SECURE and opt-in blocked packages; requires allowed_packages or allow_any_non_sensitive and an active control lease. {ctrl_note}"
         ),
         semantic_source_schema::<FillSecretParams>("fill_secret"),
     );

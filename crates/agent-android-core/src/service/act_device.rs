@@ -52,22 +52,141 @@ fn find_deepest_node_at(nodes: &[AxNode], x: i32, y: i32) -> Option<&AxNode> {
         .min_by_key(|n| (n.bounds.area(), !n.clickable))
 }
 
-/// Match an mDNS service by instance name (as listed, or with the service type that
-/// `adb devices` appends), device serial (`adb-<serial>-<suffix>`), `host:port`, or `host`.
-fn mdns_service_matches(svc: &MdnsService, target: &str) -> bool {
-    let serial = svc
-        .instance
-        .split_whitespace()
-        .next()
-        .and_then(|name| name.strip_prefix("adb-"))
-        .and_then(|name| name.rsplit_once('-'))
-        .map(|(serial, _)| serial);
-    let host = svc.endpoint.rsplit_once(':').map(|(host, _)| host);
-    let instance = target.split("._adb").next().unwrap_or(target);
-    svc.instance == instance
+/// Extract `(bare_host, optional_port)` from an mDNS endpoint without corrupting IPv6 literals.
+///
+/// - Bracketed IPv6 (`[fe80::1]:40002` or `[fe80::1]`): validates empty remainder or `:<digits>`.
+/// - IPv4 / hostname (`192.0.2.20:40002`): splits on `:` only when the left side has no `:` and
+///   the right side is non-empty ASCII digits.
+/// - Unbracketed port-less IPv6 (`2001:db8::1:2`): never splits on `:`.
+pub(super) fn extract_endpoint_host(endpoint: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(after_open) = endpoint.strip_prefix('[') {
+        let (inside, rest) = after_open.split_once(']')?;
+        if inside.is_empty() {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((inside, None));
+        }
+        let port = rest.strip_prefix(':')?;
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some((inside, Some(port)));
+    }
+    if let Some((host, port)) = endpoint.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((host, Some(port)));
+    }
+    (!endpoint.is_empty()).then_some((endpoint, None))
+}
+
+fn endpoint_matches_host(endpoint: &str, target: &str) -> bool {
+    let Some((bare_host, _)) = extract_endpoint_host(endpoint) else {
+        return false;
+    };
+    if target == bare_host {
+        return true;
+    }
+    if endpoint.starts_with('[')
+        && let Some(inner) = target.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    {
+        return inner == bare_host;
+    }
+    false
+}
+
+fn normalize_mdns_service_type(raw: &str) -> &str {
+    let s = raw.trim().trim_end_matches('.');
+    let s = s.strip_suffix(".local").unwrap_or(s);
+    s.trim_end_matches('.')
+}
+
+fn extract_mdns_serial(svc: &MdnsService) -> Option<&str> {
+    let first_token = svc.instance.split_whitespace().next()?;
+    let after_prefix = first_token.strip_prefix("adb-")?;
+    if svc.service_type.contains("_adb-tls-connect") {
+        after_prefix
+            .rsplit_once('-')
+            .map(|(serial, _)| serial)
+            .filter(|s| !s.is_empty())
+    } else {
+        (!after_prefix.is_empty()).then_some(after_prefix)
+    }
+}
+
+fn target_exact_matches_device_serial(target: &str, serial: &str) -> bool {
+    if target == serial {
+        return true;
+    }
+    let inst = if let Some(idx) = target.find("._adb") {
+        let suffix = normalize_mdns_service_type(&target[idx + 1..]);
+        if suffix.contains("_adb-tls-pairing") {
+            return false;
+        }
+        &target[..idx]
+    } else {
+        target
+    };
+    let Some(first_token) = inst.split_whitespace().next() else {
+        return false;
+    };
+    first_token.strip_prefix("adb-") == Some(serial)
+}
+
+fn target_matches_device_serial(target: &str, serial: &str) -> bool {
+    if target == serial {
+        return true;
+    }
+    let (inst, explicit_suffix) = if let Some(idx) = target.find("._adb") {
+        let suffix = normalize_mdns_service_type(&target[idx + 1..]);
+        if suffix.contains("_adb-tls-pairing") {
+            return false;
+        }
+        (&target[..idx], Some(suffix))
+    } else {
+        (target, None)
+    };
+    let Some(first_token) = inst.split_whitespace().next() else {
+        return false;
+    };
+    let Some(after_prefix) = first_token.strip_prefix("adb-") else {
+        return false;
+    };
+    match explicit_suffix {
+        Some(suffix) if suffix.contains("_adb-tls-connect") => after_prefix
+            .rsplit_once('-')
+            .is_some_and(|(s, _)| !s.is_empty() && s == serial),
+        Some(_) => after_prefix == serial,
+        None => {
+            after_prefix == serial
+                || after_prefix
+                    .rsplit_once('-')
+                    .is_some_and(|(s, _)| !s.is_empty() && s == serial)
+        }
+    }
+}
+
+/// Match an mDNS service by instance name (as listed, or with a matching `._adb*` service-type
+/// suffix), device serial (`adb-<serial>-<suffix>` for `_adb-tls-connect`, `adb-<serial>` for
+/// legacy `_adb._tcp`), `host:port`, or bracket-aware `host`.
+pub(super) fn mdns_service_matches(svc: &MdnsService, target: &str) -> bool {
+    let instance_matches = if let Some(idx) = target.find("._adb") {
+        let want_instance = &target[..idx];
+        let want_suffix = &target[idx + 1..];
+        svc.instance == want_instance
+            && normalize_mdns_service_type(&svc.service_type)
+                .eq_ignore_ascii_case(normalize_mdns_service_type(want_suffix))
+    } else {
+        svc.instance == target
+    };
+    instance_matches
         || svc.endpoint == target
-        || serial == Some(target)
-        || host == Some(target)
+        || extract_mdns_serial(svc) == Some(target)
+        || endpoint_matches_host(&svc.endpoint, target)
 }
 
 async fn drain_adb_service_reply(mut stream: agent_android_protocol::BoxedAdbStream) {
@@ -1554,6 +1673,7 @@ impl AndroidClient {
                 "connect-mdns" | "connect_mdns" => {
                     let want = target.map(str::trim).filter(|t| !t.is_empty());
                     let mut services = self.backend.list_mdns_services().await?;
+                    services.retain(|s| !s.service_type.contains("_adb-tls-pairing"));
                     if let Some(t) = want {
                         services.retain(|s| mdns_service_matches(s, t));
                     }
@@ -1573,10 +1693,33 @@ impl AndroidClient {
                         && let Some(adb) = self.backend.adb_client()
                         && let Ok(devs) = adb.devices().await
                     {
-                        for dev in devs
-                            .into_iter()
-                            .filter(|d| d.state == "device" && want.is_none_or(|t| d.serial == t))
-                        {
+                        let online_devs: Vec<_> =
+                            devs.into_iter().filter(|d| d.state == "device").collect();
+                        let has_exact_serial_match = want.is_some_and(|t| {
+                            online_devs
+                                .iter()
+                                .any(|d| target_exact_matches_device_serial(t, &d.serial))
+                        });
+                        let has_serial_match = has_exact_serial_match
+                            || want.is_some_and(|t| {
+                                online_devs
+                                    .iter()
+                                    .any(|d| target_matches_device_serial(t, &d.serial))
+                            });
+                        for dev in online_devs {
+                            if let Some(t) = want {
+                                if has_exact_serial_match {
+                                    if !target_exact_matches_device_serial(t, &dev.serial) {
+                                        continue;
+                                    }
+                                } else if has_serial_match {
+                                    if !target_matches_device_serial(t, &dev.serial) {
+                                        continue;
+                                    }
+                                } else if t.contains("._adb") {
+                                    continue;
+                                }
+                            }
                             let tls_raw = adb
                                 .shell(
                                     &dev.serial,
@@ -1601,10 +1744,18 @@ impl AndroidClient {
                                 if let Some(ip) =
                                     parse_wlan_ip(&route_out).or_else(|| parse_wlan_ip(&wlan_out))
                                 {
-                                    connected_endpoint = Some(format!("{ip}:{tls_port}"));
-                                    service_name = "service.adb.tls.port".into();
-                                    service_type = "prop_fallback".into();
-                                    break;
+                                    let cand = format!("{ip}:{tls_port}");
+                                    let matched = want.is_none_or(|t| {
+                                        target_matches_device_serial(t, &dev.serial)
+                                            || cand == t
+                                            || endpoint_matches_host(&cand, t)
+                                    });
+                                    if matched {
+                                        connected_endpoint = Some(cand);
+                                        service_name = "service.adb.tls.port".into();
+                                        service_type = "prop_fallback".into();
+                                        break;
+                                    }
                                 }
                             }
                         }

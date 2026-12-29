@@ -10,7 +10,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Pure-Rust Android ADB/TCP-5037, dumpsys parsers, zero-APK clean-room helper DEX bridge, scrcpy-server v5.1 (v3/v4/v5 wire protocol), UIAutomator AX, logcat, and MP4 screen recording layer."
+description = "Pure-Rust Android ADB/TCP-5037, dumpsys parsers, zero-APK clean-room helper DEX bridge, scrcpy-server v5.2 (v3/v4/v5 wire protocol), UIAutomator AX, logcat, and MP4 screen recording layer."
 
 [dependencies]
 tokio.workspace = true

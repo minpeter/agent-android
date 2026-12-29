@@ -12,7 +12,7 @@ No root. No Appium bloat. No APK installation. No emulator required. No Android 
 
 ## Highlights
 
-- **Ultra-Fast Embedded Helper DEX v8 & Live Streaming** — Zero-APK clean-room `AgentHelper` (`chmod 0400` Android 14–16 compliant) with in-process Binder `window_state`, event-gated `read_fast` / `ax_seq` AX caching with occluded fullscreen window pruning, live H.264 Channel B / `scrcpy-server` (`v5.1`, v3/v4/v5 wire protocol) streaming + built-in pure-Rust H.264 decoder, Zero-PNG RGB24 fast capture (`screenshot --fast`), headless `VirtualDisplay`, pure-Rust serverless Direct ADB (USB + TLS 1.3 / SPAKE2 Wi-Fi pairing), and single-roundtrip IME-safe Unicode/Korean paste with automatic clipboard restore.
+- **Ultra-Fast Embedded Helper DEX v8 & Live Streaming** — Zero-APK clean-room `AgentHelper` (`chmod 0400` Android 14–16 compliant) with in-process Binder `window_state`, event-gated `read_fast` / `ax_seq` AX caching with occluded fullscreen window pruning, live H.264 Channel B / `scrcpy-server` (`v5.2`, v3/v4/v5 wire protocol) streaming + built-in pure-Rust H.264 decoder, Zero-PNG RGB24 fast capture (`screenshot --fast`), headless `VirtualDisplay`, pure-Rust serverless Direct ADB (USB + TLS 1.3 / SPAKE2 Wi-Fi pairing), and single-roundtrip IME-safe Unicode/Korean paste with automatic clipboard restore.
 - **Hybrid AX + Vision Perception (`--som`)** — Multi-window `UiAutomation` accessibility tree (`waitForIdle=0`, Flutter, Jetpack Compose, WebView semantics, `ime_bounds`, toasts) fused with default-on local ONNX (`ort` `load-dynamic` EP cascade: `cuda -> directml -> coreml -> webgpu -> cpu`) PP-OCRv5, MIT OmniParser `icon_detect_v3`, Apache-2.0 DINOv2-small + 24-glyph procedural icon classification, and pure-Rust NCC/ORB template/feature matching that turns controls and textless icons into generation-pinned `0001..00NN` (`@e1..@eN`) targets — with optional `#3A5CFF` Cobalt Set-of-Mark badges and multilingual PII NER masking.
 - **Safe by Design, User-Controlled Autonomy** — Strictly read-only by default (`--allow-control` / `AGENT_ANDROID_ALLOW_CONTROL=1` opt-in), fail-closed `FLAG_SECURE` capture and secret-fill checks, lockscreen / BiometricPrompt reporting with explicit `wait-auth` handoff (a locked screen does not by itself refuse actions), incoming-call & push-banner guards, unified local operator `stop` (alias `pause`) with one-command local-terminal-only `resume` / `stop --clear` (`OPERATOR_ONLY` + `anti_self_approval` process-lineage check, clearing `pause.json` and any legacy lock files), non-latching MCP `android_pause` + status-only MCP `android_estop`, auto-clearing session taint on fresh `observe`, crash-safe settings journal, and **no hardcoded default app blocklists** (optional user scoping via `--lock-package <pkg>` or `AGENT_ANDROID_BLOCKED_PACKAGES`, plus `AGENT_ANDROID_STRICT_BLOCK=1`).
 - **Full CLI + MCP 2025-11-25 + Flows & Scripting** — Pure-Rust `agent-android-mcp` (stdio & hardened loopback Streamable HTTP/SSE, 41 `android_*` tools or 5-tool `--profile compact`, `ui://agent-android/live-mirror` MCP Apps WebCodecs viewer, dynamic workflows, opt-in OAuth 2.1 + PKCE `S256`), embedded QuickJS `script` engine, Maestro YAML `flow` runner, parallel `fleet`, and deterministic `bench` suites.
@@ -25,7 +25,7 @@ No root. No Appium bloat. No APK installation. No emulator required. No Android 
 
 | Crate | Responsibility |
 | --- | --- |
-| `agent-android-protocol` | Native TCP-5037 smart-socket ADB (`shell,v2,raw:`, `exec:`, `sync`), pure-Rust Direct ADB (TLS 1.3 + SPAKE2 + `nusb`), `dumpsys`, raw screencap, UIAutomator AX, embedded helper DEX (`AgentHelper.java` — event-gated `read_fast`/`ax_seq` cache + multi-touch `TouchPlan` + `set_progress` + Toasts + headless `VirtualDisplay` + audio capture), `scrcpy-server` `v5.1` client (v3/v4/v5 wire protocol) + built-in pure-Rust H.264 decoder, AOAv2 OTG, uHID, logcat, MP4 recording |
+| `agent-android-protocol` | Native TCP-5037 smart-socket ADB (`shell,v2,raw:`, `exec:`, `sync`), pure-Rust Direct ADB (TLS 1.3 + SPAKE2 + `nusb`), `dumpsys`, raw screencap, UIAutomator AX, embedded helper DEX (`AgentHelper.java` — event-gated `read_fast`/`ax_seq` cache + multi-touch `TouchPlan` + `set_progress` + Toasts + headless `VirtualDisplay` + audio capture), `scrcpy-server` `v5.2` client (v3/v4/v5 wire protocol) + built-in pure-Rust H.264 decoder, AOAv2 OTG, uHID, logcat, MP4 recording |
 | `agent-android-vision` | Tesseract / macOS Apple Vision / default-on ONNX (`ort` `load-dynamic` EP cascade) PP-OCRv5 & OmniParser `icon_detect_v3`, Apache-2.0 DINOv2-small + 24-glyph procedural icon classifier, hybrid AX+Vision fusion, Cobalt `#3A5CFF` SoM, adaptive image budget ladder, AX wireframe fallback, Myers LCS tree diff, opaque PII screenshot masking, pure-Rust multi-scale NCC & ORB+homography matcher |
 | `agent-android-core` | `AndroidClient`, selectors, monotonic fail-closed safety policy + persistent `pause.json` / `estop.json` / `HIDInputQuarantine` / `SteeringQueue` / `TakeoverObservationGuard` + `state_journal.json` + process-lineage `anti_self_approval`, deterministic + ONNX NER PII/pseudonymization + `fill_secret`, WebView CDP, composable `AND`/`OR`/`NOT` postconditions + `TaskEval`, Maestro-compatible `flow` engine, `bench`, parallel `fleet`, opt-in PII-redacted `vlm` (`visual_assert` / `visual_query`), interactive HTML timeline + OTLP/JSON trace export, FIFO `control_lock` + `control_epoch` fencing, daemon IPC, embedded QuickJS scripting |
 | `agent-android-mcp` | JSON-RPC 2.0 stdio & Streamable HTTP `2025-11-25` server (`2024-11-05` compat, 64-LRU / 30m `Mcp-Session-Id`, 15s whole-request Slowloris deadline, opt-in OAuth 2.1 + PKCE `S256` with `0600` operator consent token + RFC 3986 `userinfo@` rejection), 41 `android_*` tools (`Full` 41 / `Compact` 5), `ui://agent-android/live-mirror` MCP Apps resource (5s frame lease + `PrivacyCurtainGate`), dynamic `android_manage_workflows`, 4 schema profiles, local read-only enforcement + `OPERATOR_ONLY` gates + `<untrusted>` fencing + runtime-dir path confinement |
@@ -67,7 +67,7 @@ flowchart LR
     Agent["AI Agent (Claude Code / Codex / Cursor / Antigravity / CLI)"]
     Surface["agent-android CLI & agent-android-mcp"]
     Daemon["Persistent Daemon (0600 Unix Socket / Named Pipe + Control Lock + Keep-Awake)"]
-    Transport["USB / Wireless ADB + Direct ADB + Helper DEX v8 + scrcpy-server v5.1"]
+    Transport["USB / Wireless ADB + Direct ADB + Helper DEX v8 + scrcpy-server v5.2"]
     Device["Physical Android Device (No Root Required)"]
 
     Agent --> Surface --> Daemon --> Transport --> Device
@@ -79,8 +79,8 @@ flowchart LR
 1. **USB, Wireless & Serverless Direct ADB (No Root)**
    - Native TCP-5037 smart-socket ADB (`adb devices -l`, Android 11+ `adb pair` / mDNS discovery / `adb connect <ip>:<port>`, legacy `adb tcpip 5555`) plus pure-Rust serverless Direct ADB (`--direct-adb` / `AGENT_ANDROID_DIRECT_ADB=1`, USB via `nusb` + Wireless TLS 1.3 / SPAKE2).
    - Multi-device isolation via `--serial` / `AGENT_ANDROID_SERIAL` and per-device `0700` runtime directories.
-2. **Fast Screen Capture (Helper DEX Channel B + `scrcpy-server v5.1` + `screencap`)**
-   - Embedded Helper DEX v8 Zero-PNG RGB24 fast capture (`screenshot --fast`) and Channel B H.264 streaming, plus optional external `scrcpy-server` (`v5.1`, `Apache-2.0`, SHA-256 verified) with v3/v4/v5 wire protocol support and built-in pure-Rust H.264 decoding (optional host `ffmpeg` pipe for H.265/AV1).
+2. **Fast Screen Capture (Helper DEX Channel B + `scrcpy-server v5.2` + `screencap`)**
+   - Embedded Helper DEX v8 Zero-PNG RGB24 fast capture (`screenshot --fast`) and Channel B H.264 streaming, plus optional external `scrcpy-server` (`v5.2`, `Apache-2.0`, SHA-256 verified) with v3/v4/v5 wire protocol support and built-in pure-Rust H.264 decoding (optional host `ffmpeg` pipe for H.265/AV1).
    - Zero-setup fallback to USB raw RGBA `adb exec-out screencap` (16B/12B header auto-detect) and Wireless `-p` PNG — never writing screenshots to `/sdcard/`.
 3. **Accessibility Tree & Event-Gated `read_fast` (`AgentHelper.dex`)**
    - Native Android UI hierarchy (`read` / `find` / `ax`) via zero-install persistent `app_process` clean-room helper DEX (`waitForIdleTimeout=0`, `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`, API 34+ `clearCache()`, Compose `testTag`, event-gated `read_fast` / `ax_seq` cache, occluded fullscreen window pruning, `window_state` TTL) with `uiautomator dump /dev/tty` fallback.
@@ -108,7 +108,7 @@ flowchart LR
 
 - Rust stable `1.92+` (pinned via `rust-toolchain.toml` + `Cargo.toml`)
 - Android Platform Tools (`adb`) on `PATH` for real-device use (or `--direct-adb` for USB/TLS)
-- Optional: `scrcpy-server` `v5.1` (`agent-android setup scrcpy --download`), `ffmpeg`, `tesseract` (`eng`, `kor`), `libonnxruntime` dynamic library
+- Optional: `scrcpy-server` `v5.2` (`agent-android setup scrcpy --download`), `ffmpeg`, `tesseract` (`eng`, `kor`), `libonnxruntime` dynamic library
 
 ### Build & Local Verification
 
@@ -259,7 +259,7 @@ agent-android-mcp --http --host 127.0.0.1 --port 8765 --enable-oauth
 
 - **[`minpeter/agent-iphone`](https://github.com/minpeter/agent-iphone)** (`MIT`) — CLI/MCP ergonomic parity, `done`/`not_sent`/`unknown` outcome contract, selector DSL, decelerating gesture planning, cooperative `control_lock`, and `#3A5CFF` Cobalt Set-of-Mark aesthetics.
 - **[`Bongrak/bong-phone-control`](https://github.com/Bongrak/bong-phone-control)** (`MIT`) — Design inspiration for Korean / Samsung One UI safety patterns (safe-label allowlist, container `tap_scope` & Settings toggle risk inspection, `KeyguardStateMonitor`, pre-swipe IME dismissal, `clear_task`, `permissioncontroller` dialog surfacing).
-- **[`Genymobile/scrcpy`](https://github.com/Genymobile/scrcpy)** (`v5.1`, `Apache-2.0`) & **[`yume-chan/ya-webadb`](https://github.com/yume-chan/ya-webadb)** (`MIT`) — Optional external `scrcpy-server` `v5.1` display streaming and v3/v4/v5 wire-protocol framing.
+- **[`Genymobile/scrcpy`](https://github.com/Genymobile/scrcpy)** (`v5.2`, `Apache-2.0`) & **[`yume-chan/ya-webadb`](https://github.com/yume-chan/ya-webadb)** (`MIT`) — Optional external `scrcpy-server` `v5.2` display streaming and v3/v4/v5 wire-protocol framing.
 - **[`openatx/uiautomator2`](https://github.com/openatx/uiautomator2)** (`MIT`), **[`appium/appium-uiautomator2-server`](https://github.com/appium/appium-uiautomator2-server)** (`Apache-2.0`), & **[`callstack/agent-device`](https://github.com/callstack/agent-device)** (`MIT`) — Architectural inspiration for zero-APK `app_process` `UiAutomation` helpers and TalkBack-safe AX capture.
 - **Optional Runtime ONNX Models** (not bundled; user-downloaded with SHA-256 verification): `minpeter/aether` (`Apache-2.0`), `truelife2/OmniParser-v2.0-icon_detect_v3-omni` (`MIT`), `monkt/paddleocr-onnx` (`Apache-2.0`), `onnx-community/multilang-pii-ner-ONNX` (`MIT`), and `onnx-community/dinov2-small` (`Apache-2.0`).
 

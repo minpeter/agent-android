@@ -19,6 +19,7 @@ use serde_json::{Map, Value, json};
 use super::observe::{dsl_cache_key, get_last_ax_dsl_snapshot};
 use super::*;
 use crate::ax_diff::{DiffMode, diff_ax_dsl_snapshots};
+use crate::backend::TypeTextOptions;
 
 static STAGNATION_NOOP_COUNTS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
 
@@ -1596,28 +1597,20 @@ impl AndroidClient {
                     .await?;
                 tokio::time::sleep(Duration::from_millis(180)).await;
                 let method = req.type_method.as_deref().unwrap_or("auto");
-                if req.display_id.is_some()
-                    || req.no_clipboard_no_argv
-                    || (!req.clear && req.verify)
-                {
-                    self.backend
-                        .type_text_with_options(
-                            &text,
-                            // Secret input already replaces the whole field via ACTION_SET_TEXT.
-                            req.clear && !req.no_clipboard_no_argv,
-                            req.submit,
-                            req.verify,
-                            method,
-                            req.display_id,
-                            req.no_clipboard_no_argv,
-                            serial_opt,
-                        )
-                        .await
-                } else {
-                    self.backend
-                        .type_text(&text, serial_opt, method, req.clear, req.submit, req.verify)
-                        .await
-                }
+                self.backend
+                    .type_text_ex(
+                        &text,
+                        serial_opt,
+                        TypeTextOptions {
+                            method: method.to_string(),
+                            clear: req.clear,
+                            submit: req.submit,
+                            verify: req.verify,
+                            display_id: req.display_id,
+                            no_clipboard_no_argv: req.no_clipboard_no_argv,
+                        },
+                    )
+                    .await
             }
             "swipe" | "drag" => {
                 let geom = self
@@ -2260,28 +2253,20 @@ impl AndroidClient {
                         .substitute_strict(raw_text)?
                 };
                 let method = req.type_method.as_deref().unwrap_or("auto");
-                if req.display_id.is_some()
-                    || req.no_clipboard_no_argv
-                    || (!req.clear && req.verify)
-                {
-                    self.backend
-                        .type_text_with_options(
-                            &text,
-                            // Secret input already replaces the whole field via ACTION_SET_TEXT.
-                            req.clear && !req.no_clipboard_no_argv,
-                            req.submit,
-                            req.verify,
-                            method,
-                            req.display_id,
-                            req.no_clipboard_no_argv,
-                            serial_opt,
-                        )
-                        .await
-                } else {
-                    self.backend
-                        .type_text(&text, serial_opt, method, req.clear, req.submit, req.verify)
-                        .await
-                }
+                self.backend
+                    .type_text_ex(
+                        &text,
+                        serial_opt,
+                        TypeTextOptions {
+                            method: method.to_string(),
+                            clear: req.clear,
+                            submit: req.submit,
+                            verify: req.verify,
+                            display_id: req.display_id,
+                            no_clipboard_no_argv: req.no_clipboard_no_argv,
+                        },
+                    )
+                    .await
             }
             "press_key" => {
                 let key = req.key.as_deref().ok_or_else(|| {
@@ -2678,8 +2663,9 @@ impl AndroidClient {
     ///
     /// Fails closed with `CONTROL_DISABLED`, `PAUSED_BY_HUMAN`, `SESSION_TAINTED`,
     /// `CONTROL_LOCK_NOT_HELD` / `CONTROL_LOCKED`, `EPOCH_MISMATCH`, `PACKAGE_SCOPE_BLOCKED`
-    /// (banking / payment / wallet / auth / keyguard / SystemUI — never bypassable),
-    /// `SECRET_SCOPE_DENIED`, `OBSERVATION_REQUIRED` or `STALE_OBSERVATION`.
+    /// (user-configured opt-in package restrictions such as `--lock-package` or
+    /// `AGENT_ANDROID_BLOCKED_PACKAGES`), `SECRET_SCOPE_DENIED`, `SECURE_WINDOW_ACTIVE`,
+    /// `OBSERVATION_REQUIRED` or `STALE_OBSERVATION`.
     pub async fn fill_secret(&self, req: FillSecretRequest) -> CoreResult<Value> {
         let started = Instant::now();
         let mut package: Option<String> = None;
@@ -2750,7 +2736,7 @@ impl AndroidClient {
         }
 
         // Live foreground gate: the focused package must satisfy the secret scope, and no visible
-        // package may be an OS auth surface or user-blocked package (see `SECURITY.md`).
+        // package may match a user-configured blocked package prefix (see `SECURITY.md`).
         let serial_opt = self.eff_serial(req.serial.as_deref());
         let fg = self
             .backend

@@ -20,6 +20,23 @@ fn push_unique(vec: &mut Vec<String>, item: String) {
     }
 }
 
+/// Leading ASCII indentation depth (`' '` = 1, `'\t'` = 4).
+///
+/// Ignores non-ASCII whitespace such as CJK full-width spaces (`\u{3000}`) so verbatim body lines
+/// cannot mimic indented `dumpsys` structural headers, and gives tabs enough weight to nest under
+/// 2-space section headers.
+fn line_indent(line: &str) -> usize {
+    let mut indent = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => indent += 1,
+            b'\t' => indent += 4,
+            _ => break,
+        }
+    }
+    indent
+}
+
 fn extract_package_from_component(comp: &str) -> Option<String> {
     let trimmed = comp.trim();
     if trimmed.is_empty() {
@@ -486,7 +503,7 @@ pub fn parse_activity_record_pids(activities_out: &str) -> Vec<ActivityRecordPid
 
     for line in activities_out.lines() {
         let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
+        let indent = line_indent(line);
 
         if let Some(caps) = hist_re.captures(line) {
             let record_id = caps[1].to_string();
@@ -697,22 +714,71 @@ const BIOMETRIC_MARKERS: &[&str] = &[
 /// Whether `dumpsys trust` reports the current user as locked.
 ///
 /// Profiles have their own line and lock state: a locked Samsung Secure Folder prints
-/// `deviceLocked=1` while the phone itself is unlocked. When no line is marked `(current)`,
-/// any locked line counts.
+/// `deviceLocked=1` while the phone itself is unlocked. Anchors `(current)` to the
+/// `TrustManagerService.dumpUser` header shape so profile names like `"Work (current)"` or
+/// `Events:` log lines cannot spoof it. Wrapped continuation lines must be indented deeper
+/// than the user header. When no `(current)` user block explicitly reports `deviceLocked=` /
+/// `isDeviceLocked=`, falls back to any locked line (fail-safe).
 fn is_current_user_locked(trust_out: &str) -> bool {
+    static CURRENT_USER_RE: OnceLock<Regex> = OnceLock::new();
+    let current_user_re = CURRENT_USER_RE.get_or_init(|| {
+        Regex::new(r#"^\s*User\s+".*"\s+\(id=\d+,\s*flags=[^)]*\)\s+\(current\)(?::|\s*$)"#)
+            .unwrap()
+    });
+    let has_lock_field =
+        |line: &str| line.contains("deviceLocked=") || line.contains("isDeviceLocked=");
     let is_locked = |line: &str| {
         ["isDeviceLocked=true", "deviceLocked=true", "deviceLocked=1"]
             .iter()
             .any(|marker| line.contains(marker))
     };
-    let mut current = trust_out
-        .lines()
-        .filter(|line| line.contains("(current)"))
-        .peekable();
-    if current.peek().is_some() {
-        current.any(is_locked)
+
+    let lines: Vec<&str> = trust_out.lines().collect();
+    let mut matched_current_with_field = false;
+    let mut current_locked = false;
+
+    for (i, line) in lines.iter().enumerate() {
+        if !current_user_re.is_match(line) {
+            continue;
+        }
+        let header_indent = line_indent(line);
+        let mut block_has_field = false;
+        let mut block_locked = false;
+        for (offset, candidate) in lines[i..].iter().enumerate() {
+            if offset > 0 {
+                let trimmed = candidate.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("User ")
+                    || trimmed.starts_with("Events:")
+                    || trimmed.starts_with("Enabled agents:")
+                {
+                    break;
+                }
+                if line_indent(candidate) <= header_indent {
+                    break;
+                }
+            }
+            if has_lock_field(candidate) {
+                block_has_field = true;
+                if is_locked(candidate) {
+                    block_locked = true;
+                }
+            }
+        }
+        if block_has_field {
+            matched_current_with_field = true;
+            if block_locked {
+                current_locked = true;
+            }
+        }
+    }
+
+    if matched_current_with_field {
+        current_locked
     } else {
-        trust_out.lines().any(is_locked)
+        lines.iter().copied().any(is_locked)
     }
 }
 
@@ -815,8 +881,12 @@ pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
 
     let phone_re = PHONE_ID_RE.get_or_init(|| Regex::new(r"Phone Id\s*=\s*(\d+)").unwrap());
     let state_re = CALL_STATE_RE.get_or_init(|| Regex::new(r"\bmCallState\s*=\s*(\d+)").unwrap());
-    let tc_re = TELECOM_STATE_RE
-        .get_or_init(|| Regex::new(r"\b(RINGING|ACTIVE|DIALING|CONNECTING)\b").unwrap());
+    let tc_re = TELECOM_STATE_RE.get_or_init(|| {
+        Regex::new(
+            r"\b(RINGING|ACTIVE|DIALING|CONNECTING|ON_HOLD|ANSWERED|SIMULATED_RINGING|AUDIO_PROCESSING|PULLING)\b",
+        )
+        .unwrap()
+    });
 
     let mut phone_states = BTreeMap::new();
     let mut cur_phone = "0".to_string();
@@ -843,11 +913,32 @@ pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
     // Indent of the `mCalls:` header while inside that section. Live calls are nested below it;
     // siblings such as `mCallAudioManager:` hold the history of calls that already ended.
     let mut calls_indent: Option<usize> = None;
+    let mut record_telecom_call = |fragment: &str| {
+        if let Some(c) = tc_re.captures(fragment) {
+            let st = c[1].to_string();
+            if st == "RINGING" || st == "SIMULATED_RINGING" {
+                ringing = true;
+            } else {
+                offhook = true;
+            }
+            let low = fragment.to_ascii_lowercase();
+            if low.contains("voip=true") || low.contains("self_managed") || low.contains("self_mng")
+            {
+                is_voip = true;
+            }
+            push_unique(&mut telecom_calls, format!("{st}: {fragment}"));
+        }
+    };
+
     for line in telecom_out.lines() {
         let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        if trimmed.starts_with("mCalls:") {
+        let indent = line_indent(line);
+        if let Some(rest) = trimmed.strip_prefix("mCalls:") {
             calls_indent = Some(indent);
+            let inline = rest.trim();
+            if !inline.is_empty() {
+                record_telecom_call(inline);
+            }
             continue;
         }
         if let Some(header_indent) = calls_indent {
@@ -855,20 +946,7 @@ pub fn parse_call_state(telephony_out: &str, telecom_out: &str) -> CallState {
                 calls_indent = None;
                 continue;
             }
-            if let Some(c) = tc_re.captures(trimmed) {
-                let st = c[1].to_string();
-                if st == "RINGING" {
-                    ringing = true;
-                } else {
-                    offhook = true;
-                }
-                if trimmed.to_ascii_lowercase().contains("voip")
-                    || trimmed.to_ascii_lowercase().contains("self_managed")
-                {
-                    is_voip = true;
-                }
-                push_unique(&mut telecom_calls, format!("{st}: {trimmed}"));
-            }
+            record_telecom_call(trimmed);
         }
     }
 
@@ -1187,7 +1265,7 @@ fn has_keyguard_showing_block(dump: &str) -> bool {
         if trimmed.is_empty() {
             continue;
         }
-        let indent = line.len() - line.trim_start().len();
+        let indent = line_indent(line);
         if trimmed.starts_with("KeyguardStateMonitor")
             || trimmed.starts_with("KeyguardServiceDelegate")
         {
@@ -1383,82 +1461,407 @@ pub fn resolve_sf_display_id(
         .map(|d| d.sf_id.clone())
 }
 
-fn line_indent(line: &str) -> usize {
-    line.len() - line.trim_start().len()
+fn is_notification_record_header(line: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix("NotificationRecord(0x") else {
+        return false;
+    };
+    let Some((hex, tail)) = rest.split_once(':') else {
+        return false;
+    };
+    !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        && tail.trim_start().starts_with("pkg=")
+}
+
+fn is_public_notification_boundary(line: &str, header_indent: usize, extras_indent: usize) -> bool {
+    let indent = line_indent(line);
+    indent > header_indent
+        && indent <= extras_indent
+        && line.trim_start().starts_with("publicNotification=")
+}
+
+fn is_top_level_notification_section(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    [
+        "Snoozed notifications:",
+        "Lights List:",
+        "Ranking Config:",
+        "AggregatedStats{",
+        "mArchive=",
+        "Notification Listeners:",
+        "Zen Mode:",
+        "Notification Policy:",
+        "Notification History:",
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_known_notification_field(trimmed: &str) -> bool {
+    trimmed == "extras={"
+        || [
+            "vis=",
+            "vibrate=",
+            "sound=",
+            "defaults=",
+            "flags=",
+            "color=",
+            "category=",
+            "groupKey=",
+            "sortKey=",
+            "actions=",
+            "mActions=",
+            "contentIntent=",
+            "deleteIntent=",
+            "fullScreenIntent=",
+            "contentView=",
+            "bigContentView=",
+            "headsUpContentView=",
+            "icon=",
+            "number=",
+            "ledARGB=",
+            "audioStreamType=",
+            "audioAttributes=",
+            "when=",
+            "postTime=",
+            "mCreationTimeMs=",
+            "mRankingTimeMs=",
+            "channel=",
+            "mChannel=",
+            "effectiveNotificationChannel=",
+            "isGroupSummary=",
+            "key=",
+            "uid=",
+            "opPkg=",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+fn is_closing_brace_at(line: &str, expected_indent: usize) -> bool {
+    line_indent(line) == expected_indent
+        && line.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r')) == "}"
+}
+
+/// Locate `(open_idx, close_idx, extras_indent)` for the primary `extras={ ... }` section inside
+/// a `NotificationRecord` block (stopping before any sibling `publicNotification=` section so
+/// `notification=`'s `extras` never swallows `publicNotification=`'s `extras`). Picks the last
+/// closing `}` at `extras_indent` before that boundary so an inner `}` in a code/JSON body never
+/// prematurely closes `extras={`. When `extras={` is unclosed (truncated dump), `close_idx == limit`.
+fn find_extras_range(block: &[&str]) -> Option<(usize, usize, usize)> {
+    let header_indent = block.first().copied().map_or(0, line_indent);
+    let open_idx = block
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| line_indent(line) > header_indent && line.trim() == "extras={")
+        .map(|(i, _)| i)?;
+    let extras_indent = line_indent(block[open_idx]);
+    let limit = block
+        .iter()
+        .enumerate()
+        .skip(open_idx + 1)
+        .find(|(_, line)| is_public_notification_boundary(line, header_indent, extras_indent))
+        .map(|(i, _)| i)
+        .unwrap_or(block.len());
+    let close_idx = block[..limit]
+        .iter()
+        .enumerate()
+        .skip(open_idx + 1)
+        .rev()
+        .find(|(_, line)| is_closing_brace_at(line, extras_indent))
+        .map(|(i, _)| i)
+        .unwrap_or(limit);
+    Some((open_idx, close_idx, extras_indent))
 }
 
 /// Exclusive end of the `NotificationRecord(...)` block whose header is `lines[start]`.
 ///
-/// Text extras are printed verbatim, so their continuation lines can have any indentation:
-/// inside `extras={ ... }` only the closing brace at the opening indentation ends the section.
+/// Text fields (`tickerText=` and `extras={ ... }`) are printed verbatim, so their continuation
+/// lines can have any indentation. Inside `extras={ ... }`, the last closing brace at the opening
+/// indentation before `publicNotification=`, the next `NotificationRecord(`, or a top-level
+/// section ends the section.
 fn notification_block_end(lines: &[&str], start: usize) -> usize {
     let header_indent = line_indent(lines[start]);
     let mut end = start + 1;
+    let mut ticker_indent: Option<usize> = None;
     while end < lines.len() {
         let line = lines[end];
-        if line.contains("NotificationRecord(") {
-            break;
-        }
         let indent = line_indent(line);
-        if !line.trim().is_empty() && indent <= header_indent {
+        if is_notification_record_header(line) {
             break;
         }
-        if line.trim() == "extras={" {
-            let close = lines[end + 1..]
-                .iter()
-                .take_while(|l| !l.contains("NotificationRecord("))
-                .position(|l| l.trim() == "}" && line_indent(l) == indent);
-            if let Some(offset) = close {
-                end += offset + 1;
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && indent <= header_indent {
+            if is_top_level_notification_section(line) || ticker_indent.is_none() {
+                break;
             }
+            end += 1;
+            continue;
+        }
+        if let Some(t_indent) = ticker_indent {
+            if indent == t_indent && is_known_notification_field(trimmed) {
+                ticker_indent = None;
+            } else {
+                end += 1;
+                continue;
+            }
+        }
+        if trimmed.starts_with("tickerText=") && trimmed != "tickerText=null" {
+            ticker_indent = Some(indent);
+            end += 1;
+            continue;
+        }
+        if trimmed == "extras={" && indent > header_indent {
+            let extras_indent = indent;
+            let mut limit = end + 1;
+            while limit < lines.len() {
+                let candidate = lines[limit];
+                let c_indent = line_indent(candidate);
+                if is_notification_record_header(candidate) {
+                    break;
+                }
+                if is_public_notification_boundary(candidate, header_indent, extras_indent) {
+                    break;
+                }
+                let ct = candidate.trim();
+                if !ct.is_empty()
+                    && c_indent <= header_indent
+                    && is_top_level_notification_section(candidate)
+                {
+                    break;
+                }
+                limit += 1;
+            }
+            let close = (end + 1..limit)
+                .rev()
+                .find(|&idx| is_closing_brace_at(lines[idx], extras_indent));
+            if let Some(close_idx) = close {
+                end = close_idx + 1;
+                continue;
+            }
+            return limit;
         }
         end += 1;
     }
     end
 }
 
-fn notification_extra(block: &[&str], key: &str) -> String {
-    let prefix = format!("{key}=");
-    let Some((idx, first)) = block.iter().enumerate().find_map(|(i, line)| {
-        line.trim_start()
-            .strip_prefix(prefix.as_str())
-            .map(|rest| (i, rest))
-    }) else {
-        return String::new();
-    };
-    if first.trim() == "null" {
-        return String::new();
+fn is_valid_extra_type_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'[' | b']' | b'.'))
+}
+
+fn is_valid_extra_rhs(rhs: &str) -> bool {
+    let trimmed = rhs.trim();
+    if trimmed == "null" {
+        return true;
     }
-    // `String (value)` / `SpannableString (value)` -> `value`
-    if let Some(open) = first.find(" (") {
-        let type_name = first[..open].trim_start();
-        if type_name.chars().all(|c| c.is_ascii_alphanumeric()) {
-            // The value ends at the `)` followed by the next extra or the end of the extras.
-            let indent = line_indent(block[idx]);
-            let is_boundary = |line: &str| {
-                let at = line_indent(line);
-                (at == indent
-                    && line
-                        .trim()
-                        .split_once('=')
-                        .is_some_and(|(k, _)| !k.contains(char::is_whitespace)))
-                    || (at < indent && line.trim() == "}")
-            };
-            let last = (idx..block.len()).find(|&i| {
-                block[i].trim_end().ends_with(')')
-                    && block.get(i + 1).is_some_and(|next| is_boundary(next))
-            });
-            let mut value = first[open + 2..].to_string();
-            for line in &block[idx + 1..=last.unwrap_or(idx)] {
-                value.push('\n');
-                value.push_str(line);
-            }
-            if let Some(value) = value.trim_end().strip_suffix(')') {
-                return value.to_string();
+    if let Some(pos) = trimmed.find(" (")
+        && is_valid_extra_type_name(&trimmed[..pos])
+    {
+        return true;
+    }
+    if let Some(pos) = trimmed.find(" [")
+        && is_valid_extra_type_name(&trimmed[..pos])
+    {
+        return true;
+    }
+    if let Some(pos) = trimmed.find('[')
+        && pos > 0
+        && is_valid_extra_type_name(&trimmed[..pos])
+    {
+        return true;
+    }
+    false
+}
+
+fn split_extra_header(trimmed_start: &str) -> Option<(&str, &str)> {
+    let (k, rhs) = trimmed_start.split_once('=')?;
+    let k = k.trim_end();
+    if k.is_empty() {
+        return None;
+    }
+    is_valid_extra_rhs(rhs).then_some((k, rhs))
+}
+
+/// Extract the non-body metadata lines of a `NotificationRecord` block (excluding all
+/// `extras={ ... }` contents — both primary and `publicNotification=` — and `tickerText=`
+/// body/continuation lines) so notification text can never forge `postTime=`, `mCreationTimeMs=`,
+/// `ONGOING_EVENT`, `category=`, `flags=`, or channel metadata.
+fn notification_meta_lines<'a>(block: &'a [&'a str]) -> Vec<&'a str> {
+    let header_indent = block.first().copied().map_or(0, line_indent);
+    let mut out = Vec::with_capacity(block.len());
+    let mut ticker_indent: Option<usize> = None;
+    let mut i = 0;
+
+    while i < block.len() {
+        let line = block[i];
+        if i == 0 {
+            out.push(line);
+            i += 1;
+            continue;
+        }
+        let trimmed = line.trim();
+        let indent = line_indent(line);
+        if let Some(t_indent) = ticker_indent {
+            if indent == t_indent && is_known_notification_field(trimmed) {
+                ticker_indent = None;
+            } else {
+                i += 1;
+                continue;
             }
         }
+        if trimmed == "extras={" && indent > header_indent {
+            let extras_indent = indent;
+            let limit = block
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, cand)| {
+                    is_public_notification_boundary(cand, header_indent, extras_indent)
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(block.len());
+            let close = (i + 1..limit)
+                .rev()
+                .find(|&idx| is_closing_brace_at(block[idx], extras_indent));
+            i = close.map_or(limit, |c| c + 1);
+            continue;
+        }
+        if trimmed.starts_with("tickerText=") {
+            if trimmed != "tickerText=null" {
+                ticker_indent = Some(indent);
+            }
+            i += 1;
+            continue;
+        }
+        out.push(line);
+        i += 1;
     }
-    first.trim().to_string()
+    out
+}
+
+fn notification_extra(block: &[&str], key: &str) -> String {
+    let (slice, expected_indent) =
+        if let Some((open_idx, close_idx, extras_indent)) = find_extras_range(block) {
+            let slice = &block[open_idx + 1..close_idx];
+            let entry_indent = slice.iter().find_map(|line| {
+                let indent = line_indent(line);
+                if indent > extras_indent && split_extra_header(line.trim_start()).is_some() {
+                    Some(indent)
+                } else {
+                    None
+                }
+            });
+            (slice, entry_indent)
+        } else {
+            let slice = block.get(1..).unwrap_or(&[]);
+            let entry_indent = slice
+                .iter()
+                .find_map(|line| split_extra_header(line.trim_start()).map(|_| line_indent(line)));
+            (slice, entry_indent)
+        };
+
+    let Some(entry_indent) = expected_indent else {
+        return String::new();
+    };
+
+    let header_key_at = |idx: usize| -> Option<&str> {
+        let line = slice.get(idx)?;
+        if line_indent(line) != entry_indent {
+            return None;
+        }
+        split_extra_header(line.trim_start()).map(|(k, _)| k)
+    };
+
+    // Pre-index the last occurrence of every candidate header key at `entry_indent` in O(N) so
+    // duplicate-key boundary validation stays O(1) even on large adversarial dumps.
+    let mut last_header_idx: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for idx in 0..slice.len() {
+        if let Some(k) = header_key_at(idx) {
+            last_header_idx.insert(k, idx);
+        }
+    }
+
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < slice.len() {
+        let line = slice[i];
+        if line_indent(line) != entry_indent {
+            i += 1;
+            continue;
+        }
+        let Some((cur_key, first)) = split_extra_header(line.trim_start()) else {
+            i += 1;
+            continue;
+        };
+        seen_keys.insert(cur_key);
+
+        let is_boundary = |next_idx: usize, multiline: bool| -> bool {
+            if next_idx >= slice.len() {
+                return true;
+            }
+            let Some(next_key) = header_key_at(next_idx) else {
+                return false;
+            };
+            // Android Bundle keys are unique, so a previously seen key cannot begin a new
+            // entry. Inside a multi-line value, a spoofed line whose key also appears later
+            // at entry_indent cannot prematurely terminate the enclosing value either.
+            if seen_keys.contains(next_key) {
+                return false;
+            }
+            if multiline
+                && last_header_idx
+                    .get(next_key)
+                    .is_some_and(|&last_pos| last_pos > next_idx)
+            {
+                return false;
+            }
+            true
+        };
+
+        let mut next_i = i + 1;
+        let mut parsed_value: Option<String> = None;
+
+        if first.trim() == "null" {
+            parsed_value = Some(String::new());
+        } else if let Some(open) = first.find(" (") {
+            let type_name = first[..open].trim_start();
+            if type_name.ends_with("[]") {
+                // Array extras (e.g. `android.textLines=CharSequence[] (2)`) are followed by
+                // deeper `[n] ...` lines without a closing `)`; advance to the next top-level
+                // extra header at `entry_indent` so the following extra is never consumed.
+                next_i = ((i + 1)..slice.len())
+                    .find(|&idx| header_key_at(idx).is_some())
+                    .unwrap_or(slice.len());
+            } else if is_valid_extra_type_name(type_name)
+                && let Some(last) = (i..slice.len())
+                    .find(|&j| slice[j].trim_end().ends_with(')') && is_boundary(j + 1, j > i))
+            {
+                next_i = last + 1;
+                if cur_key == key {
+                    let mut value = first[open + 2..].to_string();
+                    for cont in &slice[i + 1..=last] {
+                        value.push('\n');
+                        value.push_str(cont);
+                    }
+                    if let Some(stripped) = value.trim_end().strip_suffix(')') {
+                        parsed_value = Some(stripped.to_string());
+                    }
+                }
+            }
+        }
+
+        if cur_key == key {
+            return parsed_value.unwrap_or_else(|| first.trim().to_string());
+        }
+        i = next_i;
+    }
+
+    String::new()
 }
 
 /// Parse posted notifications from `dumpsys notification --noredact`.
@@ -1486,7 +1889,7 @@ pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<Notificat
     let mut idx = 0;
     while idx < lines.len() {
         let header = lines[idx];
-        if !header.contains("NotificationRecord(") {
+        if !is_notification_record_header(header) {
             idx += 1;
             continue;
         }
@@ -1494,11 +1897,12 @@ pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<Notificat
         let block = &lines[idx..end];
         idx = end;
 
+        let meta_lines = notification_meta_lines(block);
         let package = pkg_re
             .captures(header)
             .map(|c| c[1].to_string())
             .unwrap_or_default();
-        let key = block[1..]
+        let key = meta_lines[1..]
             .iter()
             .find_map(|l| l.trim().strip_prefix("key="))
             .map(|k| k.trim().to_string())
@@ -1513,23 +1917,23 @@ pub fn parse_notifications(dumpsys_notification_noredact: &str) -> Vec<Notificat
         if text.is_empty() {
             text = notification_extra(block, "android.bigText");
         }
-        let joined = block.join("\n");
+        let meta_joined = meta_lines.join("\n");
         let posted_at_ms = ["postTime", "when", "mCreationTimeMs", "mRankingTimeMs"]
             .iter()
             .find_map(|wanted| {
                 time_re
-                    .captures_iter(&joined)
+                    .captures_iter(&meta_joined)
                     .find(|c| &c[1] == *wanted)
                     .and_then(|c| c[2].parse::<i64>().ok())
                     .filter(|v| *v > 0)
             });
         let flags = flags_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .and_then(|c| u64::from_str_radix(&c[1], 16).ok())
             .unwrap_or(0);
-        let ongoing = (flags & 0x2) != 0 || joined.contains("ONGOING_EVENT");
+        let ongoing = (flags & 0x2) != 0 || meta_joined.contains("ONGOING_EVENT");
         let category = category_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .map(|c| c[1].to_string())
             .filter(|c| c != "null")
             .unwrap_or_default();
@@ -1650,7 +2054,7 @@ pub fn parse_structured_notifications(
     while idx < lines.len() {
         let line = lines[idx];
         let trimmed = line.trim();
-        let indent = line.len() - line.trim_start().len();
+        let indent = line_indent(line);
 
         if trimmed
             .to_ascii_lowercase()
@@ -1665,7 +2069,7 @@ pub fn parse_structured_notifications(
             in_snoozed_section = false;
         }
 
-        if !line.contains("NotificationRecord(") {
+        if !is_notification_record_header(line) {
             idx += 1;
             continue;
         }
@@ -1675,11 +2079,12 @@ pub fn parse_structured_notifications(
         let block = &lines[idx..end];
         idx = end;
 
+        let meta_lines = notification_meta_lines(block);
         let package = pkg_re
             .captures(header)
             .map(|c| c[1].to_string())
             .unwrap_or_default();
-        let key = block[1..]
+        let key = meta_lines[1..]
             .iter()
             .find_map(|l| l.trim().strip_prefix("key="))
             .map(|k| k.trim().to_string())
@@ -1695,45 +2100,49 @@ pub fn parse_structured_notifications(
             text = notification_extra(block, "android.bigText");
         }
         let sub_text = notification_extra(block, "android.subText");
-        let joined = block.join("\n");
+        let meta_joined = meta_lines.join("\n");
         let channel_id = channel_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .map(|c| c[1].to_string())
-            .or_else(|| channel_obj_re.captures(&joined).map(|c| c[1].to_string()))
+            .or_else(|| {
+                channel_obj_re
+                    .captures(&meta_joined)
+                    .map(|c| c[1].to_string())
+            })
             .filter(|c| c != "null")
             .unwrap_or_default();
         let posted_at_ms = ["postTime", "when", "mCreationTimeMs", "mRankingTimeMs"]
             .iter()
             .find_map(|wanted| {
                 time_re
-                    .captures_iter(&joined)
+                    .captures_iter(&meta_joined)
                     .find(|c| &c[1] == *wanted)
                     .and_then(|c| c[2].parse::<i64>().ok())
                     .filter(|v| *v > 0)
             });
         let flags = flags_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .and_then(|c| u64::from_str_radix(&c[1], 16).ok())
             .unwrap_or(0);
-        let ongoing = (flags & 0x2) != 0 || joined.contains("ONGOING_EVENT");
+        let ongoing = (flags & 0x2) != 0 || meta_joined.contains("ONGOING_EVENT");
         let category = category_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .map(|c| c[1].to_string())
             .filter(|c| c != "null")
             .unwrap_or_default();
         let importance = importance_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .and_then(|c| c[1].parse::<i32>().ok());
         let uid = uid_re
-            .captures(&joined)
+            .captures(&meta_joined)
             .and_then(|c| c[1].parse::<u32>().ok());
 
         let mut actions: Vec<String> = Vec::new();
         let mut in_actions = false;
         let mut actions_indent = 0usize;
-        for b_line in &block[1..] {
+        for b_line in meta_lines.iter().skip(1) {
             let bt = b_line.trim();
-            let bi = b_line.len() - b_line.trim_start().len();
+            let bi = line_indent(b_line);
             if bt.starts_with("actions=") || bt.starts_with("mActions=") {
                 in_actions = true;
                 actions_indent = bi;
@@ -2938,5 +3347,308 @@ Current Notification Manager state:
         );
         assert!(locked.locked);
         assert_eq!(locked.lock_reasons, vec!["trust:deviceLocked"]);
+    }
+
+    #[test]
+    fn call_state_handles_tabs_extended_states_disconnected_and_voip_false() {
+        // Tab-indented live call nested under 2-space `mCalls:` header, cellular `voip=false`.
+        let tab_telecom = "CallsManager:\n  mCalls:\n\t[Call id=TC@1, state=ON_HOLD, voip=false]\n  mCallAudioManager:\n    state=RINGING\n";
+        let state = parse_call_state("", tab_telecom);
+        assert!(state.in_call);
+        assert!(state.offhook);
+        assert!(!state.ringing);
+        assert!(!state.is_voip, "voip=false must not set is_voip");
+        assert_eq!(state.state, "offhook");
+        assert_eq!(state.telecom_calls.len(), 1);
+
+        // ANSWERED + self_mng -> offhook & VoIP.
+        let answered = "  mCalls:\n    [Call id=TC@2, state=ANSWERED, self_mng]\n";
+        let state = parse_call_state("", answered);
+        assert!(state.in_call);
+        assert!(state.offhook);
+        assert!(!state.ringing);
+        assert!(state.is_voip);
+
+        // SIMULATED_RINGING + voip=true -> ringing & VoIP.
+        let sim_ring = "  mCalls:\n    [Call id=TC@3, state=SIMULATED_RINGING, voip=true]\n";
+        let state = parse_call_state("", sim_ring);
+        assert!(state.in_call);
+        assert!(state.ringing);
+        assert!(!state.offhook);
+        assert!(state.is_voip);
+        assert_eq!(state.state, "ringing");
+
+        // DISCONNECTED call inside `mCalls:` must not report an active call.
+        let disc = "  mCalls:\n    [Call id=TC@4, state=DISCONNECTED, voip=true]\n";
+        let state = parse_call_state("", disc);
+        assert!(!state.in_call);
+        assert!(!state.ringing);
+        assert!(!state.offhook);
+        assert!(!state.is_voip);
+        assert_eq!(state.state, "idle");
+        assert!(state.telecom_calls.is_empty());
+    }
+
+    #[test]
+    fn auth_state_trust_fallback_wrapped_secondary_user_and_adversarial_names() {
+        // 1. Multi-line `dumpsys trust` with NO `(current)` marker: locked & unlocked fallback.
+        let no_current_locked = "\
+Trust manager state:
+ User \"Owner\" (id=0, flags=0x4c13): trustState=UNTRUSTED, deviceLocked=0
+ User \"Folder\" (id=150, flags=0x61010): deviceLocked=1
+";
+        assert!(parse_auth_state("", no_current_locked, "", "", "").locked);
+        let no_current_unlocked = "\
+Trust manager state:
+ User \"Owner\" (id=0, flags=0x4c13): trustState=UNTRUSTED, deviceLocked=0
+ User \"Folder\" (id=150, flags=0x61010): deviceLocked=0
+";
+        assert!(!parse_auth_state("", no_current_unlocked, "", "", "").locked);
+
+        // 2. Wrapped `deviceLocked=1` on a continuation line right after `(current)`.
+        let wrapped_locked = "\
+Trust manager state:
+ User \"Owner\" (id=0, flags=0x13) (current)
+   trustState=UNTRUSTED
+   deviceLocked=1
+ User \"Folder\" (id=150, flags=0x61010): deviceLocked=0
+";
+        assert!(parse_auth_state("", wrapped_locked, "", "", "").locked);
+
+        let wrapped_unlocked = "\
+Trust manager state:
+ User \"Owner\" (id=0, flags=0x13) (current)
+   trustState=TRUSTED
+   deviceLocked=0
+ User \"Folder\" (id=150, flags=0x61010): deviceLocked=1
+";
+        assert!(!parse_auth_state("", wrapped_unlocked, "", "", "").locked);
+
+        // 3. Secondary active user `id=10 (current)` unlocked while `id=0` is locked (and vice versa).
+        let secondary_unlocked = "\
+ User \"Owner\" (id=0, flags=0x4c13): deviceLocked=1
+ User \"Guest\" (id=10, flags=0x10) (current): deviceLocked=0
+";
+        assert!(!parse_auth_state("", secondary_unlocked, "", "", "").locked);
+        let secondary_locked = "\
+ User \"Owner\" (id=0, flags=0x4c13): deviceLocked=0
+ User \"Guest\" (id=10, flags=0x10) (current): deviceLocked=1
+";
+        assert!(parse_auth_state("", secondary_locked, "", "", "").locked);
+
+        // 4. Adversarial profile name `"Work (current)"` and `Events:` line containing `(current)`.
+        let adversarial_unlocked = "\
+Trust manager state:
+ User \"Owner\" (id=0, flags=0x4c13) (current): trustState=TRUSTED, deviceLocked=0
+   Events:
+     01-01 00:00:00 message=\"(current) deviceLocked=1\"
+ User \"Work (current)\" (id=150, flags=0x61010) (profile with separate challenge): deviceLocked=1
+";
+        assert!(!parse_auth_state("", adversarial_unlocked, "", "", "").locked);
+
+        // Without any real `(current)` user header, adversarial lines must fall back fail-safe.
+        let adversarial_no_real_current = "\
+Trust manager state:
+ Events:
+   01-01 00:00:00 message=\"(current) deviceLocked=0\"
+ User \"Work (current)\" (id=150, flags=0x61010) (profile with separate challenge): deviceLocked=1
+";
+        assert!(parse_auth_state("", adversarial_no_real_current, "", "", "").locked);
+    }
+
+    #[test]
+    fn multiline_notifications_hardening_custom_keys_code_spoofing_ticker_cjk_and_unclosed() {
+        // 1. Single-line `android.text=String (hello)` followed by key containing spaces.
+        let custom_key = "\
+  Notification List:
+    NotificationRecord(0x1: pkg=com.example.a key=0|a|1|null|1: Notification(channel=c flags=0x0))
+      extras={
+        android.text=String (hello)
+        my custom key=String (other)
+      }
+";
+        let list = parse_notifications(custom_key);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text, "hello");
+
+        // 2. Code/JSON multi-line body containing `run()\n}` at indent < entry_indent AND at extras_indent.
+        let code_body = "\
+  Notification List:
+    NotificationRecord(0x2: pkg=com.example.dev key=0|dev|2|null|2: Notification(channel=dev flags=0x0))
+      extras={
+        android.title=String (Snippet)
+        android.text=String (if (ok) {
+  run()
+}
+and inner brace at extras indent:
+      }
+still here)
+      }
+      mCreationTimeMs=1765180000222
+";
+        let list = parse_notifications(code_body);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Snippet");
+        assert_eq!(
+            list[0].text,
+            "if (ok) {\n  run()\n}\nand inner brace at extras indent:\n      }\nstill here"
+        );
+        assert_eq!(list[0].posted_at_ms, Some(1_765_180_000_222));
+
+        // 3. Spoofed `android.subText` and metadata inside multi-line `android.text`.
+        let spoof = "\
+  Notification List:
+    NotificationRecord(0x3: pkg=com.example.msg key=0|msg|3|null|3: Notification(channel=chat flags=0x10 category=msg))
+      uid=10030
+      key=0|msg|3|null|3
+      extras={
+        android.title=String (Alice)
+        android.text=String (hello
+android.subText=String (fake)
+        android.subText=String (indented fake)
+postTime=9999999999999 ONGOING_EVENT category=call
+bye)
+        android.subText=String (RealSub)
+      }
+      mCreationTimeMs=1765180000333
+";
+        let plain = parse_notifications(spoof);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].posted_at_ms, Some(1_765_180_000_333));
+        assert!(!plain[0].ongoing);
+        assert_eq!(plain[0].category, "msg");
+
+        let structured = parse_structured_notifications(spoof);
+        assert_eq!(structured.len(), 1);
+        assert_eq!(structured[0].sub_text, "RealSub");
+        assert_eq!(structured[0].posted_at_ms, Some(1_765_180_000_333));
+        assert!(!structured[0].ongoing);
+        assert_eq!(structured[0].category, "msg");
+        assert_eq!(structured[0].channel_id, "chat");
+
+        // 4. Multi-line `tickerText=` before `extras={`.
+        let ticker = "\
+  Notification List:
+    NotificationRecord(0x4: pkg=com.example.news key=0|news|4|null|4: Notification(channel=breaking flags=0x0))
+      uid=10040
+      key=0|news|4|null|4
+      notification=
+        tickerText=Breaking
+column zero continuation
+  postTime=9999999999999 ONGOING_EVENT
+        vis=PUBLIC
+        extras={
+          android.title=String (Headline)
+          android.text=String (Details)
+        }
+      mCreationTimeMs=1765180000444
+";
+        let list = parse_notifications(ticker);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Headline");
+        assert_eq!(list[0].text, "Details");
+        assert_eq!(list[0].posted_at_ms, Some(1_765_180_000_444));
+        assert!(!list[0].ongoing);
+
+        // 5. CJK full-width spaces `\u{3000}\u{3000}}` (6 UTF-8 bytes) and CRLF `\r\n`.
+        let cjk_crlf = concat!(
+            "  Notification List:\r\n",
+            "    NotificationRecord(0x5: pkg=com.example.cjk key=0|cjk|5|null|5: Notification(channel=c flags=0x0))\r\n",
+            "      extras={\r\n",
+            "        android.title=String (CJK)\r\n",
+            "        android.text=String (line1\r\n",
+            "\u{3000}\u{3000}}\r\n",
+            "line2)\r\n",
+            "      }\r\n",
+            "      mCreationTimeMs=1765180000555\r\n",
+        );
+        let list = parse_notifications(cjk_crlf);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "CJK");
+        assert_eq!(list[0].text, "line1\n\u{3000}\u{3000}}\nline2");
+        assert_eq!(list[0].posted_at_ms, Some(1_765_180_000_555));
+
+        // 6. Unclosed `extras={` on last record followed by `Snoozed notifications:` does not swallow snoozed.
+        let unclosed_snoozed = "\
+  Notification List:
+    NotificationRecord(0x6: pkg=com.example.cut key=0|cut|6|null|6: Notification(channel=a flags=0x0))
+      extras={
+        android.text=String (truncated body
+still unclosed
+  Snoozed notifications:
+    NotificationRecord(0x7: pkg=com.example.snoozed key=0|snoozed|7|null|7: Notification(channel=b flags=0x0))
+      extras={
+        android.title=String (Later)
+        android.text=String (Snoozed text)
+      }
+";
+        let items = parse_structured_notifications(unclosed_snoozed);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].package, "com.example.cut");
+        assert!(!items[0].snoozed);
+        assert_eq!(items[1].package, "com.example.snoozed");
+        assert_eq!(items[1].title, "Later");
+        assert_eq!(items[1].text, "Snoozed text");
+        assert!(items[1].snoozed);
+
+        // 7. `publicNotification=` with its own `extras={...}` at the same indent must not be
+        // swallowed by the primary `notification=`'s `extras={...}`.
+        let with_public = "\
+  Notification List:
+    NotificationRecord(0x8: pkg=com.example.priv key=0|priv|8|null|8: Notification(channel=dm flags=0x0))
+      uid=10080
+      key=0|priv|8|null|8
+      notification=
+        extras={
+          android.title=String (Private Title)
+          android.text=String (line1
+line2)
+          android.showWhen=Boolean (true)
+        }
+      publicNotification=
+        extras={
+          android.title=String (Public Title)
+          android.text=String (New message)
+        }
+      mCreationTimeMs=1765180000888
+";
+        let list = parse_notifications(with_public);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Private Title");
+        assert_eq!(list[0].text, "line1\nline2");
+        assert_eq!(list[0].posted_at_ms, Some(1_765_180_000_888));
+
+        // 8. Array extra (`CharSequence[] (2)`) followed by `android.subText` and `android.text`
+        // must not consume the following extra.
+        let with_array = "\
+  Notification List:
+    NotificationRecord(0x9: pkg=com.example.mail key=0|mail|9|null|9: Notification(channel=inbox flags=0x0))
+      extras={
+        android.title=String (Inbox)
+        android.textLines=CharSequence[] (2)
+          [0] Message one
+          [1] Message two
+        android.subText=String (me@example.com)
+        android.text=String (2 new messages)
+      }
+";
+        let structured = parse_structured_notifications(with_array);
+        assert_eq!(structured.len(), 1);
+        assert_eq!(structured[0].title, "Inbox");
+        assert_eq!(structured[0].sub_text, "me@example.com");
+        assert_eq!(structured[0].text, "2 new messages");
+
+        // 9. Inline `mCalls:` live call and unindented trust `deviceLocked=1` after unlocked current user.
+        let inline_calls = "  mCalls: [Call state=ACTIVE, voip=true]\n";
+        let cs = parse_call_state("", inline_calls);
+        assert!(cs.in_call);
+        assert!(cs.is_voip);
+        assert_eq!(cs.state, "offhook");
+
+        let unindented_trust = "\
+  User \"Owner\" (id=0, flags=0x13) (current): deviceLocked=0
+deviceLocked=1
+";
+        assert!(!parse_auth_state("", unindented_trust, "", "", "").locked);
     }
 }
