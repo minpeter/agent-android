@@ -1439,4 +1439,26 @@ async fn audit_end_to_end_observe_dhash_clean_screenshot_script_rollback_and_loc
         rollback_sessions.is_empty(),
         "rolled-back auto-acquired session with zero committed steps must be discarded cleanly, found: {rollback_sessions:?}"
     );
+    if traj_dir2.exists() {
+        let mut stack = vec![traj_dir2.clone()];
+        let mut orphan_files = Vec::new();
+        let mut orphan_dirs = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path != traj_dir2.join(".active_sessions") {
+                        orphan_dirs.push(path.clone());
+                    }
+                    stack.push(path);
+                } else {
+                    orphan_files.push(path);
+                }
+            }
+        }
+        assert!(
+            orphan_files.is_empty() && orphan_dirs.is_empty(),
+            "rolled-back session must leave zero orphan files/session dirs under traj_dir2: files={orphan_files:?}, dirs={orphan_dirs:?}"
+        );
+    }
 }

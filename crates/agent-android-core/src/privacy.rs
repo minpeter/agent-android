@@ -326,8 +326,16 @@ fn looks_like_asset_filename_not_email(matched: &str) -> bool {
     let Some((host, ext)) = domain.rsplit_once('.') else {
         return false;
     };
+    let host_lower = host.to_ascii_lowercase();
+    let scale_prefix = host_lower
+        .split(['-', '_', '~'])
+        .next()
+        .unwrap_or(host_lower.as_str());
+    if !is_hidpi_scale_label(scale_prefix) {
+        return false;
+    }
     let ext_lower = ext.to_ascii_lowercase();
-    if matches!(
+    matches!(
         ext_lower.as_str(),
         "png"
             | "jpg"
@@ -376,12 +384,8 @@ fn looks_like_asset_filename_not_email(matched: &str) -> bool {
             | "plist"
             | "dylib"
             | "so"
-    ) {
-        return true;
-    }
-    // For `.ai` (both Adobe Illustrator asset files and a real ccTLD), skip only when the
-    // label immediately after `@` is a HiDPI scale multiplier (e.g. `badge@2x.ai`).
-    ext_lower == "ai" && is_hidpi_scale_label(&host.to_ascii_lowercase())
+            | "ai"
+    )
 }
 
 fn looks_like_formatted_card_pan(raw_match: &str) -> bool {
@@ -1310,6 +1314,7 @@ mod tests {
 
         for email in [
             "alice@example.com",
+            "alice@company.so",
             "founder@company.ai",
             "support@2x.com",
             "dev.user+tag@sub.example.io",

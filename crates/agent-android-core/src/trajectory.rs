@@ -1684,23 +1684,7 @@ impl TrajectoryCollector {
         // digest so unchanged `wait()` polls deduplicate even when each observe gets a fresh ID,
         // while still preserving the full payload and exact file SHA-256 on disk.
         let dedup_sha256 = if matches!(kind, "ax_tree" | "elements") {
-            let mut normalized = redacted;
-            if let Value::Object(ref mut map) = normalized {
-                for volatile in [
-                    "observation_id",
-                    "ts_ms",
-                    "timestamp_ms",
-                    "captured_at_ms",
-                    "elapsed_ms",
-                ] {
-                    map.remove(volatile);
-                }
-            }
-            serde_json::to_vec(&normalized).ok().map(|b| {
-                let mut hasher = Sha256::new();
-                hasher.update(&b);
-                hex_lower(&hasher.finalize())
-            })
+            compute_ax_dedup_sha256(&redacted)
         } else {
             None
         };
@@ -3853,7 +3837,18 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
                 last_clean_screenshot_path = Some(art.path.clone());
             }
             if last_ax_sha256.is_none() && matches!(art.kind.as_str(), "ax_tree" | "elements") {
-                last_ax_sha256 = Some(art.sha256.clone());
+                let hydrated = if art.path.starts_with("artifacts/")
+                    && !art.path.contains("..")
+                    && !art.path.contains('\\')
+                {
+                    fs::read(session_dir.join(&art.path))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|val| compute_ax_dedup_sha256(&val))
+                } else {
+                    None
+                };
+                last_ax_sha256 = Some(hydrated.unwrap_or_else(|| art.sha256.clone()));
             }
         }
         if last_observation_id.is_some()
@@ -4016,6 +4011,26 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
         file: Some(file),
         lock_path,
         remove_on_drop: false,
+    })
+}
+
+fn compute_ax_dedup_sha256(val: &Value) -> Option<String> {
+    let mut normalized = val.clone();
+    if let Value::Object(ref mut map) = normalized {
+        for volatile in [
+            "observation_id",
+            "ts_ms",
+            "timestamp_ms",
+            "captured_at_ms",
+            "elapsed_ms",
+        ] {
+            map.remove(volatile);
+        }
+    }
+    serde_json::to_vec(&normalized).ok().map(|b| {
+        let mut hasher = Sha256::new();
+        hasher.update(&b);
+        hex_lower(&hasher.finalize())
     })
 }
 
