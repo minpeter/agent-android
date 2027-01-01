@@ -1265,3 +1265,178 @@ async fn v2_diagnostics_auto_lease_renewal_dedup_timing_meta_hoisting_and_step_r
         "redacted step must have no artifacts: {rstep}"
     );
 }
+
+#[tokio::test]
+async fn audit_end_to_end_observe_dhash_clean_screenshot_script_rollback_and_lock_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt");
+    let traj_dir = tmp.path().join("traj");
+
+    // 1. Live observe(som=true) + read-only script(read()) under explicit lock:
+    //    - frame_dhash preserved (never [REDACTED:CARD])
+    //    - screenshot_count matches both observe.png + observe_clean.png
+    //    - script read_ax.json is linked in trajectory.jsonl & counted in manifest.summary
+    //    - zero orphan files in artifacts/
+    //    - .trajectory.lock removed on release
+    let client = AndroidClient::mock(true, false, false, None, Some(&rt_dir))
+        .with_trajectory_config(TrajectoryConfig::explicit_dir(traj_dir.clone()), "daemon");
+
+    let sk = "audit-e2e-session";
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "acquire",
+                "owner": "audit-agent",
+                "reason": "e2e audit check",
+                "session_key": sk,
+                "ttl": 60
+            }),
+        )
+        .await
+        .expect("acquire");
+
+    client
+        .dispatch(
+            "observe",
+            json!({ "som": true, "include_image": false, "session_key": sk }),
+        )
+        .await
+        .expect("observe som=true");
+
+    client
+        .dispatch(
+            "script",
+            json!({
+                "code": "const ax = android.read(); ({ count: ax.count });",
+                "read_only": true,
+                "session_key": sk
+            }),
+        )
+        .await
+        .expect("read-only script reading ax");
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({ "operation": "release", "session_key": sk }),
+        )
+        .await
+        .expect("release");
+
+    let sessions = list_trajectory_sessions(&traj_dir).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let session_dir = PathBuf::from(&sessions[0].path);
+
+    // .trajectory.lock must be removed after finalize.
+    assert!(
+        !session_dir.join(".trajectory.lock").exists(),
+        "stale .trajectory.lock remained after finalized session"
+    );
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+            .unwrap();
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Collect every artifact referenced in trajectory.jsonl and compare against files on disk.
+    let mut referenced_paths = std::collections::BTreeSet::new();
+    let mut jsonl_screenshots = 0u64;
+    let mut jsonl_ax = 0u64;
+    for step in &steps {
+        if let Some(arts) = step["artifacts"].as_array() {
+            for a in arts {
+                let p = a["path"].as_str().unwrap().to_string();
+                let kind = a["kind"].as_str().unwrap();
+                if matches!(kind, "screenshot" | "screenshot_clean" | "canvas") {
+                    jsonl_screenshots += 1;
+                }
+                if matches!(kind, "ax_tree" | "elements") {
+                    jsonl_ax += 1;
+                }
+                referenced_paths.insert(p);
+            }
+        }
+    }
+    let disk_paths: std::collections::BTreeSet<String> =
+        fs::read_dir(session_dir.join("artifacts"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| format!("artifacts/{}", e.file_name().to_string_lossy()))
+            .collect();
+    assert_eq!(
+        disk_paths, referenced_paths,
+        "every artifact file on disk must be referenced in trajectory.jsonl (zero orphans)"
+    );
+    assert_eq!(
+        manifest["summary"]["artifact_count"].as_u64(),
+        Some(disk_paths.len() as u64)
+    );
+    assert_eq!(
+        manifest["summary"]["screenshot_count"].as_u64(),
+        Some(jsonl_screenshots)
+    );
+    assert!(
+        jsonl_screenshots >= 1,
+        "observe must stage screenshot artifact(s)"
+    );
+    assert_eq!(
+        manifest["summary"]["ax_snapshot_count"].as_u64(),
+        Some(jsonl_ax)
+    );
+    assert!(
+        jsonl_ax >= 2,
+        "expected both observe_ax and script read_ax artifacts, got {jsonl_ax}"
+    );
+
+    // Verify observe_ax.json has uncorrupted 16-hex frame_dhash (never [REDACTED:CARD]).
+    let observe_ax_rel = disk_paths
+        .iter()
+        .find(|p| p.contains("observe_ax"))
+        .expect("observe_ax artifact present");
+    let observe_ax: Value =
+        serde_json::from_str(&fs::read_to_string(session_dir.join(observe_ax_rel)).unwrap())
+            .unwrap();
+    let dhash = observe_ax["ax_sync"]["frame_dhash"]
+        .as_str()
+        .expect("frame_dhash string present");
+    assert_eq!(dhash.len(), 16, "frame_dhash must be 16 hex chars: {dhash}");
+    assert!(
+        dhash.chars().all(|c| c.is_ascii_hexdigit()),
+        "frame_dhash must never be overwritten with redaction token: {dhash}"
+    );
+
+    // 2. Auto-lock rollback regression (#101): a script that auto-acquires a lease, calls
+    //    `android.read()` (staging `read_ax.json`), and then fails with a preflight-classified
+    //    error (`SCRIPT_ASYNC_UNSUPPORTED`) must roll back cleanly with ZERO orphan sessions or
+    //    orphan `read_ax.json` files.
+    let rt_dir2 = tmp.path().join("rt-rollback");
+    let traj_dir2 = tmp.path().join("traj-rollback");
+    let auto_client = AndroidClient::mock(true, false, false, None, Some(&rt_dir2))
+        .with_lock_policy(LockPolicy::Auto)
+        .with_trajectory_config(TrajectoryConfig::explicit_dir(traj_dir2.clone()), "daemon");
+
+    let err = auto_client
+        .dispatch(
+            "script",
+            json!({
+                "code": "android.read(); Promise.resolve(1);",
+                "read_only": true,
+                "session_key": "rollback-session"
+            }),
+        )
+        .await
+        .expect_err("async promise script must fail with SCRIPT_ASYNC_UNSUPPORTED");
+    assert_eq!(err.code(), "SCRIPT_ASYNC_UNSUPPORTED");
+    let rollback_sessions = list_trajectory_sessions(&traj_dir2).unwrap_or_default();
+    assert!(
+        rollback_sessions.is_empty(),
+        "rolled-back auto-acquired session with zero committed steps must be discarded cleanly, found: {rollback_sessions:?}"
+    );
+}

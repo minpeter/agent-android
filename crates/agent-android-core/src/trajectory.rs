@@ -35,7 +35,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
-use crate::privacy::redact_text_fast;
+use crate::privacy::{redact_secret_tokens_only_fast, redact_text_fast};
 
 pub const TRAJECTORY_SCHEMA_VERSION: &str = "agent-trajectory/v1";
 pub const STITCHED_SCHEMA_VERSION: &str = "agent-trajectory-stitched/v1";
@@ -197,6 +197,14 @@ pub enum TrajectoryEnableSource {
 }
 
 /// Resolved opt-in configuration for trajectory collection.
+/// Returns `true` when `device_id` refers to a synthetic mock device (e.g. `mock`,
+/// `MOCK-ANDROID-0001`). Used to prevent implicit `config.toml` trajectory capture from
+/// polluting the user's real trajectory store during mock/CI smoke runs.
+pub fn is_mock_device_id(device_id: &str) -> bool {
+    let trimmed = device_id.trim();
+    trimmed.eq_ignore_ascii_case("mock") || trimmed.to_ascii_uppercase().starts_with("MOCK-")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrajectoryConfig {
     pub root_dir: PathBuf,
@@ -211,6 +219,24 @@ impl TrajectoryConfig {
     /// 3. In every other case returns `None` (strictly disabled).
     pub fn resolve(cli_dir: Option<&Path>) -> Option<Self> {
         Self::resolve_with_config(cli_dir, false, None)
+    }
+
+    /// Resolve trajectory capture config with optional persistent `config.toml` defaults,
+    /// suppressing implicit `config.toml` capture (and `config_dir` env fallback) when targeting
+    /// a mock device (`is_mock == true`). Explicit `--trajectory-dir` or explicit
+    /// `AGENT_ANDROID_TRAJECTORY_CAPTURE=1` + `AGENT_ANDROID_TRAJECTORY_DIR=<DIR>` still enable
+    /// capture on mock targets for tests and deliberate recordings.
+    pub fn resolve_for_target(
+        cli_dir: Option<&Path>,
+        config_capture: bool,
+        config_dir: Option<&Path>,
+        is_mock: bool,
+    ) -> Option<Self> {
+        if is_mock {
+            Self::resolve_with_config(cli_dir, false, None)
+        } else {
+            Self::resolve_with_config(cli_dir, config_capture, config_dir)
+        }
     }
 
     /// Resolve trajectory capture config with optional persistent `config.toml` defaults:
@@ -278,6 +304,23 @@ impl TrajectoryConfig {
         F: Fn(&str) -> Option<String>,
     {
         Self::resolve_with_env_and_config(cli_dir, env_get, false, None)
+    }
+
+    pub fn resolve_with_env_and_config_for_target<F>(
+        cli_dir: Option<&Path>,
+        env_get: F,
+        config_capture: bool,
+        config_dir: Option<&Path>,
+        is_mock: bool,
+    ) -> Option<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if is_mock {
+            Self::resolve_with_env_and_config(cli_dir, env_get, false, None)
+        } else {
+            Self::resolve_with_env_and_config(cli_dir, env_get, config_capture, config_dir)
+        }
     }
 
     pub fn resolve_with_env_and_config<F>(
@@ -448,8 +491,12 @@ pub struct TrajectoryEnvironment {
 pub struct TrajectorySummary {
     pub step_count: u64,
     pub error_count: u64,
+    /// Total artifact files committed across all steps in `trajectory.jsonl`.
     pub artifact_count: u64,
+    /// Total screenshot image artifacts committed (`screenshot`, `screenshot_clean`, and `canvas`),
+    /// matching the image files stored under `artifacts/` and included in `artifact_count`.
     pub screenshot_count: u64,
+    /// Total accessibility/element snapshot artifacts committed (`ax_tree` and `elements`).
     pub ax_snapshot_count: u64,
     pub total_duration_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -647,7 +694,13 @@ impl Drop for StepToken {
             if let Some(active) = guard.active.as_mut()
                 && active.manifest.session_id == self.session_id
             {
-                active.pending_artifacts.remove(&self.step_id);
+                if let Some(uncommitted) = active.pending_artifacts.remove(&self.step_id) {
+                    cleanup_uncommitted_artifacts(
+                        &active.session_dir,
+                        uncommitted,
+                        &mut active.total_artifact_bytes,
+                    );
+                }
                 active.pending_telemetry.remove(&self.step_id);
             }
         }
@@ -682,12 +735,15 @@ struct ActiveSession {
     manifest: TrajectoryManifest,
     next_seq: u64,
     next_artifact_seq: u64,
+    has_recorded_non_lifecycle_step: bool,
     pending_artifacts: HashMap<u64, Vec<TrajectoryArtifactRef>>,
     pending_telemetry: HashMap<u64, PendingStepTelemetry>,
     total_artifact_bytes: u64,
     last_screenshot_sha256: Option<String>,
     last_screenshot_path: Option<String>,
     last_screenshot_dhash: Option<u64>,
+    last_clean_screenshot_sha256: Option<String>,
+    last_clean_screenshot_path: Option<String>,
     last_ax_sha256: Option<String>,
     last_foreground_app: Option<String>,
     last_observation_id: Option<String>,
@@ -1202,10 +1258,9 @@ impl TrajectoryCollector {
         if !matches {
             return;
         }
-        let is_empty = guard
-            .active
-            .as_ref()
-            .is_some_and(|a| a.manifest.summary.step_count == 0);
+        let is_empty = guard.active.as_ref().is_some_and(|a| {
+            a.manifest.summary.step_count == 0 || !a.has_recorded_non_lifecycle_step
+        });
         if is_empty {
             if let Some(active) = guard.active.take() {
                 let _ = remove_active_pointer(&guard.config.root_dir, &guard.device_id);
@@ -1450,6 +1505,7 @@ impl TrajectoryCollector {
             },
         };
         let is_screenshot = matches!(kind, "screenshot" | "canvas");
+        let is_clean_screenshot = kind == "screenshot_clean";
         let is_ax = matches!(kind, "ax_tree" | "elements");
         let screenshot_dhash = if is_screenshot {
             compute_dhash64(bytes)
@@ -1466,6 +1522,13 @@ impl TrajectoryCollector {
             {
                 active.pending_dedup_screenshot = active.pending_dedup_screenshot.saturating_add(1);
                 return active.last_screenshot_path.clone();
+            }
+            if is_clean_screenshot
+                && suppress_unchanged_screenshots
+                && active.last_clean_screenshot_sha256.as_deref() == Some(sha256.as_str())
+            {
+                active.pending_dedup_screenshot = active.pending_dedup_screenshot.saturating_add(1);
+                return active.last_clean_screenshot_path.clone();
             }
             if is_ax
                 && suppress_unchanged_screenshots
@@ -1510,8 +1573,12 @@ impl TrajectoryCollector {
         }
 
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-        let active = guard.active.as_mut()?;
+        let Some(active) = guard.active.as_mut() else {
+            let _ = fs::remove_file(&full_path);
+            return None;
+        };
         if active.manifest.session_id != session_id {
+            let _ = fs::remove_file(&full_path);
             return None;
         }
         active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(bytes_len);
@@ -1525,6 +1592,10 @@ impl TrajectoryCollector {
                     .or_default()
                     .screenshot_dhash = Some(dhash);
             }
+        }
+        if is_clean_screenshot {
+            active.last_clean_screenshot_sha256 = Some(sha256.clone());
+            active.last_clean_screenshot_path = Some(rel_path.clone());
         }
         if is_ax {
             active.last_ax_sha256 = Some(ax_dedup_hash.to_string());
@@ -1746,9 +1817,11 @@ impl TrajectoryCollector {
 
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.active.as_mut() else {
+            let _ = fs::remove_file(&full_path);
             return;
         };
         if active.manifest.session_id != session_id {
+            let _ = fs::remove_file(&full_path);
             return;
         }
         active.total_artifact_bytes = active.total_artifact_bytes.saturating_add(copied_bytes);
@@ -1993,11 +2066,9 @@ fn commit_step_locked(
         })
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let norm_method = normalize_tool_method(&input.method);
     let pre_observation_id = telemetry.pre_observation_id.or_else(|| {
-        if matches!(
-            normalize_tool_method(&input.method).as_str(),
-            "act" | "batch" | "script" | "flow"
-        ) {
+        if is_action_trajectory_method(&norm_method) {
             active.last_observation_id.clone()
         } else {
             None
@@ -2024,10 +2095,12 @@ fn commit_step_locked(
         .filter(|s| !s.trim().is_empty())
         .map(ToString::to_string);
     let foreground_app = response_fg.or(telemetry.foreground_app).or_else(|| {
-        if matches!(
-            normalize_tool_method(&input.method).as_str(),
-            "act" | "observe" | "batch" | "script" | "flow"
-        ) {
+        if is_action_trajectory_method(&norm_method)
+            || matches!(
+                norm_method.as_str(),
+                "observe" | "read" | "read_fast" | "read_tree" | "snapshot"
+            )
+        {
             active.last_foreground_app.clone()
         } else {
             None
@@ -2070,7 +2143,12 @@ fn commit_step_locked(
 
     let screenshot_added = artifacts
         .iter()
-        .filter(|a| a.kind == "screenshot" || a.kind == "canvas")
+        .filter(|a| {
+            matches!(
+                a.kind.as_str(),
+                "screenshot" | "screenshot_clean" | "canvas"
+            )
+        })
         .count() as u64;
     let ax_added = artifacts
         .iter()
@@ -2138,8 +2216,15 @@ fn commit_step_locked(
 
     if let Err(err) = append_step_jsonl(&active.session_dir, &step) {
         tracing::warn!(error = %err, seq, "failed to append trajectory step");
-        return Some(seq);
+        cleanup_uncommitted_artifacts(
+            &active.session_dir,
+            step.artifacts,
+            &mut active.total_artifact_bytes,
+        );
+        return None;
     }
+
+    active.has_recorded_non_lifecycle_step = true;
 
     let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
     let dedup_ax = std::mem::take(&mut active.pending_dedup_ax);
@@ -2390,7 +2475,15 @@ pub fn sanitize_request_for_trajectory(method: &str, request: &Value) -> Value {
     let mut cloned = request.clone();
     if matches!(
         base.as_str(),
-        "act" | "type" | "clipboard" | "batch" | "canvas" | "flow" | "run_flow"
+        "act"
+            | "type"
+            | "type_text"
+            | "fill"
+            | "clipboard"
+            | "batch"
+            | "canvas"
+            | "flow"
+            | "run_flow"
     ) {
         sanitize_action_object(&mut cloned);
     } else if base == "otg" {
@@ -2732,6 +2825,12 @@ pub fn redact_trajectory_value(value: &Value) -> Value {
                     out.insert(k.clone(), Value::String(format!("<redacted:{k}>")));
                     continue;
                 }
+                if is_non_secret_technical_id_key(&lower)
+                    && let Some(s) = v.as_str()
+                {
+                    out.insert(k.clone(), Value::String(redact_technical_id_string(s)));
+                    continue;
+                }
                 if is_cred_node
                     && matches!(
                         lower.as_str(),
@@ -2888,6 +2987,146 @@ fn is_credential_ui_object(map: &Map<String, Value>) -> bool {
         }
     }
     false
+}
+
+fn is_action_trajectory_method(norm: &str) -> bool {
+    matches!(
+        norm,
+        "act"
+            | "batch"
+            | "script"
+            | "flow"
+            | "run_flow"
+            | "tap"
+            | "double_tap"
+            | "long_press"
+            | "swipe"
+            | "scroll"
+            | "drag"
+            | "type"
+            | "type_text"
+            | "fill"
+            | "fill_secret"
+            | "press_key"
+            | "press-key"
+            | "press_button"
+            | "back"
+            | "home"
+            | "recents"
+            | "launch"
+            | "launch_app"
+            | "open"
+            | "terminate"
+            | "terminate_app"
+            | "rotate"
+            | "clipboard"
+            | "push"
+            | "push_file"
+            | "dnd"
+            | "display_power"
+            | "otg"
+            | "canvas"
+    )
+}
+
+fn is_non_secret_technical_id_key(lower: &str) -> bool {
+    if is_sensitive_trajectory_key(lower)
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("cookie")
+        || lower.contains("auth")
+        || lower.contains("cred")
+        || lower.contains("private")
+        || lower.contains("key")
+    {
+        return false;
+    }
+    matches!(
+        lower,
+        "frame_dhash"
+            | "dhash"
+            | "phash"
+            | "sha256"
+            | "sha1"
+            | "md5"
+            | "etag"
+            | "observation_id"
+            | "pre_observation_id"
+            | "post_observation_id"
+            | "since_observation_id"
+            | "session_id"
+            | "request_id"
+            | "owner_hash"
+            | "trace_id"
+            | "traceparent"
+            | "tracestate"
+            | "span_id"
+            | "call_id"
+            | "tool_use_id"
+            | "device_id"
+            | "serial"
+            | "element_ref"
+            | "ref"
+    ) || lower.ends_with("_dhash")
+        || lower.ends_with("_hash")
+        || lower.ends_with("_sha256")
+        || lower.ends_with("_sha256_prefix")
+        || lower.ends_with("_observation_id")
+}
+
+fn redact_technical_id_string(s: &str) -> String {
+    if is_data_uri_base64(s) || (s.len() > MAX_INLINE_BASE64_LEN && looks_like_base64(s)) {
+        return format!("[omitted_base64 len={}]", s.len());
+    }
+    let (token_scrubbed, _) = redact_secret_tokens_only_fast(s);
+    scrub_bearer_and_kv(&token_scrubbed)
+}
+
+fn cleanup_uncommitted_artifacts(
+    session_dir: &Path,
+    artifacts: Vec<TrajectoryArtifactRef>,
+    total_artifact_bytes: &mut u64,
+) {
+    for art in artifacts {
+        if art.path.starts_with("artifacts/")
+            && !art.path.contains("..")
+            && !art.path.contains('\\')
+        {
+            let full_path = session_dir.join(&art.path);
+            if let Ok(meta) = fs::symlink_metadata(&full_path)
+                && meta.file_type().is_file()
+            {
+                let _ = fs::remove_file(&full_path);
+            }
+        }
+        *total_artifact_bytes = total_artifact_bytes.saturating_sub(art.bytes);
+    }
+}
+
+/// RAII guard that removes a staging temporary file on drop unless disarmed after a successful
+/// atomic rename (ensuring zero stale `.tmp` files on error, cancellation, or panic).
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn is_sensitive_trajectory_key(lower: &str) -> bool {
@@ -3110,12 +3349,15 @@ fn open_new_session(
         manifest,
         next_seq: 1,
         next_artifact_seq: 1,
+        has_recorded_non_lifecycle_step: false,
         pending_artifacts: HashMap::new(),
         pending_telemetry: HashMap::new(),
         total_artifact_bytes: 0,
         last_screenshot_sha256: None,
         last_screenshot_path: None,
         last_screenshot_dhash: None,
+        last_clean_screenshot_sha256: None,
+        last_clean_screenshot_path: None,
         last_ax_sha256: None,
         last_foreground_app: None,
         last_observation_id: None,
@@ -3180,7 +3422,15 @@ fn finalize_active_session(
             None,
         ),
     };
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let mut file_lock = acquire_session_file_lock(&active.session_dir);
+    for (_, uncommitted) in active.pending_artifacts.drain() {
+        cleanup_uncommitted_artifacts(
+            &active.session_dir,
+            uncommitted,
+            &mut active.total_artifact_bytes,
+        );
+    }
+    active.pending_telemetry.clear();
     refresh_manifest_from_disk_locked(&mut active);
     let dedup_ss = std::mem::take(&mut active.pending_dedup_screenshot);
     let dedup_ax = std::mem::take(&mut active.pending_dedup_ax);
@@ -3201,6 +3451,10 @@ fn finalize_active_session(
     active.manifest.lock.end_reason = Some(end_reason.to_string());
     let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
     let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
+    if let Some(ref mut lock) = file_lock {
+        lock.mark_remove_on_drop();
+    }
+    drop(file_lock);
     let (max_bytes, max_sessions) = trajectory_retention_limits();
     let _ = prune_trajectory_sessions(&state.config.root_dir, max_bytes, max_sessions);
 }
@@ -3549,20 +3803,86 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
     let existing_steps = count_jsonl_lines(&session_dir.join("trajectory.jsonl"));
     let existing_artifacts = count_files_in_dir(&session_dir.join("artifacts"));
     let total_artifact_bytes = sum_dir_bytes(&session_dir.join("artifacts"));
+
+    // Hydrate cross-process continuity state (`last_observation_id`, `last_foreground_app`,
+    // `last_screenshot_dhash`, artifact hashes) from prior steps in `trajectory.jsonl` so
+    // consecutive short-lived CLI processes preserve `pre_observation_id` and `screen_changed`.
+    let prior_steps = load_trajectory_steps(&session_dir).unwrap_or_default();
+    let has_recorded_non_lifecycle_step = prior_steps.iter().any(|s| {
+        !matches!(
+            s.method.as_str(),
+            "control_lock_acquire" | "control_lock_renew" | "control_lock_end"
+        )
+    });
+    let mut last_observation_id: Option<String> = None;
+    let mut last_foreground_app: Option<String> = None;
+    let mut last_screenshot_sha256: Option<String> = None;
+    let mut last_screenshot_path: Option<String> = None;
+    let mut last_screenshot_dhash: Option<u64> = None;
+    let mut last_clean_screenshot_sha256: Option<String> = None;
+    let mut last_clean_screenshot_path: Option<String> = None;
+    let mut last_ax_sha256: Option<String> = None;
+
+    for step in prior_steps.iter().rev() {
+        if last_observation_id.is_none()
+            && let Some(ref obs_id) = step.observation_id
+        {
+            last_observation_id = Some(obs_id.clone());
+        }
+        if last_foreground_app.is_none()
+            && let Some(ref fg) = step.foreground_app
+        {
+            last_foreground_app = Some(fg.clone());
+        }
+        for art in step.artifacts.iter().rev() {
+            if last_screenshot_sha256.is_none()
+                && matches!(art.kind.as_str(), "screenshot" | "canvas")
+            {
+                last_screenshot_sha256 = Some(art.sha256.clone());
+                last_screenshot_path = Some(art.path.clone());
+                if art.path.starts_with("artifacts/")
+                    && !art.path.contains("..")
+                    && !art.path.contains('\\')
+                    && let Ok(bytes) = fs::read(session_dir.join(&art.path))
+                {
+                    last_screenshot_dhash = compute_dhash64(&bytes);
+                }
+            }
+            if last_clean_screenshot_sha256.is_none() && art.kind == "screenshot_clean" {
+                last_clean_screenshot_sha256 = Some(art.sha256.clone());
+                last_clean_screenshot_path = Some(art.path.clone());
+            }
+            if last_ax_sha256.is_none() && matches!(art.kind.as_str(), "ax_tree" | "elements") {
+                last_ax_sha256 = Some(art.sha256.clone());
+            }
+        }
+        if last_observation_id.is_some()
+            && last_foreground_app.is_some()
+            && last_screenshot_sha256.is_some()
+            && last_clean_screenshot_sha256.is_some()
+            && last_ax_sha256.is_some()
+        {
+            break;
+        }
+    }
+
     state.active = Some(ActiveSession {
         session_dir,
         manifest,
         next_seq: existing_steps.saturating_add(1),
         next_artifact_seq: existing_artifacts.saturating_add(1),
+        has_recorded_non_lifecycle_step,
         pending_artifacts: HashMap::new(),
         pending_telemetry: HashMap::new(),
         total_artifact_bytes,
-        last_screenshot_sha256: None,
-        last_screenshot_path: None,
-        last_screenshot_dhash: None,
-        last_ax_sha256: None,
-        last_foreground_app: None,
-        last_observation_id: None,
+        last_screenshot_sha256,
+        last_screenshot_path,
+        last_screenshot_dhash,
+        last_clean_screenshot_sha256,
+        last_clean_screenshot_path,
+        last_ax_sha256,
+        last_foreground_app,
+        last_observation_id,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
     });
@@ -3586,21 +3906,112 @@ fn collect_correlation_hints() -> BTreeMap<String, String> {
     hints
 }
 
-fn acquire_session_file_lock(session_dir: &Path) -> Option<File> {
-    let lock_path = session_dir.join(".trajectory.lock");
-    if reject_symlink(&lock_path).is_err() {
-        return None;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true);
+/// Race-safe exclusive advisory lock for a trajectory session directory.
+///
+/// On Unix, acquisition verifies `(dev, ino)` after `flock()` in a bounded retry loop so
+/// unlinking `.trajectory.lock` on finalization can never cause two concurrent writers
+/// (e.g. `finalize` + `annotate`/`attach-transcript`) to hold locks on different inodes.
+struct SessionFileLock {
+    file: Option<File>,
+    lock_path: PathBuf,
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    inode: Option<(u64, u64)>,
+    remove_on_drop: bool,
+}
+
+impl SessionFileLock {
+    fn mark_remove_on_drop(&mut self) {
+        self.remove_on_drop = true;
     }
-    let file = opts.open(&lock_path).ok()?;
-    file.lock_exclusive().ok()?;
-    Some(file)
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // Unlink while STILL holding `flock` on `self.file`, verifying `(dev, ino)`
+                // matches so we never unlink a newly created lock file.
+                if let Some((dev, ino)) = self.inode
+                    && let Ok(meta) = fs::symlink_metadata(&self.lock_path)
+                    && meta.file_type().is_file()
+                    && meta.dev() == dev
+                    && meta.ino() == ino
+                {
+                    let _ = fs::remove_file(&self.lock_path);
+                }
+                drop(self.file.take());
+                return;
+            }
+            #[cfg(not(unix))]
+            {
+                drop(self.file.take());
+                let _ = fs::remove_file(&self.lock_path);
+                return;
+            }
+        }
+        drop(self.file.take());
+    }
+}
+
+fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+    let lock_path = session_dir.join(".trajectory.lock");
+    for _ in 0..64 {
+        if reject_symlink(&lock_path).is_err() {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = match opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(_) => return None,
+        };
+        if file.lock_exclusive().is_err() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(fd_meta) = file.metadata() else {
+                return None;
+            };
+            let fd_id = (fd_meta.dev(), fd_meta.ino());
+            match fs::symlink_metadata(&lock_path) {
+                Ok(path_meta)
+                    if path_meta.file_type().is_file()
+                        && (path_meta.dev(), path_meta.ino()) == fd_id =>
+                {
+                    return Some(SessionFileLock {
+                        file: Some(file),
+                        lock_path,
+                        inode: Some(fd_id),
+                        remove_on_drop: false,
+                    });
+                }
+                Ok(path_meta) if path_meta.file_type().is_symlink() => return None,
+                _ => {
+                    // Lock file was unlinked or replaced while waiting on `flock`; retry cleanly.
+                    drop(file);
+                    continue;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Some(SessionFileLock {
+                file: Some(file),
+                lock_path,
+                remove_on_drop: false,
+            });
+        }
+    }
+    None
 }
 
 fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> CoreResult<()> {
@@ -3812,11 +4223,10 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = parent.join(tmp_name);
+    let mut guard = TempFileGuard::new(tmp_path.clone());
     write_private_new_bytes(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    fs::rename(&tmp_path, path)?;
+    guard.disarm();
     Ok(())
 }
 
@@ -3950,7 +4360,7 @@ pub struct AttachTranscriptReport {
     pub has_final_response: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ClaudeHookPayload {
     pub session_id: Option<String>,
     pub transcript_path: Option<String>,
@@ -4248,6 +4658,200 @@ pub fn resolve_session_dir(
     Ok(p)
 }
 
+#[derive(Debug, Default)]
+struct TranscriptHookScan {
+    first_ts_ms: Option<u64>,
+    last_ts_ms: Option<u64>,
+    has_tool_correlation: bool,
+}
+
+fn is_agent_android_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("android_")
+        || lower.contains("__android_")
+        || lower.contains("_android_")
+        || lower == "agent-android"
+        || lower == "agent_android"
+}
+
+fn is_shell_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = lower.rsplit("__").next().unwrap_or(&lower);
+    matches!(
+        base,
+        "bash"
+            | "shell"
+            | "sh"
+            | "zsh"
+            | "exec"
+            | "exec_command"
+            | "run_command"
+            | "run_shell_command"
+            | "run_terminal_command"
+            | "terminal"
+            | "command"
+            | "shell_command"
+    )
+}
+
+fn contains_agent_android_cli_invocation(cmd: &str) -> bool {
+    for segment in cmd.split([';', '\n', '|', '&']) {
+        let mut iter = segment.split_whitespace().peekable();
+        while let Some(&tok) = iter.peek() {
+            let trimmed = tok.trim_matches(|c| matches!(c, '(' | '{' | '"' | '\''));
+            // Skip leading `KEY=VAL` environment assignments and common command wrappers.
+            if trimmed.is_empty()
+                || (trimmed.contains('=') && !trimmed.starts_with('-') && !trimmed.starts_with('/'))
+                || matches!(trimmed, "env" | "nohup" | "time" | "command" | "nice")
+            {
+                iter.next();
+                continue;
+            }
+            if trimmed == "timeout" {
+                iter.next();
+                // Skip optional timeout flags + duration token.
+                while let Some(&arg) = iter.peek() {
+                    if arg.starts_with('-') {
+                        iter.next();
+                    } else {
+                        iter.next();
+                        break;
+                    }
+                }
+                continue;
+            }
+            let basename = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if basename.eq_ignore_ascii_case("agent-android")
+                || basename.eq_ignore_ascii_case("agent-android.exe")
+            {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn extract_shell_command_text(args: &Value) -> Option<String> {
+    if let Some(s) = args.as_str() {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{')
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            return extract_shell_command_text(&parsed);
+        }
+        return Some(s.to_string());
+    }
+    let obj = args.as_object()?;
+    for key in ["command", "CommandLine", "cmd", "script", "input"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(" "));
+            }
+        }
+    }
+    None
+}
+
+fn tool_call_correlates_agent_android(name: &str, args: Option<&Value>) -> bool {
+    if is_agent_android_tool_name(name) {
+        return true;
+    }
+    if is_shell_tool_name(name)
+        && let Some(a) = args
+        && let Some(cmd) = extract_shell_command_text(a)
+        && contains_agent_android_cli_invocation(&cmd)
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_transcript_for_hook(tp: &Path) -> Option<TranscriptHookScan> {
+    let t_meta = fs::symlink_metadata(tp).ok()?;
+    if t_meta.file_type().is_symlink()
+        || !t_meta.file_type().is_file()
+        || t_meta.len() > MAX_TRANSCRIPT_BYTES
+    {
+        return None;
+    }
+    let file = fs::File::open(tp).ok()?;
+    let reader = BufReader::new(file);
+    let mut scan = TranscriptHookScan::default();
+    for line in reader.lines().take(20_000).flatten() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        // Collect timestamp range from top-level fields even on metadata rows.
+        if let Some(ts_ms) = val
+            .get("timestamp")
+            .or_else(|| val.get("ts_utc"))
+            .or_else(|| val.get("created_at"))
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_ms)
+        {
+            scan.first_ts_ms = Some(scan.first_ts_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+            scan.last_ts_ms = Some(scan.last_ts_ms.map_or(ts_ms, |prev| prev.max(ts_ms)));
+        }
+        if let Some((turn_ts, turn)) = parse_transcript_line(&val) {
+            if let Some(ts_ms) = turn_ts {
+                scan.first_ts_ms = Some(scan.first_ts_ms.map_or(ts_ms, |prev| prev.min(ts_ms)));
+                scan.last_ts_ms = Some(scan.last_ts_ms.map_or(ts_ms, |prev| prev.max(ts_ms)));
+            }
+            if !scan.has_tool_correlation {
+                for tc in &turn.tool_calls {
+                    if tool_call_correlates_agent_android(&tc.name, tc.arguments.as_ref()) {
+                        scan.has_tool_correlation = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Some(scan)
+}
+
+fn transcript_overlaps_session_window(
+    manifest: &TrajectoryManifest,
+    scan: Option<&TranscriptHookScan>,
+    fallback_ref_ms: u64,
+) -> bool {
+    const MTIME_FALLBACK_WINDOW_MS: u64 = 10 * 60 * 1000;
+    let acq_ms = manifest.lock.acquired_at_ms;
+    let end_ms = manifest
+        .lock
+        .ended_at_ms
+        .unwrap_or_else(|| now_epoch_ms().max(acq_ms));
+
+    if let Some(s) = scan
+        && let (Some(first_ts), Some(last_ts)) = (s.first_ts_ms, s.last_ts_ms)
+    {
+        // Strictly reject transcripts that started after a finalized session ended or ended
+        // before the session acquired its lock.
+        if let Some(ended) = manifest.lock.ended_at_ms
+            && first_ts > ended
+        {
+            return false;
+        }
+        if last_ts < acq_ms {
+            return false;
+        }
+        return first_ts <= end_ms && last_ts >= acq_ms;
+    }
+
+    manifest.status == "active"
+        || (fallback_ref_ms >= acq_ms
+            && fallback_ref_ms <= end_ms.saturating_add(MTIME_FALLBACK_WINDOW_MS))
+}
+
 /// Correlate a Claude Code hook payload (`session_id` / transcript timestamp) against recorded
 /// sessions in `root_dir`. Returns `Ok(None)` when no session matches so hooks exit 0 gracefully
 /// on non-device coding turns.
@@ -4265,6 +4869,28 @@ pub fn resolve_session_dir_for_hook(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // When a transcript file is supplied, inspect it once up-front for safety, timestamp range,
+    // and positive `agent-android` / `android_*` tool or CLI correlation.
+    let transcript_scan = match transcript_path {
+        Some(tp) => {
+            let Some(scan) = inspect_transcript_for_hook(tp) else {
+                return Ok(None);
+            };
+            if !scan.has_tool_correlation {
+                return Ok(None);
+            }
+            Some(scan)
+        }
+        None => None,
+    };
+
+    let ref_ms = transcript_path
+        .and_then(|p| fs::symlink_metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_else(now_epoch_ms);
 
     let session_mcp_session_ids = |dir: &Path| -> Vec<String> {
         let mut ids = Vec::new();
@@ -4291,7 +4917,9 @@ pub fn resolve_session_dir_for_hook(
     };
 
     // 1. Exact correlation via `manifest.environment.correlation_hints["claude_session_id"]`
-    //    or `mcp_meta` inside `trajectory.jsonl`.
+    //    or `mcp_meta` inside `trajectory.jsonl`, still requiring time-window overlap when
+    //    transcript timestamps are present (preventing stale daemon env IDs from hijacking old
+    //    finalized sessions).
     if let Some(sid) = hook_sid {
         for s in &sessions {
             let dir = PathBuf::from(&s.path);
@@ -4301,59 +4929,22 @@ pub fn resolve_session_dir_for_hook(
             let Ok(manifest) = serde_json::from_str::<TrajectoryManifest>(&raw) else {
                 continue;
             };
-            if manifest
+            let id_matches = manifest
                 .environment
                 .correlation_hints
                 .get("claude_session_id")
                 .is_some_and(|v| v == sid)
+                || session_mcp_session_ids(&dir).iter().any(|v| v == sid);
+            if id_matches
+                && transcript_overlaps_session_window(&manifest, transcript_scan.as_ref(), ref_ms)
             {
                 return Ok(Some(dir));
             }
-            if session_mcp_session_ids(&dir).iter().any(|v| v == sid) {
-                return Ok(Some(dir));
-            }
         }
     }
 
-    // Before falling back to time-window overlap, verify the transcript is a safe regular file
-    // within size bounds and actually references this tool (`agent-android` / `android_`) so
-    // unrelated coding-only agent sessions never attach.
-    if let Some(tp) = transcript_path {
-        let Ok(t_meta) = fs::symlink_metadata(tp) else {
-            return Ok(None);
-        };
-        if t_meta.file_type().is_symlink()
-            || !t_meta.file_type().is_file()
-            || t_meta.len() > MAX_TRANSCRIPT_BYTES
-        {
-            return Ok(None);
-        }
-        if let Ok(file) = fs::File::open(tp) {
-            let reader = BufReader::new(file);
-            let mut mentions_tool = false;
-            for line in reader.lines().take(20_000).flatten() {
-                if line.contains("agent-android") || line.contains("android_") {
-                    mentions_tool = true;
-                    break;
-                }
-            }
-            if !mentions_tool {
-                return Ok(None);
-            }
-        }
-    }
-
-    // 2. Fallback: match most recent session overlapping transcript mtime (or currently active)
-    //    within a 10-minute window. If nothing overlaps, return `Ok(None)` instead of attaching
-    //    to an unrelated old session!
-    let ref_ms = transcript_path
-        .and_then(|p| fs::symlink_metadata(p).ok())
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_else(now_epoch_ms);
-
-    const OVERLAP_WINDOW_MS: u64 = 10 * 60 * 1000;
+    // 2. Fallback: match most recent session whose active lock window overlaps the transcript
+    //    timestamps (strictly rejecting transcripts started after `ended_at_ms`).
     for s in &sessions {
         let dir = PathBuf::from(&s.path);
         let Ok(raw) = fs::read_to_string(dir.join("manifest.json")) else {
@@ -4377,12 +4968,7 @@ pub fn resolve_session_dir_for_hook(
                 continue;
             }
         }
-        let end_ms = manifest.lock.ended_at_ms.unwrap_or(ref_ms);
-        let acq_ms = manifest.lock.acquired_at_ms;
-        if manifest.status == "active"
-            || (ref_ms >= acq_ms.saturating_sub(OVERLAP_WINDOW_MS)
-                && ref_ms <= end_ms.saturating_add(OVERLAP_WINDOW_MS))
-        {
+        if transcript_overlaps_session_window(&manifest, transcript_scan.as_ref(), ref_ms) {
             return Ok(Some(dir));
         }
     }
@@ -4394,10 +4980,15 @@ pub fn annotate_trajectory_session(
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
+    if manifest.status != "active"
+        && let Some(ref mut lock) = file_lock
+    {
+        lock.mark_remove_on_drop();
+    }
     if let Some(prompt) = update
         .user_prompt
         .as_deref()
@@ -4460,11 +5051,16 @@ pub fn redact_trajectory_step(
     reason: Option<&str>,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     let manifest_path = session_dir.join("manifest.json");
     let jsonl_path = session_dir.join("trajectory.jsonl");
     let raw_manifest = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
+    if manifest.status != "active"
+        && let Some(ref mut lock) = file_lock
+    {
+        lock.mark_remove_on_drop();
+    }
     let raw_jsonl = fs::read_to_string(&jsonl_path)?;
 
     let safe_reason = reason
@@ -4499,7 +5095,10 @@ pub fn redact_trajectory_step(
                     }
                 }
                 removed_artifacts = removed_artifacts.saturating_add(1);
-                if art.kind == "screenshot" || art.kind == "canvas" {
+                if matches!(
+                    art.kind.as_str(),
+                    "screenshot" | "screenshot_clean" | "canvas"
+                ) {
                     removed_screenshots = removed_screenshots.saturating_add(1);
                 }
                 if art.kind == "ax_tree" || art.kind == "elements" {
@@ -4528,8 +5127,10 @@ pub fn redact_trajectory_step(
         content.push('\n');
     }
     let tmp_jsonl = session_dir.join(format!(".trajectory.jsonl.tmp.{}", uuid::Uuid::new_v4()));
+    let mut tmp_guard = TempFileGuard::new(tmp_jsonl.clone());
     write_private_bytes(&tmp_jsonl, content.as_bytes())?;
     fs::rename(&tmp_jsonl, &jsonl_path)?;
+    tmp_guard.disarm();
 
     manifest.summary.artifact_count = manifest
         .summary
@@ -4624,9 +5225,12 @@ pub fn attach_agent_transcript_with_fallbacks(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| s.to_ascii_lowercase());
 
-    // Stream transcript once: detect agent, parse turns, and write redacted JSONL directly to a temp file.
+    // Open source transcript BEFORE creating any temp file so source I/O errors cannot leave
+    // stale `.transcript.*.tmp` files behind, and wrap the temp file in an RAII drop guard.
+    let mut reader = BufReader::new(File::open(transcript_path)?);
     let tmp_name = format!(".transcript.{}.tmp", uuid::Uuid::new_v4().simple());
     let tmp_path = transcripts_dir.join(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     let mut tmp_opts = OpenOptions::new();
     tmp_opts.create_new(true).write(true);
     #[cfg(unix)]
@@ -4635,49 +5239,39 @@ pub fn attach_agent_transcript_with_fallbacks(
         tmp_opts.mode(0o600);
     }
     let mut writer = BufWriter::new(tmp_opts.open(&tmp_path)?);
-    let reader = BufReader::new(File::open(transcript_path)?);
 
     let mut detected_agent: Option<String> = explicit_agent;
     let mut parsed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = Vec::new();
     let mut line_buf = String::new();
-    let mut reader = reader;
     let mut line_idx = 0usize;
 
-    let stream_res: CoreResult<()> = (|| {
-        loop {
-            line_buf.clear();
-            let n = reader.read_line(&mut line_buf)?;
-            if n == 0 {
-                break;
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_idx += 1;
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            if detected_agent.is_none() && line_idx <= 100 {
+                detected_agent = detect_transcript_agent_line(&val);
             }
-            let trimmed = line_buf.trim();
-            if trimmed.is_empty() {
+            if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
+                parsed_turns.push((ts_ms, turn));
+            }
+            let safe_val = redact_trajectory_value(&val);
+            if let Ok(serialized) = serde_json::to_string(&safe_val) {
+                writeln!(writer, "{serialized}")?;
                 continue;
             }
-            line_idx += 1;
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                if detected_agent.is_none() && line_idx <= 100 {
-                    detected_agent = detect_transcript_agent_line(&val);
-                }
-                if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
-                    parsed_turns.push((ts_ms, turn));
-                }
-                let safe_val = redact_trajectory_value(&val);
-                if let Ok(serialized) = serde_json::to_string(&safe_val) {
-                    writeln!(writer, "{serialized}")?;
-                    continue;
-                }
-            }
-            writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
         }
-        writer.flush()?;
-        Ok(())
-    })();
-
-    if let Err(err) = stream_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
     }
+    writer.flush()?;
     drop(writer);
 
     let detected_agent = detected_agent.unwrap_or_else(|| "generic".to_string());
@@ -4686,10 +5280,8 @@ pub fn attach_agent_transcript_with_fallbacks(
     let safe_agent = sanitize_filename_token(&detected_agent, 20);
     let stored_rel = format!("transcripts/{safe_agent}_{ts_compact}_{short_id}.jsonl");
     let stored_full = session_dir.join(&stored_rel);
-    if let Err(err) = fs::rename(&tmp_path, &stored_full) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
+    fs::rename(&tmp_path, &stored_full)?;
+    tmp_guard.disarm();
 
     let device_steps = load_trajectory_steps(session_dir)?;
 
@@ -4762,11 +5354,16 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     // Re-read manifest.json under the session file lock so concurrent finalization or
     // annotation updates cannot be clobbered during streaming transcript processing.
-    let _file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir);
     if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
         && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
     {
         manifest = fresh_manifest;
+    }
+    if manifest.status != "active"
+        && let Some(ref mut lock) = file_lock
+    {
+        lock.mark_remove_on_drop();
     }
 
     // Preserve explicit overrides first, then existing manual annotations, then hook fallback,
@@ -6101,5 +6698,647 @@ mod tests {
         assert_eq!(san_resp["logs"][1], "<redacted:script_log>");
         assert_eq!(san_resp["result"]["text"], "<redacted:text>");
         assert_eq!(san_resp["result"]["status"], "done");
+    }
+
+    #[test]
+    fn frame_dhash_and_technical_ids_never_over_redacted_as_card_or_iban() {
+        let payload = json!({
+            "observation_id": "4532015112830366",
+            "pre_observation_id": "0000000000000000",
+            "owner_hash": "de89370400440532013000",
+            "ax_sync": {
+                "frame_dhash": "0000000000000000",
+                "alt_dhash": "4532015112830366",
+                "sha256": "de89370400440532013000",
+            },
+            "smuggled_dhash": "Bearer tok_live_abcd1239",
+            "user_text": "Card 4532-0151-1283-0366 email alice@example.com asset icon@2x.png"
+        });
+        let redacted = redact_trajectory_value(&payload);
+        assert_eq!(redacted["observation_id"], json!("4532015112830366"));
+        assert_eq!(redacted["pre_observation_id"], json!("0000000000000000"));
+        assert_eq!(redacted["owner_hash"], json!("de89370400440532013000"));
+        assert_eq!(
+            redacted["ax_sync"]["frame_dhash"],
+            json!("0000000000000000")
+        );
+        assert_eq!(redacted["ax_sync"]["alt_dhash"], json!("4532015112830366"));
+        assert_eq!(
+            redacted["ax_sync"]["sha256"],
+            json!("de89370400440532013000")
+        );
+        assert!(
+            !redacted["smuggled_dhash"]
+                .as_str()
+                .unwrap()
+                .contains("tok_live_abcd1239"),
+            "secret tokens must still be scrubbed even on technical ID keys"
+        );
+        let user_text = redacted["user_text"].as_str().unwrap();
+        assert!(user_text.contains("[REDACTED:CARD]"));
+        assert!(user_text.contains("[REDACTED:EMAIL]"));
+        assert!(user_text.contains("icon@2x.png"));
+    }
+
+    #[test]
+    fn dropped_and_finalized_pending_artifacts_leave_zero_orphans() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-orphans");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-orphan".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "orphan11".into(),
+            reason: "test".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "ipc");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+
+        // 1. Dropped StepToken cleans up staged artifact file immediately.
+        {
+            let tok = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+            collector.stage_json_artifact_for_step(
+                tok.step_id(),
+                "ax_tree",
+                "read_ax",
+                &json!({"elements": [1, 2, 3]}),
+            );
+            assert_eq!(count_files_in_dir(&session_dir.join("artifacts")), 1);
+            // Drop `tok` without `finish_step`.
+        }
+        assert_eq!(
+            count_files_in_dir(&session_dir.join("artifacts")),
+            0,
+            "dropped StepToken must unlink uncommitted artifact files"
+        );
+
+        // 2. Finalizing a session with an in-flight staged artifact cleans it up too.
+        let tok2 = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+        collector.stage_json_artifact_for_step(
+            tok2.step_id(),
+            "ax_tree",
+            "read_ax",
+            &json!({"elements": [4, 5]}),
+        );
+        assert_eq!(count_files_in_dir(&session_dir.join("artifacts")), 1);
+        collector.on_lock_ended_for("orphan11", 1, "released", "completed");
+        drop(tok2);
+        assert_eq!(
+            count_files_in_dir(&session_dir.join("artifacts")),
+            0,
+            "finalize_active_session must unlink uncommitted pending artifacts"
+        );
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.summary.artifact_count, 0);
+        assert_eq!(manifest.summary.ax_snapshot_count, 0);
+    }
+
+    #[test]
+    fn screenshot_clean_counted_consistently_in_summary_and_redaction() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-ss-count");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-ss".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "ss112233".into(),
+            reason: "obs".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "ipc");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+
+        let tok = collector.begin_step("ipc", None, Some(&lease)).unwrap();
+        collector.stage_artifact_for_step(
+            tok.step_id(),
+            false,
+            "screenshot",
+            "observe",
+            "png",
+            "image/png",
+            b"\x89PNG\r\n\x1a\nsom-frame",
+            Some(100),
+            Some(200),
+        );
+        collector.stage_artifact_for_step(
+            tok.step_id(),
+            false,
+            "screenshot_clean",
+            "observe_clean",
+            "png",
+            "image/png",
+            b"\x89PNG\r\n\x1a\nclean-frame",
+            Some(100),
+            Some(200),
+        );
+        collector.stage_json_artifact_for_step(
+            tok.step_id(),
+            "ax_tree",
+            "observe_ax",
+            &json!({"ax_sync": {"frame_dhash": "0000000000000000"}}),
+        );
+        let seq = collector
+            .finish_step(
+                Some(tok),
+                StepRecordInput {
+                    method: "observe".into(),
+                    peer_pid: None,
+                    peer_uid: None,
+                    mcp_meta: None,
+                    request: json!({"som": true}),
+                    ok: true,
+                    error_code: None,
+                    error_message: None,
+                    response: Some(json!({"ok": true, "observation_id": "obs-1"})),
+                },
+            )
+            .unwrap();
+        collector.on_lock_ended_for("ss112233", 1, "released", "completed");
+
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest.summary.artifact_count, 3);
+        assert_eq!(manifest.summary.screenshot_count, 2);
+        assert_eq!(manifest.summary.ax_snapshot_count, 1);
+        assert_eq!(count_files_in_dir(&session_dir.join("artifacts")), 3);
+
+        let after_redact = redact_trajectory_step(&session_dir, seq, Some("cleanup")).unwrap();
+        assert_eq!(after_redact.summary.artifact_count, 0);
+        assert_eq!(after_redact.summary.screenshot_count, 0);
+        assert_eq!(after_redact.summary.ax_snapshot_count, 0);
+        assert_eq!(count_files_in_dir(&session_dir.join("artifacts")), 0);
+    }
+
+    #[test]
+    fn temp_file_guard_and_attach_error_leave_zero_tmp_files() {
+        let tmp = TempDir::new().unwrap();
+        let doomed = tmp.path().join(".transcript.test.tmp");
+        fs::write(&doomed, b"partial").unwrap();
+        {
+            let _guard = TempFileGuard::new(doomed.clone());
+        }
+        assert!(
+            !doomed.exists(),
+            "TempFileGuard must unlink temp file on drop when not disarmed"
+        );
+
+        let kept = tmp.path().join("final.jsonl");
+        fs::write(&kept, b"ok").unwrap();
+        {
+            let mut guard = TempFileGuard::new(kept.clone());
+            guard.disarm();
+        }
+        assert!(kept.exists(), "disarmed TempFileGuard must preserve file");
+
+        let root = tmp.path().join("traj-tmp");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.10.3",
+            "android",
+            None,
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "tmp1122".into(),
+            reason: "test".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "ipc");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+        collector.on_lock_ended_for("tmp1122", 1, "released", "completed");
+
+        let missing = tmp.path().join("does-not-exist.jsonl");
+        assert!(attach_agent_transcript(&session_dir, &missing, None, None, None).is_err());
+        if let Ok(entries) = fs::read_dir(session_dir.join("transcripts")) {
+            let tmp_files: Vec<_> = entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(
+                tmp_files.is_empty(),
+                "no stale .tmp files may remain in transcripts/"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_correlation_requires_time_overlap_and_tool_invocation() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-hook");
+        let dir = root.join("20260401T000000Z_deadbeef_emu");
+        fs::create_dir_all(&dir).unwrap();
+
+        let acq_ms = 1_775_000_000_000u64;
+        let end_ms = acq_ms + 30_000;
+        let mut hints = BTreeMap::new();
+        hints.insert("claude_session_id".to_string(), "stale-sid-1".to_string());
+        let manifest = TrajectoryManifest {
+            schema_version: TRAJECTORY_SCHEMA_VERSION.to_string(),
+            session_id: "20260401T000000Z_deadbeef_emu".to_string(),
+            tool: "agent-android".to_string(),
+            tool_version: "0.10.3".to_string(),
+            platform: "android".to_string(),
+            host_os: "linux".to_string(),
+            host_arch: "x86_64".to_string(),
+            device_id: Some("emu-1".to_string()),
+            mode: "ultimate".to_string(),
+            status: "completed".to_string(),
+            lock: TrajectoryLockInfo {
+                owner: "agent".to_string(),
+                owner_hash: "deadbeef".to_string(),
+                reason: "test".to_string(),
+                control_epoch: 1,
+                acquired_at_ms: acq_ms,
+                acquired_at_utc: format_utc_ms(acq_ms),
+                expires_at_ms: end_ms,
+                renew_count: 0,
+                ended_at_ms: Some(end_ms),
+                ended_at_utc: Some(format_utc_ms(end_ms)),
+                end_reason: Some("released".to_string()),
+            },
+            environment: TrajectoryEnvironment {
+                runtime_mode: "daemon".to_string(),
+                allow_control: true,
+                dry_run: false,
+                mock: false,
+                correlation_hints: hints,
+                ..Default::default()
+            },
+            summary: TrajectorySummary {
+                step_count: 2,
+                ..Default::default()
+            },
+            annotations: TrajectoryAnnotations::default(),
+            attached_transcripts: Vec::new(),
+        };
+        write_manifest_atomic(&dir, &manifest).unwrap();
+
+        // 1. Transcript started strictly AFTER `ended_at_ms` must be rejected even if SID matches.
+        let after_ts = format_utc_ms(end_ms + 5_000);
+        let after_tp = tmp.path().join("after.jsonl");
+        fs::write(
+            &after_tp,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{after_ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__agent-android__android_observe\",\"input\":{{}}}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        let hook_stale = ClaudeHookPayload {
+            session_id: Some("stale-sid-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_session_dir_for_hook(&root, &hook_stale, Some(&after_tp)).unwrap(),
+            None,
+            "transcript started strictly after ended_at_ms must not attach"
+        );
+
+        // 2. Overlapping coding-only transcript mentioning repo paths (`cargo test -p agent-android`)
+        //    must be rejected (no positive tool or CLI invocation).
+        let during_ts = format_utc_ms(acq_ms + 10_000);
+        let coding_tp = tmp.path().join("coding.jsonl");
+        fs::write(
+            &coding_tp,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{during_ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Bash\",\"input\":{{\"command\":\"cd /repo/agent-android && cargo test -p agent-android-core\"}}}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        let hook_no_sid = ClaudeHookPayload::default();
+        assert_eq!(
+            resolve_session_dir_for_hook(&root, &hook_no_sid, Some(&coding_tp)).unwrap(),
+            None,
+            "coding-only transcript without agent-android CLI/MCP invocation must not attach"
+        );
+
+        // 3. Overlapping transcript with real `android_observe` tool call matches.
+        let tool_tp = tmp.path().join("tool.jsonl");
+        fs::write(
+            &tool_tp,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{during_ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"mcp__agent-android__android_observe\",\"input\":{{}}}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_session_dir_for_hook(&root, &hook_no_sid, Some(&tool_tp)).unwrap(),
+            Some(dir.clone())
+        );
+
+        // 4. Overlapping transcript invoking `agent-android` CLI via Bash also matches.
+        let cli_tp = tmp.path().join("cli.jsonl");
+        fs::write(
+            &cli_tp,
+            format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{during_ts}\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"tool_use\",\"id\":\"t4\",\"name\":\"Bash\",\"input\":{{\"command\":\"AGENT_ANDROID_SERIAL=emu-1 agent-android observe --som\"}}}}]}}}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_session_dir_for_hook(&root, &hook_no_sid, Some(&cli_tp)).unwrap(),
+            Some(dir)
+        );
+    }
+
+    #[test]
+    fn lockfile_removed_on_finalize_and_concurrent_annotate_is_race_safe() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-lock");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-lock".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "lock1234".into(),
+            reason: "lock cleanup".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "ipc");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+        collector.on_lock_ended_for("lock1234", 1, "released", "completed");
+
+        assert!(
+            !session_dir.join(".trajectory.lock").exists(),
+            "finalized session must not leave stale .trajectory.lock"
+        );
+
+        // Run 8 concurrent annotations against the finalized session while every drop unlinks
+        // `.trajectory.lock`: inode-verified flock+retry must serialize cleanly with zero lost tags.
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = session_dir.clone();
+                std::thread::spawn(move || {
+                    annotate_trajectory_session(
+                        &dir,
+                        TrajectoryAnnotationUpdate {
+                            tags: vec![format!("tag-{i}")],
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        for i in 0..8 {
+            assert!(
+                manifest.annotations.tags.contains(&format!("tag-{i}")),
+                "lost concurrent annotation tag-{i}: {:?}",
+                manifest.annotations.tags
+            );
+        }
+        assert!(
+            !session_dir.join(".trajectory.lock").exists(),
+            "post-finalize annotate must not leave stale .trajectory.lock"
+        );
+    }
+
+    #[test]
+    fn mock_device_target_suppresses_implicit_config_capture_but_honors_explicit_override() {
+        assert!(is_mock_device_id("mock"));
+        assert!(is_mock_device_id("MOCK-ANDROID-0001"));
+        assert!(is_mock_device_id("  mock-test-1  "));
+        assert!(!is_mock_device_id("R3CW308Y00A"));
+        assert!(!is_mock_device_id("emulator-5554"));
+
+        let default_dir = Path::new("/tmp/default-user-traj");
+        let explicit_dir = Path::new("/tmp/explicit-mock-traj");
+
+        // Implicit config.toml capture is suppressed on mock targets.
+        assert_eq!(
+            TrajectoryConfig::resolve_with_env_and_config_for_target(
+                None,
+                |_| None,
+                true,
+                Some(default_dir),
+                true,
+            ),
+            None
+        );
+        // Env CAPTURE=1 without explicit TRAJECTORY_DIR must not fall back to user config_dir on mock.
+        assert_eq!(
+            TrajectoryConfig::resolve_with_env_and_config_for_target(
+                None,
+                |k| (k == TRAJECTORY_CAPTURE_ENV).then(|| "1".to_string()),
+                true,
+                Some(default_dir),
+                true,
+            ),
+            None
+        );
+        // Explicit CLI --trajectory-dir still enables capture on mock.
+        let cli_cfg = TrajectoryConfig::resolve_with_env_and_config_for_target(
+            Some(explicit_dir),
+            |_| None,
+            true,
+            Some(default_dir),
+            true,
+        )
+        .unwrap();
+        assert_eq!(cli_cfg.source, TrajectoryEnableSource::CliFlag);
+        assert_eq!(cli_cfg.root_dir, explicit_dir);
+        // Explicit env CAPTURE=1 + DIR=<path> still enables capture on mock.
+        let env_cfg = TrajectoryConfig::resolve_with_env_and_config_for_target(
+            None,
+            |k| match k {
+                TRAJECTORY_CAPTURE_ENV => Some("1".to_string()),
+                TRAJECTORY_DIR_ENV => Some(explicit_dir.display().to_string()),
+                _ => None,
+            },
+            true,
+            Some(default_dir),
+            true,
+        )
+        .unwrap();
+        assert_eq!(env_cfg.source, TrajectoryEnableSource::EnvVars);
+        assert_eq!(env_cfg.root_dir, explicit_dir);
+        // Non-mock targets continue honoring config.toml normally.
+        let real_cfg = TrajectoryConfig::resolve_with_env_and_config_for_target(
+            None,
+            |_| None,
+            true,
+            Some(default_dir),
+            false,
+        )
+        .unwrap();
+        assert_eq!(real_cfg.source, TrajectoryEnableSource::ConfigFile);
+        assert_eq!(real_cfg.root_dir, default_dir);
+    }
+
+    #[test]
+    fn reattach_hydrates_observation_and_dhash_across_cli_processes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-reattach");
+
+        let make_png = |flip: bool| -> Vec<u8> {
+            let mut img = image::RgbImage::new(16, 16);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let v = if flip {
+                        if x < 8 { 240 } else { 15 }
+                    } else if x < 8 {
+                        15
+                    } else {
+                        240
+                    };
+                    img.put_pixel(x, y, image::Rgb([v, v, v]));
+                }
+            }
+            let mut buf = Vec::new();
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .unwrap();
+            buf
+        };
+
+        let lease = TrajectoryLockSnapshot {
+            owner: "cli-agent".into(),
+            owner_hash: "cli9988".into(),
+            reason: "cli workflow".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+
+        // Process 1: acquire + observe
+        let proc1 = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-cli".into()),
+            "cli_local",
+            true,
+            false,
+            true,
+        );
+        proc1.on_lock_acquired(&lease, "cli_local");
+        let session_dir = PathBuf::from(proc1.status().active_session_dir.unwrap());
+        let tok1 = proc1.begin_step("cli_local", None, Some(&lease)).unwrap();
+        proc1.stage_artifact_for_step(
+            tok1.step_id(),
+            false,
+            "screenshot",
+            "observe",
+            "png",
+            "image/png",
+            &make_png(false),
+            Some(16),
+            Some(16),
+        );
+        proc1.finish_step(
+            Some(tok1),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"som": true}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({
+                    "ok": true,
+                    "observation_id": "obs-proc1",
+                    "foreground_package": "com.example.shop"
+                })),
+            },
+        );
+        drop(proc1);
+
+        // Process 2: separate TrajectoryCollector instance reattaches from active pointer and runs `tap`
+        let proc2 = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.10.3",
+            "android",
+            Some("emu-cli".into()),
+            "cli_local",
+            true,
+            false,
+            true,
+        );
+        let tok2 = proc2.begin_step("cli_local", None, Some(&lease)).unwrap();
+        proc2.stage_artifact_for_step(
+            tok2.step_id(),
+            false,
+            "screenshot",
+            "observe",
+            "png",
+            "image/png",
+            &make_png(true),
+            Some(16),
+            Some(16),
+        );
+        proc2.finish_step(
+            Some(tok2),
+            StepRecordInput {
+                method: "tap".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"action": "tap", "x": 10, "y": 10}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true, "observation_id": "obs-proc2"})),
+            },
+        );
+        proc2.on_lock_ended_for("cli9988", 1, "released", "completed");
+
+        let steps = load_trajectory_steps(&session_dir).unwrap();
+        let tap_step = steps.iter().find(|s| s.method == "tap").unwrap();
+        assert_eq!(tap_step.pre_observation_id.as_deref(), Some("obs-proc1"));
+        assert_eq!(tap_step.foreground_app.as_deref(), Some("com.example.shop"));
+        assert_eq!(tap_step.screen_changed, Some(true));
+        assert!(
+            tap_step.screen_dhash_distance.unwrap_or(0) >= 4,
+            "expected non-zero dhash distance across CLI reattach: {:?}",
+            tap_step.screen_dhash_distance
+        );
     }
 }

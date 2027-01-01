@@ -2642,9 +2642,15 @@ async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
                 .map(agent_android_core::StepToken::step_id),
             suppress_unchanged_screenshots: false,
         };
-        let req_val = json!({ "command": cmd_name, "serial": cli.serial });
+        let (traj_method, req_val) = match cli_to_daemon_rpc(&cli, sess_key.as_deref()) {
+            Some(Ok((m, p))) => (m.to_string(), p),
+            _ => (
+                cmd_name.to_string(),
+                json!({ "command": cmd_name, "serial": cli.serial }),
+            ),
+        };
         let call_meta = Arc::new(agent_android_core::TrajectoryCallMeta::new(
-            cmd_name.to_string(),
+            traj_method.clone(),
             "cli_local",
             Some(std::process::id()),
             None,
@@ -2673,7 +2679,7 @@ async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
         if !rolled_back {
             let step_input = match &out {
                 Ok(val) => agent_android_core::StepRecordInput {
-                    method: cmd_name.to_string(),
+                    method: traj_method.clone(),
                     peer_pid: Some(std::process::id()),
                     peer_uid: None,
                     mcp_meta: None,
@@ -2684,7 +2690,7 @@ async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
                     response: Some(val.clone()),
                 },
                 Err(err) => agent_android_core::StepRecordInput {
-                    method: cmd_name.to_string(),
+                    method: traj_method,
                     peer_pid: Some(std::process::id()),
                     peer_uid: None,
                     mcp_meta: None,
@@ -5472,10 +5478,16 @@ fn build_client_with_mode(
         .and_then(agent_android_core::LockPolicy::parse)
         .unwrap_or_else(|| agent_android_core::LockPolicy::from_env_or(default_lock_policy));
     let client = client.with_lock_policy(effective_lock_policy);
-    let trajectory_cfg = TrajectoryConfig::resolve_with_config(
+    let is_mock_target = cli.mock
+        || cli
+            .serial
+            .as_deref()
+            .is_some_and(agent_android_core::is_mock_device_id);
+    let trajectory_cfg = TrajectoryConfig::resolve_for_target(
         cli.trajectory_dir.as_deref(),
         user_cfg.trajectory_capture_enabled(),
         user_cfg.trajectory_dir_path(),
+        is_mock_target,
     );
     Arc::new(
         client

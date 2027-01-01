@@ -157,7 +157,11 @@ impl AndroidClient {
         let direct_step_token = if self.trajectory.is_enabled()
             && !crate::trajectory::current_call_context().in_outer_step
         {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let lease_snap = self
+                .effective_lock_for_preflight(req.serial.as_deref())
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             let halted = self.trajectory_halted_reason();
             self.trajectory
                 .check_lease_expiry(lease_snap.as_ref(), halted);

@@ -145,6 +145,10 @@ pub fn luhn_valid(digits: &str) -> bool {
     if !(12..=19).contains(&bytes.len()) {
         return false;
     }
+    // Reject degenerate all-same-digit sequences (e.g. `0000000000000000` blank-frame dHashes).
+    if bytes.iter().all(|&d| d == bytes[0]) {
+        return false;
+    }
     let mut sum = 0u32;
     let mut double = false;
     for &d in bytes.iter().rev() {
@@ -292,6 +296,94 @@ fn ceil_char_boundary_compat(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn is_hidpi_scale_label(label: &str) -> bool {
+    let Some(num) = label.strip_suffix('x') else {
+        return false;
+    };
+    if num.is_empty() {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for b in num.bytes() {
+        if b.is_ascii_digit() {
+            seen_digit = true;
+        } else if b == b'.' && !seen_dot && seen_digit {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    seen_digit && !num.ends_with('.')
+}
+
+/// Returns `true` when an `@`-delimited token is an asset/HiDPI filename (e.g. `icon@2x.png`,
+/// `avatar@3x.webp`, `logo@1.5x.svg`, `vector@2x.ai`) rather than an email address.
+fn looks_like_asset_filename_not_email(matched: &str) -> bool {
+    let Some((_, domain)) = matched.rsplit_once('@') else {
+        return false;
+    };
+    let Some((host, ext)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    let ext_lower = ext.to_ascii_lowercase();
+    if matches!(
+        ext_lower.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "svg"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "bmp"
+            | "ico"
+            | "tiff"
+            | "tif"
+            | "pdf"
+            | "json"
+            | "xml"
+            | "mp4"
+            | "mov"
+            | "wav"
+            | "mp3"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "apk"
+            | "dex"
+            | "ipa"
+            | "aab"
+            | "wasm"
+            | "css"
+            | "html"
+            | "htm"
+            | "txt"
+            | "log"
+            | "yml"
+            | "yaml"
+            | "toml"
+            | "psd"
+            | "sketch"
+            | "fig"
+            | "eps"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "plist"
+            | "dylib"
+            | "so"
+    ) {
+        return true;
+    }
+    // For `.ai` (both Adobe Illustrator asset files and a real ccTLD), skip only when the
+    // label immediately after `@` is a HiDPI scale multiplier (e.g. `badge@2x.ai`).
+    ext_lower == "ai" && is_hidpi_scale_label(&host.to_ascii_lowercase())
+}
+
 fn looks_like_formatted_card_pan(raw_match: &str) -> bool {
     // Standard grouped PAN layouts (`4-4-4-4`, `4-6-5`, `4-4-4-3`, `4-4-4-4-3`) are unmistakably
     // payment cards rather than opaque order/tracking IDs.
@@ -432,6 +524,9 @@ pub fn detect_pii_spans_fast(text: &str, structural_credential: bool) -> Vec<Pii
         }
     }
     for m in email_re().find_iter(&norm) {
+        if looks_like_asset_filename_not_email(m.as_str()) {
+            continue;
+        }
         if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
             spans.push(PiiSpan {
                 start,
@@ -679,6 +774,56 @@ fn encode_base36_5(mut n: u32) -> String {
 /// Fast deterministic regex+structural PII/secret redactor (zero ONNX NER overhead).
 pub fn redact_text_fast(text: &str, structural_credential: bool) -> (String, bool) {
     let spans = detect_pii_spans_fast(text, structural_credential);
+    if spans.is_empty() {
+        return (text.to_string(), false);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for s in spans {
+        out.push_str(&text[last..s.start]);
+        out.push_str(&format!("[REDACTED:{}]", s.category.token()));
+        last = s.end;
+    }
+    out.push_str(&text[last..]);
+    let changed = out != text;
+    (out, changed)
+}
+
+/// Fast deterministic secret-token-only redactor for non-secret technical hash/identifier fields
+/// (e.g. `frame_dhash`, `sha256`, `observation_id`) where PAN/IBAN/phone/email detectors would
+/// cause false positives, while still catching leaked bearer tokens, API keys, and JWTs.
+pub fn redact_secret_tokens_only_fast(text: &str) -> (String, bool) {
+    if text.trim().is_empty() {
+        return (text.to_string(), false);
+    }
+    let (norm, orig_map) = normalize_with_orig_map(text);
+    if norm.trim().is_empty() {
+        return (text.to_string(), false);
+    }
+    let mut spans: Vec<PiiSpan> = Vec::new();
+    for m in secret_token_re().find_iter(&norm) {
+        if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
+            spans.push(PiiSpan {
+                start,
+                end,
+                category: PiiCategory::SecretToken,
+                priority: 3,
+            });
+        }
+    }
+    for cap in secret_kv_re().captures_iter(&norm) {
+        if let Some(m) = cap.get(1)
+            && let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end())
+        {
+            spans.push(PiiSpan {
+                start,
+                end,
+                category: PiiCategory::SecretToken,
+                priority: 3,
+            });
+        }
+    }
+    let spans = merge_overlaps(spans);
     if spans.is_empty() {
         return (text.to_string(), false);
     }
@@ -1129,6 +1274,51 @@ mod tests {
             let (red, ch) = redact_text(sample, false, RedactionMode::Irreversible, None);
             assert!(ch, "expected phone redaction for: {sample}");
             assert!(red.contains("[REDACTED:PHONE]"), "got: {red}");
+        }
+    }
+
+    #[test]
+    fn luhn_rejects_all_same_digit_sequences_and_preserves_real_pans() {
+        assert!(!luhn_valid("0000000000000000"));
+        assert!(!luhn_valid("000000000000"));
+        assert!(!luhn_valid("999999999999999"));
+        assert!(!luhn_valid("222222222222222222"));
+        assert!(luhn_valid("4532015112830366"));
+
+        let (out, changed) = redact_text_fast("dhash=0000000000000000", false);
+        assert!(!changed);
+        assert_eq!(out, "dhash=0000000000000000");
+    }
+
+    #[test]
+    fn email_redactor_skips_hidpi_asset_filenames_but_redacts_real_emails() {
+        for asset in [
+            "assets/icon@2x.png",
+            "avatar@3x.webp",
+            "banner@1.5x.jpg",
+            "sprite@2x.svg",
+            "vector@3x.ai",
+            "preview@2x.avif",
+            "photo@2x.heic",
+        ] {
+            let (out, changed) = redact_text_fast(asset, false);
+            assert!(
+                !changed && out == asset,
+                "asset filename should not be redacted as email: {asset} -> {out}"
+            );
+        }
+
+        for email in [
+            "alice@example.com",
+            "founder@company.ai",
+            "support@2x.com",
+            "dev.user+tag@sub.example.io",
+        ] {
+            let (out, changed) = redact_text_fast(email, false);
+            assert!(
+                changed && out == "[REDACTED:EMAIL]",
+                "real email must be redacted: {email} -> {out}"
+            );
         }
     }
 }

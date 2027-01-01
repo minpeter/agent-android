@@ -140,7 +140,12 @@ impl RpcDispatcher for AndroidClient {
             && !matches!(m, "ping" | "daemon_status" | "trajectory_status");
         let started_at = Instant::now();
         let (step_token, req_snapshot) = if should_record {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let call_serial = params.get("serial").and_then(Value::as_str);
+            let lease_snap = self
+                .effective_lock_for_preflight(call_serial)
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             let halted = self.trajectory_halted_reason();
             self.trajectory
                 .check_lease_expiry(lease_snap.as_ref(), halted);

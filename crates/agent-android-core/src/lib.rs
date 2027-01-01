@@ -282,7 +282,7 @@ pub use trajectory::{
     TrajectoryStatus, TrajectoryStep, TrajectorySummary, TranscriptToolCall,
     annotate_trajectory_session, attach_agent_transcript, attach_agent_transcript_with_fallbacks,
     current_call_context, current_call_meta, image_dimensions_from_bytes,
-    inspect_local_trajectory_status, is_strict_true, list_trajectory_sessions,
+    inspect_local_trajectory_status, is_mock_device_id, is_strict_true, list_trajectory_sessions,
     parse_claude_hook_stdin, prune_trajectory_sessions, redact_trajectory_step,
     redact_trajectory_text, redact_trajectory_value, resolve_session_dir,
     resolve_session_dir_for_hook, sanitize_request_for_trajectory,
