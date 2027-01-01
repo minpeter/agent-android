@@ -4004,6 +4004,7 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
+        .truncate(false)
         .open(&lock_path)
         .ok()?;
     file.lock_exclusive().ok()?;
