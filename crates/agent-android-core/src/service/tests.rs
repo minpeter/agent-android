@@ -2041,6 +2041,7 @@ async fn secondary_display_verify_and_fill_secret_clear_fail_safely_without_help
         None,
         tmp.path().to_path_buf(),
     )
+    .with_min_action_interval_ms(0.0)
     .with_secret_provider(Arc::new(provider));
 
     // 1. Secondary display `verify: true` without helper returns `verified: null` and never

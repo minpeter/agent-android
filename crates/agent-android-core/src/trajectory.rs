@@ -3955,19 +3955,17 @@ impl Drop for SessionFileLock {
     }
 }
 
+#[cfg(unix)]
 fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     let lock_path = session_dir.join(".trajectory.lock");
     for _ in 0..64 {
         if reject_symlink(&lock_path).is_err() {
             return None;
         }
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
+        opts.create(true).write(true).mode(0o600);
         let file = match opts.open(&lock_path) {
             Ok(f) => f,
             Err(_) => return None,
@@ -3975,43 +3973,50 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
         if file.lock_exclusive().is_err() {
             return None;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let Ok(fd_meta) = file.metadata() else {
-                return None;
-            };
-            let fd_id = (fd_meta.dev(), fd_meta.ino());
-            match fs::symlink_metadata(&lock_path) {
-                Ok(path_meta)
-                    if path_meta.file_type().is_file()
-                        && (path_meta.dev(), path_meta.ino()) == fd_id =>
-                {
-                    return Some(SessionFileLock {
-                        file: Some(file),
-                        lock_path,
-                        inode: Some(fd_id),
-                        remove_on_drop: false,
-                    });
-                }
-                Ok(path_meta) if path_meta.file_type().is_symlink() => return None,
-                _ => {
-                    // Lock file was unlinked or replaced while waiting on `flock`; retry cleanly.
-                    drop(file);
-                    continue;
-                }
+        let Ok(fd_meta) = file.metadata() else {
+            return None;
+        };
+        let fd_id = (fd_meta.dev(), fd_meta.ino());
+        match fs::symlink_metadata(&lock_path) {
+            Ok(path_meta)
+                if path_meta.file_type().is_file()
+                    && (path_meta.dev(), path_meta.ino()) == fd_id =>
+            {
+                return Some(SessionFileLock {
+                    file: Some(file),
+                    lock_path,
+                    inode: Some(fd_id),
+                    remove_on_drop: false,
+                });
             }
-        }
-        #[cfg(not(unix))]
-        {
-            return Some(SessionFileLock {
-                file: Some(file),
-                lock_path,
-                remove_on_drop: false,
-            });
+            Ok(path_meta) if path_meta.file_type().is_symlink() => return None,
+            _ => {
+                // Lock file was unlinked or replaced while waiting on `flock`; retry cleanly.
+                drop(file);
+                continue;
+            }
         }
     }
     None
+}
+
+#[cfg(not(unix))]
+fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+    let lock_path = session_dir.join(".trajectory.lock");
+    if reject_symlink(&lock_path).is_err() {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    file.lock_exclusive().ok()?;
+    Some(SessionFileLock {
+        file: Some(file),
+        lock_path,
+        remove_on_drop: false,
+    })
 }
 
 fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> CoreResult<()> {
