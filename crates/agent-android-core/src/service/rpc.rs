@@ -136,11 +136,14 @@ impl RpcDispatcher for AndroidClient {
             )
             .await?;
 
+        let call_serial = params.get("serial").and_then(Value::as_str);
+        let suppress_mock_config_capture = self.trajectory.is_config_file_only()
+            && call_serial.is_some_and(crate::trajectory::is_mock_device_id);
         let should_record = self.trajectory.is_enabled()
+            && !suppress_mock_config_capture
             && !matches!(m, "ping" | "daemon_status" | "trajectory_status");
         let started_at = Instant::now();
         let (step_token, req_snapshot) = if should_record {
-            let call_serial = params.get("serial").and_then(Value::as_str);
             let lease_snap = self
                 .effective_lock_for_preflight(call_serial)
                 .active_lease_snapshot()

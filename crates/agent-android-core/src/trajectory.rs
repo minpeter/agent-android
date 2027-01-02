@@ -880,6 +880,17 @@ impl TrajectoryCollector {
         self.inner.is_some()
     }
 
+    pub fn is_config_file_only(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| {
+            inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .config
+                .source
+                == TrajectoryEnableSource::ConfigFile
+        })
+    }
+
     pub fn is_active(&self) -> bool {
         let Some(inner) = &self.inner else {
             return false;
@@ -1684,7 +1695,7 @@ impl TrajectoryCollector {
         // digest so unchanged `wait()` polls deduplicate even when each observe gets a fresh ID,
         // while still preserving the full payload and exact file SHA-256 on disk.
         let dedup_sha256 = if matches!(kind, "ax_tree" | "elements") {
-            compute_ax_dedup_sha256(&redacted)
+            compute_ax_dedup_sha256(redacted)
         } else {
             None
         };
@@ -3257,6 +3268,14 @@ fn open_new_session(
     source: &str,
     emit_synthetic_step: bool,
 ) -> CoreResult<()> {
+    // Defense-in-depth: never open an implicit `config.toml` trajectory session for a mock
+    // device target (even if routed via a daemon); explicit `--trajectory-dir` or env vars
+    // (`CliFlag` / `EnvVars`) remain enabled.
+    if state.config.source == TrajectoryEnableSource::ConfigFile
+        && state.device_id.as_deref().is_some_and(is_mock_device_id)
+    {
+        return Ok(());
+    }
     ensure_private_dir(&state.config.root_dir)?;
     let now_ms = now_epoch_ms();
     let ts_compact = format_compact_utc(now_ms);
@@ -3844,7 +3863,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
                     fs::read(session_dir.join(&art.path))
                         .ok()
                         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                        .and_then(|val| compute_ax_dedup_sha256(&val))
+                        .and_then(compute_ax_dedup_sha256)
                 } else {
                     None
                 };
@@ -4015,9 +4034,8 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
     })
 }
 
-fn compute_ax_dedup_sha256(val: &Value) -> Option<String> {
-    let mut normalized = val.clone();
-    if let Value::Object(ref mut map) = normalized {
+fn compute_ax_dedup_sha256(mut val: Value) -> Option<String> {
+    if let Value::Object(ref mut map) = val {
         for volatile in [
             "observation_id",
             "ts_ms",
@@ -4028,7 +4046,7 @@ fn compute_ax_dedup_sha256(val: &Value) -> Option<String> {
             map.remove(volatile);
         }
     }
-    serde_json::to_vec(&normalized).ok().map(|b| {
+    serde_json::to_vec(&val).ok().map(|b| {
         let mut hasher = Sha256::new();
         hasher.update(&b);
         hex_lower(&hasher.finalize())

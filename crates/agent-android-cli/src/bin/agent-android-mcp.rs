@@ -266,12 +266,7 @@ async fn run_mcp_server(
         || client.policy().dry_run
         || client.policy().lock_package.is_some()
         || client.policy().approval_mode != ApprovalPolicyMode::ConfirmFlag;
-    let skip_daemon_for_mock = is_mock_target && trajectory_cfg.is_none();
-    let daemon_ep = if args.mock
-        || args.no_daemon
-        || has_strict_local_override
-        || skip_daemon_for_mock
-    {
+    let daemon_ep = if args.mock || args.no_daemon || has_strict_local_override {
         None
     } else {
         let ep = default_ipc_endpoint(args.runtime_dir.as_deref());

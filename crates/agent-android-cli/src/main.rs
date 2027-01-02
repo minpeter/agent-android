@@ -2262,20 +2262,7 @@ async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
             || client.policy().dry_run
             || client.policy().lock_package.is_some()
             || client.policy().approval_mode != ApprovalPolicyMode::ConfirmFlag;
-        let is_mock_serial = cli
-            .serial
-            .as_deref()
-            .is_some_and(agent_android_core::is_mock_device_id);
-        let skip_daemon_for_mock = is_mock_serial
-            && TrajectoryConfig::resolve_for_target(
-                cli.trajectory_dir.as_deref(),
-                false,
-                None,
-                true,
-            )
-            .is_none();
-        let daemon_ep = if cli.mock || cli.no_daemon || mcp_strict_override || skip_daemon_for_mock
-        {
+        let daemon_ep = if cli.mock || cli.no_daemon || mcp_strict_override {
             None
         } else {
             let ep = default_ipc_endpoint(Some(&rt_dir));
@@ -2421,14 +2408,7 @@ async fn run_cli_prepared(cli: Cli, prepared: PreparedCli) -> i32 {
     // (unless --no-daemon, --mock, --direct-adb, or stricter per-invocation policy overrides like
     // --dry-run / --lock-package / --strict-block are explicitly passed).
     let has_strict_local_override = has_strict_local_override(&cli);
-    let is_mock_serial = cli
-        .serial
-        .as_deref()
-        .is_some_and(agent_android_core::is_mock_device_id);
-    let skip_daemon_for_mock = is_mock_serial
-        && TrajectoryConfig::resolve_for_target(cli.trajectory_dir.as_deref(), false, None, true)
-            .is_none();
-    if !cli.no_daemon && !cli.mock && !has_strict_local_override && !skip_daemon_for_mock {
+    if !cli.no_daemon && !cli.mock && !has_strict_local_override {
         let ep = default_ipc_endpoint(Some(&rt_dir));
         if let Some(rpc_prep) = cli_to_daemon_rpc(&cli, sess_key.as_deref()) {
             // Always enforce local read-only policy BEFORE forwarding to a control-enabled daemon!
