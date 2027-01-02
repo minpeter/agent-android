@@ -11,8 +11,8 @@ use super::*;
 use crate::control_lock::WaitLockOptions;
 use crate::error::{CoreError, CoreResult, Outcome};
 use crate::eval::{
-    EvalSnapshot, RequiredEvalProbes, TaskEvalSpec, collect_required_probes, content_query_key,
-    evaluate_postcondition, evaluate_task, validate_postcondition_safety,
+    EvalSnapshot, EvalTruth, RequiredEvalProbes, TaskEvalSpec, collect_required_probes,
+    content_query_key, evaluate_postcondition_3val, evaluate_task, validate_postcondition_safety,
 };
 use crate::runtime_paths::ensure_private_dir;
 use crate::selector::SelectorQuery;
@@ -181,6 +181,7 @@ impl AndroidClient {
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
         let mut foreground_activities: Vec<String> = Vec::new();
+        let mut foreground_state_failed = false;
         match fg_res {
             Ok(fg) => {
                 for p in fg.visible_packages {
@@ -197,9 +198,13 @@ impl AndroidClient {
                     }
                 }
             }
-            Err(e) => probe_errors.push(format!("foreground_state: {e}")),
+            Err(e) => {
+                foreground_state_failed = true;
+                probe_errors.push(format!("foreground_state: {e}"));
+            }
         }
         let mut settings = BTreeMap::new();
+        let mut failed_settings = std::collections::BTreeSet::new();
         for (ns, key) in &probes.settings {
             match self
                 .backend
@@ -210,23 +215,32 @@ impl AndroidClient {
                     settings.insert((ns.to_ascii_lowercase(), key.clone()), val);
                 }
                 Ok(None) => {}
-                Err(e) => probe_errors.push(format!("setting({ns}/{key}): {e}")),
+                Err(e) => {
+                    failed_settings.insert((ns.to_ascii_lowercase(), key.clone()));
+                    probe_errors.push(format!("setting({ns}/{key}): {e}"));
+                }
             }
         }
         let mut content_queries = BTreeMap::new();
+        let mut failed_content_queries = std::collections::BTreeSet::new();
         for (uri, proj, where_c) in &probes.content_queries {
+            let key = content_query_key(uri, proj, where_c.as_deref());
             match self
                 .backend
                 .query_content_provider(uri, proj, where_c.as_deref(), self.eff_serial(serial_ref))
                 .await
             {
                 Ok(rows) => {
-                    content_queries.insert(content_query_key(uri, proj, where_c.as_deref()), rows);
+                    content_queries.insert(key, rows);
                 }
-                Err(e) => probe_errors.push(format!("content_query({uri}): {e}")),
+                Err(e) => {
+                    failed_content_queries.insert(key);
+                    probe_errors.push(format!("content_query({uri}): {e}"));
+                }
             }
         }
         let mut device_files = BTreeMap::new();
+        let mut failed_device_files = std::collections::BTreeSet::new();
         for (path, need_body) in &probes.device_files {
             match self
                 .backend
@@ -236,10 +250,14 @@ impl AndroidClient {
                 Ok(probe) => {
                     device_files.insert(path.trim().to_string(), probe);
                 }
-                Err(e) => probe_errors.push(format!("device_file({path}): {e}")),
+                Err(e) => {
+                    failed_device_files.insert(path.trim().to_string());
+                    probe_errors.push(format!("device_file({path}): {e}"));
+                }
             }
         }
         let mut sqlite_results = BTreeMap::new();
+        let mut failed_sqlite_queries = std::collections::BTreeSet::new();
         if !probes.sqlite_queries.is_empty() {
             let rt_dir = ensure_private_dir(&self.runtime_dir)?;
             for (db_path, sql) in &probes.sqlite_queries {
@@ -281,6 +299,8 @@ impl AndroidClient {
                                     .insert((db_path.trim().to_string(), sql.clone()), res);
                             }
                             Err(e) => {
+                                failed_sqlite_queries
+                                    .insert((db_path.trim().to_string(), sql.clone()));
                                 probe_errors.push(format!("sqlite_query({db_path}): {e}"));
                             }
                         }
@@ -288,6 +308,7 @@ impl AndroidClient {
                         let _ = std::fs::remove_file(&shm_local);
                     }
                     Err(e) => {
+                        failed_sqlite_queries.insert((db_path.trim().to_string(), sql.clone()));
                         probe_errors.push(format!("sqlite_pull({db_path}): {e}"));
                     }
                 }
@@ -295,6 +316,7 @@ impl AndroidClient {
         }
         let mut installed_packages = std::collections::BTreeSet::new();
         let mut has_installed_packages = false;
+        let mut installed_packages_failed = false;
         if probes.need_installed_apps {
             match self
                 .backend
@@ -307,9 +329,13 @@ impl AndroidClient {
                     }
                     has_installed_packages = true;
                 }
-                Err(e) => probe_errors.push(format!("list_apps: {e}")),
+                Err(e) => {
+                    installed_packages_failed = true;
+                    probe_errors.push(format!("list_apps: {e}"));
+                }
             }
         }
+        let mut notifications_failed = false;
         let notifications = if probes.need_notifications {
             match self
                 .backend
@@ -318,6 +344,7 @@ impl AndroidClient {
             {
                 Ok(notifs) => notifs,
                 Err(e) => {
+                    notifications_failed = true;
                     probe_errors.push(format!("notifications: {e}"));
                     Vec::new()
                 }
@@ -365,6 +392,13 @@ impl AndroidClient {
                 installed_packages,
                 has_installed_packages,
                 notifications,
+                failed_settings,
+                failed_content_queries,
+                failed_device_files,
+                failed_sqlite_queries,
+                installed_packages_failed,
+                notifications_failed,
+                foreground_state_failed,
             },
             probe_errors,
         ))
@@ -401,10 +435,18 @@ impl AndroidClient {
         let report = evaluate_task(&spec.task_id, &spec.assertions, &snap);
         let mut out = serde_json::to_value(&report)?;
         if let Some(obj) = out.as_object_mut() {
-            obj.insert("ok".into(), Value::Bool(true));
+            let has_unknown = report.unknown > 0;
+            obj.insert("ok".into(), Value::Bool(!has_unknown));
             obj.insert(
                 "outcome".into(),
-                Value::String(Outcome::Done.as_str().into()),
+                Value::String(
+                    if has_unknown {
+                        Outcome::Unknown.as_str()
+                    } else {
+                        Outcome::Done.as_str()
+                    }
+                    .into(),
+                ),
             );
             if !probe_errors.is_empty() {
                 obj.insert("probe_errors".into(), json!(probe_errors));
@@ -455,6 +497,7 @@ impl AndroidClient {
         let mut last_ax_nodes: Vec<AxNode> = Vec::new();
         let mut last_visible_labels: Vec<String> = Vec::new();
         let mut last_probe_errors: Vec<String> = Vec::new();
+        let mut last_condition_truth: Option<EvalTruth> = None;
         loop {
             polls += 1;
             let mut matched = true;
@@ -532,7 +575,9 @@ impl AndroidClient {
                     snap.screen_changed = false;
                 }
                 last_probe_errors = probe_errors;
-                if !evaluate_postcondition(cond, &snap) {
+                let truth = evaluate_postcondition_3val(cond, &snap);
+                last_condition_truth = Some(truth);
+                if !truth.is_true() {
                     matched = false;
                 }
             }
@@ -603,6 +648,9 @@ impl AndroidClient {
                 }
                 if !last_probe_errors.is_empty() {
                     details.insert("probe_errors".into(), json!(last_probe_errors));
+                }
+                if let Some(truth) = last_condition_truth {
+                    details.insert("condition_truth".into(), json!(truth));
                 }
                 return Err(CoreError::with_details(
                     "WAIT_TIMEOUT",

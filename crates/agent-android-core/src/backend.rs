@@ -3671,6 +3671,43 @@ pub(crate) fn reconcile_scaled_stream_geometry(
     geometry
 }
 
+/// Parse `adb shell content query` stdout into row lines, failing closed when Android reports a
+/// provider access / `SecurityException` / `Permission Denial` error with exit code 0.
+pub(crate) fn parse_content_query_output(out: &str) -> CoreResult<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut saw_row_prefix = false;
+    let mut error_line: Option<String> = None;
+    for raw_line in out.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.eq_ignore_ascii_case("no result found.") {
+            continue;
+        }
+        if line.starts_with("Row:") {
+            saw_row_prefix = true;
+            rows.push(line.to_string());
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("error while accessing provider")
+            || lower.contains("permission denial")
+            || lower.contains("securityexception")
+            || lower.contains("exception occurred while executing")
+            || lower.contains("could not find provider")
+        {
+            error_line.get_or_insert_with(|| line.to_string());
+            continue;
+        }
+        rows.push(line.to_string());
+    }
+    if !saw_row_prefix && let Some(err) = error_line {
+        return Err(CoreError::coded(
+            "CONTENT_PROVIDER_DENIED",
+            format!("content provider query failed: {err}"),
+        ));
+    }
+    Ok(rows)
+}
+
 #[async_trait]
 impl AndroidBackend for AdbBackend {
     fn backend_name(&self) -> &'static str {
@@ -6471,13 +6508,7 @@ impl AndroidBackend for AdbBackend {
             .adb
             .shell(&target, &refs, Duration::from_secs(10))
             .await?;
-        let rows: Vec<String> = out
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("no result found."))
-            .map(ToString::to_string)
-            .collect();
-        Ok(rows)
+        parse_content_query_output(&out)
     }
 
     async fn inspect_device_file(
@@ -7036,6 +7067,7 @@ pub struct MockState {
     pub mock_png_override: Option<Vec<u8>>,
     pub action_log: Vec<Value>,
     pub mock_content_rows: HashMap<String, Vec<String>>,
+    pub mock_denied_content_uris: HashSet<String>,
     pub mock_device_files: HashMap<String, Vec<u8>>,
     pub mock_notifications: Vec<NotificationEntry>,
     pub mock_installed_packages: Vec<String>,
@@ -7081,6 +7113,7 @@ impl Default for MockState {
             mock_png_override: None,
             action_log: Vec::new(),
             mock_content_rows: HashMap::new(),
+            mock_denied_content_uris: HashSet::new(),
             mock_device_files: HashMap::new(),
             mock_notifications: Vec::new(),
             mock_installed_packages: Vec::new(),
@@ -8189,6 +8222,12 @@ impl AndroidBackend for MockAndroidBackend {
     ) -> CoreResult<Vec<String>> {
         let clean_uri = validate_content_provider_uri(uri)?;
         let st = self.state.lock().unwrap();
+        if st.mock_denied_content_uris.contains(&clean_uri) {
+            return Err(CoreError::coded(
+                "CONTENT_PROVIDER_DENIED",
+                format!("SecurityException: Permission Denial reading {clean_uri}"),
+            ));
+        }
         Ok(st
             .mock_content_rows
             .get(&clean_uri)
@@ -9314,6 +9353,30 @@ mod tests {
                 !mutating_error_allows_fallback(&ProtocolError::coded(unsafe_code, "ambiguous")),
                 "{unsafe_code} must NOT allow mutating fallback"
             );
+        }
+    }
+
+    #[test]
+    fn lm08_parse_content_query_output_fails_closed_on_permission_denial() {
+        // Legitimate empty query result returns Ok(empty) so NOT(min_rows=1) evaluates True.
+        assert_eq!(
+            parse_content_query_output("No result found.\n").unwrap(),
+            Vec::<String>::new()
+        );
+        // Legitimate rows parse normally.
+        assert_eq!(
+            parse_content_query_output("Row: 0 _id=1, title=buy milk\n").unwrap(),
+            vec!["Row: 0 _id=1, title=buy milk".to_string()]
+        );
+        // SecurityException / Permission Denial / provider error must return Err (NOT empty rows!)
+        // so `NOT(min_rows=1)` evaluates to `EvalTruth::Unknown` instead of false-passing.
+        for err_out in [
+            "Error while accessing provider:com.example.private\njava.lang.SecurityException: Permission Denial: reading provider",
+            "Exception occurred while executing 'query':\njava.lang.SecurityException: Permission Denial",
+            "Error while accessing provider:com.missing.app\nCould not find provider",
+        ] {
+            let err = parse_content_query_output(err_out).unwrap_err();
+            assert_eq!(err.code(), "CONTENT_PROVIDER_DENIED");
         }
     }
 }

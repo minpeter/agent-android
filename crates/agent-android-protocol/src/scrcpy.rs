@@ -4,6 +4,7 @@
 //! Zero GPL/LGPL libraries: video decoding uses the host `ffmpeg` binary over stdio
 //! with FFmpeg 6/7/8-safe low-delay probing flags.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1484,11 +1485,91 @@ struct RawRgbSink {
     height: u32,
 }
 
+const FFMPEG_PTS_QUEUE_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameTimingMeta {
+    pts_us: u64,
+    captured_at_ms: u64,
+}
+
+#[derive(Debug, Default)]
+struct FramePtsQueueState {
+    queue: VecDeque<FrameTimingMeta>,
+    last_emitted: Option<FrameTimingMeta>,
+    last_pushed: Option<FrameTimingMeta>,
+}
+
+/// Bounded FIFO associating each packet fed into an `ffmpeg` pipe with the decoded frame it
+/// produces, preventing newer packet PTS values from overwriting older frames still in flight.
+#[derive(Debug)]
+struct FramePtsQueue {
+    inner: StdMutex<FramePtsQueueState>,
+    capacity: usize,
+}
+
+impl FramePtsQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            inner: StdMutex::new(FramePtsQueueState::default()),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn push(&self, pts_us: u64, captured_at_ms: u64) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let meta = FrameTimingMeta {
+            pts_us,
+            captured_at_ms,
+        };
+        while st.queue.len() >= self.capacity {
+            st.queue.pop_front();
+        }
+        st.queue.push_back(meta);
+        st.last_pushed = Some(meta);
+    }
+
+    fn pop_for_frame(&self) -> FrameTimingMeta {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = st.queue.pop_front() {
+            st.last_emitted = Some(meta);
+            return meta;
+        }
+        st.last_emitted
+            .or(st.last_pushed)
+            .unwrap_or(FrameTimingMeta {
+                pts_us: 0,
+                captured_at_ms: now_epoch_ms(),
+            })
+    }
+
+    fn pop_n_latest(&self, count: usize) -> FrameTimingMeta {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut chosen: Option<FrameTimingMeta> = None;
+        for _ in 0..count.max(1) {
+            if let Some(meta) = st.queue.pop_front() {
+                st.last_emitted = Some(meta);
+                chosen = Some(meta);
+            } else {
+                break;
+            }
+        }
+        chosen
+            .or(st.last_emitted)
+            .or(st.last_pushed)
+            .unwrap_or(FrameTimingMeta {
+                pts_us: 0,
+                captured_at_ms: now_epoch_ms(),
+            })
+    }
+}
+
 struct FfmpegPipeHandle {
     child: Child,
     stdin: tokio::process::ChildStdin,
     stderr_tail: PipeTail,
     decode_task: JoinHandle<()>,
+    pts_queue: Arc<FramePtsQueue>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1499,7 +1580,6 @@ fn spawn_ffmpeg_pipe(
     frame_seq_tx: Arc<watch::Sender<u64>>,
     frame_seq_counter: Arc<AtomicU64>,
     stats: Arc<RwLock<ScrcpyStreamStats>>,
-    latest_pts: Arc<AtomicU64>,
     fallback_w: u32,
     fallback_h: u32,
     raw_sink: Option<RawRgbSink>,
@@ -1519,6 +1599,8 @@ fn spawn_ffmpeg_pipe(
     let (stderr_tail, _err_handle) = spawn_pipe_drain(err_pipe, DEFAULT_PIPE_TAIL_BYTES);
     let stdin = child.stdin.take()?;
     let mut out_pipe = child.stdout.take()?;
+    let pts_queue = Arc::new(FramePtsQueue::new(FFMPEG_PTS_QUEUE_CAPACITY));
+    let pts_queue_rx = Arc::clone(&pts_queue);
 
     if let Some(sink) = raw_sink {
         let mut framer = RawRgbStreamFramer::new(sink.width, sink.height).ok()?;
@@ -1529,21 +1611,24 @@ fn spawn_ffmpeg_pipe(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         framer.push(&chunk[..n]);
-                        // Latest-wins: only the newest complete frame is published.
+                        // Latest-wins: only the newest complete frame is published, while popping
+                        // every drained frame's PTS from the FIFO to stay 1:1 aligned.
                         let frames = framer.drain_frames();
-                        let count = frames.len() as u64;
+                        let count = frames.len();
                         let Some(rgb) = frames.into_iter().next_back() else {
                             continue;
                         };
+                        let timing = pts_queue_rx.pop_n_latest(count);
+                        let count_u64 = count as u64;
                         let frame_seq =
-                            frame_seq_counter.fetch_add(count, Ordering::AcqRel) + count;
+                            frame_seq_counter.fetch_add(count_u64, Ordering::AcqRel) + count_u64;
                         *sink.slot.write().await = Some(RgbVideoFrame {
                             rgb,
                             width: sink.width,
                             height: sink.height,
                             seq: frame_seq,
-                            pts_us: latest_pts.load(Ordering::Relaxed),
-                            captured_at_ms: now_epoch_ms(),
+                            pts_us: timing.pts_us,
+                            captured_at_ms: timing.captured_at_ms,
                         });
                         frame_seq_tx.send_replace(frame_seq);
                         stats.write().await.frames_decoded = frame_seq;
@@ -1560,6 +1645,7 @@ fn spawn_ffmpeg_pipe(
             stdin,
             stderr_tail,
             decode_task,
+            pts_queue,
         });
     }
 
@@ -1572,6 +1658,7 @@ fn spawn_ffmpeg_pipe(
                 Ok(n) => {
                     framer.push(&chunk[..n]);
                     for (png, w, h) in framer.drain_frames() {
+                        let timing = pts_queue_rx.pop_for_frame();
                         let frame_seq = frame_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
                         let width = if w > 0 { w } else { fallback_w };
                         let height = if h > 0 { h } else { fallback_h };
@@ -1580,8 +1667,8 @@ fn spawn_ffmpeg_pipe(
                             width,
                             height,
                             frame_seq,
-                            pts_us: latest_pts.load(Ordering::Relaxed),
-                            captured_at_ms: now_epoch_ms(),
+                            pts_us: timing.pts_us,
+                            captured_at_ms: timing.captured_at_ms,
                         };
                         publish_frame(&latest_frame, &frame_seq_tx, frame).await;
                         let mut st = stats.write().await;
@@ -1601,6 +1688,7 @@ fn spawn_ffmpeg_pipe(
         stdin,
         stderr_tail,
         decode_task,
+        pts_queue,
     })
 }
 
@@ -1952,7 +2040,6 @@ impl ScrcpyStreamClient {
         let last_clipboard = Arc::new(RwLock::new(None));
         let last_ack_clipboard = Arc::new(RwLock::new(None));
         let clipboard_seq = Arc::new(AtomicU64::new(0));
-        let latest_pts = Arc::new(AtomicU64::new(0));
 
         // Attempt to start host `ffmpeg` decode pipe when selected; fall back cleanly to software
         // `ffmpeg` (without `-hwaccel`) if HW decode fails at spawn or exits mid-stream.
@@ -1960,6 +2047,7 @@ impl ScrcpyStreamClient {
         let ffmpeg_stderr_slot: Arc<StdMutex<Option<PipeTail>>> = Arc::new(StdMutex::new(None));
         let decode_task_slot: Arc<StdMutex<Option<JoinHandle<()>>>> = Arc::new(StdMutex::new(None));
         let mut ffmpeg_stdin = None;
+        let mut ffmpeg_pts_queue: Option<Arc<FramePtsQueue>> = None;
         let mut ffmpeg_active = false;
 
         let selected_hwaccel = decoder_selection
@@ -2030,7 +2118,6 @@ impl ScrcpyStreamClient {
                     Arc::clone(&frame_seq_tx),
                     Arc::clone(&frame_seq_counter),
                     Arc::clone(&stats),
-                    Arc::clone(&latest_pts),
                     meta.width,
                     meta.height,
                     sink,
@@ -2084,6 +2171,7 @@ impl ScrcpyStreamClient {
             if let Some(h) = handle {
                 ffmpeg_active = true;
                 ffmpeg_stdin = Some(h.stdin);
+                ffmpeg_pts_queue = Some(h.pts_queue);
                 active_ffmpeg_bin = Some(bin);
                 active_ffmpeg_base_args = if started_sw { sw_args } else { ffmpeg_args };
                 if started_with_raw {
@@ -2161,7 +2249,6 @@ impl ScrcpyStreamClient {
         // to host `ffmpeg` when active, or pushes onto the bounded queue of the dedicated
         // pure-Rust `VideoDecodeWorker` `std::thread` (zero decoding/PNG work on tokio).
         let stats_vid = Arc::clone(&stats);
-        let pts_vid = Arc::clone(&latest_pts);
         let worker_vid = builtin_worker.clone();
         let codec_id = meta.codec_id;
         let v5_framing = meta.v5_framing;
@@ -2183,6 +2270,7 @@ impl ScrcpyStreamClient {
         let video_task = tokio::spawn(async move {
             let mut reader = video_stream;
             let mut ff_in = ffmpeg_stdin;
+            let mut ff_pts_queue = ffmpeg_pts_queue;
             let mut hw_fallback = hw_fallback_bin;
             let mut current_fallback_w = fallback_w_vid;
             let mut current_fallback_h = fallback_h_vid;
@@ -2229,6 +2317,7 @@ impl ScrcpyStreamClient {
                             // `ffmpeg_active` on the newly spawned pipe.
                             let next_gen = ffmpeg_gen_vid.fetch_add(1, Ordering::AcqRel) + 1;
                             drop(ff_in.take());
+                            ff_pts_queue = None;
                             if let Ok(mut g) = ff_decode_vid.lock() {
                                 if let Some(t) = g.take() {
                                     t.abort();
@@ -2251,7 +2340,6 @@ impl ScrcpyStreamClient {
                                             Arc::clone(&frame_seq_vid),
                                             Arc::clone(&frame_seq_counter_vid),
                                             Arc::clone(&stats_vid),
-                                            Arc::clone(&pts_vid),
                                             width,
                                             height,
                                             Some(sink.clone()),
@@ -2270,7 +2358,6 @@ impl ScrcpyStreamClient {
                                             Arc::clone(&frame_seq_vid),
                                             Arc::clone(&frame_seq_counter_vid),
                                             Arc::clone(&stats_vid),
-                                            Arc::clone(&pts_vid),
                                             width,
                                             height,
                                             Some(sink.clone()),
@@ -2299,6 +2386,7 @@ impl ScrcpyStreamClient {
                                     st.decoder_resets += 1;
                                 }
                                 ff_in = Some(new_handle.stdin);
+                                ff_pts_queue = Some(new_handle.pts_queue);
                             } else {
                                 stats_vid.write().await.ffmpeg_active = false;
                             }
@@ -2318,7 +2406,7 @@ impl ScrcpyStreamClient {
                         if pkt_len > 0 && reader.read_exact(&mut payload).await.is_err() {
                             break;
                         }
-                        pts_vid.store(pts_us, Ordering::Relaxed);
+                        let pkt_captured_at_ms = now_epoch_ms();
                         let (
                             detected_config,
                             detected_keyframe,
@@ -2326,6 +2414,7 @@ impl ScrcpyStreamClient {
                             saw_sps,
                             saw_pps,
                             saw_seq_hdr,
+                            codec_cfg_only,
                         ) = match codec_kind {
                             Some(VideoCodec::H265) => {
                                 let info = inspect_h265_annexb(&payload);
@@ -2336,6 +2425,7 @@ impl ScrcpyStreamClient {
                                     info.has_sps,
                                     info.has_pps,
                                     info.has_sequence_header,
+                                    false,
                                 )
                             }
                             Some(VideoCodec::Av1) => {
@@ -2347,6 +2437,7 @@ impl ScrcpyStreamClient {
                                     false,
                                     false,
                                     info.has_sequence_header,
+                                    false,
                                 )
                             }
                             Some(VideoCodec::H264) | None => {
@@ -2358,6 +2449,9 @@ impl ScrcpyStreamClient {
                                     info.has_sps,
                                     info.has_pps,
                                     info.has_sps || info.has_pps,
+                                    (info.has_sps || info.has_pps)
+                                        && !info.has_idr
+                                        && !info.has_non_idr,
                                 )
                             }
                         };
@@ -2425,8 +2519,15 @@ impl ScrcpyStreamClient {
                         {
                             recent_config_packets = vec![extracted.to_vec()];
                         }
+                        let emits_frame = pkt_len > 0 && !cfg_only_for_replay && !codec_cfg_only;
                         if let Some(ref mut stdin) = ff_in {
                             let still_active = stats_vid.read().await.ffmpeg_active;
+                            if still_active
+                                && emits_frame
+                                && let Some(ref pts_q) = ff_pts_queue
+                            {
+                                pts_q.push(pts_us, pkt_captured_at_ms);
+                            }
                             let write_ok = still_active
                                 && stdin.write_all(&payload).await.is_ok()
                                 && stdin.flush().await.is_ok();
@@ -2465,7 +2566,6 @@ impl ScrcpyStreamClient {
                                         Arc::clone(&frame_seq_vid),
                                         Arc::clone(&frame_seq_counter_vid),
                                         Arc::clone(&stats_vid),
-                                        Arc::clone(&pts_vid),
                                         current_fallback_w,
                                         current_fallback_h,
                                         sw_sink,
@@ -2487,6 +2587,11 @@ impl ScrcpyStreamClient {
                                             }
                                         }
                                         if replayed_ok {
+                                            if emits_frame {
+                                                sw_handle
+                                                    .pts_queue
+                                                    .push(pts_us, pkt_captured_at_ms);
+                                            }
                                             replayed_ok =
                                                 sw_handle.stdin.write_all(&payload).await.is_ok()
                                                     && sw_handle.stdin.flush().await.is_ok();
@@ -2508,6 +2613,7 @@ impl ScrcpyStreamClient {
                                                 st.decoder_resets += 1;
                                             }
                                             ff_in = Some(sw_handle.stdin);
+                                            ff_pts_queue = Some(sw_handle.pts_queue);
                                             // Request a fresh IDR so SW ffmpeg immediately locks on.
                                             if let Some(ref cw) = control_writer_vid {
                                                 let _ = write_control_packet_timed(
@@ -2520,18 +2626,21 @@ impl ScrcpyStreamClient {
                                             sw_handle.decode_task.abort();
                                             let _ = sw_handle.child.start_kill();
                                             ff_in = None;
+                                            ff_pts_queue = None;
                                             let mut st = stats_vid.write().await;
                                             st.hwaccel = None;
                                             st.ffmpeg_active = false;
                                         }
                                     } else {
                                         ff_in = None;
+                                        ff_pts_queue = None;
                                         let mut st = stats_vid.write().await;
                                         st.hwaccel = None;
                                         st.ffmpeg_active = false;
                                     }
                                 } else {
                                     ff_in = None;
+                                    ff_pts_queue = None;
                                     stats_vid.write().await.ffmpeg_active = false;
                                 }
                             }
@@ -4995,5 +5104,148 @@ mod tests {
         client.close().await;
         video_srv.await.unwrap();
         control_srv.await.unwrap();
+    }
+
+    #[test]
+    fn lm07_frame_pts_queue_fifo_and_bounded_eviction() {
+        let q = FramePtsQueue::new(3);
+        q.push(10_000, 1_001);
+        q.push(20_000, 1_002);
+        assert_eq!(
+            q.pop_for_frame(),
+            FrameTimingMeta {
+                pts_us: 10_000,
+                captured_at_ms: 1_001
+            }
+        );
+        assert_eq!(
+            q.pop_for_frame(),
+            FrameTimingMeta {
+                pts_us: 20_000,
+                captured_at_ms: 1_002
+            }
+        );
+        // Empty pop falls back cleanly to last seen PTS without panicking.
+        assert_eq!(q.pop_for_frame().pts_us, 20_000);
+
+        // Bounded eviction drops oldest entries when exceeding capacity.
+        q.push(30_000, 1_003);
+        q.push(40_000, 1_004);
+        q.push(50_000, 1_005);
+        q.push(60_000, 1_006);
+        assert_eq!(q.pop_for_frame().pts_us, 40_000);
+        // Multi-frame pop advances by count and returns the latest emitted frame's metadata.
+        assert_eq!(q.pop_n_latest(2).pts_us, 60_000);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lm07_ffmpeg_pipe_binds_pts_per_frame_without_shared_atomic_race() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Minimal valid 1x1 RGB PNG bytes (67 bytes).
+        const TINY_PNG_A: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        const TINY_PNG_B: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0x60, 0x60, 0xF8, 0x0F, 0x00, 0x01, 0x04, 0x01, 0x00, 0xA8, 0x85, 0xC8,
+            0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        let tmp = tempfile::tempdir().unwrap();
+        let png_a_path = tmp.path().join("frame_a.png");
+        let png_b_path = tmp.path().join("frame_b.png");
+        std::fs::write(&png_a_path, TINY_PNG_A).unwrap();
+        std::fs::write(&png_b_path, TINY_PNG_B).unwrap();
+
+        // Fake ffmpeg script: blocks until ALL 40 bytes (config 8B + Packet A 16B + Packet B 16B)
+        // have arrived on stdin — guaranteeing Packet B's PTS (20_000) was already written BEFORE
+        // Frame A is emitted — then emits Frame A, pauses briefly, and emits Frame B.
+        let fake_ffmpeg = tmp.path().join("fake_ffmpeg.sh");
+        let script = format!(
+            "#!/bin/sh\ndd bs=1 count=40 of=/dev/null 2>/dev/null\ncat '{}'\nsleep 0.15\ncat '{}'\ncat >/dev/null\n",
+            png_a_path.display(),
+            png_b_path.display()
+        );
+        std::fs::write(&fake_ffmpeg, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+
+        let video_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let video_addr = video_listener.local_addr().unwrap();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let video_srv = tokio::spawn(async move {
+            let (mut sock, _) = video_listener.accept().await.unwrap();
+            let hs = build_mock_handshake("PtsRace", SCRCPY_CODEC_ID_H264, 1, 1);
+            sock.write_all(&hs).await.unwrap();
+
+            // Packet 1: SPS config (8 bytes) — must NOT push a frame PTS entry.
+            let cfg_nalu = b"\x00\x00\x00\x01\x67\x42\x00\x1e";
+            let mut h_cfg = [0u8; 12];
+            h_cfg[0..8].copy_from_slice(&(1u64 << 63).to_be_bytes());
+            h_cfg[8..12].copy_from_slice(&(cfg_nalu.len() as u32).to_be_bytes());
+            sock.write_all(&h_cfg).await.unwrap();
+            sock.write_all(cfg_nalu).await.unwrap();
+
+            // Packet 2: Frame A IDR (16 bytes, pts = 10_000).
+            let pkt_a = b"\x00\x00\x00\x01\x65\x88\x84\x00\x00\x00\x00\x01\x65\x88\x84\x01";
+            let mut h_a = [0u8; 12];
+            h_a[0..8].copy_from_slice(&((1u64 << 62) | 10_000u64).to_be_bytes());
+            h_a[8..12].copy_from_slice(&(pkt_a.len() as u32).to_be_bytes());
+            sock.write_all(&h_a).await.unwrap();
+            sock.write_all(pkt_a).await.unwrap();
+
+            // Packet 3: Frame B P-slice (16 bytes, pts = 20_000) sent immediately back-to-back.
+            let pkt_b = b"\x00\x00\x00\x01\x41\x9a\x00\x10\x00\x00\x00\x01\x41\x9a\x00\x11";
+            let mut h_b = [0u8; 12];
+            h_b[0..8].copy_from_slice(&20_000u64.to_be_bytes());
+            h_b[8..12].copy_from_slice(&(pkt_b.len() as u32).to_be_bytes());
+            sock.write_all(&h_b).await.unwrap();
+            sock.write_all(pkt_b).await.unwrap();
+            sock.flush().await.unwrap();
+
+            let _ = close_rx.await;
+        });
+
+        let client = ScrcpyStreamClient::connect_video_only_with_ffmpeg(
+            video_addr,
+            Some(fake_ffmpeg),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+
+        let frame_a = client
+            .latest_frame_after(0, Duration::from_secs(3))
+            .await
+            .expect("Frame A must be decoded");
+        assert_eq!(
+            frame_a.pts_us, 10_000,
+            "Frame A must keep its own PTS (10_000) even after Packet B (20_000) arrived first"
+        );
+        assert_eq!(frame_a.png, TINY_PNG_A);
+
+        let frame_b = client
+            .latest_frame_after(frame_a.frame_seq, Duration::from_secs(3))
+            .await
+            .expect("Frame B must be decoded");
+        assert_eq!(
+            frame_b.pts_us, 20_000,
+            "Frame B must keep its own PTS (20_000)"
+        );
+        assert_eq!(frame_b.png, TINY_PNG_B);
+
+        let _ = close_tx.send(());
+        client.close().await;
+        video_srv.await.unwrap();
     }
 }

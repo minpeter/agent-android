@@ -153,11 +153,11 @@ pub use error::{
 };
 pub use estop::{ESTOP_KILL_SWITCH_ENV, EstopController, EstopRecord};
 pub use eval::{
-    DeviceFileProbe, EvalSnapshot, EvalSuiteKind, EvalSuiteReport, EvalSuiteTaskResult,
+    DeviceFileProbe, EvalSnapshot, EvalSuiteKind, EvalSuiteReport, EvalSuiteTaskResult, EvalTruth,
     Postcondition, RequiredEvalProbes, TaskAssertion, TaskEvalReport, TaskEvalSpec,
     collect_required_probes, collect_required_settings, content_query_key, evaluate_postcondition,
-    evaluate_task, validate_content_provider_uri, validate_device_eval_path,
-    validate_postcondition_safety,
+    evaluate_postcondition_3val, evaluate_task, validate_content_provider_uri,
+    validate_device_eval_path, validate_postcondition_safety,
 };
 pub use fleet::{
     DeviceFailoverState, FederatedDeviceTarget, FederatedHost, FleetConfig, FleetDeviceOutcome,

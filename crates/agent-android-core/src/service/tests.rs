@@ -6816,3 +6816,70 @@ async fn doctor_and_wait_auth_rpc_return_diagnostics_and_inline_observation() {
     );
     assert!(auth["observation"].is_object());
 }
+
+#[tokio::test]
+async fn lm08_eval_task_surfaces_unknown_on_denied_content_provider_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Arc::new(MockAndroidBackend::new());
+    let uri = "content://com.example.notes/items";
+    mock.state
+        .lock()
+        .unwrap()
+        .mock_denied_content_uris
+        .insert(uri.into());
+    let client = AndroidClient::with_backend(
+        mock.clone(),
+        None,
+        false,
+        false,
+        false,
+        None,
+        tmp.path().to_path_buf(),
+    );
+
+    let spec = TaskEvalSpec {
+        task_id: "delete-note-denied".into(),
+        assertions: vec![crate::eval::TaskAssertion {
+            name: "note_deleted".into(),
+            condition: crate::eval::Postcondition::Not {
+                condition: Box::new(crate::eval::Postcondition::ContentProviderQuery {
+                    uri: uri.into(),
+                    projection: vec![],
+                    where_clause: None,
+                    expect_contains: None,
+                    min_rows: Some(1),
+                }),
+            },
+        }],
+        display_id: None,
+    };
+
+    let res = client.eval_task(&spec, None).await.unwrap();
+    assert_eq!(
+        res["ok"], false,
+        "denied probe must not return ok=true: {res}"
+    );
+    assert_eq!(res["outcome"], "unknown");
+    assert_eq!(res["all_passed"], false);
+    assert_eq!(res["passed"], 0);
+    assert_eq!(res["unknown"], 1);
+    assert!(
+        !res["probe_errors"].as_array().unwrap().is_empty(),
+        "probe_errors should record the denied content query: {res}"
+    );
+
+    // When the same provider is readable and returns 0 rows, NOT(min_rows=1) cleanly passes.
+    mock.state
+        .lock()
+        .unwrap()
+        .mock_denied_content_uris
+        .remove(uri);
+    let ok_res = client.eval_task(&spec, None).await.unwrap();
+    assert_eq!(
+        ok_res["ok"], true,
+        "readable 0-row deletion should pass: {ok_res}"
+    );
+    assert_eq!(ok_res["all_passed"], true);
+    assert_eq!(ok_res["passed"], 1);
+    assert_eq!(ok_res["unknown"], 0);
+}

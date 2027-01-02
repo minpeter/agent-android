@@ -1842,6 +1842,7 @@ mod tests {
             error_message: None,
             observation_id: Some("obs-1".into()),
             pre_observation_id: None,
+            post_observation_id: None,
             foreground_app: Some("com.android.settings".into()),
             flag_secure: Some(false),
             resolved_target: None,
@@ -1878,6 +1879,7 @@ mod tests {
             error_message: Some("approval needed".into()),
             observation_id: Some("obs-2".into()),
             pre_observation_id: Some("obs-1".into()),
+            post_observation_id: Some("obs-2".into()),
             foreground_app: Some("com.android.settings".into()),
             flag_secure: Some(true),
             resolved_target: Some(
