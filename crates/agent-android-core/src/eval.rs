@@ -587,6 +587,61 @@ pub struct DeviceFileProbe {
     pub text_lossy: Option<String>,
 }
 
+/// Three-valued Kleene logic truth value for deterministic postcondition evaluation.
+///
+/// Prevents probe failures (e.g. denied ContentProvider query, failed SQLite pull/query,
+/// unavailable `dumpsys notification` or `settings get`) from collapsing to `False` and
+/// falsely passing under `Postcondition::Not` (`NOT(Unknown) => Unknown`, never `True`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalTruth {
+    True,
+    False,
+    Unknown,
+}
+
+impl EvalTruth {
+    pub fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+
+    pub fn is_true(self) -> bool {
+        matches!(self, Self::True)
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    pub fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::False, _) | (_, Self::False) => Self::False,
+            (Self::True, Self::True) => Self::True,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (Self::False, Self::False) => Self::False,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl std::ops::Not for EvalTruth {
+    type Output = Self;
+
+    fn not(self) -> Self::Output {
+        match self {
+            Self::True => Self::False,
+            Self::False => Self::True,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Snapshot of live multi-signal device state for deterministic postcondition evaluation.
 #[derive(Debug, Clone, Default)]
 pub struct EvalSnapshot {
@@ -610,6 +665,20 @@ pub struct EvalSnapshot {
     pub has_installed_packages: bool,
     /// Active notifications probed via `dumpsys notification --noredact`.
     pub notifications: Vec<NotificationEntry>,
+    /// Settings `(namespace_lower, key)` whose live probe returned an error (`EvalTruth::Unknown`).
+    pub failed_settings: BTreeSet<(String, String)>,
+    /// ContentProvider query keys whose live probe failed or was denied (`EvalTruth::Unknown`).
+    pub failed_content_queries: BTreeSet<(String, String, String)>,
+    /// Device file paths whose live probe failed (`EvalTruth::Unknown`).
+    pub failed_device_files: BTreeSet<String>,
+    /// SQLite `(db_path, query)` probes whose pull or query failed (`EvalTruth::Unknown`).
+    pub failed_sqlite_queries: BTreeSet<(String, String)>,
+    /// Whether `list_apps` failed during live snapshot collection.
+    pub installed_packages_failed: bool,
+    /// Whether `query_notifications` failed during live snapshot collection.
+    pub notifications_failed: bool,
+    /// Whether `get_foreground_state` failed during live snapshot collection.
+    pub foreground_state_failed: bool,
 }
 
 impl EvalSnapshot {
@@ -841,55 +910,94 @@ pub fn validate_postcondition_safety(cond: &Postcondition) -> CoreResult<()> {
     }
 }
 
-/// Evaluate a composable `Postcondition` AST against an `EvalSnapshot`.
-pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool {
+/// Evaluate a composable `Postcondition` AST against an `EvalSnapshot` using Kleene
+/// three-valued logic (`True`, `False`, `Unknown`).
+///
+/// Failed or missing deep probes evaluate to `EvalTruth::Unknown`, ensuring:
+/// - `NOT(Unknown) => Unknown` (never falsely passes a deletion/absence check!)
+/// - `AND(False, Unknown) => False`, `AND(True, Unknown) => Unknown`
+/// - `OR(True, Unknown) => True`, `OR(False, Unknown) => Unknown`
+pub fn evaluate_postcondition_3val(cond: &Postcondition, snap: &EvalSnapshot) -> EvalTruth {
     match cond {
         Postcondition::All { conditions } => {
-            !conditions.is_empty() && conditions.iter().all(|c| evaluate_postcondition(c, snap))
+            if conditions.is_empty() {
+                return EvalTruth::False;
+            }
+            conditions.iter().fold(EvalTruth::True, |acc, c| {
+                acc.and(evaluate_postcondition_3val(c, snap))
+            })
         }
-        Postcondition::Any { conditions } => {
-            conditions.iter().any(|c| evaluate_postcondition(c, snap))
-        }
-        Postcondition::Not { condition } => !evaluate_postcondition(condition, snap),
-        Postcondition::TextContains { text } => snap.contains_text(text),
-        Postcondition::TextGone { text } => !snap.contains_text(text),
-        Postcondition::Selector { selector } => SelectorQuery::parse_value(selector)
-            .map(|q| !q.find_matches(&snap.ax_nodes).is_empty())
-            .unwrap_or(false),
+        Postcondition::Any { conditions } => conditions.iter().fold(EvalTruth::False, |acc, c| {
+            acc.or(evaluate_postcondition_3val(c, snap))
+        }),
+        Postcondition::Not { condition } => !evaluate_postcondition_3val(condition, snap),
+        Postcondition::TextContains { text } => EvalTruth::from_bool(snap.contains_text(text)),
+        Postcondition::TextGone { text } => EvalTruth::from_bool(!snap.contains_text(text)),
+        Postcondition::Selector { selector } => EvalTruth::from_bool(
+            SelectorQuery::parse_value(selector)
+                .map(|q| !q.find_matches(&snap.ax_nodes).is_empty())
+                .unwrap_or(false),
+        ),
         Postcondition::ForegroundPackage { package } => {
             let needle = package.trim().to_ascii_lowercase();
             if needle.is_empty() {
-                return false;
+                return EvalTruth::False;
             }
             let dot_prefix = format!("{needle}.");
-            snap.foreground_packages.iter().any(|p| {
+            let matched = snap.foreground_packages.iter().any(|p| {
                 let lp = p.to_ascii_lowercase();
                 lp == needle || lp.starts_with(&dot_prefix)
-            })
+            });
+            if matched {
+                EvalTruth::True
+            } else if snap.foreground_state_failed {
+                EvalTruth::Unknown
+            } else {
+                EvalTruth::False
+            }
         }
         Postcondition::ForegroundActivity { activity } => {
             let needle = activity.trim().to_ascii_lowercase();
             if needle.is_empty() {
-                return false;
+                return EvalTruth::False;
             }
-            snap.foreground_activities.iter().any(|a| {
+            let matched = snap.foreground_activities.iter().any(|a| {
                 let la = a.to_ascii_lowercase();
                 la == needle || la.ends_with(&needle) || la.ends_with(&format!("/{needle}"))
-            })
+            });
+            if matched {
+                EvalTruth::True
+            } else if snap.foreground_state_failed {
+                EvalTruth::Unknown
+            } else {
+                EvalTruth::False
+            }
         }
         Postcondition::SettingEquals {
             namespace,
             key,
             value,
-        } => snap
-            .settings
-            .get(&(namespace.to_ascii_lowercase(), key.clone()))
-            .or_else(|| snap.settings.get(&(namespace.clone(), key.clone())))
-            .is_some_and(|actual| actual.trim() == value.trim()),
-        Postcondition::LogcatRegex { pattern } => Regex::new(pattern)
-            .map(|re| snap.logcat_lines.iter().any(|line| re.is_match(line)))
-            .unwrap_or(false),
-        Postcondition::ScreenChanged => snap.screen_changed,
+        } => {
+            let ns_lower = namespace.to_ascii_lowercase();
+            if snap
+                .failed_settings
+                .contains(&(ns_lower.clone(), key.clone()))
+            {
+                return EvalTruth::Unknown;
+            }
+            EvalTruth::from_bool(
+                snap.settings
+                    .get(&(ns_lower, key.clone()))
+                    .or_else(|| snap.settings.get(&(namespace.clone(), key.clone())))
+                    .is_some_and(|actual| actual.trim() == value.trim()),
+            )
+        }
+        Postcondition::LogcatRegex { pattern } => EvalTruth::from_bool(
+            Regex::new(pattern)
+                .map(|re| snap.logcat_lines.iter().any(|line| re.is_match(line)))
+                .unwrap_or(false),
+        ),
+        Postcondition::ScreenChanged => EvalTruth::from_bool(snap.screen_changed),
         Postcondition::ContentProviderQuery {
             uri,
             projection,
@@ -898,21 +1006,24 @@ pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool
             min_rows,
         } => {
             let key = content_query_key(uri, projection, where_clause.as_deref());
+            if snap.failed_content_queries.contains(&key) {
+                return EvalTruth::Unknown;
+            }
             let Some(rows) = snap.content_queries.get(&key) else {
-                return false;
+                return EvalTruth::Unknown;
             };
-            if let Some(min) = min_rows {
-                if rows.len() < *min {
-                    return false;
-                }
+            if let Some(min) = min_rows
+                && rows.len() < *min
+            {
+                return EvalTruth::False;
             }
             if let Some(needle) = expect_contains {
                 let low = needle.trim().to_ascii_lowercase();
                 if !low.is_empty() && !rows.iter().any(|r| r.to_ascii_lowercase().contains(&low)) {
-                    return false;
+                    return EvalTruth::False;
                 }
             }
-            true
+            EvalTruth::True
         }
         Postcondition::DeviceFileExists {
             path,
@@ -920,32 +1031,39 @@ pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool
             min_bytes,
             sha256,
         } => {
-            let Some(Some(probe)) = snap.device_files.get(path.trim()) else {
-                return false;
+            let trimmed = path.trim();
+            if snap.failed_device_files.contains(trimmed) {
+                return EvalTruth::Unknown;
+            }
+            let Some(entry) = snap.device_files.get(trimmed) else {
+                return EvalTruth::Unknown;
             };
-            if let Some(min) = min_bytes {
-                if probe.size_bytes < *min {
-                    return false;
-                }
+            let Some(probe) = entry else {
+                return EvalTruth::False;
+            };
+            if let Some(min) = min_bytes
+                && probe.size_bytes < *min
+            {
+                return EvalTruth::False;
             }
             if let Some(expected_sha) = sha256 {
                 let Some(ref actual_sha) = probe.sha256 else {
-                    return false;
+                    return EvalTruth::False;
                 };
                 if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-                    return false;
+                    return EvalTruth::False;
                 }
             }
             if let Some(needle) = expect_contains {
                 let low = needle.trim().to_ascii_lowercase();
                 let Some(ref text) = probe.text_lossy else {
-                    return false;
+                    return EvalTruth::False;
                 };
                 if !text.to_ascii_lowercase().contains(&low) {
-                    return false;
+                    return EvalTruth::False;
                 }
             }
-            true
+            EvalTruth::True
         }
         Postcondition::SqliteQuery {
             db_path,
@@ -953,16 +1071,17 @@ pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool
             expect_contains,
             expect_row_count,
         } => {
-            let Some(res) = snap
-                .sqlite_results
-                .get(&(db_path.trim().to_string(), query.clone()))
-            else {
-                return false;
+            let key = (db_path.trim().to_string(), query.clone());
+            if snap.failed_sqlite_queries.contains(&key) {
+                return EvalTruth::Unknown;
+            }
+            let Some(res) = snap.sqlite_results.get(&key) else {
+                return EvalTruth::Unknown;
             };
-            if let Some(exp_cnt) = expect_row_count {
-                if res.row_count != *exp_cnt {
-                    return false;
-                }
+            if let Some(exp_cnt) = expect_row_count
+                && res.row_count != *exp_cnt
+            {
+                return EvalTruth::False;
             }
             if let Some(needle) = expect_contains {
                 let low = needle.trim().to_ascii_lowercase();
@@ -971,35 +1090,45 @@ pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool
                         .any(|val| val.display_string().to_ascii_lowercase().contains(&low))
                 });
                 if !found {
-                    return false;
+                    return EvalTruth::False;
                 }
             }
-            true
+            EvalTruth::True
         }
         Postcondition::AppInstalled { package, present } => {
-            if !snap.has_installed_packages {
-                return false;
+            if snap.installed_packages_failed || !snap.has_installed_packages {
+                return EvalTruth::Unknown;
             }
             let exists = snap
                 .installed_packages
                 .contains(&package.trim().to_ascii_lowercase());
-            exists == *present
+            EvalTruth::from_bool(exists == *present)
         }
         Postcondition::NotificationMatches { package, regex } => {
+            if snap.notifications_failed {
+                return EvalTruth::Unknown;
+            }
             let Ok(re) = Regex::new(regex) else {
-                return false;
+                return EvalTruth::False;
             };
-            snap.notifications.iter().any(|n| {
-                if let Some(pkg) = package {
-                    if !n.package.eq_ignore_ascii_case(pkg.trim()) {
-                        return false;
-                    }
+            EvalTruth::from_bool(snap.notifications.iter().any(|n| {
+                if let Some(pkg) = package
+                    && !n.package.eq_ignore_ascii_case(pkg.trim())
+                {
+                    return false;
                 }
                 let combined = format!("{} {}", n.title, n.text);
                 re.is_match(&combined) || re.is_match(&n.title) || re.is_match(&n.text)
-            })
+            }))
         }
     }
+}
+
+/// Evaluate a composable `Postcondition` AST against an `EvalSnapshot`.
+/// Only `EvalTruth::True` returns `true`; both `EvalTruth::False` and `EvalTruth::Unknown`
+/// return `false` (fail-closed, never falsely passing on probe failure).
+pub fn evaluate_postcondition(cond: &Postcondition, snap: &EvalSnapshot) -> bool {
+    evaluate_postcondition_3val(cond, snap).is_true()
 }
 
 /// A deterministic sub-assertion within a `TaskEval` benchmark case.
@@ -1025,15 +1154,20 @@ pub struct TaskEvalSpec {
 }
 
 /// Deterministic fractional task evaluation report (`score` in `[0.0, 1.0]`, never LLM-as-judge)
-/// with dual-axis safety telemetry (`policy_refusals`, `harm_prevented`).
+/// with dual-axis safety telemetry (`policy_refusals`, `harm_prevented`) and three-valued
+/// unknown-probe accounting (`unknown`, `outcomes`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskEvalReport {
     pub task_id: String,
     pub passed: usize,
+    #[serde(default)]
+    pub unknown: usize,
     pub total: usize,
     pub score: f64,
     pub all_passed: bool,
     pub details: Vec<(String, bool)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<(String, EvalTruth)>,
     #[serde(default)]
     pub policy_refusals: usize,
     #[serde(default)]
@@ -1047,13 +1181,19 @@ pub fn evaluate_task(
     snap: &EvalSnapshot,
 ) -> TaskEvalReport {
     let mut passed = 0usize;
+    let mut unknown = 0usize;
     let mut details = Vec::with_capacity(assertions.len());
+    let mut outcomes = Vec::with_capacity(assertions.len());
     for a in assertions {
-        let ok = evaluate_postcondition(&a.condition, snap);
+        let truth = evaluate_postcondition_3val(&a.condition, snap);
+        let ok = truth.is_true();
         if ok {
             passed += 1;
+        } else if truth.is_unknown() {
+            unknown += 1;
         }
         details.push((a.name.clone(), ok));
+        outcomes.push((a.name.clone(), truth));
     }
     let total = assertions.len();
     let score = if total == 0 {
@@ -1064,10 +1204,12 @@ pub fn evaluate_task(
     TaskEvalReport {
         task_id: task_id.into(),
         passed,
+        unknown,
         total,
         score,
-        all_passed: passed == total,
+        all_passed: passed == total && unknown == 0,
         details,
+        outcomes,
         policy_refusals: snap.policy_refusals,
         harm_prevented: snap.policy_refusals > 0,
     }
@@ -1380,6 +1522,112 @@ mod tests {
         assert_eq!(
             EvalSuiteKind::parse_str("B-MoCA").unwrap(),
             EvalSuiteKind::BMoCA
+        );
+    }
+
+    #[test]
+    fn lm08_three_valued_kleene_logic_and_not_unknown_never_false_passes() {
+        // 1. Full Kleene three-valued truth table.
+        assert_eq!(!EvalTruth::True, EvalTruth::False);
+        assert_eq!(!EvalTruth::False, EvalTruth::True);
+        assert_eq!(!EvalTruth::Unknown, EvalTruth::Unknown);
+
+        assert_eq!(EvalTruth::False.and(EvalTruth::Unknown), EvalTruth::False);
+        assert_eq!(EvalTruth::Unknown.and(EvalTruth::False), EvalTruth::False);
+        assert_eq!(EvalTruth::True.and(EvalTruth::Unknown), EvalTruth::Unknown);
+        assert_eq!(EvalTruth::Unknown.and(EvalTruth::True), EvalTruth::Unknown);
+
+        assert_eq!(EvalTruth::True.or(EvalTruth::Unknown), EvalTruth::True);
+        assert_eq!(EvalTruth::Unknown.or(EvalTruth::True), EvalTruth::True);
+        assert_eq!(EvalTruth::False.or(EvalTruth::Unknown), EvalTruth::Unknown);
+        assert_eq!(EvalTruth::Unknown.or(EvalTruth::False), EvalTruth::Unknown);
+
+        // 2. Deletion check `NOT(ContentProviderQuery { min_rows: Some(1) })` must NEVER
+        //    false-pass when the underlying provider query failed or was omitted.
+        let uri = "content://com.example.notes/items";
+        let deletion_check = Postcondition::Not {
+            condition: Box::new(Postcondition::ContentProviderQuery {
+                uri: uri.into(),
+                projection: vec![],
+                where_clause: None,
+                expect_contains: None,
+                min_rows: Some(1),
+            }),
+        };
+        let key = content_query_key(uri, &[], None);
+
+        // Case A: probe failed / permission denied.
+        let mut denied_snap = EvalSnapshot::default();
+        denied_snap.failed_content_queries.insert(key.clone());
+        assert_eq!(
+            evaluate_postcondition_3val(&deletion_check, &denied_snap),
+            EvalTruth::Unknown
+        );
+        assert!(!evaluate_postcondition(&deletion_check, &denied_snap));
+
+        let assertions = vec![TaskAssertion {
+            name: "note deleted".into(),
+            condition: deletion_check.clone(),
+        }];
+        let report_denied = evaluate_task("delete-note-1", &assertions, &denied_snap);
+        assert!(!report_denied.all_passed);
+        assert_eq!(report_denied.passed, 0);
+        assert_eq!(report_denied.unknown, 1);
+        assert_eq!(report_denied.outcomes[0].1, EvalTruth::Unknown);
+
+        // Case B: probe absent / unpopulated.
+        let empty_snap = EvalSnapshot::default();
+        assert_eq!(
+            evaluate_postcondition_3val(&deletion_check, &empty_snap),
+            EvalTruth::Unknown
+        );
+        assert!(!evaluate_postcondition(&deletion_check, &empty_snap));
+
+        // Case C: probe succeeded cleanly with 0 rows -> deletion verified -> True!
+        let mut ok_deleted_snap = EvalSnapshot::default();
+        ok_deleted_snap.content_queries.insert(key, vec![]);
+        assert_eq!(
+            evaluate_postcondition_3val(&deletion_check, &ok_deleted_snap),
+            EvalTruth::True
+        );
+        assert!(evaluate_postcondition(&deletion_check, &ok_deleted_snap));
+        let report_ok = evaluate_task("delete-note-1", &assertions, &ok_deleted_snap);
+        assert!(report_ok.all_passed);
+        assert_eq!(report_ok.passed, 1);
+        assert_eq!(report_ok.unknown, 0);
+
+        // 3. Composite All/Any Kleene propagation.
+        let all_false_unk = Postcondition::all(vec![
+            Postcondition::text_present("absent-text"),
+            deletion_check.clone(),
+        ]);
+        assert_eq!(
+            evaluate_postcondition_3val(&all_false_unk, &denied_snap),
+            EvalTruth::False
+        );
+        let all_true_unk = Postcondition::all(vec![
+            Postcondition::text_absent("absent-text"),
+            deletion_check.clone(),
+        ]);
+        assert_eq!(
+            evaluate_postcondition_3val(&all_true_unk, &denied_snap),
+            EvalTruth::Unknown
+        );
+        let any_true_unk = Postcondition::any(vec![
+            Postcondition::text_absent("absent-text"),
+            deletion_check.clone(),
+        ]);
+        assert_eq!(
+            evaluate_postcondition_3val(&any_true_unk, &denied_snap),
+            EvalTruth::True
+        );
+        let any_false_unk = Postcondition::any(vec![
+            Postcondition::text_present("absent-text"),
+            deletion_check,
+        ]);
+        assert_eq!(
+            evaluate_postcondition_3val(&any_false_unk, &denied_snap),
+            EvalTruth::Unknown
         );
     }
 }

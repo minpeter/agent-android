@@ -1457,13 +1457,16 @@ impl AndroidClient {
         if self.trajectory.is_enabled() {
             let last_snap = self.last_obs.lock().unwrap().clone();
             if let Some(ref prev) = last_snap {
-                traj_pre_obs_id = Some(prev.observation_id.clone());
-                traj_pre_ax_count = Some(prev.ax_nodes.len());
                 if traj_pre_fg.is_none() {
                     traj_pre_fg = prev.foreground_package.clone();
                 }
-                self.trajectory
-                    .stage_pre_observation_id(prev.observation_id.clone());
+                if self
+                    .trajectory
+                    .stage_pre_observation_id(prev.observation_id.clone())
+                {
+                    traj_pre_obs_id = Some(prev.observation_id.clone());
+                    traj_pre_ax_count = Some(prev.ax_nodes.len());
+                }
             }
             if let Some(ref fg) = traj_pre_fg {
                 self.trajectory.stage_foreground_app(fg.clone());
@@ -2508,6 +2511,10 @@ impl AndroidClient {
                     };
                     match self.observe_inner(&obs_opts, false).await {
                         Ok((obs, _)) => {
+                            if let Some(post_id) = obs.get("observation_id").and_then(Value::as_str)
+                            {
+                                data["post_observation_id"] = Value::String(post_id.to_string());
+                            }
                             data["observation"] = obs;
                         }
                         Err(first_err) => {
@@ -2515,6 +2522,12 @@ impl AndroidClient {
                             tokio::time::sleep(Duration::from_millis(250)).await;
                             match self.observe_inner(&obs_opts, false).await {
                                 Ok((obs, _)) => {
+                                    if let Some(post_id) =
+                                        obs.get("observation_id").and_then(Value::as_str)
+                                    {
+                                        data["post_observation_id"] =
+                                            Value::String(post_id.to_string());
+                                    }
                                     data["observation"] = obs;
                                 }
                                 Err(retry_err) => {
@@ -2599,11 +2612,15 @@ impl AndroidClient {
                     }
                 }
                 if self.trajectory.is_enabled() {
-                    let post_snap = self.last_obs.lock().unwrap().clone();
-                    let post_obs_id = post_snap
-                        .as_ref()
-                        .map(|o| o.observation_id.clone())
-                        .filter(|id| traj_pre_obs_id.as_deref() != Some(id.as_str()));
+                    let post_obs_id = data
+                        .get("post_observation_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let post_snap = if post_obs_id.is_some() {
+                        self.last_obs.lock().unwrap().clone()
+                    } else {
+                        None
+                    };
                     let post_fg = post_snap
                         .as_ref()
                         .and_then(|o| o.foreground_package.clone());
@@ -3159,6 +3176,9 @@ impl AndroidClient {
                 })
                 .await
             {
+                if let Some(post_id) = obs.get("observation_id").and_then(Value::as_str) {
+                    out["post_observation_id"] = Value::String(post_id.to_string());
+                }
                 out["observation"] = obs;
             }
         }

@@ -20,7 +20,7 @@
 //!   opt-in host transcript attachment (`attach_agent_transcript`) for Claude Code, Codex CLI,
 //!   Antigravity, or generic JSONL logs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -35,7 +35,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
-use crate::privacy::{redact_secret_tokens_only_fast, redact_text_fast};
+use crate::privacy::{RedactionMode, redact_secret_tokens_only_fast, redact_text};
 
 pub const TRAJECTORY_SCHEMA_VERSION: &str = "agent-trajectory/v1";
 pub const STITCHED_SCHEMA_VERSION: &str = "agent-trajectory-stitched/v1";
@@ -605,6 +605,8 @@ pub struct TrajectoryStep {
     pub observation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreground_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -747,6 +749,7 @@ struct ActiveSession {
     last_ax_sha256: Option<String>,
     last_foreground_app: Option<String>,
     last_observation_id: Option<String>,
+    consumed_observation_id: Option<String>,
     pending_dedup_screenshot: u64,
     pending_dedup_ax: u64,
 }
@@ -935,7 +938,9 @@ impl TrajectoryCollector {
         if let Some(active) = guard.active.as_mut() {
             let mut changed = false;
             if active.manifest.device_id.is_none() {
-                let _file_lock = acquire_session_file_lock(&active.session_dir);
+                let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir) else {
+                    return;
+                };
                 refresh_manifest_from_disk_locked(active);
                 if active.manifest.device_id.is_none() {
                     active.manifest.device_id = Some(clean);
@@ -1007,7 +1012,9 @@ impl TrajectoryCollector {
             && active.manifest.lock.control_epoch == lease.control_epoch
             && lease.expires_at_ms > active.manifest.lock.expires_at_ms
         {
-            let _file_lock = acquire_session_file_lock(&active.session_dir);
+            let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir) else {
+                return;
+            };
             refresh_manifest_from_disk_locked(active);
             active.manifest.lock.expires_at_ms =
                 active.manifest.lock.expires_at_ms.max(lease.expires_at_ms);
@@ -1056,25 +1063,32 @@ impl TrajectoryCollector {
     }
 
     /// Stage the observation ID that was current immediately before an action executed.
-    pub fn stage_pre_observation_id(&self, obs_id: impl Into<String>) {
+    /// Returns `false` and skips staging if `obs_id` was already consumed by a prior mutation
+    /// without an intervening fresh observation.
+    pub fn stage_pre_observation_id(&self, obs_id: impl Into<String>) -> bool {
         let Some(inner) = &self.inner else {
-            return;
+            return false;
         };
         let Some(step_id) = current_call_context().step_id else {
-            return;
+            return false;
         };
         let id = obs_id.into();
         if id.trim().is_empty() {
-            return;
+            return false;
         }
         let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = guard.active.as_mut() {
+            if active.consumed_observation_id.as_deref() == Some(id.as_str()) {
+                return false;
+            }
             active
                 .pending_telemetry
                 .entry(step_id)
                 .or_default()
                 .pre_observation_id = Some(id);
+            return true;
         }
+        false
     }
 
     /// Stage the live foreground package/app name onto the active step and session state.
@@ -1142,7 +1156,13 @@ impl TrajectoryCollector {
             let not_expired = now_ms <= active.manifest.lock.expires_at_ms.saturating_add(1_000);
             if same_owner && same_or_renewed_epoch && not_expired {
                 {
-                    let _file_lock = acquire_session_file_lock(&active.session_dir);
+                    let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir) else {
+                        tracing::warn!(
+                            session_dir = %active.session_dir.display(),
+                            "failed to acquire trajectory session lock during renewal"
+                        );
+                        return;
+                    };
                     refresh_manifest_from_disk_locked(active);
                     active.manifest.lock.control_epoch = lease.control_epoch;
                     active.manifest.lock.expires_at_ms = lease.expires_at_ms;
@@ -1382,7 +1402,9 @@ impl TrajectoryCollector {
         }
         let dm = guard.device_meta.clone();
         if let Some(active) = guard.active.as_mut() {
-            let _file_lock = acquire_session_file_lock(&active.session_dir);
+            let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir) else {
+                return;
+            };
             refresh_manifest_from_disk_locked(active);
             let mut changed = false;
             let env = &mut active.manifest.environment;
@@ -2029,7 +2051,22 @@ fn commit_step_locked(
     artifacts: Vec<TrajectoryArtifactRef>,
     telemetry: PendingStepTelemetry,
 ) -> Option<u64> {
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let _file_lock = match acquire_session_file_lock(&active.session_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                session_dir = %active.session_dir.display(),
+                "failed to acquire trajectory session file lock; refusing unlocked append"
+            );
+            cleanup_uncommitted_artifacts(
+                &active.session_dir,
+                artifacts,
+                &mut active.total_artifact_bytes,
+            );
+            return None;
+        }
+    };
     // Refresh manifest first so hoisted `session_mcp_meta` and counters stay synchronized across processes.
     refresh_manifest_from_disk_locked(active);
 
@@ -2056,21 +2093,53 @@ fn commit_step_locked(
         .response
         .as_ref()
         .and_then(|v| {
-            v.get("observation_id")
+            v.get("post_observation_id")
+                .or_else(|| v.get("observation_id"))
                 .or_else(|| v.get("observation").and_then(|o| o.get("observation_id")))
         })
         .and_then(Value::as_str)
         .map(ToString::to_string);
     let norm_method = normalize_tool_method(&input.method);
-    let pre_observation_id = telemetry.pre_observation_id.or_else(|| {
-        if is_action_trajectory_method(&norm_method) {
-            active.last_observation_id.clone()
+    let is_action = is_action_trajectory_method(&norm_method);
+    let pre_observation_id = match telemetry.pre_observation_id {
+        Some(id) if active.consumed_observation_id.as_deref() != Some(id.as_str()) => Some(id),
+        Some(_) => None,
+        None if is_action => active.last_observation_id.clone(),
+        None => None,
+    };
+    let post_observation_id = if is_action {
+        let feedback_post = telemetry
+            .action_feedback
+            .as_ref()
+            .and_then(|fb| fb.get("post_observation_id"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        observation_id
+            .as_ref()
+            .filter(|id| pre_observation_id.as_deref() != Some(id.as_str()))
+            .cloned()
+            .or_else(|| {
+                feedback_post.filter(|id| pre_observation_id.as_deref() != Some(id.as_str()))
+            })
+    } else {
+        None
+    };
+    if is_action {
+        if let Some(ref post_id) = post_observation_id {
+            active.last_observation_id = Some(post_id.clone());
+            active.consumed_observation_id = None;
         } else {
-            None
+            let consumed = pre_observation_id
+                .clone()
+                .or_else(|| active.last_observation_id.take());
+            active.last_observation_id = None;
+            if let Some(c) = consumed {
+                active.consumed_observation_id = Some(c);
+            }
         }
-    });
-    if let Some(ref obs_id) = observation_id {
+    } else if let Some(ref obs_id) = observation_id {
         active.last_observation_id = Some(obs_id.clone());
+        active.consumed_observation_id = None;
     }
     let response_fg = input
         .response
@@ -2152,13 +2221,18 @@ fn commit_step_locked(
 
     let action_feedback = telemetry.action_feedback.map(|mut fb| {
         if let Some(obj) = fb.as_object_mut() {
-            if obj.get("pre_observation_id").is_none_or(Value::is_null)
-                && let Some(ref pre_id) = pre_observation_id
-            {
-                obj.insert("pre_observation_id".into(), Value::String(pre_id.clone()));
+            match pre_observation_id {
+                Some(ref pre_id) => {
+                    if obj.get("pre_observation_id").is_none_or(Value::is_null) {
+                        obj.insert("pre_observation_id".into(), Value::String(pre_id.clone()));
+                    }
+                }
+                None => {
+                    obj.remove("pre_observation_id");
+                }
             }
             if obj.get("post_observation_id").is_none_or(Value::is_null)
-                && let Some(ref post_id) = observation_id
+                && let Some(ref post_id) = post_observation_id
             {
                 obj.insert("post_observation_id".into(), Value::String(post_id.clone()));
             }
@@ -2198,6 +2272,7 @@ fn commit_step_locked(
         error_message: redacted_error_msg,
         observation_id,
         pre_observation_id,
+        post_observation_id,
         foreground_app,
         flag_secure,
         resolved_target: telemetry.resolved_target,
@@ -2337,8 +2412,8 @@ fn sync_state_locked(
         && cur.owner_hash == active.manifest.lock.owner_hash
         && cur.control_epoch == active.manifest.lock.control_epoch
         && cur.expires_at_ms > active.manifest.lock.expires_at_ms
+        && let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir)
     {
-        let _file_lock = acquire_session_file_lock(&active.session_dir);
         refresh_manifest_from_disk_locked(active);
         active.manifest.lock.expires_at_ms =
             active.manifest.lock.expires_at_ms.max(cur.expires_at_ms);
@@ -2680,12 +2755,13 @@ fn sanitize_action_object(val: &mut Value) {
     }
 }
 
-/// Fast deterministic text redaction (ZERO ONNX NER calls) + multi-match bearer/token scrubbing.
+/// Context-aware hybrid PII/secret text redaction (deterministic regex + Korean/English contextual
+/// NER + optional ONNX NER when installed) + multi-match bearer/token scrubbing.
 pub fn redact_trajectory_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let (pii_scrubbed, _) = redact_text_fast(input, false);
+    let (pii_scrubbed, _) = redact_text(input, false, RedactionMode::Irreversible, None);
     scrub_bearer_and_kv(&pii_scrubbed)
 }
 
@@ -3364,6 +3440,7 @@ fn open_new_session(
         last_ax_sha256: None,
         last_foreground_app: None,
         last_observation_id: None,
+        consumed_observation_id: None,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
     };
@@ -3425,7 +3502,26 @@ fn finalize_active_session(
             None,
         ),
     };
-    let mut file_lock = acquire_session_file_lock(&active.session_dir);
+    let mut file_lock = match acquire_session_file_lock(&active.session_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                session_dir = %active.session_dir.display(),
+                "failed to acquire trajectory session lock during finalization; refusing unlocked write"
+            );
+            for (_, uncommitted) in active.pending_artifacts.drain() {
+                cleanup_uncommitted_artifacts(
+                    &active.session_dir,
+                    uncommitted,
+                    &mut active.total_artifact_bytes,
+                );
+            }
+            active.pending_telemetry.clear();
+            let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
+            return;
+        }
+    };
     for (_, uncommitted) in active.pending_artifacts.drain() {
         cleanup_uncommitted_artifacts(
             &active.session_dir,
@@ -3454,9 +3550,7 @@ fn finalize_active_session(
     active.manifest.lock.end_reason = Some(end_reason.to_string());
     let _ = write_manifest_atomic(&active.session_dir, &active.manifest);
     let _ = remove_active_pointer(&state.config.root_dir, &state.device_id);
-    if let Some(ref mut lock) = file_lock {
-        lock.mark_remove_on_drop();
-    }
+    file_lock.mark_remove_on_drop();
     drop(file_lock);
     let (max_bytes, max_sessions) = trajectory_retention_limits();
     let _ = prune_trajectory_sessions(&state.config.root_dir, max_bytes, max_sessions);
@@ -3508,7 +3602,14 @@ fn append_lifecycle_event(
     details: Value,
     call_meta: Option<&TrajectoryCallMeta>,
 ) {
-    let _file_lock = acquire_session_file_lock(&active.session_dir);
+    let Ok(_file_lock) = acquire_session_file_lock(&active.session_dir) else {
+        tracing::warn!(
+            session_dir = %active.session_dir.display(),
+            method,
+            "failed to acquire trajectory session lock for lifecycle event"
+        );
+        return;
+    };
     refresh_manifest_from_disk_locked(active);
     append_lifecycle_event_locked(active, source, method, details, call_meta);
 }
@@ -3557,6 +3658,7 @@ fn append_lifecycle_event_locked(
         error_message: None,
         observation_id: None,
         pre_observation_id: None,
+        post_observation_id: None,
         foreground_app: None,
         flag_secure: None,
         resolved_target: None,
@@ -3818,6 +3920,8 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         )
     });
     let mut last_observation_id: Option<String> = None;
+    let mut consumed_observation_id: Option<String> = None;
+    let mut obs_state_resolved = false;
     let mut last_foreground_app: Option<String> = None;
     let mut last_screenshot_sha256: Option<String> = None;
     let mut last_screenshot_path: Option<String> = None;
@@ -3827,10 +3931,18 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
     let mut last_ax_sha256: Option<String> = None;
 
     for step in prior_steps.iter().rev() {
-        if last_observation_id.is_none()
-            && let Some(ref obs_id) = step.observation_id
-        {
-            last_observation_id = Some(obs_id.clone());
+        if !obs_state_resolved {
+            let post_obs = step
+                .post_observation_id
+                .as_ref()
+                .or(step.observation_id.as_ref());
+            if let Some(obs_id) = post_obs {
+                last_observation_id = Some(obs_id.clone());
+                obs_state_resolved = true;
+            } else if is_action_trajectory_method(&normalize_tool_method(&step.method)) {
+                consumed_observation_id = step.pre_observation_id.clone();
+                obs_state_resolved = true;
+            }
         }
         if last_foreground_app.is_none()
             && let Some(ref fg) = step.foreground_app
@@ -3870,7 +3982,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
                 last_ax_sha256 = Some(hydrated.unwrap_or_else(|| art.sha256.clone()));
             }
         }
-        if last_observation_id.is_some()
+        if obs_state_resolved
             && last_foreground_app.is_some()
             && last_screenshot_sha256.is_some()
             && last_clean_screenshot_sha256.is_some()
@@ -3897,6 +4009,7 @@ fn reattach_from_validated_pointer(state: &mut CollectorState, ptr: &ActivePoint
         last_ax_sha256,
         last_foreground_app,
         last_observation_id,
+        consumed_observation_id,
         pending_dedup_screenshot: 0,
         pending_dedup_ax: 0,
     });
@@ -3970,40 +4083,63 @@ impl Drop for SessionFileLock {
 }
 
 #[cfg(unix)]
-fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+fn acquire_session_file_lock(session_dir: &Path) -> CoreResult<SessionFileLock> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     let lock_path = session_dir.join(".trajectory.lock");
     for _ in 0..64 {
-        if reject_symlink(&lock_path).is_err() {
-            return None;
-        }
+        reject_symlink(&lock_path)?;
         let mut opts = OpenOptions::new();
         opts.create(true).write(true).mode(0o600);
-        let file = match opts.open(&lock_path) {
-            Ok(f) => f,
-            Err(_) => return None,
-        };
-        if file.lock_exclusive().is_err() {
-            return None;
-        }
-        let Ok(fd_meta) = file.metadata() else {
-            return None;
-        };
+        let file = opts.open(&lock_path).map_err(|err| {
+            CoreError::coded(
+                "TRAJECTORY_LOCK_FAILED",
+                format!(
+                    "Failed to open trajectory session lock {}: {err}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+        file.lock_exclusive().map_err(|err| {
+            CoreError::coded(
+                "TRAJECTORY_LOCK_FAILED",
+                format!(
+                    "Failed to acquire exclusive flock on {}: {err}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+        let fd_meta = file.metadata().map_err(|err| {
+            CoreError::coded(
+                "TRAJECTORY_LOCK_FAILED",
+                format!(
+                    "Failed to stat open trajectory lock {}: {err}",
+                    lock_path.display()
+                ),
+            )
+        })?;
         let fd_id = (fd_meta.dev(), fd_meta.ino());
         match fs::symlink_metadata(&lock_path) {
             Ok(path_meta)
                 if path_meta.file_type().is_file()
                     && (path_meta.dev(), path_meta.ino()) == fd_id =>
             {
-                return Some(SessionFileLock {
+                return Ok(SessionFileLock {
                     file: Some(file),
                     lock_path,
                     inode: Some(fd_id),
                     remove_on_drop: false,
                 });
             }
-            Ok(path_meta) if path_meta.file_type().is_symlink() => return None,
+            Ok(path_meta) if path_meta.file_type().is_symlink() => {
+                return Err(CoreError::coded(
+                    "UNSAFE_PATH",
+                    format!(
+                        "Refusing trajectory session lock symlink: {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
             _ => {
                 // Lock file was unlinked or replaced while waiting on `flock`; retry cleanly.
                 drop(file);
@@ -4011,23 +4147,43 @@ fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
             }
         }
     }
-    None
+    Err(CoreError::coded(
+        "TRAJECTORY_LOCK_FAILED",
+        format!(
+            "Exhausted lock acquisition retries for {}",
+            lock_path.display()
+        ),
+    ))
 }
 
 #[cfg(not(unix))]
-fn acquire_session_file_lock(session_dir: &Path) -> Option<SessionFileLock> {
+fn acquire_session_file_lock(session_dir: &Path) -> CoreResult<SessionFileLock> {
     let lock_path = session_dir.join(".trajectory.lock");
-    if reject_symlink(&lock_path).is_err() {
-        return None;
-    }
+    reject_symlink(&lock_path)?;
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .ok()?;
-    file.lock_exclusive().ok()?;
-    Some(SessionFileLock {
+        .map_err(|err| {
+            CoreError::coded(
+                "TRAJECTORY_LOCK_FAILED",
+                format!(
+                    "Failed to open trajectory session lock {}: {err}",
+                    lock_path.display()
+                ),
+            )
+        })?;
+    file.lock_exclusive().map_err(|err| {
+        CoreError::coded(
+            "TRAJECTORY_LOCK_FAILED",
+            format!(
+                "Failed to acquire exclusive lock on {}: {err}",
+                lock_path.display()
+            ),
+        )
+    })?;
+    Ok(SessionFileLock {
         file: Some(file),
         lock_path,
         remove_on_drop: false,
@@ -4061,7 +4217,8 @@ fn write_manifest_atomic(session_dir: &Path, manifest: &TrajectoryManifest) -> C
 fn append_step_jsonl(session_dir: &Path, step: &TrajectoryStep) -> CoreResult<()> {
     let path = session_dir.join("trajectory.jsonl");
     reject_symlink(&path)?;
-    let line = serde_json::to_string(step)?;
+    let mut record = serde_json::to_vec(step)?;
+    record.push(b'\n');
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -4070,7 +4227,7 @@ fn append_step_jsonl(session_dir: &Path, step: &TrajectoryStep) -> CoreResult<()
         opts.mode(0o600);
     }
     let mut file = opts.open(&path)?;
-    writeln!(file, "{line}")?;
+    file.write_all(&record)?;
     file.flush()?;
     Ok(())
 }
@@ -4228,6 +4385,7 @@ fn write_private_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.flush()?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -4242,6 +4400,7 @@ fn write_private_new_bytes(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     let mut f = opts.open(path)?;
     f.write_all(bytes)?;
     f.flush()?;
+    f.sync_all()?;
     Ok(())
 }
 
@@ -5019,14 +5178,12 @@ pub fn annotate_trajectory_session(
     update: TrajectoryAnnotationUpdate,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     let manifest_path = session_dir.join("manifest.json");
     let raw = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw)?;
-    if manifest.status != "active"
-        && let Some(ref mut lock) = file_lock
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
     if let Some(prompt) = update
         .user_prompt
@@ -5080,27 +5237,44 @@ pub fn annotate_trajectory_session(
     Ok(manifest)
 }
 
-/// Retroactively redact a single recorded step in a trajectory session: removes all artifact files
-/// owned by step `seq` (safely restricted to non-symlink files inside `artifacts/`), scrubs its
-/// `response` and `artifacts` in `trajectory.jsonl`, and updates `manifest.json` summary counters
-/// and `annotations.redacted_steps`.
+fn collect_artifact_paths_in_value(val: &Value, out: &mut BTreeSet<String>) {
+    match val {
+        Value::String(s) if s.starts_with("artifacts/") => {
+            out.insert(s.clone());
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_artifact_paths_in_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                collect_artifact_paths_in_value(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Retroactively redact a single recorded step in a trajectory session using an intent-first,
+/// reference-counted flow: rewrites and atomically swaps `trajectory.jsonl` and `manifest.json`
+/// FIRST, then deletes only non-symlink artifact files inside `artifacts/` that have zero
+/// remaining references in the committed stream (preserving SHA-deduplicated artifacts still
+/// referenced by other valid steps).
 pub fn redact_trajectory_step(
     session_dir: &Path,
     seq: u64,
     reason: Option<&str>,
 ) -> CoreResult<TrajectoryManifest> {
     validate_session_dir_non_symlink(session_dir)?;
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     let manifest_path = session_dir.join("manifest.json");
     let jsonl_path = session_dir.join("trajectory.jsonl");
     let raw_manifest = fs::read_to_string(&manifest_path)?;
     let mut manifest: TrajectoryManifest = serde_json::from_str(&raw_manifest)?;
-    if manifest.status != "active"
-        && let Some(ref mut lock) = file_lock
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
-    let raw_jsonl = fs::read_to_string(&jsonl_path)?;
 
     let safe_reason = reason
         .map(str::trim)
@@ -5112,27 +5286,31 @@ pub fn redact_trajectory_step(
     let mut removed_artifacts = 0u64;
     let mut removed_screenshots = 0u64;
     let mut removed_ax = 0u64;
-    let mut rewritten_lines: Vec<String> = Vec::new();
+    let mut candidate_artifact_paths: BTreeSet<String> = BTreeSet::new();
+    let mut remaining_referenced_paths: BTreeSet<String> = BTreeSet::new();
+    let mut rewritten_bytes: Vec<u8> = Vec::new();
 
-    for line in raw_jsonl.lines() {
-        if line.trim().is_empty() {
+    let mut reader = BufReader::new(File::open(&jsonl_path)?);
+    let mut line_bytes = Vec::new();
+    loop {
+        line_bytes.clear();
+        let n = reader.read_until(b'\n', &mut line_bytes)?;
+        if n == 0 {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(&line_bytes) else {
+            // Skip torn non-UTF-8 lines rather than failing redaction of intact steps.
+            continue;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let mut step: TrajectoryStep = serde_json::from_str(line)?;
+        let mut step: TrajectoryStep = serde_json::from_str(trimmed)?;
         if step.seq == seq {
             found = true;
             for art in &step.artifacts {
-                if art.path.starts_with("artifacts/")
-                    && !art.path.contains("..")
-                    && !art.path.contains('\\')
-                {
-                    let target = session_dir.join(&art.path);
-                    if let Ok(meta) = fs::symlink_metadata(&target)
-                        && meta.file_type().is_file()
-                    {
-                        let _ = fs::remove_file(&target);
-                    }
-                }
+                candidate_artifact_paths.insert(art.path.clone());
                 removed_artifacts = removed_artifacts.saturating_add(1);
                 if matches!(
                     art.kind.as_str(),
@@ -5144,14 +5322,25 @@ pub fn redact_trajectory_step(
                     removed_ax = removed_ax.saturating_add(1);
                 }
             }
+            if let Some(ref resp) = step.response {
+                collect_artifact_paths_in_value(resp, &mut candidate_artifact_paths);
+            }
             step.artifacts.clear();
             step.response = Some(json!({
                 "redacted": true,
                 "redaction_reason": safe_reason,
             }));
             step.resolved_target = None;
+        } else {
+            for art in &step.artifacts {
+                remaining_referenced_paths.insert(art.path.clone());
+            }
+            if let Some(ref resp) = step.response {
+                collect_artifact_paths_in_value(resp, &mut remaining_referenced_paths);
+            }
         }
-        rewritten_lines.push(serde_json::to_string(&step)?);
+        serde_json::to_writer(&mut rewritten_bytes, &step)?;
+        rewritten_bytes.push(b'\n');
     }
 
     if !found {
@@ -5161,15 +5350,9 @@ pub fn redact_trajectory_step(
         ));
     }
 
-    let mut content = rewritten_lines.join("\n");
-    if !content.is_empty() {
-        content.push('\n');
-    }
-    let tmp_jsonl = session_dir.join(format!(".trajectory.jsonl.tmp.{}", uuid::Uuid::new_v4()));
-    let mut tmp_guard = TempFileGuard::new(tmp_jsonl.clone());
-    write_private_bytes(&tmp_jsonl, content.as_bytes())?;
-    fs::rename(&tmp_jsonl, &jsonl_path)?;
-    tmp_guard.disarm();
+    // Intent-first commit: atomically swap the rewritten JSONL stream + manifest BEFORE deleting
+    // any artifact files on disk.
+    write_private_atomic(&jsonl_path, &rewritten_bytes)?;
 
     manifest.summary.artifact_count = manifest
         .summary
@@ -5188,6 +5371,25 @@ pub fn redact_trajectory_step(
         manifest.annotations.redacted_steps.sort_unstable();
     }
     write_manifest_atomic(session_dir, &manifest)?;
+
+    // Only unlink artifact files that have zero remaining references in the committed stream.
+    for rel_path in candidate_artifact_paths {
+        if remaining_referenced_paths.contains(&rel_path) {
+            continue;
+        }
+        if rel_path.starts_with("artifacts/")
+            && !rel_path.contains("..")
+            && !rel_path.contains('\\')
+        {
+            let target = session_dir.join(&rel_path);
+            if let Ok(meta) = fs::symlink_metadata(&target)
+                && meta.file_type().is_file()
+            {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+
     Ok(manifest)
 }
 
@@ -5264,29 +5466,41 @@ pub fn attach_agent_transcript_with_fallbacks(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
         .map(|s| s.to_ascii_lowercase());
 
-    // Open source transcript BEFORE creating any temp file so source I/O errors cannot leave
-    // stale `.transcript.*.tmp` files behind, and wrap the temp file in an RAII drop guard.
-    let mut reader = BufReader::new(File::open(transcript_path)?);
-    let tmp_name = format!(".transcript.{}.tmp", uuid::Uuid::new_v4().simple());
-    let tmp_path = transcripts_dir.join(tmp_name);
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
-    let mut tmp_opts = OpenOptions::new();
-    tmp_opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        tmp_opts.mode(0o600);
-    }
-    let mut writer = BufWriter::new(tmp_opts.open(&tmp_path)?);
+    // Compute the session time window BEFORE copying any transcript lines into `transcripts/` so
+    // unrelated historical turns or mail previews outside the session window are never persisted.
+    const PRECEDING_USER_PROMPT_MAX_LOOKBACK_MS: u64 = 5 * 60_000;
+    let win_start = manifest
+        .lock
+        .acquired_at_ms
+        .saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS);
+    let win_end = manifest
+        .lock
+        .ended_at_ms
+        .unwrap_or_else(now_epoch_ms)
+        .saturating_add(TRANSCRIPT_WINDOW_SLACK_MS);
+    let preceding_user_min_ms = manifest
+        .lock
+        .acquired_at_ms
+        .saturating_sub(PRECEDING_USER_PROMPT_MAX_LOOKBACK_MS);
 
+    struct TranscriptLineMeta {
+        line_idx: usize,
+        ts_ms: Option<u64>,
+        is_user_with_text: bool,
+    }
+
+    // Pass 1: stream source transcript to detect agent, parse turns, and identify exact lines
+    // belonging to the session window before creating any temp file in `transcripts/`.
+    let mut scan_reader = BufReader::new(File::open(transcript_path)?);
     let mut detected_agent: Option<String> = explicit_agent;
-    let mut parsed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = Vec::new();
+    let mut parsed_turns: Vec<(usize, Option<u64>, AgentTranscriptTurn)> = Vec::new();
+    let mut line_metas: Vec<TranscriptLineMeta> = Vec::new();
     let mut line_buf = String::new();
     let mut line_idx = 0usize;
 
     loop {
         line_buf.clear();
-        let n = reader.read_line(&mut line_buf)?;
+        let n = scan_reader.read_line(&mut line_buf)?;
         if n == 0 {
             break;
         }
@@ -5299,19 +5513,120 @@ pub fn attach_agent_transcript_with_fallbacks(
             if detected_agent.is_none() && line_idx <= 100 {
                 detected_agent = detect_transcript_agent_line(&val);
             }
+            let raw_ts_ms = extract_transcript_line_ts_ms(&val);
+            let mut is_user_with_text = false;
+            let mut effective_ts = raw_ts_ms;
             if let Some((ts_ms, turn)) = parse_transcript_line(&val) {
-                parsed_turns.push((ts_ms, turn));
+                effective_ts = ts_ms.or(raw_ts_ms);
+                is_user_with_text =
+                    matches!(turn.role.as_str(), "user" | "human") && turn.text.is_some();
+                parsed_turns.push((line_idx, effective_ts, turn));
             }
+            line_metas.push(TranscriptLineMeta {
+                line_idx,
+                ts_ms: effective_ts,
+                is_user_with_text,
+            });
+        } else {
+            line_metas.push(TranscriptLineMeta {
+                line_idx,
+                ts_ms: None,
+                is_user_with_text: false,
+            });
+        }
+    }
+    drop(scan_reader);
+
+    let any_timestamped = line_metas.iter().any(|m| m.ts_ms.is_some());
+    let in_window_indices: Vec<usize> = line_metas
+        .iter()
+        .filter(|m| m.ts_ms.is_some_and(|t| t >= win_start && t <= win_end))
+        .map(|m| m.line_idx)
+        .collect();
+    let has_in_window = !in_window_indices.is_empty();
+
+    let mut kept_lines: HashSet<usize> = HashSet::new();
+    if any_timestamped {
+        if has_in_window {
+            let first_in = *in_window_indices.first().unwrap();
+            let last_in = *in_window_indices.last().unwrap();
+            let has_user_in_window = line_metas.iter().any(|m| {
+                m.ts_ms.is_some_and(|t| t >= win_start && t <= win_end) && m.is_user_with_text
+            });
+            if !has_user_in_window
+                && let Some(prev_user) = line_metas.iter().rev().find(|m| {
+                    m.is_user_with_text
+                        && m.ts_ms
+                            .is_some_and(|t| t < win_start && t >= preceding_user_min_ms)
+                })
+            {
+                kept_lines.insert(prev_user.line_idx);
+            }
+            for m in &line_metas {
+                if m.ts_ms.is_some_and(|t| t >= win_start && t <= win_end)
+                    || (m.ts_ms.is_none() && m.line_idx >= first_in && m.line_idx <= last_in)
+                {
+                    kept_lines.insert(m.line_idx);
+                }
+            }
+        }
+        // When `any_timestamped && !has_in_window`, `kept_lines` stays empty so out-of-window
+        // historical turns are never copied into `transcripts/` or `stitched_trajectory.json`.
+    } else {
+        for m in &line_metas {
+            kept_lines.insert(m.line_idx);
+        }
+    }
+
+    // Pass 2: stream ONLY the session-window lines into a private temp file, sanitizing/redacting
+    // every kept line before atomically renaming into `transcripts/`.
+    let mut reader = BufReader::new(File::open(transcript_path)?);
+    let tmp_name = format!(".transcript.{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = transcripts_dir.join(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut tmp_opts = OpenOptions::new();
+    tmp_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tmp_opts.mode(0o600);
+    }
+    let tmp_file = tmp_opts.open(&tmp_path)?;
+    let mut writer = BufWriter::new(tmp_file);
+
+    line_idx = 0;
+    loop {
+        line_buf.clear();
+        let n = reader.read_line(&mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        line_idx += 1;
+        if !kept_lines.contains(&line_idx) {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
             let safe_val = redact_trajectory_value(&val);
-            if let Ok(serialized) = serde_json::to_string(&safe_val) {
-                writeln!(writer, "{serialized}")?;
+            if let Ok(mut serialized) = serde_json::to_vec(&safe_val) {
+                serialized.push(b'\n');
+                writer.write_all(&serialized)?;
                 continue;
             }
         }
-        writeln!(writer, "{}", redact_trajectory_text(trimmed))?;
+        let mut redacted_line = redact_trajectory_text(trimmed).into_bytes();
+        redacted_line.push(b'\n');
+        writer.write_all(&redacted_line)?;
     }
     writer.flush()?;
-    drop(writer);
+    let tmp_file = writer
+        .into_inner()
+        .map_err(|e| CoreError::coded("IO_ERROR", e.to_string()))?;
+    tmp_file.sync_all()?;
+    drop(tmp_file);
 
     let detected_agent = detected_agent.unwrap_or_else(|| "generic".to_string());
     let ts_compact = format_compact_utc(now_epoch_ms());
@@ -5324,52 +5639,11 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     let device_steps = load_trajectory_steps(session_dir)?;
 
-    // Scope turns to the lock window `[acquired_at_ms - 60s, ended_at_ms + 60s]` when timestamps
-    // overlap, keeping the nearest preceding user prompt as task context.
-    let win_start = manifest
-        .lock
-        .acquired_at_ms
-        .saturating_sub(TRANSCRIPT_WINDOW_SLACK_MS);
-    let win_end = manifest
-        .lock
-        .ended_at_ms
-        .unwrap_or_else(now_epoch_ms)
-        .saturating_add(TRANSCRIPT_WINDOW_SLACK_MS);
-
-    let has_in_window = parsed_turns
-        .iter()
-        .any(|(ts, _)| ts.is_some_and(|t| t >= win_start && t <= win_end));
-
-    let mut windowed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = if has_in_window {
-        let mut out = Vec::new();
-        // Find the nearest non-boilerplate user prompt immediately before `win_start` in case the
-        // user prompt arrived before the agent acquired control_lock.
-        let preceding_user = parsed_turns
-            .iter()
-            .rev()
-            .find(|(ts, turn)| {
-                ts.is_some_and(|t| t < win_start)
-                    && matches!(turn.role.as_str(), "user" | "human")
-                    && turn.text.is_some()
-            })
-            .cloned();
-        let has_user_in_window = parsed_turns.iter().any(|(ts, turn)| {
-            ts.is_some_and(|t| t >= win_start && t <= win_end)
-                && matches!(turn.role.as_str(), "user" | "human")
-                && turn.text.is_some()
-        });
-        if !has_user_in_window && let Some(u) = preceding_user {
-            out.push(u);
-        }
-        for item in parsed_turns {
-            if item.0.is_some_and(|t| t >= win_start && t <= win_end) {
-                out.push(item);
-            }
-        }
-        out
-    } else {
-        parsed_turns
-    };
+    let mut windowed_turns: Vec<(Option<u64>, AgentTranscriptTurn)> = parsed_turns
+        .into_iter()
+        .filter(|(idx, _, _)| kept_lines.contains(idx))
+        .map(|(_, ts, turn)| (ts, turn))
+        .collect();
 
     // Align transcript tool calls to recorded `device_steps` by method name + timestamp proximity.
     let aligned_tool_call_count = align_tool_calls_with_steps(&mut windowed_turns, &device_steps);
@@ -5393,16 +5667,14 @@ pub fn attach_agent_transcript_with_fallbacks(
 
     // Re-read manifest.json under the session file lock so concurrent finalization or
     // annotation updates cannot be clobbered during streaming transcript processing.
-    let mut file_lock = acquire_session_file_lock(session_dir);
+    let mut file_lock = acquire_session_file_lock(session_dir)?;
     if let Ok(fresh_raw) = fs::read_to_string(&manifest_path)
         && let Ok(fresh_manifest) = serde_json::from_str::<TrajectoryManifest>(&fresh_raw)
     {
         manifest = fresh_manifest;
     }
-    if manifest.status != "active"
-        && let Some(ref mut lock) = file_lock
-    {
-        lock.mark_remove_on_drop();
+    if manifest.status != "active" {
+        file_lock.mark_remove_on_drop();
     }
 
     // Preserve explicit overrides first, then existing manual annotations, then hook fallback,
@@ -5486,6 +5758,17 @@ pub fn attach_agent_transcript_with_fallbacks(
     })
 }
 
+fn extract_transcript_line_ts_ms(val: &Value) -> Option<u64> {
+    if let Some(ts_ms) = val.get("ts_ms").and_then(Value::as_u64) {
+        return Some(ts_ms);
+    }
+    val.get("timestamp")
+        .or_else(|| val.get("ts_utc"))
+        .or_else(|| val.get("created_at"))
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_ms)
+}
+
 fn load_trajectory_steps(session_dir: &Path) -> CoreResult<Vec<TrajectoryStep>> {
     let path = session_dir.join("trajectory.jsonl");
     let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -5494,10 +5777,23 @@ fn load_trajectory_steps(session_dir: &Path) -> CoreResult<Vec<TrajectoryStep>> 
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Ok(Vec::new());
     }
-    let reader = BufReader::new(File::open(&path)?);
+    let mut reader = BufReader::new(File::open(&path)?);
     let mut steps = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(&buf) else {
+            // Tolerate mid-file torn non-UTF-8 lines without truncating subsequent steps.
+            continue;
+        };
+        let trimmed = line_str.trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -6104,15 +6400,43 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Scan `trajectory.jsonl` using raw byte lines so mid-file torn non-UTF-8 bytes never truncate
+/// sequence recovery. Returns `max(highest_parsed_seq, valid_non_empty_line_count)`.
 fn count_jsonl_lines(path: &Path) -> u64 {
+    #[derive(Deserialize)]
+    struct SeqOnly {
+        seq: u64,
+    }
+
     let Ok(file) = File::open(path) else {
         return 0;
     };
-    BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-        .count() as u64
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut max_seq = 0u64;
+    let mut valid_count = 0u64;
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let Ok(line_str) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        valid_count = valid_count.saturating_add(1);
+        if let Ok(parsed) = serde_json::from_str::<SeqOnly>(trimmed) {
+            max_seq = max_seq.max(parsed.seq);
+        }
+    }
+    max_seq.max(valid_count)
 }
 
 fn count_files_in_dir(path: &Path) -> u64 {
@@ -7381,6 +7705,622 @@ mod tests {
             tap_step.screen_dhash_distance.unwrap_or(0) >= 4,
             "expected non-zero dhash distance across CLI reattach: {:?}",
             tap_step.screen_dhash_distance
+        );
+    }
+
+    #[test]
+    fn lm01_trajectory_redaction_wires_korean_hybrid_ner() {
+        let input = "수취인: 홍길동, 배송지: 서울시 강남구 역삼동 123-45 래미안 101동 1203호, \
+                     연락처 010-0000-0101으로, 이메일 alias.u01@example.test로, \
+                     우리은행 1002-123-456789 | 버튼: 이름 변경 | 우리 앱 동기화 202601021530";
+        let redacted = redact_trajectory_text(input);
+        assert!(
+            !redacted.contains("홍길동"),
+            "person name leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("역삼동") && !redacted.contains("1203호"),
+            "full Korean address / 1203호 tail leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("010-0000-0101") && redacted.contains("[REDACTED:PHONE]으로"),
+            "Korean particle phone redaction failed: {redacted}"
+        );
+        assert!(
+            !redacted.contains("alias.u01@example.test") && redacted.contains("[REDACTED:EMAIL]로"),
+            "Korean particle email redaction failed: {redacted}"
+        );
+        assert!(
+            !redacted.contains("1002-123-456789") && redacted.contains("[REDACTED:ACCT]"),
+            "bank account leaked: {redacted}"
+        );
+        assert!(
+            redacted.contains("이름 변경"),
+            "UI button label '이름 변경' must NOT be masked: {redacted}"
+        );
+        assert!(
+            redacted.contains("우리 앱 동기화 202601021530"),
+            "timestamp must NOT be masked as bank account: {redacted}"
+        );
+
+        let val = redact_trajectory_value(&json!({
+            "recipient": "수취인: 홍길동",
+            "button": "이름 변경"
+        }));
+        assert!(!val["recipient"].as_str().unwrap().contains("홍길동"));
+        assert_eq!(val["button"].as_str().unwrap(), "이름 변경");
+    }
+
+    #[test]
+    fn lm02_attach_transcript_filters_by_session_window_before_writing_artifact() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-lm02");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.11.3",
+            "android",
+            Some("emu-lm02".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "lm02hash".into(),
+            reason: "window test".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "daemon");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+        let tok = collector.begin_step("daemon", None, Some(&lease)).unwrap();
+        collector.finish_step(
+            Some(tok),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true, "observation_id": "obs-lm02"})),
+            },
+        );
+        collector.on_lock_ended_for("lm02hash", 1, "released", "completed");
+
+        let manifest: TrajectoryManifest =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        let mid_ms = manifest.lock.acquired_at_ms;
+        let old_iso = format_utc_ms(mid_ms.saturating_sub(2 * 3_600_000));
+        let in_win_iso = format_utc_ms(mid_ms);
+        let future_iso = format_utc_ms(mid_ms + 2 * 3_600_000);
+
+        let src_path = tmp.path().join("agent_session.jsonl");
+        let lines = [
+            json!({
+                "timestamp": old_iso,
+                "type": "user",
+                "message": { "role": "user", "content": "Historical mail preview: old inbox item 010-0000-0101" }
+            }),
+            json!({
+                "timestamp": in_win_iso,
+                "type": "user",
+                "message": { "role": "user", "content": "In-window task: contact 010-0000-0101으로" }
+            }),
+            json!({
+                "timestamp": in_win_iso,
+                "type": "assistant",
+                "message": { "role": "assistant", "content": "In-window assistant reply" }
+            }),
+            json!({
+                "timestamp": future_iso,
+                "type": "user",
+                "message": { "role": "user", "content": "Post-session mail preview: unrelated later turn" }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        fs::write(&src_path, &body).unwrap();
+
+        let report =
+            attach_agent_transcript(&session_dir, &src_path, Some("claude_code"), None, None)
+                .unwrap();
+        assert!(report.ok);
+        let copied_content = fs::read_to_string(&report.stored_transcript_path).unwrap();
+        assert!(
+            !copied_content.contains("Historical mail preview"),
+            "out-of-window historical mail preview must NEVER be copied to transcripts/: {copied_content}"
+        );
+        assert!(
+            !copied_content.contains("Post-session mail preview"),
+            "post-session turn must NEVER be copied to transcripts/: {copied_content}"
+        );
+        assert!(
+            copied_content.contains("In-window task")
+                && copied_content.contains("In-window assistant reply"),
+            "in-window turns must be kept: {copied_content}"
+        );
+        assert!(
+            !copied_content.contains("010-0000-0101")
+                && copied_content.contains("[REDACTED:PHONE]으로"),
+            "in-window PII must be redacted before writing transcript artifact: {copied_content}"
+        );
+
+        // Also test a timestamped transcript with ZERO in-window entries -> 0 lines copied!
+        let old_only_path = tmp.path().join("old_only.jsonl");
+        fs::write(
+            &old_only_path,
+            format!(
+                "{}\n",
+                json!({
+                    "timestamp": old_iso,
+                    "type": "user",
+                    "message": { "role": "user", "content": "Ancient unrelated mail preview" }
+                })
+            ),
+        )
+        .unwrap();
+        let report2 = attach_agent_transcript(
+            &session_dir,
+            &old_only_path,
+            Some("claude_code"),
+            None,
+            None,
+        )
+        .unwrap();
+        let copied2_content = fs::read_to_string(&report2.stored_transcript_path).unwrap();
+        assert!(
+            copied2_content.trim().is_empty(),
+            "all-out-of-window timestamped transcript must copy zero lines, got: {copied2_content}"
+        );
+    }
+
+    #[test]
+    fn lm03_fail_closed_lock_torn_utf8_seq_recovery_and_concurrent_appends() {
+        let tmp = TempDir::new().unwrap();
+        let session_dir = tmp.path().join("session-lm03");
+        fs::create_dir_all(&session_dir).unwrap();
+
+        // 1. Fail-closed lock: symlink at `.trajectory.lock` must return Err (`UNSAFE_PATH`).
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-target");
+            fs::write(&outside, b"keep").unwrap();
+            std::os::unix::fs::symlink(&outside, session_dir.join(".trajectory.lock")).unwrap();
+            let err = acquire_session_file_lock(&session_dir)
+                .err()
+                .expect("symlink lock path must fail closed");
+            assert_eq!(err.code(), "UNSAFE_PATH");
+            fs::remove_file(session_dir.join(".trajectory.lock")).unwrap();
+        }
+
+        // 2. Torn non-UTF-8 bytes mid-file must NOT collapse `count_jsonl_lines` to 1/2!
+        let make_step_json = |seq: u64| {
+            serde_json::to_string(&TrajectoryStep {
+                seq,
+                ts_ms: 1_750_000_000_000 + seq,
+                ts_utc: "2026-12-25T00:00:00Z".into(),
+                duration_ms: 5,
+                source: "cli".into(),
+                method: "observe".into(),
+                parent_seq: None,
+                control_epoch: 1,
+                owner: "tester".into(),
+                owner_hash: "lm03hash".into(),
+                peer_pid: None,
+                peer_uid: None,
+                request_id: None,
+                mcp_meta: None,
+                request: json!({}),
+                ok: true,
+                outcome: Some("done".into()),
+                error_code: None,
+                error_message: None,
+                observation_id: Some(format!("obs-{seq}")),
+                pre_observation_id: None,
+                post_observation_id: None,
+                foreground_app: None,
+                flag_secure: None,
+                resolved_target: None,
+                action_feedback: None,
+                screen_changed: None,
+                screen_dhash_distance: None,
+                timing_ms: BTreeMap::new(),
+                response: None,
+                artifacts: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        let jsonl_path = session_dir.join("trajectory.jsonl");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(make_step_json(1).as_bytes());
+        raw.push(b'\n');
+        raw.extend_from_slice(b"\xff\xfe{\"seq\":2,\"torn\":");
+        raw.push(b'\n');
+        raw.extend_from_slice(make_step_json(5).as_bytes());
+        raw.push(b'\n');
+        fs::write(&jsonl_path, &raw).unwrap();
+
+        assert_eq!(
+            count_jsonl_lines(&jsonl_path),
+            5,
+            "raw-byte seq scan must recover max_seq=5 across torn UTF-8 bytes"
+        );
+        let recovered = load_trajectory_steps(&session_dir).unwrap();
+        let seqs: Vec<u64> = recovered.iter().map(|s| s.seq).collect();
+        assert_eq!(seqs, vec![1, 5]);
+
+        // 3. Concurrent writers sharing the same session directory produce zero JSON interleaving
+        //    and strictly unique monotonic seq values via single-buffer write_all + flock.
+        let conc_root = tmp.path().join("traj-concurrent");
+        let lease = TrajectoryLockSnapshot {
+            owner: "conc-agent".into(),
+            owner_hash: "conc1234".into(),
+            reason: "concurrent test".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        let init = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(conc_root.clone()),
+            "agent-android",
+            "0.11.3",
+            "android",
+            Some("emu-conc".into()),
+            "cli_local",
+            true,
+            false,
+            true,
+        );
+        init.on_lock_acquired(&lease, "cli_local");
+        let conc_session_dir = PathBuf::from(init.status().active_session_dir.unwrap());
+        drop(init);
+
+        std::thread::scope(|s| {
+            for worker in 0..4u64 {
+                let root_c = conc_root.clone();
+                let lease_c = lease.clone();
+                s.spawn(move || {
+                    for iter in 0..5u64 {
+                        let col = TrajectoryCollector::new(
+                            TrajectoryConfig::explicit_dir(root_c.clone()),
+                            "agent-android",
+                            "0.11.3",
+                            "android",
+                            Some("emu-conc".into()),
+                            "cli_local",
+                            true,
+                            false,
+                            true,
+                        );
+                        let tok = col.begin_step("cli_local", None, Some(&lease_c)).unwrap();
+                        col.finish_step(
+                            Some(tok),
+                            StepRecordInput {
+                                method: "observe".into(),
+                                peer_pid: None,
+                                peer_uid: None,
+                                mcp_meta: None,
+                                request: json!({"worker": worker, "iter": iter}),
+                                ok: true,
+                                error_code: None,
+                                error_message: None,
+                                response: Some(json!({"ok": true})),
+                            },
+                        );
+                    }
+                });
+            }
+        });
+
+        let raw_lines = fs::read_to_string(conc_session_dir.join("trajectory.jsonl")).unwrap();
+        let mut seen_seqs = Vec::new();
+        for line in raw_lines.lines() {
+            let step: TrajectoryStep = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("interleaved/corrupt JSONL line: {e}: {line}"));
+            seen_seqs.push(step.seq);
+        }
+        // 1 lock_acquired lifecycle step + 20 concurrent observe steps = 21 unique monotonic seqs.
+        assert_eq!(seen_seqs.len(), 21);
+        seen_seqs.sort_unstable();
+        assert_eq!(seen_seqs, (1..=21).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn lm04_redact_step_is_intent_first_and_ref_counts_shared_artifacts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-lm04");
+        let collector = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.11.3",
+            "android",
+            Some("emu-lm04".into()),
+            "daemon",
+            true,
+            false,
+            true,
+        );
+        let lease = TrajectoryLockSnapshot {
+            owner: "agent".into(),
+            owner_hash: "lm04hash".into(),
+            reason: "refcount test".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+        collector.on_lock_acquired(&lease, "daemon");
+        let session_dir = PathBuf::from(collector.status().active_session_dir.unwrap());
+
+        // Identical PNG bytes across step 1 and step 2 trigger SHA-256 artifact deduplication.
+        let shared_png = b"\x89PNG\r\n\x1a\nSHARED_DEDUP_FIXTURE_BYTES";
+        let unique_ax = br#"{"nodes":[{"text":"step1-only"}]}"#;
+
+        let tok1 = collector.begin_step("daemon", None, Some(&lease)).unwrap();
+        collector.stage_artifact_for_step(
+            tok1.step_id(),
+            true,
+            "screenshot",
+            "observe",
+            "png",
+            "image/png",
+            shared_png,
+            Some(16),
+            Some(16),
+        );
+        collector.stage_artifact_for_step(
+            tok1.step_id(),
+            false,
+            "ax_tree",
+            "observe_ax",
+            "json",
+            "application/json",
+            unique_ax,
+            None,
+            None,
+        );
+        collector.finish_step(
+            Some(tok1),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"step": 1}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true, "observation_id": "obs-1"})),
+            },
+        );
+
+        let tok2 = collector.begin_step("daemon", None, Some(&lease)).unwrap();
+        let dedup_shot_path = collector
+            .stage_artifact_for_step(
+                tok2.step_id(),
+                true,
+                "screenshot",
+                "observe",
+                "png",
+                "image/png",
+                shared_png,
+                Some(16),
+                Some(16),
+            )
+            .expect("SHA-deduped screenshot returns existing artifact path");
+        collector.finish_step(
+            Some(tok2),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"step": 2}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({
+                    "ok": true,
+                    "observation_id": "obs-2",
+                    "screenshot_artifact": dedup_shot_path
+                })),
+            },
+        );
+        collector.on_lock_ended_for("lm04hash", 1, "released", "completed");
+
+        let steps_before = load_trajectory_steps(&session_dir).unwrap();
+        let obs_steps: Vec<&TrajectoryStep> = steps_before
+            .iter()
+            .filter(|s| s.method == "observe")
+            .collect();
+        assert_eq!(obs_steps.len(), 2);
+        let obs1_seq = obs_steps[0].seq;
+        let obs2_seq = obs_steps[1].seq;
+        let shared_path = obs_steps[0]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "screenshot")
+            .unwrap()
+            .path
+            .clone();
+        let shared_path_step2 = obs_steps[1]
+            .response
+            .as_ref()
+            .and_then(|r| r["screenshot_artifact"].as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            shared_path, shared_path_step2,
+            "identical screenshots must be SHA-deduped to the same artifact path"
+        );
+        let unique_ax_path = obs_steps[0]
+            .artifacts
+            .iter()
+            .find(|a| a.kind == "ax_tree")
+            .unwrap()
+            .path
+            .clone();
+        assert!(session_dir.join(&shared_path).exists());
+        assert!(session_dir.join(&unique_ax_path).exists());
+
+        // Non-existent seq returns NOT_FOUND without deleting any artifacts.
+        let err = redact_trajectory_step(&session_dir, 999, Some("missing")).unwrap_err();
+        assert_eq!(err.code(), "NOT_FOUND");
+        assert!(session_dir.join(&shared_path).exists());
+        assert!(session_dir.join(&unique_ax_path).exists());
+
+        // Redacting obs step 1 deletes unique_ax_path (0 remaining refs), but MUST preserve
+        // shared_path because obs step 2 still references it!
+        let m1 = redact_trajectory_step(&session_dir, obs1_seq, Some("redact_step_1")).unwrap();
+        assert!(m1.annotations.redacted_steps.contains(&obs1_seq));
+        assert!(
+            !session_dir.join(&unique_ax_path).exists(),
+            "unreferenced step-1-only artifact must be deleted"
+        );
+        assert!(
+            session_dir.join(&shared_path).exists(),
+            "SHA-deduped artifact still referenced by step 2 must NOT be deleted"
+        );
+
+        // Redacting obs step 2 drops remaining references to 0 -> now shared_path IS deleted!
+        let m2 = redact_trajectory_step(&session_dir, obs2_seq, Some("redact_step_2")).unwrap();
+        assert!(m2.annotations.redacted_steps.contains(&obs2_seq));
+        assert!(
+            !session_dir.join(&shared_path).exists(),
+            "shared artifact must be deleted once zero steps reference it"
+        );
+    }
+
+    #[tokio::test]
+    async fn lm13_reattach_does_not_reuse_consumed_pre_observation_id() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("traj-lm13-reattach");
+        let lease = TrajectoryLockSnapshot {
+            owner: "cli-agent".into(),
+            owner_hash: "lm13hash".into(),
+            reason: "lm13 reattach".into(),
+            control_epoch: 1,
+            expires_at_ms: now_epoch_ms() + 60_000,
+        };
+
+        // Process 1: observe -> tap (observe_after=false, consumes obs-1).
+        let proc1 = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root.clone()),
+            "agent-android",
+            "0.11.3",
+            "android",
+            Some("emu-lm13".into()),
+            "cli_local",
+            true,
+            false,
+            true,
+        );
+        proc1.on_lock_acquired(&lease, "cli_local");
+        let session_dir = PathBuf::from(proc1.status().active_session_dir.unwrap());
+
+        let tok_obs = proc1.begin_step("cli_local", None, Some(&lease)).unwrap();
+        proc1.finish_step(
+            Some(tok_obs),
+            StepRecordInput {
+                method: "observe".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true, "observation_id": "obs-1"})),
+            },
+        );
+        let tok_act1 = proc1.begin_step("cli_local", None, Some(&lease)).unwrap();
+        let staged_first = TRAJECTORY_CALL_CONTEXT
+            .scope(
+                TrajectoryCallContext {
+                    step_id: Some(tok_act1.step_id()),
+                    ..Default::default()
+                },
+                async { proc1.stage_pre_observation_id("obs-1") },
+            )
+            .await;
+        assert!(staged_first);
+        proc1.finish_step(
+            Some(tok_act1),
+            StepRecordInput {
+                method: "act".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"action": "tap", "x": 10, "y": 10}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true})),
+            },
+        );
+        // Same process: attempting to reuse consumed obs-1 on a second mutation returns false.
+        let tok_act_same = proc1.begin_step("cli_local", None, Some(&lease)).unwrap();
+        let staged_reuse = TRAJECTORY_CALL_CONTEXT
+            .scope(
+                TrajectoryCallContext {
+                    step_id: Some(tok_act_same.step_id()),
+                    ..Default::default()
+                },
+                async { proc1.stage_pre_observation_id("obs-1") },
+            )
+            .await;
+        assert!(
+            !staged_reuse,
+            "already-consumed observation_id must be rejected on consecutive mutation"
+        );
+        drop(tok_act_same);
+        drop(proc1);
+
+        // Process 2: reattaches and executes another mutation without intervening observe.
+        let proc2 = TrajectoryCollector::new(
+            TrajectoryConfig::explicit_dir(root),
+            "agent-android",
+            "0.11.3",
+            "android",
+            Some("emu-lm13".into()),
+            "cli_local",
+            true,
+            false,
+            true,
+        );
+        let tok_act2 = proc2.begin_step("cli_local", None, Some(&lease)).unwrap();
+        proc2.finish_step(
+            Some(tok_act2),
+            StepRecordInput {
+                method: "act".into(),
+                peer_pid: None,
+                peer_uid: None,
+                mcp_meta: None,
+                request: json!({"action": "tap", "x": 20, "y": 20}),
+                ok: true,
+                error_code: None,
+                error_message: None,
+                response: Some(json!({"ok": true})),
+            },
+        );
+        proc2.on_lock_ended_for("lm13hash", 1, "released", "completed");
+
+        let steps = load_trajectory_steps(&session_dir).unwrap();
+        let acts: Vec<&TrajectoryStep> = steps.iter().filter(|s| s.method == "act").collect();
+        assert_eq!(acts.len(), 2);
+        assert_eq!(acts[0].pre_observation_id.as_deref(), Some("obs-1"));
+        assert_eq!(acts[0].post_observation_id, None);
+        assert_eq!(
+            acts[1].pre_observation_id, None,
+            "reattached second mutation must NOT reuse stale obs-1"
         );
     }
 }

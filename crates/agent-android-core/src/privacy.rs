@@ -198,31 +198,57 @@ pub fn iban_valid(candidate: &str) -> bool {
     rem == 1
 }
 
-/// Validate a Korean Resident Registration Number (`YYMMDD-[1-8]XXXXXX`) date fields.
+/// Validate a Korean Resident Registration Number (`YYMMDD-[1-8]XXXXXX`) calendar date fields.
+///
+/// Validates month (`01..=12`) and exact calendar day for the century implied by the gender digit
+/// (including leap-year Feb 29, rejecting impossible dates such as Feb 31 or Apr 31), WITHOUT
+/// rejecting post-2020 random-suffix RRNs via the retired legacy mod-11 checksum.
 pub fn korean_rrn_valid(candidate: &str) -> bool {
     let digits: Vec<u32> = candidate.chars().filter_map(|c| c.to_digit(10)).collect();
     if digits.len() != 13 {
         return false;
     }
+    let yy = digits[0] * 10 + digits[1];
     let month = digits[2] * 10 + digits[3];
     let day = digits[4] * 10 + digits[5];
     let gender = digits[6];
-    (1..=12).contains(&month) && (1..=31).contains(&day) && (1..=8).contains(&gender)
+    let century = match gender {
+        1 | 2 | 5 | 6 => 1900,
+        3 | 4 | 7 | 8 => 2000,
+        _ => return false,
+    };
+    let year = century + yy;
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,24}\b").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?-u:\b)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,24}(?-u:\b)").unwrap()
+    })
 }
 
 fn rrn_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b\d{6}-[1-8]\d{6}\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?-u:\b)\d{6}-[1-8]\d{6}(?-u:\b)").unwrap())
 }
 
 fn iban_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)(?-u:\b)[A-Z]{2}\d{2}[A-Z0-9]{11,30}(?-u:\b)").unwrap())
 }
 
 fn secret_token_re() -> &'static Regex {
@@ -230,13 +256,13 @@ fn secret_token_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r"(?x)
-            \bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}\b
-            | \bgh[pousr]_[A-Za-z0-9_]{20,}\b
-            | \bgithub_pat_[A-Za-z0-9_]{20,}\b
-            | \b(?:AKIA|ASIA)[0-9A-Z]{16}\b
-            | \bxox[baprs]-[A-Za-z0-9\-]{10,}\b
-            | (?i)\bBearer\s+[A-Za-z0-9._\-~+/]{12,}=*
-            | \beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b
+            (?-u:\b)sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}(?-u:\b)
+            | (?-u:\b)gh[pousr]_[A-Za-z0-9_]{20,}(?-u:\b)
+            | (?-u:\b)github_pat_[A-Za-z0-9_]{20,}(?-u:\b)
+            | (?-u:\b)(?:AKIA|ASIA)[0-9A-Z]{16}(?-u:\b)
+            | (?-u:\b)xox[baprs]-[A-Za-z0-9\-]{10,}(?-u:\b)
+            | (?i)(?-u:\b)Bearer\s+[A-Za-z0-9._\-~+/]{12,}=*
+            | (?-u:\b)eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?-u:\b)
             ",
         )
         .unwrap()
@@ -247,7 +273,7 @@ fn secret_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|token|secret)\s*[:=]\s*["']?([A-Za-z0-9._\-+/]{12,})["']?"#,
+            r#"(?i)(?-u:\b)(?:api[_\-]?key|access[_\-]?token|auth[_\-]?token|secret[_\-]?key|token|secret)\s*[:=]\s*["']?([A-Za-z0-9._\-+/]{12,})["']?"#,
         )
         .unwrap()
     })
@@ -255,7 +281,7 @@ fn secret_kv_re() -> &'static Regex {
 
 fn card_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:\d[ \-]?){12,18}\d\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?-u:\b)(?:\d[ \-]?){12,18}\d(?-u:\b)").unwrap())
 }
 
 fn phone_re() -> &'static Regex {
@@ -263,13 +289,20 @@ fn phone_re() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r"(?x)
-            (?:\+\d{1,3}[\s\-]?)?(?:01[016789]|02|0[3-6]\d)[\s\-]?\d{3,4}[\s\-]?\d{4}\b
-            | (?:\+1[\s\-.]?)?(?:\([2-9]\d{2}\)[\s\-.]?|\b[2-9]\d{2}[\s\-.])[2-9]\d{2}[\s\-.]\d{4}\b
-            | \+[1-9]\d{0,2}[\s\-.]?(?:\(\d{1,4}\)[\s\-.]?)?\d{1,4}[\s\-.]\d{3,4}(?:[\s\-.]\d{2,4})?\b
+            (?:(?:\+\d{1,3}[\s\-]?)|(?-u:\b))(?:01[016789]|02|0[3-6]\d)[\s\-]?\d{3,4}[\s\-]?\d{4}(?-u:\b)
+            | (?:\+1[\s\-.]?)?(?:\([2-9]\d{2}\)[\s\-.]?|(?-u:\b)[2-9]\d{2}[\s\-.])[2-9]\d{2}[\s\-.]\d{4}(?-u:\b)
+            | \+[1-9]\d{0,2}[\s\-.]?(?:\(\d{1,4}\)[\s\-.]?)?\d{1,4}[\s\-.]\d{3,4}(?:[\s\-.]\d{2,4})?(?-u:\b)
             ",
         )
         .unwrap()
     })
+}
+
+fn has_clean_leading_ascii_boundary(s: &str, start: usize) -> bool {
+    s[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric())
 }
 
 fn otp_re() -> &'static Regex {
@@ -581,6 +614,9 @@ pub fn detect_pii_spans_fast(text: &str, structural_credential: bool) -> Vec<Pii
         }
     }
     for m in phone_re().find_iter(&norm) {
+        if !has_clean_leading_ascii_boundary(&norm, m.start()) {
+            continue;
+        }
         if let Some((start, end)) = map_norm_span(&orig_map, m.start(), m.end()) {
             spans.push(PiiSpan {
                 start,
@@ -603,6 +639,9 @@ pub fn detect_pii_spans_fast(text: &str, structural_credential: bool) -> Vec<Pii
         }
     }
 
+    // Pure-Rust contextual Korean/English NER (zero ONNX overhead).
+    spans.extend(crate::ner::detect_contextual_ner_spans(&norm, &orig_map));
+
     merge_overlaps(spans)
 }
 
@@ -619,7 +658,7 @@ pub fn detect_pii_spans(text: &str, structural_credential: bool) -> Vec<PiiSpan>
         }];
     }
     let mut spans = detect_pii_spans_fast(text, false);
-    spans.extend(crate::ner::detect_ner_spans_hybrid(text, None));
+    spans.extend(crate::ner::detect_neural_ner_spans(text, None));
     merge_overlaps(spans)
 }
 
@@ -1325,5 +1364,76 @@ mod tests {
                 "real email must be redacted: {email} -> {out}"
             );
         }
+    }
+
+    #[test]
+    fn lm01_korean_particles_rrn_calendar_validation_and_fast_contextual_ner() {
+        // 1. Trailing Korean particles (`으로`, `로`, `입니다`, `에서`) must not break ASCII
+        //    word-boundary detection on phone, email, or RRN.
+        let (phone_red, phone_ch) = redact_text(
+            "연락처 010-0000-0101으로 문자 보내주세요",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
+        assert!(phone_ch);
+        assert_eq!(phone_red, "연락처 [REDACTED:PHONE]으로 문자 보내주세요");
+
+        let (phone_from_red, phone_from_ch) = redact_text_fast("010-0000-0101에서 수신됨", false);
+        assert!(phone_from_ch);
+        assert_eq!(phone_from_red, "[REDACTED:PHONE]에서 수신됨");
+
+        let (email_red, email_ch) = redact_text(
+            "이메일 alias.u01@example.test로 회신 부탁드립니다",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
+        assert!(email_ch);
+        assert_eq!(email_red, "이메일 [REDACTED:EMAIL]로 회신 부탁드립니다");
+
+        let (rrn_red, rrn_ch) = redact_text(
+            "주민번호 900101-1234567입니다",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
+        assert!(rrn_ch);
+        assert_eq!(rrn_red, "주민번호 [REDACTED:KR_RRN]입니다");
+
+        // 2. RRN validation enforces calendar date (month 01..12 & valid day including leap year)
+        //    WITHOUT rejecting post-2020 random-suffix RRNs via legacy checksum.
+        assert!(korean_rrn_valid("000229-3123456")); // 2000 is leap year
+        assert!(korean_rrn_valid("201015-3918274")); // post-2020 random suffix (fails old mod-11)
+        assert!(!korean_rrn_valid("900231-1234567")); // Feb 31 impossible
+        assert!(!korean_rrn_valid("900431-1234567")); // Apr 31 impossible
+        assert!(!korean_rrn_valid("990229-1234567")); // 1999 not leap year
+        assert!(!korean_rrn_valid("901301-1234567")); // month 13 invalid
+        assert!(!korean_rrn_valid("900010-1234567")); // month 00 invalid
+        assert!(!korean_rrn_valid("900101-9234567")); // gender 9 invalid
+
+        let (post2020_red, post2020_ch) = redact_text(
+            "신규 번호 201015-3918274로 등록",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
+        assert!(post2020_ch);
+        assert_eq!(post2020_red, "신규 번호 [REDACTED:KR_RRN]로 등록");
+
+        let (feb31_out, feb31_ch) = redact_text(
+            "잘못된 코드 900231-1234567입니다",
+            false,
+            RedactionMode::Irreversible,
+            None,
+        );
+        assert!(!feb31_ch);
+        assert_eq!(feb31_out, "잘못된 코드 900231-1234567입니다");
+
+        // 3. `redact_text_fast` also wires pure-Rust contextual Korean NER.
+        let (fast_ner, fast_ch) = redact_text_fast("수취인: 홍길동", false);
+        assert!(fast_ch);
+        assert!(fast_ner.contains("[REDACTED:PER]"), "got: {fast_ner}");
+        assert!(!fast_ner.contains("홍길동"));
     }
 }

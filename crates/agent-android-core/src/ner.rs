@@ -79,7 +79,7 @@ fn korean_address_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?:서울특별시|서울시|서울|부산광역시|부산시|부산|대구광역시|대구시|대구|인천광역시|인천시|인천|광주광역시|광주시|광주|대전광역시|대전시|대전|울산광역시|울산시|울산|세종특별자치시|세종시|세종|경기도|경기|강원특별자치도|강원도|강원|충청북도|충북|충청남도|충남|전북특별자치도|전라북도|전북|전라남도|전남|경상북도|경북|경상남도|경남|제주특별자치도|제주도|제주)(?:[ \t]+[가-힣0-9]{1,12}(?:시|군|구)){0,2}[ \t]+[가-힣0-9·\-]{1,20}(?:대로|번길|로|길|동|읍|면|가)[ \t]+\d{1,5}(?:-\d{1,5})?(?:번지|호)?(?:[ \t]+\d{1,4}(?:동|층|호))?",
+            r"(?:서울특별시|서울시|서울|부산광역시|부산시|부산|대구광역시|대구시|대구|인천광역시|인천시|인천|광주광역시|광주시|광주|대전광역시|대전시|대전|울산광역시|울산시|울산|세종특별자치시|세종시|세종|경기도|경기|강원특별자치도|강원도|강원|충청북도|충북|충청남도|충남|전북특별자치도|전라북도|전북|전라남도|전남|경상북도|경북|경상남도|경남|제주특별자치도|제주도|제주)(?:[ \t]+[가-힣0-9]{1,12}(?:시|군|구)){0,2}[ \t]+[가-힣0-9·\-]{1,20}(?:대로|번길|로|길|동|읍|면|가)(?:[ \t]+\d{1,4}(?:번길|길))?[ \t]+(?:산[ \t]?)?\d{1,5}(?:-\d{1,5})?(?:번지|호)?(?:[ \t]+[가-힣A-Za-z0-9]{0,16}(?:아파트|빌딩|타워|오피스텔|빌라|맨션|팰리스|파크|자이|래미안|푸르지오|힐스테이트|단지))?(?:[ \t]*,?[ \t]+(?:(?:지하[ \t]?|[A-Za-z])?\d{1,4}(?:동|층|호)|[A-Za-z]동)(?:[ \t]*(?:(?:지하[ \t]?|[A-Za-z])?\d{1,4}(?:동|층|호)))?){0,4}",
         )
         .unwrap()
     })
@@ -107,17 +107,99 @@ fn korean_driver_license_re() -> &'static Regex {
 
 fn korean_passport_standalone_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b(?:[MSRG]\d{8}|M\d{3}[A-Z]\d{4})\b").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?-u:\b)(?:[MSRG]\d{8}|M\d{3}[A-Z]\d{4})(?-u:\b)").unwrap())
 }
 
 fn passport_context_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?:여권번호|여권|passport(?:\s*(?:no\.?|number|#))?)[ \t]*[:：\-]?[ \t]*([A-Z0-9]{6,10})\b",
+            r"(?i)(?:여권번호|여권|passport(?:\s*(?:no\.?|number|#))?)[ \t]*[:：\-]?[ \t]*([A-Z0-9]{6,10})(?-u:\b)",
         )
         .unwrap()
     })
+}
+
+fn floor_char_boundary_compat(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Returns `true` when the immediate clause preceding a Korean address clearly marks it as a
+/// non-personal public store/branch location (e.g. `매장`, `지점`, `영업점`) and NOT a personal
+/// address cue (`집`, `자택`, `배송지`, `수취인`, etc.).
+fn is_public_store_address_context(norm: &str, match_start: usize) -> bool {
+    let win_start = floor_char_boundary_compat(norm, match_start.saturating_sub(48));
+    let prefix = &norm[win_start..match_start];
+    let clause = prefix
+        .rsplit(['\n', '\r', '|', '.', ';', '!', '?', ','])
+        .next()
+        .unwrap_or(prefix);
+    let clause_lower = clause.to_ascii_lowercase();
+    let personal_cues = [
+        "집",
+        "자택",
+        "배송지",
+        "수령지",
+        "거주지",
+        "주민등록",
+        "수취인",
+        "받는",
+        "본인",
+        "회원",
+        "home",
+        "shipping",
+        "delivery",
+    ];
+    if personal_cues.iter().any(|cue| clause_lower.contains(cue)) {
+        return false;
+    }
+    let public_store_cues = [
+        "매장",
+        "지점",
+        "영업점",
+        "본점",
+        "가맹점",
+        "스토어",
+        "점포",
+        "대리점",
+    ];
+    public_store_cues.iter().any(|cue| clause.contains(cue))
+}
+
+/// Returns `true` when an unhyphenated digit run matches a `YYYYMMDDHHMM` / `YYYYMMDDHHMMSS` /
+/// `YYYYMMDDHH` calendar timestamp (e.g. `202601021530`), preventing bank-account false positives.
+fn looks_like_yyyymmdd_timestamp(digits: &str) -> bool {
+    if !matches!(digits.len(), 10 | 12 | 14) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let year: u32 = digits[0..4].parse().unwrap_or(0);
+    let month: u32 = digits[4..6].parse().unwrap_or(0);
+    let day: u32 = digits[6..8].parse().unwrap_or(0);
+    let hour: u32 = digits[8..10].parse().unwrap_or(99);
+    if !(1900..=2099).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+    {
+        return false;
+    }
+    if digits.len() >= 12 {
+        let min: u32 = digits[10..12].parse().unwrap_or(99);
+        if min > 59 {
+            return false;
+        }
+    }
+    if digits.len() == 14 {
+        let sec: u32 = digits[12..14].parse().unwrap_or(99);
+        if sec > 59 {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_non_name_placeholder(candidate: &str) -> bool {
@@ -141,19 +223,28 @@ fn is_non_name_placeholder(candidate: &str) -> bool {
             | "holder"
             | "recipient"
             | "account"
+            | "edit"
+            | "change"
+            | "delete"
+            | "save"
+            | "search"
+            | "settings"
     ) {
         return true;
     }
     matches!(
         trimmed,
         "입력"
+            | "입력하기"
             | "입력하세요"
             | "선택"
+            | "선택하기"
             | "선택하세요"
             | "없음"
             | "미정"
             | "미입력"
             | "확인"
+            | "확인하기"
             | "이름"
             | "성명"
             | "예금주"
@@ -162,7 +253,30 @@ fn is_non_name_placeholder(candidate: &str) -> bool {
             | "보내는분"
             | "고객명"
             | "변경"
+            | "변경하기"
+            | "수정"
+            | "수정하기"
+            | "삭제"
+            | "삭제하기"
+            | "저장"
+            | "저장하기"
+            | "등록"
+            | "등록하기"
+            | "검색"
+            | "검색하기"
+            | "설정"
+            | "설정하기"
             | "조회"
+            | "조회하기"
+            | "편집"
+            | "추가"
+            | "취소"
+            | "완료"
+            | "관리"
+            | "초기화"
+            | "복사"
+            | "공유"
+            | "안내"
     )
 }
 
@@ -221,7 +335,7 @@ pub(crate) fn detect_contextual_ner_spans(norm: &str, orig_map: &[(usize, usize)
         }
     }
 
-    // 2. Korean street/lot addresses (`서울특별시`/`부산광역시`/`경기도`/... + `시/군/구` + `로/길/동/읍/면` + number)
+    // 2. Korean street/lot addresses (`서울특별시`/`부산광역시`/`경기도`/... + `시/군/구` + `로/길/동/읍/면` + number + `동/층/호` tails)
     for m in korean_address_re().find_iter(norm) {
         let matched = m.as_str();
         // Verify at least one administrative subunit (`시`/`군`/`구`) OR Sejong special city is present.
@@ -235,6 +349,9 @@ pub(crate) fn detect_contextual_ner_spans(norm: &str, orig_map: &[(usize, usize)
         if !is_sejong && !has_admin_sub {
             continue;
         }
+        if is_public_store_address_context(norm, m.start()) {
+            continue;
+        }
         if let Some((start, end)) = map_norm_span(orig_map, m.start(), m.end()) {
             spans.push(PiiSpan {
                 start,
@@ -245,14 +362,28 @@ pub(crate) fn detect_contextual_ner_spans(norm: &str, orig_map: &[(usize, usize)
         }
     }
 
-    // 3. Korean bank account numbers (bank name + 10-14 digit account pattern)
+    // 3. Korean bank account numbers (bank name + structural hyphenated account or explicit `계좌` keyword)
     for cap in korean_bank_account_re().captures_iter(norm) {
-        if let Some(m) = cap.get(1) {
+        if let (Some(full), Some(m)) = (cap.get(0), cap.get(1)) {
             if !has_clean_trailing_digit_boundary(norm, m.end()) {
                 continue;
             }
-            let digit_count = m.as_str().chars().filter(|c| c.is_ascii_digit()).count();
-            if !(10..=14).contains(&digit_count) {
+            let raw = m.as_str();
+            let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+            if !(10..=14).contains(&digits.len()) {
+                continue;
+            }
+            let has_hyphen = raw.contains('-');
+            let between = &norm[full.start()..m.start()];
+            let pre_win_start = floor_char_boundary_compat(norm, full.start().saturating_sub(24));
+            let pre_clause = norm[pre_win_start..full.start()]
+                .rsplit(['\n', '\r', '|', '.', ';', '!', '?', ','])
+                .next()
+                .unwrap_or("");
+            let has_account_keyword = between.contains("계좌")
+                || pre_clause.contains("계좌")
+                || pre_clause.to_ascii_lowercase().contains("account");
+            if !has_hyphen && (!has_account_keyword || looks_like_yyyymmdd_timestamp(&digits)) {
                 continue;
             }
             if let Some((start, end)) = map_norm_span(orig_map, m.start(), m.end()) {
@@ -1363,14 +1494,12 @@ fn try_onnx_ner_spans(
     Some(spans)
 }
 
-/// Hybrid offline NER PII detector: always executes pure-Rust contextual NER, and augments with
-/// ONNX token-classification (`ner_pii.onnx` + `tokenizer.json`/`vocab.txt`) when installed.
-pub fn detect_ner_spans_hybrid(text: &str, model_dir: Option<&Path>) -> Vec<PiiSpan> {
+/// Neural ONNX token-classification NER augmentation only (`ner_pii.onnx` + tokenizer when installed).
+pub(crate) fn detect_neural_ner_spans(text: &str, model_dir: Option<&Path>) -> Vec<PiiSpan> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let mut spans = detect_ner_spans(text);
     #[cfg(feature = "onnx")]
     {
         // Keep unit tests strictly isolated from any user-cached models in `~/.cache` unless a
@@ -1378,9 +1507,15 @@ pub fn detect_ner_spans_hybrid(text: &str, model_dir: Option<&Path>) -> Vec<PiiS
         let skip_user_cache_in_test = cfg!(test)
             && model_dir.is_none()
             && std::env::var_os("AGENT_ANDROID_TEST_LIVE_ONNX_NER").is_none();
-        // Avoid running a 266 MiB transformer pass on trivial <4-char UI badges or pure symbols.
+        // Avoid running a 266 MiB transformer pass on trivial <4-char UI badges, pure symbols, or
+        // single ASCII technical identifiers (`mcp-pid-1234`, `com.android.settings`, `obs-1`,
+        // `artifacts/art-0001.png`, etc.) — structured regex + contextual NER already handles
+        // standalone emails/phones/cards/RRNs/tokens deterministically without transformer latency
+        // or identifier false positives.
+        let has_non_ascii_alpha = trimmed.chars().any(|c| !c.is_ascii() && c.is_alphabetic());
+        let has_space_separated_words = trimmed.split_whitespace().count() >= 2;
         let worth_neural_pass =
-            trimmed.chars().count() >= 4 && trimmed.chars().any(char::is_alphanumeric);
+            trimmed.chars().count() >= 4 && (has_non_ascii_alpha || has_space_separated_words);
         if !skip_user_cache_in_test && worth_neural_pass {
             let model_and_tok =
                 agent_android_vision::ner_onnx_models_ready(model_dir).or_else(|| {
@@ -1393,21 +1528,31 @@ pub fn detect_ner_spans_hybrid(text: &str, model_dir: Option<&Path>) -> Vec<PiiS
                 && let Some(tokenizer) = cached_wordpiece_tokenizer(&tok_path)
                 && let Some(onnx_spans) = try_onnx_ner_spans(text, &model_path, &tokenizer)
             {
-                for sp in onnx_spans {
-                    let dup = spans.iter().any(|existing| {
-                        existing.start == sp.start
-                            && existing.end == sp.end
-                            && existing.category == sp.category
-                    });
-                    if !dup {
-                        spans.push(sp);
-                    }
-                }
+                return onnx_spans;
             }
         }
     }
     #[cfg(not(feature = "onnx"))]
     let _ = model_dir;
+    Vec::new()
+}
+
+/// Hybrid offline NER PII detector: always executes pure-Rust contextual NER, and augments with
+/// ONNX token-classification (`ner_pii.onnx` + `tokenizer.json`/`vocab.txt`) when installed.
+pub fn detect_ner_spans_hybrid(text: &str, model_dir: Option<&Path>) -> Vec<PiiSpan> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = detect_ner_spans(text);
+    for sp in detect_neural_ner_spans(text, model_dir) {
+        let dup = spans.iter().any(|existing| {
+            existing.start == sp.start && existing.end == sp.end && existing.category == sp.category
+        });
+        if !dup {
+            spans.push(sp);
+        }
+    }
     spans.sort_by_key(|s| (s.start, Reverse(s.end)));
     spans
 }
@@ -1846,6 +1991,115 @@ mod tests {
         let ko_spans = detect_ner_spans_from_tokens_and_logits(ko, &ko_tokens, &ko_logits, labels);
         let ko_extracted: Vec<&str> = ko_spans.iter().map(|s| &ko[s.start..s.end]).collect();
         assert_eq!(ko_extracted, vec!["김철수", "강남구 역삼동"]);
+    }
+
+    #[test]
+    fn lm01_korean_address_tails_jibun_public_store_and_false_positive_guards() {
+        // 1. Full `동/층/호` tails (spaced and compact) must be captured without truncating `1203호`.
+        let addr_full = "배송지: 서울시 강남구 역삼동 123-45 래미안 101동 1203호";
+        let spans_full = detect_ner_spans(addr_full);
+        assert_eq!(spans_full.len(), 1);
+        assert_eq!(spans_full[0].category, PiiCategory::Address);
+        assert_eq!(
+            &addr_full[spans_full[0].start..spans_full[0].end],
+            "서울시 강남구 역삼동 123-45 래미안 101동 1203호"
+        );
+
+        let addr_compact = "서울특별시 강남구 테헤란로 152, 101동1203호";
+        let spans_compact = detect_ner_spans(addr_compact);
+        assert_eq!(spans_compact.len(), 1);
+        assert_eq!(
+            &addr_compact[spans_compact[0].start..spans_compact[0].end],
+            addr_compact
+        );
+
+        let addr_basement = "경기도 성남시 분당구 판교역로 235 지하 1층 102호";
+        let spans_basement = detect_ner_spans(addr_basement);
+        assert_eq!(spans_basement.len(), 1);
+        assert_eq!(
+            &addr_basement[spans_basement[0].start..spans_basement[0].end],
+            addr_basement
+        );
+
+        // 2. Jibun `산34-1` address must be captured.
+        let addr_jibun = "서울시 서초구 서초동 산34-1";
+        let spans_jibun = detect_ner_spans(addr_jibun);
+        assert_eq!(spans_jibun.len(), 1);
+        assert_eq!(spans_jibun[0].category, PiiCategory::Address);
+        assert_eq!(
+            &addr_jibun[spans_jibun[0].start..spans_jibun[0].end],
+            addr_jibun
+        );
+
+        // 3. Public store / branch contexts (`매장`, `지점`, `영업점`) are preserved, while personal
+        //    address cues still redact.
+        for public_sample in [
+            "매장 주소: 서울특별시 강남구 테헤란로 152",
+            "강남 지점: 서울특별시 강남구 테헤란로 152",
+            "영업점 안내 서울특별시 중구 세종대로 110",
+        ] {
+            let spans = detect_ner_spans(public_sample);
+            assert!(
+                spans.is_empty(),
+                "public store address should be preserved: {public_sample} -> {spans:?}"
+            );
+        }
+        let personal_near_store =
+            "집 근처 매장 말고 배송지: 서울특별시 강남구 테헤란로 152 101동 1203호";
+        let personal_spans = detect_ner_spans(personal_near_store);
+        assert_eq!(personal_spans.len(), 1);
+        assert_eq!(personal_spans[0].category, PiiCategory::Address);
+
+        // 4. Bank-account false positives: YYYYMMDD timestamps and bare unhyphenated numbers without
+        //    explicit `계좌` keyword must NOT match, while hyphenated or `계좌`-labeled accounts DO.
+        for benign in [
+            "우리 앱 동기화 202601021530",
+            "우리은행 202601021530",
+            "우리은행 계좌 202601021530",
+            "우리은행 1002123456789",
+        ] {
+            let spans = detect_ner_spans(benign);
+            assert!(
+                spans.is_empty(),
+                "benign bank/timestamp string must not match bank account: {benign} -> {spans:?}"
+            );
+        }
+        for real_acct in [
+            "우리은행 1002-123-456789",
+            "우리은행 계좌 1002123456789",
+            "계좌 이체 우리은행 1002123456789",
+        ] {
+            let spans = detect_ner_spans(real_acct);
+            assert!(
+                spans.iter().any(|s| s.category == PiiCategory::BankAccount),
+                "expected BankAccount match for: {real_acct}"
+            );
+        }
+
+        // 5. UI action verbs after `이름`/`수취인` must NOT be masked as person names.
+        for ui_button in [
+            "이름 변경",
+            "이름 수정",
+            "이름 입력",
+            "수취인 확인",
+            "이름 삭제",
+            "이름 저장",
+            "이름 선택",
+            "수취인 등록",
+            "이름 검색",
+            "이름 설정",
+        ] {
+            let spans = detect_ner_spans(ui_button);
+            assert!(
+                spans.is_empty(),
+                "UI button label must not be masked as person name: {ui_button} -> {spans:?}"
+            );
+        }
+        let real_name = "수취인: 홍길동";
+        let name_spans = detect_ner_spans(real_name);
+        assert_eq!(name_spans.len(), 1);
+        assert_eq!(name_spans[0].category, PiiCategory::PersonName);
+        assert_eq!(&real_name[name_spans[0].start..name_spans[0].end], "홍길동");
     }
 
     /// Run real `ner_pii.onnx` + `tokenizer.json` inference against installed local models

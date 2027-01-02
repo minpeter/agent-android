@@ -7212,6 +7212,7 @@ appId: com.example.notes
             error_message: None,
             observation_id: None,
             pre_observation_id: None,
+            post_observation_id: None,
             foreground_app: Some("com.example.shop".into()),
             flag_secure: Some(false),
             resolved_target: None,

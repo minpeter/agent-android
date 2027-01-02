@@ -1462,3 +1462,203 @@ async fn audit_end_to_end_observe_dhash_clean_screenshot_script_rollback_and_loc
         );
     }
 }
+
+#[tokio::test]
+async fn lm13_consecutive_mutations_do_not_reuse_stale_pre_obs_and_surface_post_obs_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rt_dir = tmp.path().join("rt-lm13");
+    let traj_dir = tmp.path().join("traj-lm13");
+
+    let client = AndroidClient::mock(true, false, false, None, Some(&rt_dir))
+        .with_lock_policy(LockPolicy::Auto)
+        .with_trajectory_config(TrajectoryConfig::explicit_dir(traj_dir.clone()), "daemon");
+
+    // 1. Fresh observation -> obs1
+    let obs1 = client
+        .dispatch(
+            "observe",
+            json!({
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    let obs1_id = obs1["observation_id"].as_str().unwrap().to_string();
+
+    let session_dir = PathBuf::from(
+        client
+            .trajectory_status()
+            .active_session_dir
+            .expect("active session dir"),
+    );
+
+    // 2. First mutation without observe_after consumes obs1 as pre_observation_id.
+    let act1 = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "tap",
+                "x": 120,
+                "y": 240,
+                "observe_after": false,
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act1["ok"], json!(true));
+    assert!(
+        act1.get("post_observation_id").is_none(),
+        "observe_after=false must not surface post_observation_id: {act1}"
+    );
+
+    // 3. Second consecutive mutation without intervening observe MUST NOT reuse stale obs1!
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let act2 = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "tap",
+                "x": 140,
+                "y": 260,
+                "observe_after": false,
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act2["ok"], json!(true));
+    assert!(act2.get("post_observation_id").is_none());
+
+    // 4. Third mutation WITH observe_after=true surfaces top-level post_observation_id (obs2).
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let act3 = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "tap",
+                "x": 160,
+                "y": 280,
+                "observe_after": true,
+                "observe_delay": 0.0,
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act3["ok"], json!(true));
+    let obs2_id = act3["post_observation_id"]
+        .as_str()
+        .expect("act(observe_after=true) must surface top-level post_observation_id")
+        .to_string();
+    assert_eq!(
+        act3["observation"]["observation_id"].as_str(),
+        Some(obs2_id.as_str())
+    );
+    assert_ne!(obs2_id, obs1_id);
+
+    // 5. Fourth mutation (observe_after=false) consumes the fresh obs2 as its pre_observation_id.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let act4 = client
+        .dispatch(
+            "act",
+            json!({
+                "action": "tap",
+                "x": 180,
+                "y": 300,
+                "observe_after": false,
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(act4["ok"], json!(true));
+
+    // 6. Batch WITH observe_after=true also surfaces top-level post_observation_id.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let batch_res = client
+        .dispatch(
+            "batch",
+            json!({
+                "steps": [
+                    { "action": "tap", "x": 200, "y": 320 }
+                ],
+                "observe_after": true,
+                "observe_delay": 0.0,
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_res["ok"], json!(true));
+    let batch_post_obs_id = batch_res["post_observation_id"]
+        .as_str()
+        .expect("batch(observe_after=true) must surface top-level post_observation_id")
+        .to_string();
+    assert_eq!(
+        batch_res["observation"]["observation_id"].as_str(),
+        Some(batch_post_obs_id.as_str())
+    );
+
+    client
+        .dispatch(
+            "control_lock",
+            json!({
+                "operation": "release",
+                "session_key": "lm13-session"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let steps: Vec<Value> = fs::read_to_string(session_dir.join("trajectory.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let act_steps: Vec<&Value> = steps.iter().filter(|s| s["method"] == "act").collect();
+    assert_eq!(act_steps.len(), 4);
+
+    assert_eq!(
+        act_steps[0]["pre_observation_id"].as_str(),
+        Some(obs1_id.as_str()),
+        "act #1 must record pre_observation_id=obs1"
+    );
+    assert!(act_steps[0].get("post_observation_id").is_none());
+
+    assert!(
+        act_steps[1].get("pre_observation_id").is_none(),
+        "act #2 must NOT reuse stale pre_observation_id=obs1: {}",
+        act_steps[1]
+    );
+    assert!(act_steps[1].get("post_observation_id").is_none());
+
+    assert!(
+        act_steps[2].get("pre_observation_id").is_none(),
+        "act #3 had no intervening fresh obs before running: {}",
+        act_steps[2]
+    );
+    assert_eq!(
+        act_steps[2]["post_observation_id"].as_str(),
+        Some(obs2_id.as_str()),
+        "act #3 must record top-level post_observation_id=obs2: {}",
+        act_steps[2]
+    );
+
+    assert_eq!(
+        act_steps[3]["pre_observation_id"].as_str(),
+        Some(obs2_id.as_str()),
+        "act #4 must consume fresh obs2 from act #3: {}",
+        act_steps[3]
+    );
+    assert!(act_steps[3].get("post_observation_id").is_none());
+
+    let batch_step = steps
+        .iter()
+        .find(|s| s["method"] == "batch")
+        .expect("batch step recorded");
+    assert_eq!(
+        batch_step["post_observation_id"].as_str(),
+        Some(batch_post_obs_id.as_str())
+    );
+}
