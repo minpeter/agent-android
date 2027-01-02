@@ -750,7 +750,11 @@ impl AndroidClient {
             None
         };
         if self.trajectory.is_enabled() && !jpeg_bytes.is_empty() {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let lease_snap = self
+                .effective_lock_for_preflight(serial)
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             self.trajectory
                 .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
             self.trajectory.stage_artifact(
@@ -914,7 +918,11 @@ impl AndroidClient {
             }
         }
         if self.trajectory.is_enabled() {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let lease_snap = self
+                .effective_lock_for_preflight(serial)
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             self.trajectory
                 .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
             let traj_out = if privacy_active {
@@ -2541,7 +2549,11 @@ impl AndroidClient {
         let direct_step_token = if self.trajectory.is_enabled()
             && !crate::trajectory::current_call_context().in_outer_step
         {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let lease_snap = self
+                .effective_lock_for_preflight(opts.serial.as_deref())
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             let halted = self.trajectory_halted_reason();
             self.trajectory
                 .check_lease_expiry(lease_snap.as_ref(), halted);
@@ -3894,7 +3906,11 @@ impl AndroidClient {
             None
         };
         if self.trajectory.is_enabled() {
-            let lease_snap = self.control_lock.active_lease_snapshot().ok().flatten();
+            let lease_snap = self
+                .effective_lock_for_preflight(target_serial)
+                .active_lease_snapshot()
+                .ok()
+                .flatten();
             self.trajectory
                 .sync_with_lease(lease_snap.as_ref(), self.trajectory_halted_reason());
             let cached_meta = self.last_device_meta.lock().unwrap().clone();

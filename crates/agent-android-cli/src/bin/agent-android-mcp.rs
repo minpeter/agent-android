@@ -223,10 +223,16 @@ async fn run_mcp_server(
     lock_policy: LockPolicy,
     filter: Option<Vec<String>>,
 ) -> Result<()> {
-    let trajectory_cfg = TrajectoryConfig::resolve_with_config(
+    let is_mock_target = args.mock
+        || args
+            .serial
+            .as_deref()
+            .is_some_and(agent_android_core::is_mock_device_id);
+    let trajectory_cfg = TrajectoryConfig::resolve_for_target(
         args.trajectory_dir.as_deref(),
         user_cfg.trajectory_capture_enabled(),
         user_cfg.trajectory_dir_path(),
+        is_mock_target,
     );
     let client = Arc::new(
         (if args.mock {
