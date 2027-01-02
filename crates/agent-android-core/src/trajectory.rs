@@ -7185,8 +7185,11 @@ mod tests {
         assert!(!is_mock_device_id("R3CW308Y00A"));
         assert!(!is_mock_device_id("emulator-5554"));
 
-        let default_dir = Path::new("/tmp/default-user-traj");
-        let explicit_dir = Path::new("/tmp/explicit-mock-traj");
+        let tmp = tempfile::tempdir().unwrap();
+        let default_dir_buf = tmp.path().join("default-user-traj");
+        let explicit_dir_buf = tmp.path().join("explicit-mock-traj");
+        let default_dir = default_dir_buf.as_path();
+        let explicit_dir = explicit_dir_buf.as_path();
 
         // Implicit config.toml capture is suppressed on mock targets.
         assert_eq!(
